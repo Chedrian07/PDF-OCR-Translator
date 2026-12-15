@@ -224,10 +224,18 @@ try {
   console.log('PASS a stalled JSON response body times out and retry opens the requested job');
 
   const delayed = gate();
-  await page.route(second, async (route) => {
+  // Keep one interceptor through the canceled request and the three fixtures.
+  // Removing the last one-shot route can disable interception just as the next
+  // request starts, letting a real 200 response replace the malformed fixture.
+  let delayedRequest;
+  let detailFixture;
+  const secondDetail = async (route) => {
+    if (detailFixture) return route.fulfill(detailFixture);
+    delayedRequest = route.request();
     await delayed.hold();
     await route.continue().catch(() => {});
-  }, { times: 1 });
+  };
+  await page.route(second, secondDetail);
   await select(b);
   await delayed.ready;
   assert(await page.locator('#open-status').isVisible());
@@ -241,13 +249,18 @@ try {
   delayed.release();
   await shown(a);
   for (const [status, body] of [[200, '{"job_id":'], [200, JSON.stringify({ job_id: a, status: 'done' })], [404, '{}']]) {
-    await page.route(second, (route) => route.fulfill({ status, contentType: 'application/json', body }), { times: 1 });
+    detailFixture = { status, contentType: 'application/json', body };
+    const received = page.waitForResponse((r) => r.url() === second && r.request() !== delayedRequest);
     await select(b);
+    const response = await received;
+    assert.equal(response.status(), status);
+    assert.equal(await response.text(), body);
     if (status === 200) await page.waitForSelector('#open-retry:visible');
     else await page.waitForSelector('#open-status', { state: 'hidden' });
     await shown(a);
     assert.equal(await page.textContent('#job-filename'), 'A.pdf');
   }
+  await page.unroute(second, secondDetail);
   assert.deepEqual(deleted, []);
   console.log('PASS delayed switch, A to B to A, malformed 200, mismatched ID and 404');
 

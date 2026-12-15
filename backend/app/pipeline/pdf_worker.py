@@ -23,7 +23,7 @@ MuPDF C 호출은 GIL을 쥔 채 돌고(`nm -u _mupdf.so`에 PyEval_SaveThread�
 ## 풀
 
 - ``ocr``(1개): OCR 워커 스레드의 입력 페이지 렌더·충실도 분석·텍스트 레이어 복구·페이지
-  정합 텍스트·폰트 실측 주입·textlayer 엔진 추출. 잡은 직렬이라 1개면 된다.
+  정합 텍스트·폰트 실측 주입. 잡은 직렬이라 1개면 된다.
 - ``export``(PDF_EXPORT_MAX_CONCURRENT개, 0 이하면 min(8, CPU)): 번역·대조 PDF 빌드,
   facsimile 래스터, 레이아웃 폰트 백필. OCR이 내보내기 뒤에 줄서지 않게 풀을 나눈다.
 - ``probe``(2개): 업로드 검증(probe_pdf + 복잡도 게이트). 업로드가 수 분짜리 빌드나 적대적
@@ -42,7 +42,7 @@ MuPDF C 호출은 GIL을 쥔 채 돌고(`nm -u _mupdf.so`에 PyEval_SaveThread�
 ## 워커 프로세스
 
 - 이 모듈과 작업 모듈만 임포트한다(app.pipeline.pdf·fidelity·pdf_fonts·pdf_export·
-  engine.textlayer — torch·mlx·app.main·설정/LLM 계층은 끌어오지 않는다). 부모의
+  text_reference — torch·mlx·app.main·설정/LLM 계층은 끌어오지 않는다). 부모의
   `__main__`도 다시 실행하지 않는다(_spawn_without_main 참조).
 - 로그는 stderr로(서버 콘솔·docker logs에 그대로 섞인다), 프로세스 이름(pdf-ocr-1 등)을 붙인다.
 - SIGINT는 무시한다(개발 서버 Ctrl+C는 부모가 정리한다).
@@ -58,8 +58,7 @@ MuPDF C 호출은 GIL을 쥔 채 돌고(`nm -u _mupdf.so`에 PyEval_SaveThread�
 - 자격 증명이 들 수 있는 환경 변수(…KEY·…TOKEN·…SECRET·…PASSWORD — 번역·Q&A API 키, HF 토큰 —
   와 …_URL·…PROXY·TRANSLATE_EXTRA_BODY — base URL 쿼리·userinfo·프록시 user:pass)를 기동 즉시
   지운다. 워커는 비밀도 네트워크도 필요 없으니 파이썬 `os.environ`과 워커가 띄우는 자식
-  프로세스에 키가 남지 않게 하는 위생 조치다(Tesseract는 워커가 아니라 서버 프로세스가
-  띄운다 — engine/textlayer.py). 커널이 보존하는 초기 환경 블록
+  프로세스에 키가 남지 않게 하는 위생 조치다. 커널이 보존하는 초기 환경 블록
   (Linux `/proc/self/environ`, macOS `ps -E`)과 같은 사용자의 부모 서버 환경(`/proc/<ppid>/environ`)
   에는 그대로 있으므로, MuPDF 메모리 결함(예: CVE-2026-3308)으로 워커에서 코드가 실행되면 키는
   유출된 것으로 보고 로테이션해야 한다. 워커는 자원·장애 격리 경계이지 권한 샌드박스가
@@ -1262,16 +1261,19 @@ def run_page(
     timeout: float | None = None,
     cancel: Callable[[], bool] | None = None,
     cancel_kwarg: str | None = None,
+    retry_quarantined: bool = False,
 ) -> Any:
     """페이지 한 장 작업 — target(pdf_path, page_index, *args, **kwargs).
 
     timeout을 주지 않으면 PDF_PAGE_TIMEOUT_S. 앞서 상한을 넘거나 워커를 죽인 (파일, 페이지)는
-    다시 돌리지 않고 PdfPageQuarantined(PdfWorkerTimeout의 하위)를 바로 던진다.
+    다시 돌리지 않는다. 명시적인 이미지 복구는 격리를 유지한 채 같은 상한으로 한 번
+    실행하고, 해당 파일의 성공이 확인됐을 때만 격리를 푼다.
     """
-    if is_quarantined(pdf_path, page_index):
+    if not retry_quarantined and is_quarantined(pdf_path, page_index):
         raise PdfPageQuarantined(page_index)
+    retry_key = _doc_key(pdf_path) if retry_quarantined else None
     try:
-        return run(
+        result = run(
             target, (pdf_path, page_index, *args), kwargs, pool=pool,
             timeout=page_timeout() if timeout is None else timeout,
             cancel=cancel, cancel_kwarg=cancel_kwarg,
@@ -1279,3 +1281,11 @@ def run_page(
     except (PdfWorkerTimeout, PdfWorkerCrashed):
         quarantine(pdf_path, page_index)
         raise
+    if retry_key is not None:
+        with _QUARANTINE_GUARD:
+            pages = _QUARANTINE.get(retry_key)
+            if pages:
+                pages.discard(page_index)
+                if not pages:
+                    del _QUARANTINE[retry_key]
+    return result

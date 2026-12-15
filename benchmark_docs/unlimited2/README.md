@@ -11,7 +11,11 @@ PDF-ID normalization was added. Use the committed files to reproduce exact byte 
 - `columns.pdf`: two columns with sixteen labelled reading-order landmarks.
 - `long-32.pdf`: thirty-two pages with unique physical page numbers and repeated mixed content.
 
-Latest follow-up candidates and scored comparisons are in `results/2026-10-31/<document>/`.
+The [December measurements](validation/2026-12-13/) compare the v2 service to
+`0bc96d5` on a shared, warmed SGLang runtime. The [development report](../../docs/DEVELOPMENT_REPORT.md)
+explains the OCR, browser, archive and translation checks.
+
+October follow-up candidates and scored comparisons are in `results/2026-10-31/<document>/`.
 The original `results/<document>/` records remain unchanged. The follow-up fixes math
 presentation, washed-paper model inputs, conservative figure bounds, CJK fitting, and
 readiness overhead. See the validation report for the still-blocked real provider check.
@@ -47,6 +51,7 @@ backend/.venv/bin/python scripts/score_unlimited2.py \
   --out /tmp/uocr2-quality.json
 ```
 
-Run baseline measurements from the old checkout using its CUDA environment and the same
-benchmark script with `--baseline`. Do not run another OCR workload on the measured GPU.
-See [validation status](../../docs/UNLIMITED_OCR_2_VALIDATION.md) for the current acceptance status.
+For a new comparison, run the v2 benchmark from each checkout. Use the resulting
+directories as `--baseline` and `--candidate` inputs to the scoring script. Keep
+the same CUDA runtime and avoid concurrent GPU workloads.
+See the [model transition report](../../docs/UNLIMITED_OCR_2_VALIDATION.md) for the original acceptance criteria.

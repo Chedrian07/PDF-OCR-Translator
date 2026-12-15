@@ -94,26 +94,6 @@ def test_readme_hardening_scope_matches_the_ollama_overlay():
         assert names_exception, "README 하드닝 절에 compose.ollama.yaml 예외(root·기본 캡)가 없다"
 
 
-# ── infra-docs-3: .env.example의 MoE 스위치 설명 ↔ 벤더 기본 디바이스 ────────
-# P17 융합 MoE가 MPS 기본이 됐는데 .env.example은 'CUDA에서 on'으로 남아, torch MPS 폴백
-# 사용자가 OCR_MOE_FUSED=0 킬스위치(P18 복원)를 CUDA 전용으로 읽었다.
-
-_VENDOR_MOE = "backend/app/vendor/unlimited_ocr/modeling_deepseekv2.py"
-
-
-def _env_example_block(key: str) -> str:
-    """'# KEY=…' 줄과 이어지는 들여쓴 설명 줄('#   …')을 한 줄로 편 것."""
-    lines = _read(".env.example").splitlines()
-    starts = [i for i, line in enumerate(lines) if re.match(rf"# ?{key}=", line)]
-    assert starts, f".env.example에 {key} 줄이 없다"
-    block = [lines[starts[0]]]
-    for line in lines[starts[0] + 1:]:
-        if not line.startswith("#  "):
-            break
-        block.append(line)
-    return " ".join(" ".join(block).split())
-
-
 def test_env_example_documents_the_only_production_model():
     example = (REPO / ".env.example").read_text(encoding="utf-8")
     assert "OCR_ENGINE=unlimited2" in example

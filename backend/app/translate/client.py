@@ -218,6 +218,7 @@ class OpenAICompatClient:
         cfg: TranslateConfig,
         *,
         request_semaphore: threading.Semaphore | None = None,
+        transport_group=None,
         cancel_check: Callable[[], bool] | None = None,
     ) -> None:
         self.cfg = cfg
@@ -225,6 +226,7 @@ class OpenAICompatClient:
         self._credentials = _credential_literals(cfg)
         self.session = requests.Session()
         self._request_semaphore = request_semaphore
+        self._transport_group = transport_group
         self._cancel_check = cancel_check
         self._latched: str | None = None  # auto 확정 모드 (인스턴스 수명 동안 유지)
         self._mode_lock = threading.Lock()  # _latched/_mode_flight 상태만 짧게 보호
@@ -303,50 +305,62 @@ class OpenAICompatClient:
         headers = {"Content-Type": "application/json"}
         if self.cfg.api_key:
             headers["Authorization"] = f"Bearer {self.cfg.api_key}"
-        semaphore = self._request_semaphore
-        acquired = False
-        if semaphore is not None:
-            # 여러 잡의 전역 슬롯을 기다리는 동안 cancel/abort를 확인한다. 무기한
-            # acquire 뒤 곧장 전송하면 취소된 잡이 슬롯이 풀린 순간 유료 요청을 보낸다.
-            while not semaphore.acquire(timeout=0.1):
-                self._raise_if_cancelled()
-            acquired = True
-        try:
-            # acquire 직후 cancel과의 마지막 경쟁창도 닫고 나서만 네트워크로 나간다.
-            self._raise_if_cancelled()
-            return self._exchange(url, payload, headers)
-        finally:
-            if semaphore is not None and acquired:
-                semaphore.release()
+        return self._exchange(url, payload, headers)
 
     def _exchange(self, url: str, payload: dict, headers: dict) -> tuple[int, dict | str, dict]:
-        """HTTP 왕복 1회. 취소 관측자가 있으면 헬퍼 스레드에서 돌리고 0.1초마다 취소를 본다.
+        """Only the transport can release a slot once it has taken ownership.
 
-        종전에는 session.post가 응답 끝까지(최대 TRANSLATE_TIMEOUT_S=180s) 워커를 붙잡아
-        취소·잡 삭제가 그만큼 늦었고 번역 슬롯도 점유됐다(concurrency-10). 취소되면
-        결과를 버리고 즉시 _RequestCancelled를 던지며, 소켓을 끊어 서버 생성도 멈춘다.
+        Cancellation before response headers cannot yet close a requests socket.
+        The caller can return immediately while that transfer remains counted.
         """
         check = self._cancel_check
         abort = threading.Event()
-        box: dict = {}
-        if check is None:
-            return self._transfer(url, payload, headers, abort, box)
         done = threading.Event()
+        box: dict = {}
+        semaphore = self._request_semaphore
 
-        def _run() -> None:
+        def transfer():
             try:
-                box["result"] = self._transfer(url, payload, headers, abort, box)
-            except BaseException as exc:  # noqa: BLE001 — 호출 스레드로 전달
+                self._raise_if_cancelled()
+                return self._transfer(url, payload, headers, abort, box)
+            finally:
+                if semaphore is not None:
+                    semaphore.release()
+
+        def run() -> None:
+            try:
+                box["result"] = transfer()
+            except BaseException as exc:
                 box["error"] = exc
             finally:
                 done.set()
 
-        threading.Thread(target=_run, daemon=True, name="translate-http").start()
+        if semaphore is not None:
+            while not semaphore.acquire(timeout=_CANCEL_POLL_S):
+                self._raise_if_cancelled()
+        if check is None:
+            return transfer()
+        try:
+            thread = threading.Thread(target=run, daemon=True, name="translate-http")
+            if self._transport_group is None:
+                thread.start()
+            else:
+                self._transport_group.start(thread)
+        except BaseException:
+            if semaphore is not None:
+                semaphore.release()
+            raise
+        deadline = time.monotonic() + self.cfg.timeout_s
         while not done.wait(_CANCEL_POLL_S):
-            if check():
+            canceled = check()
+            # Streaming read deadlines are idle timeouts. Slow but healthy
+            # token streams must not inherit the first-header deadline.
+            if canceled or ("resp" not in box and time.monotonic() >= deadline):
                 abort.set()
                 _shutdown_socket(box.get("resp"))
-                raise _RequestCancelled("번역 요청이 취소되었습니다")
+                if canceled:
+                    raise _RequestCancelled("번역 요청이 취소되었습니다")
+                raise requests.exceptions.ReadTimeout("translation request deadline exceeded")
         if "error" in box:
             raise box["error"]
         return box["result"]
@@ -839,18 +853,40 @@ class OpenAICompatClient:
                 f"번역 API 응답 파싱 실패: {_body_preview(body, self._credentials)}"
             )
         try:
+            if body.get("error") and _content_policy_rejection(body):
+                raise TranslateContentRejected("번역 API가 이 원문을 콘텐츠 정책으로 거부했습니다")
             if mode == "responses":
-                truncated = body.get("status") == "incomplete"
+                status = body.get("status")
+                details = body.get("incomplete_details")
+                if isinstance(details, dict) and details.get("reason") == "content_filter":
+                    raise TranslateContentRejected("번역 API가 이 원문을 콘텐츠 정책으로 거부했습니다")
+                if status not in (None, "completed", "incomplete") or body.get("error"):
+                    raise ValueError
+                output = body.get("output", [])
+                if not isinstance(output, list) or not all(isinstance(item, dict) for item in output):
+                    raise ValueError
+                message_status = [item.get("status") for item in output if item.get("type") == "message"]
+                if any(reason not in (None, "completed", "incomplete") for reason in message_status):
+                    raise ValueError
+                truncated = status == "incomplete" or "incomplete" in message_status
                 ot = body.get("output_text")
+                if ot is not None and not isinstance(ot, str):
+                    raise ValueError
                 if isinstance(ot, str) and ot.strip():
                     text = ot
                 else:
                     text = _parse_responses_output(body.get("output", []))
             else:
                 choice = body["choices"][0]
+                if choice.get("finish_reason") == "content_filter":
+                    raise TranslateContentRejected("번역 API가 이 원문을 콘텐츠 정책으로 거부했습니다")
+                if choice.get("finish_reason") not in (None, "stop", "length"):
+                    raise ValueError
                 truncated = choice.get("finish_reason") == "length"
                 text = choice["message"]["content"]
-        except (KeyError, IndexError, TypeError, AttributeError) as e:
+                if text is not None and not isinstance(text, (str, list)):
+                    raise ValueError
+        except (KeyError, IndexError, TypeError, AttributeError, ValueError) as e:
             raise TranslateAPIError(
                 f"번역 API 응답 파싱 실패: {_body_preview(body, self._credentials)}"
             ) from e
@@ -941,13 +977,16 @@ class _StreamAccumulator:
                 f"번역 API 스트림 파싱 실패: {_body_preview(text, self.credentials)}"
             ) from e
         if not isinstance(event, dict):
-            return
+            raise TranslateAPIError("번역 API 스트림 형식이 올바르지 않습니다")
         if event.get("error"):
             raise _stream_error(event["error"], self.credentials)
         if isinstance(event.get("usage"), dict):
             self.usage = event["usage"]
-        for choice in event.get("choices") or []:
-            if not isinstance(choice, dict) or choice.get("index", 0) != 0:
+        choices = event.get("choices", [])
+        if not isinstance(choices, list) or not all(isinstance(choice, dict) for choice in choices):
+            raise TranslateAPIError("번역 API 스트림 선택 항목이 올바르지 않습니다")
+        for choice in choices:
+            if choice.get("index", 0) != 0:
                 continue
             delta = choice.get("delta") or choice.get("message") or {}
             if isinstance(delta, dict):
@@ -1407,8 +1446,9 @@ def _content_text(content) -> str:
         return content
     if isinstance(content, list):
         return "".join(
-            str(part.get("text") or "") for part in content
-            if isinstance(part, dict) and part.get("type") in (None, "text", "output_text")
+            part["text"] for part in content
+            if isinstance(part, dict) and isinstance(part.get("text"), str)
+            and part.get("type") in (None, "text", "output_text")
         )
     return ""
 

@@ -3,7 +3,9 @@ FROM python:3.12-slim-bookworm@sha256:54c85f3c47607a77f32adec749d3c81d1348bf2583
 COPY --from=uv /uv /bin/uv
 RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends libnuma1 libgomp1 build-essential && rm -rf /var/lib/apt/lists/*
 COPY services/unlimited_ocr2/requirements.lock /srv/requirements.lock
-RUN uv venv /venv && uv pip sync --python /venv/bin/python --require-hashes /srv/requirements.lock
+RUN uv venv /venv \
+    && uv pip sync --no-cache --python /venv/bin/python --require-hashes /srv/requirements.lock \
+    && uv pip check --python /venv/bin/python
 COPY services/unlimited_ocr2/launch.py /srv/launch.py
 RUN useradd --uid 1000 --create-home app && mkdir -p /data/hf && chown -R app:app /data
 # The pinned nvcc wheel supplies the toolkit; DeepGEMM discovers it through CUDA_HOME.

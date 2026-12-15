@@ -35,6 +35,7 @@ from .config import Settings
 from .engine import JobCanceled, build_engine
 from .jobs import EventBroker, JobStore, Worker
 from .llm import build_router
+from .storage import BackgroundWriters
 from .owner_lock import JobsDirLock, acquire_jobs_dir_lock
 from .pipeline import pdf_worker
 from .pipeline.runner import chunk_length_budget_note
@@ -484,11 +485,10 @@ def _assemble_app(settings: Settings, owner_lock: JobsDirLock) -> FastAPI:
         # 신호 뒤 uvicorn의 연결 정리(drain) 동안에도 대기 잡을 새로 맡지 않는다
         stop_requested=lambda: shutdown.requested,
     )
-    # 재시작 전 대기열에 들어갔지만 시작하지 못한 잡을 생성 순서대로 다시 제출한다
+    # 재시작 전 대기열에 들어갔지만 시작하지 못한 잡을 제출 순서대로 복원한다
     # (실행 중이던 잡은 load_existing이 오류로 마감 — 크래시 루프를 피해 자동 재실행하지
     # 않는다). 워커는 lifespan에서 시작되므로 그때부터 차례로 처리된다.
-    for job in restored:
-        worker.submit(job)
+    worker.restore(restored)
     if restored:
         logger.info("재시작 전 대기 잡 %d개를 다시 대기열에 넣었습니다", len(restored))
 
@@ -513,6 +513,8 @@ def _assemble_app(settings: Settings, owner_lock: JobsDirLock) -> FastAPI:
                 logger.exception("모델 프리로드 실패")
             load_state["error"] = str(e)[:500]
 
+    gc_stop = asyncio.Event()
+
     async def _gc_loop(app_: FastAPI) -> None:
         """잡 TTL GC — 시작 직후 1회 + _GC_INTERVAL_S 주기. 번역 스레드가 살아 있는
         잡은 삭제 직전 잡별 레지스트리 확인으로 보호(스냅샷 방식이면 GC 패스 도중
@@ -527,12 +529,17 @@ def _assemble_app(settings: Settings, owner_lock: JobsDirLock) -> FastAPI:
                 await asyncio.to_thread(store.gc_expired, settings.job_ttl_days, _is_protected)
             except Exception:  # noqa: BLE001 — GC 실패가 다음 주기를 막지 않게
                 logger.exception("잡 GC 실패")
-            await asyncio.sleep(_GC_INTERVAL_S)
+            try:
+                await asyncio.wait_for(gc_stop.wait(), _GC_INTERVAL_S)
+                return
+            except TimeoutError:
+                continue
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         shutdown_hooks = _install_shutdown_hooks(shutdown)
         preload: threading.Thread | None = None
+        gc_task = None
         try:
             worker.start()
             if settings.preload_model and not engine.loaded:
@@ -541,10 +548,6 @@ def _assemble_app(settings: Settings, owner_lock: JobsDirLock) -> FastAPI:
             # JOB_TTL_DAYS>0일 때만 기동 — 기본 0 = 사용자 데이터 자동 삭제 비활성(opt-in)
             gc_task = asyncio.create_task(_gc_loop(_app)) if settings.job_ttl_days > 0 else None
             yield
-            if gc_task is not None:
-                gc_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await gc_task
         finally:
             # 예외로 끝난 수명에서도 워커가 새 잡을 맡지 않게 한다(아래 네이티브 정리 판단의 전제).
             worker.stop()
@@ -552,12 +555,27 @@ def _assemble_app(settings: Settings, owner_lock: JobsDirLock) -> FastAPI:
             # 신호 없이 끝나는 수명(TestClient 등)에서도 남은 스트림이 끝나게 한다.
             shutdown.requested = True
             _remove_shutdown_hooks(shutdown_hooks)
+            gc_stop.set()
+            with _app.state.translate_lock:
+                for task in _app.state.translate_tasks.values():
+                    if task.get("cancel") is not None:
+                        task["cancel"].set()
+            if current := cancel_events.get(worker.current_job_id):
+                current.set()
+            # to_thread로 실행 중인 GC도 디렉터리를 쓰므로 취소만 하고 놓지 않는다.
+            if gc_task is not None:
+                await gc_task
+            await asyncio.to_thread(_app.state.writers.close)
+            if worker.is_alive():
+                # SIGTERM 중 취소 불가능한 네이티브 호출은 아래 종료 훅이 맡는다.
+                await asyncio.to_thread(worker.join, 1.0 if shutdown.signum else None)
             # PyMuPDF 워커 프로세스를 정리한다(쉬는 워커는 정상 종료, 작업 중이면 종료) —
             # 다음 사용(같은 프로세스의 새 앱)이 lazily 다시 띄운다. atexit도 같은 일을 한다.
             await asyncio.to_thread(pdf_worker.shutdown_pools)
             # 닫힌 앱은 잡 디렉터리 소유권을 바로 놓는다 — 같은 DATA_DIR로 다음 앱
             # (재시작·테스트의 재생성)이 뜰 수 있게. 예외로 끝난 수명도 마찬가지다.
-            owner_lock.release()
+            if not (worker.is_alive() and shutdown.signum):
+                owner_lock.release()
             _skip_native_teardown_if_inferring(shutdown.signum, worker, preload)
 
     # 자동 API 문서(/docs·/redoc)는 끈다 — 두 페이지는 CDN(cdn.jsdelivr.net) 스크립트와 인라인
@@ -611,6 +629,7 @@ def _assemble_app(settings: Settings, owner_lock: JobsDirLock) -> FastAPI:
     # OCR 워커(단일 스레드 직렬)와 달리 번역은 잡별 데몬 스레드로 병렬 실행된다.
     app.state.translate_tasks: dict[tuple[str, str], dict] = {}
     app.state.translate_lock = threading.Lock()
+    app.state.writers = BackgroundWriters()
     # 잡별 worker와 별도로, 여러 잡이 동시에 번역돼도 한 프로세스가 upstream에
     # 보내는 실제 HTTP 합계는 설정 상한을 넘지 않는다.
     app.state.translate_api_slots = threading.BoundedSemaphore(

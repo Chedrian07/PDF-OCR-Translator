@@ -48,11 +48,10 @@ def compose() -> dict:
 
 @pytest.mark.parametrize("svc", BACKEND_SERVICES)
 def test_engine_independent_knobs_reach_every_backend_service(compose, svc):
-    """엔진과 무관한 노브는 backend 4개 서비스 전부에 있어야 한다.
+    """엔진과 무관한 노브는 backend 2개 서비스 전부에 있어야 한다.
 
     PAGE_SEPARATOR는 merge.py(result.md 조립)·render.py(doc-page 분할)·
     qa.py(페이지 컨텍스트)가 읽는다 — OCR 엔진 선택과 아무 관계가 없다.
-    ocr-ovis/ocr-paddle에서 빠져 있어 .env 값이 sidecar 스택에서만 무시됐다.
     """
     env = compose["services"][svc]["environment"]
     for key in ("PAGE_SEPARATOR", "LLM_OPENAI_API_KEY"):
@@ -90,7 +89,7 @@ NOT_OPERATOR_KNOBS = {
 }
 
 # 소비처가 일부 스택에만 있는 키 → 그 서비스에만 둔다 (§8: 전부에 복붙하면
-# 소비되지 않는 값이 문서와 함께 굳는다). 그 외 키는 backend 4개 전부에 있어야 한다.
+# 소비되지 않는 값이 문서와 함께 굳는다). 그 외 키는 backend 2개 전부에 있어야 한다.
 _UNLIMITED_ONLY = frozenset({"ocr-cpu", "ocr-cuda"})   # 로컬 모델 생성 경로만 읽는다
 _SIDECAR_ONLY = frozenset({"ocr-cuda"})  # sidecar HTTP 클라이언트만 읽는다
 SERVICE_SCOPED: dict[str, frozenset[str]] = {
@@ -100,8 +99,6 @@ SERVICE_SCOPED: dict[str, frozenset[str]] = {
     "MODEL_ID": _UNLIMITED_ONLY,
     "MODEL_REVISION": _UNLIMITED_ONLY,
     "OCR_DTYPE": _UNLIMITED_ONLY,
-    "OCR_DECODE_BLOCK": _UNLIMITED_ONLY,
-    "OCR_FAST_DECODE": _UNLIMITED_ONLY,
     "PAGES_PER_CHUNK": _UNLIMITED_ONLY,
     "OCR_CPU_THREADS": frozenset({"ocr-cpu"}),  # CUDA 스택은 torch CPU 스레드가 무의미
     # MLX 엔진은 macOS 호스트 네이티브 전용(컨테이너에는 Metal이 없다) — 어느 서비스도 소비하지 않는다
@@ -111,9 +108,7 @@ SERVICE_SCOPED: dict[str, frozenset[str]] = {
     "OCR_SIDECAR_READ_TIMEOUT_S": _SIDECAR_ONLY,
     "OCR_SIDECAR_HEALTH_TIMEOUT_S": _SIDECAR_ONLY,
     "OCR_SIDECAR_MAX_RESPONSE_MB": _SIDECAR_ONLY,
-    "OCR_SIDECAR_RETRIES": _SIDECAR_ONLY,
     "OCR_SIDECAR_MODEL_WAIT_S": _SIDECAR_ONLY,
-    "OCR_REMOTE_PAGE_CONCURRENCY": _SIDECAR_ONLY,
     **dict.fromkeys(NOT_OPERATOR_KNOBS, frozenset()),
 }
 
@@ -147,7 +142,7 @@ def test_every_env_key_the_code_reads_is_documented_in_env_example():
 
 @pytest.mark.parametrize("svc", BACKEND_SERVICES)
 def test_every_env_key_the_code_reads_is_threaded_into_compose(compose, svc):
-    """엔진 무관 노브는 backend 4개 전부에, 스택 전용 노브는 그 스택에만.
+    """엔진 무관 노브는 backend 2개 전부에, 스택 전용 노브는 그 스택에만.
 
     양방향 계약이다 — 누락(컨테이너에서 조용히 무시)과 과잉 복붙(소비처 없는 값이
     문서와 함께 굳음)을 같은 자로 잡는다. 새 키는 예외 표에 없으면 '전부' 취급이라
@@ -163,28 +158,21 @@ def test_every_env_key_the_code_reads_is_threaded_into_compose(compose, svc):
 
 
 def test_max_length_only_where_a_consumer_exists(compose):
-    """반대 방향 — 소비처 없는 서비스에 노브를 복붙하지 않는다.
-
-    MAX_LENGTH의 유일한 소비처는 engine/unlimited.py다. sidecar 스택(ocr-ovis/
-    ocr-paddle)에 넣으면 "설정했는데 안 먹는" 노브가 문서와 함께 굳는다.
-    """
+    """MAX_LENGTH는 torch와 SGLang에 모두 전달한다."""
+    assert '"max_tokens": self._settings.max_length' in (
+        REPO / "backend/app/engine/sglang.py"
+    ).read_text()
     src = (REPO / "backend" / "app" / "engine" / "unlimited.py").read_text(encoding="utf-8")
     assert "max_length=s.max_length" in src, "MAX_LENGTH 소비처가 바뀌었다 — 이 계약 재검토"
     for svc in ("ocr-cpu", "ocr-cuda"):
         assert "MAX_LENGTH" in compose["services"][svc]["environment"]
-    for svc in ():
-        assert "MAX_LENGTH" not in compose["services"][svc]["environment"]
+    assert "MAX_LENGTH" not in compose["services"]["unlimited-ocr2"]["environment"]
 
 
 # ─────────────────── 네이티브 빌드 의존성 고정 ───────────────────
 
 def test_native_build_requirements_are_exactly_pinned():
-    """backend/Dockerfile이 이미지 빌드 시점에 PEP 517 격리 빌드를 돌린다.
-
-    상한 없는 `>=`면 그날 PyPI 최신이 툴체인이 되어 같은 커밋이 재현되지 않는다.
-    실측(2026-08): `>=0.10`/`>=2.12`가 scikit-build-core 1.0.3 / pybind11 3.1.0으로
-    해석됐다(둘 다 메이저 2번 건너뜀).
-    """
+    """선택 설치 C++ 빌드도 고정 툴체인을 사용한다."""
     data = tomllib.loads((REPO / "native" / "pyproject.toml").read_text(encoding="utf-8"))
     reqs = data["build-system"]["requires"]
     assert reqs, "build-system.requires가 비었다"
@@ -194,10 +182,16 @@ def test_native_build_requirements_are_exactly_pinned():
     assert {"scikit-build-core", "pybind11", "ninja"} <= names
 
 
-def test_dockerfile_still_builds_native_at_image_build_time():
-    """위 계약의 근거 — Dockerfile이 네이티브를 빌드하지 않게 되면 재검토한다."""
-    df = (REPO / "backend" / "Dockerfile").read_text(encoding="utf-8")
-    assert "/src/native" in df
+def test_native_is_optional_and_cuda_runs_only_in_the_model_service(compose):
+    df = (REPO / "backend/Dockerfile").read_text()
+    assert "/src/native" not in df and "build-essential" not in df
+    services = compose["services"]
+    for name in BACKEND_SERVICES:
+        assert "ocr-data:/data" in services[name]["volumes"]
+        assert "gpus" not in services[name]
+    runtime = services["unlimited-ocr2"]["environment"]
+    assert runtime["CUDA_DEVICE_ORDER"] == "PCI_BUS_ID"
+    assert runtime["CUDA_VISIBLE_DEVICES"] == "${GPU_DEVICE:-0}"
 
 
 # ─────────────────── CI가 실제로 무엇을 돌리는가 ───────────────────
@@ -670,7 +664,7 @@ def test_docker_context_keeps_every_build_input():
         for line in df.splitlines() if line.startswith("COPY ") and "--from=" not in line
         for src in line.split()[1:-1] if not src.startswith("--")
     ]
-    assert {"backend/app", "native", "frontend"} <= set(sources), sources
+    assert {"backend/app", "frontend"} <= set(sources) and "native" not in sources, sources
     try:
         listed = subprocess.run(
             ["git", "-C", str(REPO), "ls-files", "-z", "--", *sources],
@@ -687,3 +681,129 @@ def test_docker_context_keeps_every_build_input():
         and not f.startswith("frontend/tests/") and f not in _FRONTEND_DEV_ONLY
     ]
     assert not dropped, f".dockerignore가 빌드 입력을 뺀다: {dropped[:10]}"
+
+
+def test_gpu_preflight_uses_the_same_pci_order_and_dotenv_precedence_as_compose(
+    monkeypatch, tmp_path,
+):
+    checker = _load("check_cuda_environment")
+    env = tmp_path / ".env"
+    env.write_text('export GPU_DEVICE="1" # secondary\n')
+    monkeypatch.delenv("GPU_DEVICE", raising=False)
+    assert checker.gpu_device(env) == "1"
+    monkeypatch.setattr(checker.shutil, "which", lambda _: "nvidia-smi")
+    rows = (
+        "0, Model B, 8192, 50, 610.0, 12.0, 0000:12:00.0, GPU-bbb\n"
+        "1, Model A, 16384, 20, 610.0, 12.0, 0000:01:00.0, GPU-aaa"
+    )
+    monkeypatch.setattr(checker, "_run", lambda argv: rows if len(argv) > 1 else "")
+    for value, index in [("0", 1), ("1", 0), ("GPU-aaa", 1)]:
+        monkeypatch.setenv("GPU_DEVICE", value)
+        assert checker.gpu_device(env) == value
+        assert checker.check_nvidia_smi()["gpu_index"] == index
+    for value in ["0,1", "9", "-1", "GPU-"]:
+        monkeypatch.setenv("GPU_DEVICE", value)
+        assert checker.check_nvidia_smi() is None
+
+
+def test_browser_and_release_checks_are_in_regular_ci(ci):
+    mock = _job_script(ci["jobs"]["e2e-mock"])
+    assert "npm run test:e2e-resilience" in mock
+    assert "npm run test:e2e-markdown" in mock
+    assert "scripts/verify_release.py" in _job_script(ci["jobs"]["backend"])
+
+
+@pytest.mark.parametrize(("device", "override", "index", "uuid"), [
+    ("0", "", 1, "GPU-aaa"),
+    ("1", "", 0, "GPU-bbb"),
+    ("GPU-aaa", "", 1, "GPU-aaa"),
+    ("0", "0", 0, "GPU-bbb"),
+    ("9", "GPU-bbb", 0, "GPU-bbb"),
+    ("9", "", None, None),
+    ("GPU-", "", None, None),
+    ("1", "9", None, None),
+])
+def test_benchmark_samples_the_resolved_gpu(tmp_path, sample_pdf, monkeypatch, device, override, index, uuid):
+    import json
+    import threading
+    from types import SimpleNamespace
+
+    from app.engine import registry
+
+    bench = _load("benchmark_unlimited2")
+    pdf = tmp_path / "doc.pdf"
+    pdf.write_bytes(sample_pdf)
+    out = tmp_path / "output"
+    monkeypatch.setattr(sys, "argv", ["bench", "--pdf", str(pdf), "--out", str(out), "--dpi", "72"])
+    monkeypatch.setenv("GPU_DEVICE", device)
+    monkeypatch.setenv("BENCH_GPU", override)
+    calls = []
+    sampled = threading.Event()
+    rows = [
+        "0, Model B, 8192, 50, 610.0, 12.0, 0000:12:00.0, GPU-bbb",
+        "1, Model A, 16384, 20, 610.0, 12.0, 0000:01:00.0, GPU-aaa",
+    ]
+
+    def smi(args, **kwargs):
+        assert args[0] == "nvidia-smi"
+        if "-i" not in args:
+            return "\n".join(rows)
+        target = args[args.index("-i") + 1]
+        calls.append(target)
+        sampled.set()
+        actual = 1 if target in ("1", "GPU-aaa") else 0
+        row = rows[actual].split(", ")
+        if "--query-gpu=name,memory.used" in args:
+            return f"{row[1]}, {row[3]}"
+        return f"{row[0]}, {row[7]}, {row[6]}, {row[3]}"
+
+    class Engine:
+        def load(self):
+            pass
+
+        def capabilities(self):
+            return SimpleNamespace(model_id="mock", model_revision="mock")
+
+        def run_multi(self, paths, target, sink, cancel):
+            target.mkdir(parents=True)
+            if index is not None:
+                assert sampled.wait(2)
+            sampled.clear()
+            return "sample"
+
+        def drain_warnings(self):
+            return []
+
+    monkeypatch.setattr(bench.subprocess, "check_output", smi)
+    monkeypatch.setattr(registry, "build_engine", lambda settings: Engine())
+    assert bench.main() == 0
+    result = json.loads((out / "measurements.json").read_bytes())
+    if index is not None:
+        assert set(calls) == {uuid}
+        assert {row["peak_vram_mib"] for row in result["runs"]} == {20 if index else 50}
+    else:
+        assert not calls
+        assert all(row["peak_vram_mib"] is None for row in result["runs"])
+        assert result["gpu_error"]
+    assert result["gpu_device"] == device
+    assert result["bench_gpu"] == (override or None)
+    assert result["gpu_index"] == index and result["gpu_uuid"] == uuid
+
+
+def test_gpu_inventory_failure_or_ambiguous_uuid_never_chooses_first_gpu(monkeypatch):
+    checker = _load("check_cuda_environment")
+    monkeypatch.setenv("GPU_DEVICE", "GPU-")
+    monkeypatch.setattr(checker.shutil, "which", lambda _: "nvidia-smi")
+    for bad in ("malformed", "0, Model A, 8192, 50, 610.0, 12.0, 0000:12:00.0, GPU-aaa"):
+        monkeypatch.setattr(checker, "_run", lambda args: bad)
+        assert checker.check_nvidia_smi() is None
+
+
+def test_vram_sample_rejects_wrong_or_unverified_device(monkeypatch):
+    bench = _load("benchmark_unlimited2")
+    selected = {"index": 1, "pci_bus_id": "0000:01:00.0", "uuid": "GPU-aaa"}
+    for raw in ("0, GPU-bbb, 0000:12:00.0, 999", "1, GPU-aaa, 0000:12:00.0, 999",
+                "0, GPU-aaa, 0000:01:00.0, 999", "1, GPU-aaa, 0000:01:00.0, N/A", ""):
+        monkeypatch.setattr(bench.subprocess, "check_output", lambda *a, **kw: raw)
+        with pytest.raises(ValueError):
+            bench.sample_vram(selected)

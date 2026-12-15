@@ -24,8 +24,7 @@ export async function fetchTextWithBusyRetry(url, options = {}) {
   for (let attempt = 0; ; attempt += 1) {
     let res;
     try {
-      const signal = timeoutMs > 0 && typeof AbortSignal !== 'undefined' && AbortSignal.timeout
-        ? AbortSignal.timeout(timeoutMs) : undefined;
+      const signal = requestSignal(timeoutMs, options.signal);
       res = await fetch(url, { headers: { Accept: accept }, signal });
     } catch (_) {
       return { status: 0, text: null };
@@ -50,12 +49,54 @@ export async function fetchTextWithBusyRetry(url, options = {}) {
 // AbortError로 실패 → 호출부의 일시 실패 처리).
 export const POLL_TIMEOUT_MS = 20000;
 
+// Keep a deadline on the response body too. AbortSignal.timeout is unavailable
+// on some older browsers, so use a controller there and for manual cancellation.
+export function requestSignal(timeoutMs, parent) {
+  if (!timeoutMs) return parent;
+  if (typeof AbortSignal !== 'undefined' && AbortSignal.timeout) {
+    const timeout = AbortSignal.timeout(timeoutMs);
+    if (!parent) return timeout;
+    if (AbortSignal.any) return AbortSignal.any([parent, timeout]);
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new DOMException('Timed out', 'TimeoutError')), timeoutMs);
+  const stop = () => { clearTimeout(timer); controller.abort(); };
+  if (parent && parent.aborted) stop();
+  else if (parent) parent.addEventListener('abort', stop, { once: true });
+  return controller.signal;
+}
+
+export function checkedJob(job, id) {
+  if (!job || job.job_id !== id || !['queued', 'running', 'done', 'error', 'canceled'].includes(job.status)
+      || (job.progress != null && (typeof job.progress !== 'object' || Array.isArray(job.progress)))
+      || (job.filename != null && typeof job.filename !== 'string')) {
+    throw new Error('문서 정보가 올바르지 않습니다.');
+  }
+  if (job.status === 'done') {
+    const result = job.result;
+    const base = `/api/jobs/${id}/`;
+    if (!result || result.markdown_url !== base + 'markdown' || result.archive_url !== base + 'archive'
+        || (result.original_archive_url && result.original_archive_url !== base + 'archive?scope=original')
+        || (result.viewer_manifest_url && result.viewer_manifest_url !== base + 'viewer-manifest')
+        || ['layouts', 'pages', 'images'].some((key) => result[key] != null
+          && (!Array.isArray(result[key]) || result[key].some((url) =>
+            typeof url !== 'string' || !url.startsWith(base + 'files/'))))) {
+      throw new Error('문서와 결과물 정보가 일치하지 않습니다.');
+    }
+  }
+  return job;
+}
+
+export async function fetchJob(id, signal) {
+  const data = await apiGet(`/api/jobs/${id}`, { timeoutMs: POLL_TIMEOUT_MS, signal });
+  return checkedJob(data, id);
+}
+
 export async function apiGet(path, options = {}) {
   const timeoutMs = Number(options.timeoutMs) || 0;
-  const signal = timeoutMs > 0 && typeof AbortSignal !== 'undefined' && AbortSignal.timeout
-    ? AbortSignal.timeout(timeoutMs) : undefined;
+  const signal = requestSignal(timeoutMs, options.signal);
   const res = await fetch(path, { headers: { Accept: 'application/json' }, signal });
-  const text = await res.text().catch(() => '');
+  const text = await res.text();
   const data = text ? safeParse(text) : null;
   if (!res.ok) {
     const msg = (data && typeof data.detail === 'string') ? data.detail : `요청 실패 (${res.status})`;
@@ -64,11 +105,12 @@ export async function apiGet(path, options = {}) {
     err.data = data;
     throw err;
   }
+  if (data === null || data === undefined) throw new Error('서버 응답을 읽을 수 없습니다.');
   return data;
 }
 
 export async function apiDelete(path) {
-  const res = await fetch(path, { method: 'DELETE' });
+  const res = await fetch(path, { method: 'DELETE', signal: requestSignal(POLL_TIMEOUT_MS) });
   if (!res.ok) {
     const err = new Error(`삭제 실패 (${res.status})`);
     err.status = res.status;
@@ -104,10 +146,18 @@ export async function postPreviewRender(id, body) {
 // XHR 업로드 — fetch에는 업로드 진행 이벤트가 없어 진행률 표시용으로만 XHR을
 // 쓴다. 응답은 fetch 경로와 같은 의미의 {status, text}로 통일하고, 전송 실패
 // (네트워크 오류)만 reject한다. HTTP 오류 상태는 resolve — 호출부가 분기한다.
-export function uploadWithProgress(url, form, onProgress) {
+export function uploadWithProgress(url, form, onProgress, signal) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', url);
+    xhr.timeout = 300000;
+    const abort = () => xhr.abort();
+    if (signal && signal.aborted) { reject(new DOMException('Canceled', 'AbortError')); return; }
+    if (signal) {
+      signal.addEventListener('abort', abort, { once: true });
+      xhr.addEventListener('loadend', () => signal.removeEventListener('abort', abort));
+    }
+    xhr.addEventListener('timeout', () => reject(new DOMException('Timed out', 'TimeoutError')));
     if (xhr.upload) {
       xhr.upload.addEventListener('progress', (e) => {
         onProgress(e.lengthComputable && e.total > 0 ? e.loaded / e.total : null);

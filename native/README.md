@@ -1,6 +1,6 @@
 # uocr_native
 
-C++17 (pybind11) native acceleration for the **Unlimited-OCR PDF → Markdown**
+C++17 (pybind11) native acceleration for the **Unlimited-OCR-2 PDF → Markdown**
 service. Optional: `backend/app/native_ops.py` falls back to pure Python if this
 module is not importable, so the app works with or without it.
 
@@ -9,8 +9,8 @@ Module name: `uocr_native`. Distribution name: `uocr-native`.
 ## Functions
 
 ### `banned_ngram_tokens(sequence, ngram_size, window) -> np.ndarray[int64]`
-Sliding-window no-repeat-ngram token banning, called once per generated token
-during decoding (`no_repeat_ngram_size=35`, `ngram_window=1024` in production).
+Sliding-window no-repeat-ngram token banning for standalone experiments and
+parity tests. The production v2 decoder and SGLang use their own processors.
 
 - `sequence`: 1-D `int64` ndarray of tokens generated so far (forcecast; a
   non-contiguous or castable array is accepted and converted).
@@ -21,12 +21,9 @@ during decoding (`no_repeat_ngram_size=35`, `ngram_window=1024` in production).
 ### `crop_regions(image, boxes) -> list[np.ndarray | None]`
 Crops figure regions out of a rendered page.
 
-> **Not wired into the app.** Nothing outside `tests/test_parity.py` calls this.
-> The service crops figures through two *Python* paths instead —
-> `backend/app/sidecar/materializer.py` (PIL, sidecar engines) and
-> `backend/app/vendor/unlimited_ocr/modeling_unlimitedocr.py` (PIL, Unlimited
-> engine). Treat the spec below as the module's contract, not as a description
-> of an active acceleration path.
+> Production figure crops are handled by Pillow in
+> `backend/app/engine/postprocess.py`. The native crop helper remains available
+> for parity tests. Default Docker images omit the optional extension.
 
 - `image`: `HxWx3` `uint8` C-contiguous ndarray (forcecast accepted).
 - `boxes`: `Nx4` `int64` ndarray, rows `(x1, y1, x2, y2)` in 0–999 normalized
@@ -66,10 +63,9 @@ runtime dependency.
 
 ### Build toolchain is pinned exactly — bump it deliberately
 
-`[build-system] requires` uses `==`, not `>=`. `backend/Dockerfile` builds this
-package **at image build time** (`uv pip install /src/native`), so an unbounded
-range means the compiler toolchain is whatever PyPI shipped that day and the
-same commit does not rebuild identically. Measured 2026-08: the old
+`[build-system] requires` uses exact pins so local builds and CI use the same
+compiler tooling. Run `make setup-native` from the repository root to install
+the extension into the backend environment. Measured 2026-08: the old
 `scikit-build-core>=0.10` / `pybind11>=2.12` resolved to **1.0.3 / 3.1.0** —
 two major versions past the declared floor, in both cases.
 

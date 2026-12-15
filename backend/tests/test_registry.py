@@ -267,10 +267,10 @@ def test_auto_resolves_mlx_then_cuda_then_metal_then_cpu(
 def test_auto_does_not_probe_hardware_for_engines_without_a_local_model(monkeypatch, engine):
     calls = _stub_probes(monkeypatch, mlx=True, cuda=True, mps=True)
     eng = build_engine(
-        Settings(engine=engine, device="auto", preload_model=False, sidecar_url="http://ovisocr2:8080")
+        Settings(engine=engine, device="auto", preload_model=False)
     )
     assert calls == []
-    assert eng.device == {"fake": "cpu", "textlayer": "cpu", "ovisocr2": "cuda"}[engine]
+    assert eng.device == "cpu"
 
 
 def test_auto_on_linux_never_imports_mlx():
@@ -394,3 +394,8 @@ def test_explicit_cpu_on_apple_silicon_warns_at_startup(monkeypatch, caplog, pla
         eng = build_engine(Settings(engine=engine, device="cpu", preload_model=False))
     assert eng.device == "cpu"
     assert ("OCR_DEVICE=cpu" in caplog.text) is warns
+
+@pytest.mark.parametrize("name", ["unlimited", "textlayer", "ovisocr2", "paddleocr_vl"])
+def test_retired_engines_are_not_loadable(name):
+    with pytest.raises(ValueError, match="retired"):
+        build_engine(Settings(engine=name, device="cpu"))

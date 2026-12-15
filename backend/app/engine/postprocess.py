@@ -18,6 +18,7 @@ import logging
 import math
 import os
 import re
+from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
@@ -40,7 +41,7 @@ logger = logging.getLogger(__name__)
 
 
 _BLOCK = re.compile(
-    r"<BLOCK>\s*([\w-]+)(?:<LEVEL[1-6]>)?\s*(\[[^\]<>]{1,300}\])\s*<FORK>"
+    r"<BLOCK>\s*([\w-]+)(?:<LEVEL[1-6]>)?\s*(\[[^<>]{1,300}\])\s*<FORK>"
 )
 
 
@@ -243,7 +244,8 @@ def draw_bounding_boxes(image, refs, ouput_path, image_prefix=""):
                             }
                             if box != original_box:
                                 crop_boxes[f"{image_prefix}{img_idx}.jpg"]["refined"] = True
-                        except Exception as e:  # noqa: BLE001 - 업스트림 동작 유지
+                        except Exception as e:  # noqa: BLE001 - incomplete files cannot back a link
+                            Path(ouput_path, "images", f"{image_prefix}{img_idx}.jpg").unlink(missing_ok=True)
                             logger.debug("figure 크롭 저장 실패: %s", e)
                         img_idx += 1
 

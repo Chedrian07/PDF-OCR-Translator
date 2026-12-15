@@ -33,9 +33,10 @@ import {
   armDelete, deleteJob, loadMoreJobs, openJob, pollJobs, refreshJobs, requestCancel,
   showEmptyState, toggleJobWarnings,
 } from './js/jobs.js';
+import { downloadArtifact } from './js/downloads.js';
 import { teardownConnections } from './js/sse.js';
 import { cancelTranslate, setLang, startTranslate } from './js/translate.js';
-import { submitQaQuestion, updateQaProviderControls } from './js/qa.js';
+import { selectionQuestion, submitQaQuestion, updateQaProviderControls } from './js/qa.js';
 import {
   applyReaderZoom, cancelReaderJump, captureReaderSelection, copyReaderNotes,
   downloadPdfWithReport, exportReaderNotes,
@@ -90,9 +91,10 @@ function init() {
   el.jobStop.addEventListener('click', requestCancel);
   el.jobWarningsChip.addEventListener('click', toggleJobWarnings); // 품질 경고 목록 펼침/접기
   el.jobDelete.addEventListener('click', () => {
-    if (!state.currentJobId) return;
+    const id = state.currentJobId;
+    if (!id || state.opening) return;
     // 키에 잡 id 포함 — 잡 전환 뒤 남은 무장이 다른 잡을 삭제하지 못하게 한다.
-    armDelete(el.jobDelete, `header:${state.currentJobId}`, () => deleteJob(state.currentJobId));
+    armDelete(el.jobDelete, `header:${id}`, () => deleteJob(id));
   });
 
   // 번역 컨트롤
@@ -100,6 +102,9 @@ function init() {
   el.translateBtn.addEventListener('click', startTranslate);
   el.translateCancel.addEventListener('click', cancelTranslate);
   el.dlPdf.addEventListener('click', downloadPdfWithReport);
+  for (const anchor of [el.dlDoc, el.dlDocKo, el.viewerDlHtml, el.dlMd, el.dlZip]) {
+    anchor.addEventListener('click', downloadArtifact);
+  }
   el.langOrig.addEventListener('click', () => setLang('orig'));
   el.langKo.addEventListener('click', () => setLang('ko'));
   el.viewerLangOrig.addEventListener('click', () => setLang('orig'));
@@ -220,7 +225,7 @@ function init() {
   el.readerExplain.addEventListener('click', () => {
     if (state.readerSelection) {
       openReaderQa(
-        `다음 선택 문장을 문맥에 맞게 쉽게 설명해줘:\n\n${state.readerSelection}`,
+        selectionQuestion(state.readerSelection),
         state.readerSelectionPage,
       );
     }
@@ -340,7 +345,7 @@ function init() {
   // 우리가 만드는 변경은 replaceState라 hashchange가 발생하지 않는다(루프 없음).
   window.addEventListener('hashchange', () => {
     const id = jobIdFromHash(location.hash);
-    if (id && id !== state.currentJobId) openJob(id);
+    if (id && (state.opening || id !== state.currentJobId)) openJob(id);
   });
   window.addEventListener('popstate', () => {
     const next = parseViewerSearch(location.search);
@@ -366,6 +371,9 @@ function init() {
   });
   state.jobsTimer = setInterval(pollJobs, 5000); // 이전 갱신이 진행 중이면 그 틱은 건너뛴다
 
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) refreshJobs();
+  });
   window.addEventListener('beforeunload', teardownConnections);
 }
 

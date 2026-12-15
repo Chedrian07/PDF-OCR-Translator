@@ -6,26 +6,50 @@ CPU·Metal은 torch, Apple Silicon 기본 경로는 MLX입니다.
 
 ## 빠른 시작 (Docker)
 
+**CPU와 CUDA 중 하나만 실행하세요.** 두 웹 백엔드는 `ocr-data`의 같은 작업을 읽습니다.
+동시에 실행하면 두 번째 백엔드가 저장소 소유권을 얻지 못합니다. `.env`가 없을 때만
+`cp -n .env.example .env`로 예시를 복사하세요. 로컬 전용 설정은 아래 보안 절에 있습니다.
+
+### CPU를 쓰려면
+
+웹 주소는 http://localhost:8000 입니다. CUDA에서 전환할 때는 첫 줄부터 실행합니다.
+
 ```bash
-cp .env.example .env
-# CPU: http://localhost:8000
+docker compose --profile cuda stop ocr-cuda unlimited-ocr2
 docker compose up -d --build ocr-cpu
-# CUDA: http://localhost:8001
-docker compose --profile cuda up -d --build unlimited-ocr2 ocr-cuda
+```
+
+### CUDA를 쓰려면
+
+웹 주소는 http://localhost:8001 입니다. `.env`에 `GPU_DEVICE=0`처럼 원하는 PCI 순번을
+지정하고 사전 점검 결과에서 장치 이름을 확인하세요. 셸 환경변수가 `.env`보다 우선합니다.
+
+```bash
+python3 scripts/check_cuda_environment.py
+docker compose stop ocr-cpu
+docker compose --profile cuda up -d --build ocr-cuda
+docker compose --profile cuda logs -f unlimited-ocr2
+```
+
+`ocr-cuda`가 모델 서비스 `unlimited-ocr2`를 함께 시작합니다. 전환 시 작업을 보관하려면
+같은 Compose 프로젝트를 사용하고 볼륨을 지우는 `down -v`는 피하세요.
+
+### Apple Silicon에서 로컬 실행
+
+```bash
 # Apple Silicon
 make setup-mlx
 make dev
 ```
 
-호스트 `.env`의 오타를 확인하려면 값 대신 키 이름만 검사합니다.
+호스트 `.env`의 오타는 키 이름만 검사합니다. 실행 중인 웹 서비스에 맞게 아래의 `ocr-cpu`를 `ocr-cuda`로 바꿀 수 있습니다.
 
 ```bash
 docker compose exec -T ocr-cpu python -c 'import sys; from dotenv import dotenv_values; from app.config import unknown_dotenv_key_warnings; print("\n".join(unknown_dotenv_key_warnings(dotenv_values(stream=sys.stdin))))' < .env
 ```
 
 모델 revision은 `c14071b549f4fcab10909f3c4acc6a2edb366947`로 고정합니다.
-기존 엔진 선택·모델 ID·fast-decode 설정은 제거해야 합니다. 자동 구형 모델 복귀나
-텍스트 레이어/Tesseract 대체 OCR은 없습니다.
+다른 OCR 모델이나 구형 디코더 설정은 기동 시 거부합니다. PDF 텍스트 레이어는 페이지 정합, 품질 검사, 글꼴 실측과 인식 불가 줄 검증에 사용합니다.
 설치·환경변수 이전·VRAM 설정·플랫폼 검증은 [운영 문서](docs/UNLIMITED_OCR_2.md)를 보세요.
 과거 릴리스 이미지에는 v1 모델이 들어 있으므로 이번 전환은 소스에서 새로 빌드합니다.
 
@@ -114,7 +138,7 @@ Q&A·번역 엔드포인트에는 잡·클라이언트 IP 단위 슬라이딩 �
 ### 컨테이너 하드닝
 
 `docker-compose.yml`의 모든 서비스는 비루트(uid 1000)·`no-new-privileges`·`cap_drop: [ALL]`로
-돌고, backend 4개는 프로세스 수 상한(1024)이 있습니다. CPU 이미지 backend(`ocr-cpu`·`ocr-ovis`·`ocr-paddle`)는
+돌고, 두 웹 백엔드에는 프로세스 수 상한(1024)이 있습니다. `ocr-cpu`는
 루트 파일시스템이 읽기 전용이라 쓰기는 `/data` 볼륨과 `/tmp` tmpfs(2 GB — `MAX_UPLOAD_MB`를
 크게 올리면 함께 올린다)뿐입니다. `ocr-cuda`와 GPU sidecar는 아직 읽기 전용이 아닙니다(GPU
 호스트 검증 필요). 이미지 안 앱 코드는 root 소유·읽기 전용이고 바이트코드를 미리 컴파일하며,
@@ -150,7 +174,7 @@ tun이 아닌 tailscaled 내부 netstack을 타므로 **tailscaled 재시작까�
 번역본 미리보기/레이아웃/다운로드를 제공합니다 (수식·이미지·표는 마스킹으로 보존).
 
 ```bash
-cp .env.example .env   # 키 설정 후 docker compose up -d 로 재기동
+cp -n .env.example .env   # 기존 설정이 있으면 그대로 둡니다
 ```
 
 로컬(uv — `make dev`·`make dev-metal`)로 띄웠다면 `.env`를 고친 뒤 서버를 Ctrl+C로 끄고 다시
@@ -168,8 +192,8 @@ cp .env.example .env   # 키 설정 후 docker compose up -d 로 재기동
 
 미설정이어도 나머지 기능은 그대로 동작합니다 — 번역 요청 시에만 503과 함께
 "번역 프로바이더가 설정되지 않았습니다" 안내가 표시됩니다.
-동시성/재시도/reasoning 등 세부 옵션과 파이프라인 설계는
-[docs/ARCHITECTURE.md §13](docs/ARCHITECTURE.md#13-한국어-번역-translation) 참조.
+세부 옵션은 [환경변수 예시](.env.example)에서, 실행 상태와 결과물 저장 방식은
+[서비스 구조](docs/SERVICE_ARCHITECTURE.md#원문과-번역-성공본)에서 확인할 수 있습니다.
 잡 하나의 번역 요청 동시성은 기본 8이며 `TRANSLATE_CONCURRENCY`를 1–8 범위에서
 조정할 수 있습니다. 여러 잡을 합친 실제 upstream HTTP 요청 상한은
 `TRANSLATE_GLOBAL_CONCURRENCY`이며, 생략하면 잡당 값과 같은 수를 사용합니다.
@@ -177,7 +201,7 @@ cp .env.example .env   # 키 설정 후 docker compose up -d 로 재기동
 
 - **스트리밍 기본**: chat 모드 요청은 SSE로 스트리밍합니다(`TRANSLATE_STREAM=auto`). 그래서
   `TRANSLATE_TIMEOUT_S`는 '토큰 사이 정지 시간' 상한이 되어 느린 로컬 생성도 끊지 않고, 번역을
-  취소하면 연결을 끊어 서버의 생성까지 멈춥니다. 서버가 스트리밍을 거부하면(400/415/422)
+  취소하면 수신 중인 연결을 닫습니다. 응답 헤더를 기다리는 연결도 실제 전송이 끝나야 전역 슬롯을 반납합니다. 서버가 스트리밍을 거부하면(400/415/422)
   자동으로 비스트리밍으로 바꾸고, `TRANSLATE_STREAM=0`이면 예전 방식입니다.
 - **reasoning 제어**: `TRANSLATE_REASONING`(`off`|`low`|`medium`|`high`|`xhigh`)을 어떤 필드로
   보낼지는 `TRANSLATE_REASONING_STYLE`(기본 `auto`)이 base URL로 고릅니다 — 루프백·사설 IP·
@@ -189,6 +213,12 @@ cp .env.example .env   # 키 설정 후 docker compose up -d 로 재기동
 - **잘린 출력은 쓰지 않습니다**: 응답이 출력 상한에서 잘리거나 비었거나 시간 초과면 그 문단은
   분할 재시도를 거쳐 끝내 원문으로 남고(캐시하지 않음), 사유가 `report.json`에 남습니다.
   번역 품질 경고는 결과 화면의 흐린 접이식 '번역 참고 사항 N건' 목록에 보입니다.
+
+번역 대상은 영어 문장입니다. 대상이 없으면 원문을 유지하고 이유와 대상 수를 표시합니다.
+`POST /api/jobs/{id}/translate`의 본문을 생략하거나 `{"lang":"ko","force":false}`로 보내면
+사용할 수 있는 성공본을 재사용합니다. `force`는 JSON 불리언만 받습니다. `true`는 전체 재번역을
+요청하므로 추가 비용이 들 수 있습니다. 현재 시도는 `run_id`, 마지막으로 공개된 버전은
+`last_success.run_id`로 확인합니다. 재번역 실패·취소 후에도 이전 성공본을 다운로드할 수 있습니다.
 
 ### 로컬 MLX 서버로 번역 (oMLX · LM Studio · mlx_lm.server)
 
@@ -298,12 +328,11 @@ LLM_PROVIDER=local-openai
   반영됩니다. 저장 공간이 차면 가장 오래 손대지 않은 다른 문서의 메모부터 지우고 저장 안내에
   알립니다.
 - **지원 브라우저**: 최신 Chrome·Edge·Firefox, Safari 16 이상.
-- 'AI 질문'과 선택 설명은 기존 질문 탭으로 현재 페이지·문장을 그대로 전달
+- 'AI 질문'과 선택 설명은 기존 질문 탭으로 현재 페이지와 문장을 전달합니다. 안내를 포함해 최대 2,000자이고 질문 전송에 실패하면 초안을 복원합니다.
 
 ## 결과 화면 — 품질 경고와 참고
 
-- **주의/참고**: 변환 결과 헤더의 '주의 N건' 칩을 누르면 실제 품질 저하(텍스트 레이어로
-  복구한 페이지, 실패 플레이스홀더, 렌더 시간 상한을 넘어 흰 페이지로 대체한 페이지 등) 목록이
+- **주의/참고**: 변환 결과 헤더의 '주의 N건' 칩을 누르면 실제 품질 저하(내용이 있는데 비어 있는 페이지, 잘못된 그림 좌표, 렌더 실패 등) 목록이
   펼쳐집니다. 내용에 문제가 없는 처리 경위(페이지별 재처리로 복구됨, 충실도 재처리 채택,
   페이지 단위 엔진 안내 등)는 흐린 '참고 N건'으로 따로 보입니다 — 경고 없이 참고만 있으면 칩도
   '참고 N건'입니다. 'N페이지' 언급은 읽기 뷰의 그 페이지로 가는 링크이고, 잡 목록에는
@@ -311,7 +340,7 @@ LLM_PROVIDER=local-openai
   `started_at`·`finished_at`.
 - **번역 참고 사항 N건**: 마지막 번역의 경고(캐시 전량 무효화·용어집 판정 실패 등)를 결과
   툴바 아래 흐린 접이식 목록으로 보여 줍니다.
-- **잡 목록**: 최신 50건을 5초마다 갱신하고, 더 오래된 잡은 사이드바 아래 '더 보기 (50/132)'로
+- **잡 목록**: 탭이 보일 때 최신 50건을 5초마다 갱신하고, 더 오래된 잡은 사이드바 아래 '더 보기 (50/132)'로
   50건씩 이어 받습니다. 다른 탭에서 지운 잡은 다음 갱신 때 닫히며 '열려 있던 작업이
   삭제되었습니다.'를 알립니다. 대기 중인 잡을 취소하면 즉시 '취소됨'으로 마감됩니다.
 - **상태 배지**: health를 30초마다(로딩·실패 중에는 10초, 숨긴 탭에서는 멈춤) 확인해 디바이스
@@ -335,7 +364,7 @@ LLM_PROVIDER=local-openai
 PDF 내보내기 UI는 `GET /api/jobs/{id}/pdf?lang=ko&view=dual`로 원문·한국어
 대조본을 만듭니다. 기존 단일 한국어판 API(`view=single`, 기본값)도 호환성을 위해
 유지합니다. 한국어 번역이 완료된 잡에서 활성화되며, 좌표 텍스트 레이아웃이 없는 잡
-(OvisOCR2 같은 그림 전용 엔진, textlayer 엔진으로 처리한 전면 스캔 문서)은 PDF 대신 HTML
+(그림 전용으로 저장한 이전 문서 등)은 PDF 대신 HTML
 내보내기(의미 기반 문서)를 안내합니다. 원본 PDF span의 serif/sans 계열과 실측 글자 크기를 블록마다
 추출해 대응시킵니다. 배포 기준인 Docker 이미지는 `fonts-noto-cjk`와 `fontconfig`를
 기본 설치하므로 별도 설정 없이 본문·절 제목에는 Noto Serif CJK, sans 대표 제목에는
@@ -405,7 +434,7 @@ AI에게 물을 수 있습니다 (Localight에서 이식). 공급자는 넷 중 
   폴백으로도 재사용하지 않습니다. `LLM_OPENAI_BASE_URL`이 공식 `https://api.openai.com`
   호스트로 고정돼 있어, OpenRouter·로컬 게이트웨이용 번역 키를 공유하면 그 키가 무관한
   제3자(OpenAI)로 전송되기 때문입니다. `.env`에 `LLM_OPENAI_API_KEY=`를 채우고
-  `docker compose up -d`로 재기동하면 됩니다(compose가 네 backend 서비스 모두에 전달 — 로컬
+  `docker compose up -d`로 재기동하면 됩니다(compose가 두 웹 서비스에 전달 — 로컬
   `make dev`는 Ctrl+C 뒤 다시 실행).
   미설정이면 `openai-*` 공급자는 `/api/providers`에서 `available:false`,
   `/api/health`의 `qa_available`도 false가 되고 UI가 키 설정을 안내합니다 — Ollama
@@ -450,6 +479,8 @@ make setup
 make dev
 make test
 npm --prefix frontend run test:e2e-mock
+npm --prefix frontend run test:e2e-resilience
+npm --prefix frontend run test:e2e-markdown
 E2E_BASE_URL=http://127.0.0.1:8001 npm --prefix frontend run test:e2e
 ```
 
@@ -459,11 +490,21 @@ E2E_BASE_URL=http://127.0.0.1:8001 npm --prefix frontend run test:e2e
 실모델 측정은 `scripts/benchmark_unlimited2.py`를 사용합니다. 모델 없는 테스트는
 실모델 품질·성능 검증을 대신하지 않습니다. Apple Silicon 실기기 검증은 사용자 측에서 진행합니다.
 
+기본 Docker 이미지에는 C++ 확장이 들어가지 않습니다. 선택 설치는 `make setup-native`입니다.
+기록된 37쪽을 외부 요청 없이 재생하려면 저장소 루트에서 아래 명령을 사용하세요.
+
+```bash
+backend/.venv/bin/python scripts/replay_unlimited2.py --out /tmp/ocr-replay.json
+REF_TYPE=tag RELEASE_TAG=v0.1.0 python3 scripts/verify_release.py
+```
+
 ## 문서
 
+- [개발 보고서와 실측 결과](docs/DEVELOPMENT_REPORT.md)
+- [현재 서비스 구조와 데이터 복구](docs/SERVICE_ARCHITECTURE.md)
 - [Unlimited-OCR-2 설치·운영·검증](docs/UNLIMITED_OCR_2.md)
 - [전환 검증 기록](docs/UNLIMITED_OCR_2_VALIDATION.md)
-- [아키텍처](docs/ARCHITECTURE.md)
+- [이전 아키텍처의 상세 기록과 Apple Silicon 자료](docs/ARCHITECTURE.md)
 - [네이티브 모듈](native/README.md)
 
 ## 라이선스

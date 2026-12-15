@@ -1,3 +1,5 @@
+import { captureView, currentView } from './document.js';
+import { requestSignal, POLL_TIMEOUT_MS } from './api.js';
 import {
   buildViewerSearch, clampReaderPage, readerImageUrl, viewerThumbnailWindow, withLangUrl,
 } from './core.js';
@@ -34,6 +36,19 @@ export function applyViewerPanelState() {
 
 // 썸네일은 창(window)이 바뀔 때만 다시 만든다 — 연속 스크롤에서는 현재 페이지가
 // 자주 바뀌므로, 매번 <img>를 새로 붙이면 깜빡임과 불필요한 요청이 생긴다.
+export function narrowViewer() {
+  return typeof window !== 'undefined' && window.matchMedia?.('(max-width: 900px)').matches;
+}
+
+export function navigateViewer(page) {
+  if (state.viewerOpen && narrowViewer()) {
+    state.viewerNavCollapsed = true;
+    applyViewerPanelState();
+    el.readerPagePane.focus({ preventScroll: true });
+  }
+  setReaderPage(page);
+}
+
 export function renderViewerThumbnails() {
   const total = readerTotal();
   const pages = viewerThumbnailWindow(total, state.readerPage, 2);
@@ -65,7 +80,7 @@ export function renderViewerThumbnails() {
         title: `${page}페이지`,
       }, image, h('span', { text: String(page) }));
       button.addEventListener('click', () => {
-        setReaderPage(page);
+        navigateViewer(page);
         el.readerPagePane.focus({ preventScroll: true });
       });
       el.viewerThumbnails.appendChild(button);
@@ -84,16 +99,17 @@ export function renderViewerThumbnails() {
 export async function loadViewerManifest() {
   const id = state.currentJobId;
   if (!id) return;
-  const lang = state.currentLang;
+  const ctx = captureView();
+  const lang = ctx.lang;
   const base = (state.resultUrls || {}).viewerManifest ||
     `/api/jobs/${id}/viewer-manifest`;
   try {
     const response = await fetch(withLangUrl(base, lang), {
-      headers: { Accept: 'application/json' },
+      headers: { Accept: 'application/json' }, signal: requestSignal(POLL_TIMEOUT_MS, ctx.signal),
     });
     if (!response.ok) return; // 구버전 서버는 기존 result/pages 힌트로 폴백
     const manifest = await response.json();
-    if (state.currentJobId !== id || state.currentLang !== lang) return;
+    if (!currentView(ctx) || manifest?.job_id !== id) return;
     state.viewerManifest = manifest;
     const count = Number(manifest && manifest.document && manifest.document.page_count) || 0;
     if (count > state.readerTotalHint) {
@@ -146,7 +162,7 @@ export function setViewerBackgroundInert(on) {
 }
 
 export function openViewer(options = {}) {
-  if (state.currentWorkflow === 'markdown_zip' || !state.currentJobId || state.displayedStatus !== 'done') return;
+  if (state.opening || state.currentWorkflow === 'markdown_zip' || !state.currentJobId || state.displayedStatus !== 'done') return;
   // reader 탭 밖에서 열면 pane은 display:none이라 실측 focus가 없다. 마지막 의미
   // 위치가 현재 페이지와 같을 때 재사용해 페이지 중간에서 맨 위로 튀지 않게 한다.
   const measured = readerViewportFocus();
@@ -156,6 +172,7 @@ export function openViewer(options = {}) {
   );
   state.viewerReturnFocus = options.restore ? null : document.activeElement;
   const intent = state.viewerIntent || { open: false, page: state.readerPage, lang: 'orig' };
+  if (narrowViewer()) state.viewerNavCollapsed = true;
   state.viewerOpen = true;
   state.viewerIntent = { open: true, page: state.readerPage, lang: intent.lang };
   activateTab('reader');

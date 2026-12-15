@@ -184,7 +184,7 @@ def test_모르는_dotenv_키는_이름과_안내만_한_번_경고한다(tmp_pa
         "HF_HOME=/tmp/hf-cache\n"                 # 다른 도구의 키 — 경고하지 않는다
         "TOKENIZERS_PARALLELISM=false\n"
         "NO_PROXY=localhost\n"
-        "MODEL_ID=ATH-MaaS/OvisOCR2\n"       # compose가 읽는 배포 키
+        "MODEL_ID=baidu/Unlimited-OCR-2\n"       # compose가 읽는 배포 키
         "OCR_MPS_TESTS=1\n"                       # 문서화된 하네스 키
         "sk-proj-pasted-token-must-not-leak\n",   # '=' 없는 줄(붙여 넣은 토큰) — 보지 않는다
         encoding="utf-8",

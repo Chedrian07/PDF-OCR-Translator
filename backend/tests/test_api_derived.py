@@ -964,3 +964,248 @@ def test_pdf_report_route_never_serves_a_report_of_a_stale_build(client, sample_
     assert client.get(url).status_code == 404                   # 입력이 바뀐 뒤의 옛 빌드
     assert client.get(f"/api/jobs/{jid}/pdf?lang=ko").status_code == 200   # 다시 빌드하면
     assert client.get(url).json()["format_version"] == fresh["format_version"]
+
+
+def test_failed_page_is_not_cached_and_only_failed_page_is_retried(
+    client, sample_pdf, monkeypatch,
+):
+    from app.pipeline import pdf
+
+    jid, root = _ko_layout_job(client, sample_pdf)
+    render = pdf.render_page_local
+    calls = []
+
+    def fail_once(path, page, *args):
+        calls.append(page)
+        if page == 1 and calls.count(page) == 1:
+            raise RuntimeError("temporary failure")
+        return render(path, page, *args)
+
+    monkeypatch.setattr(pdf, "render_page_local", fail_once)
+    url = f"/api/jobs/{jid}/document.html?lang=ko"
+    first = client.get(url)
+    assert first.status_code == 200
+    assert "2페이지 이미지를" in first.text
+    assert first.text.count("data:image/png;base64,") == 2
+    rendered = root / "rendered/ko"
+    assert not (rendered / ".source.json").exists()
+    assert not (rendered / "page_0002.png").exists()
+    preserved = (rendered / "page_0001.png").stat()
+    assert calls == [0, 1, 2]
+    second = client.get(url)
+    assert second.status_code == 200 and second.text.count("data:image/png;base64,") == 3
+    assert calls == [0, 1, 2, 1]
+    assert (rendered / "page_0001.png").stat().st_ino == preserved.st_ino
+    assert (rendered / ".source.json").is_file()
+    assert not (rendered / ".pending.json").exists()
+
+
+def test_missing_source_raster_shows_readable_html(client, sample_pdf):
+    jid, root = _ko_layout_job(client, sample_pdf)
+    (root / "pages/page_0002.png").unlink()
+    for route in ["document.html", "layout"]:
+        response = client.get(f"/api/jobs/{jid}/{route}")
+        assert response.status_code == 200
+        section = response.text.split('data-page="2">', 1)[1].split("</section>", 1)[0]
+        assert "2페이지 이미지를" in section
+        assert "본문 텍스트" in section and "facsimile-text-block" not in section
+        assert 'src="data:,"' not in section
+
+
+def test_warmup_uses_newest_success_when_publication_changes_during_build(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from app.pipeline import derived, publication
+
+    job = SimpleNamespace(id="version-warm", dir=tmp_path)
+    first = publication.Snapshot(job, "ko", tmp_path / "first", "first")
+    second = publication.Snapshot(job, "ko", tmp_path / "second", "second")
+    started = threading.Event()
+    finish = threading.Event()
+    calls = []
+
+    def warming(snapshot, *args, **kwargs):
+        calls.append(snapshot.run_id)
+        started.set()
+        assert finish.wait(10)
+
+    monkeypatch.setattr(derived, "warm_translated_pdf", warming)
+    assert derived.warm_translated_pdf_async(first, "ko", None)
+    try:
+        assert started.wait(3)
+        assert not derived.warm_translated_pdf_async(second, "ko", None)
+    finally:
+        finish.set()
+    _wait_warm_idle(job.id)
+    assert calls == ["first", "second"]
+
+
+def test_source_retry_replaces_only_one_failed_page(client, sample_pdf, monkeypatch):
+    from app.pipeline import pdf
+
+    jid, root = _ko_layout_job(client, sample_pdf)
+    base = f"/api/jobs/{jid}"
+    pages = root / "pages"
+    good = (pages / "page_0001.png").stat()
+    (pages / "render_failures.json").write_text("[2]")
+    assert client.get(base + "/viewer-manifest").json()["document"]["ready_page_count"] == 2
+    assert client.get(base + "/archive?scope=original").status_code == 409
+    render = pdf.render_page_local
+    calls = []
+
+    def observe(path, index, *args):
+        calls.append(index)
+        return render(path, index, *args)
+
+    monkeypatch.setattr(pdf, "render_page_local", observe)
+    assert client.get(base + "/page/2").status_code == 200
+    assert calls == [1]
+    assert (pages / "page_0001.png").stat().st_ino == good.st_ino
+    assert client.get(base + "/archive?scope=original").status_code == 200
+    assert client.get(base + "/viewer-manifest").json()["document"]["ready_page_count"] == 3
+
+
+def test_failed_source_file_is_never_a_download_or_translation_fallback(client, sample_pdf):
+    jid, root = _ko_layout_job(client, sample_pdf)
+    url = f"/api/jobs/{jid}"
+    pages = root / "pages"
+    (pages / "render_failures.json").write_text("[2]")
+    (root / "layout.ko.json").unlink()
+    assert client.get(url + "/files/pages/page_0001.png").status_code == 200
+    assert client.get(url + "/files/pages/page_0002.png").status_code == 409
+    assert client.head(url + "/files/pages/page_0002.png").status_code == 409
+    assert client.get(url + "/page/2?lang=ko").status_code == 409
+    assert client.get(url + "/page/2").status_code == 200
+    assert client.get(url + "/files/pages/page_0002.png").status_code == 200
+
+
+@pytest.mark.parametrize("record", [b"{", b'{"page":1}', b"[true]", b"[0]", b"\xff"])
+def test_corrupt_render_record_does_not_expose_images_or_hide_text(client, sample_pdf, record):
+    jid, root = _ko_layout_job(client, sample_pdf)
+    url = f"/api/jobs/{jid}"
+    (root / "pages/render_failures.json").write_bytes(record)
+    for path in ("/files/pages/page_0001.png", "/page/1", "/archive?scope=original", "/archive"):
+        assert client.get(url + path).status_code == 409, path
+    for path in ("/layout", "/document.html", "/html"):
+        response = client.get(url + path)
+        assert response.status_code == 200
+        assert 'role="status"' in response.text and "본문" in response.text
+        assert 'class="layout-page-image"' not in response.text
+    manifest = client.get(url + "/viewer-manifest").json()
+    assert manifest["document"]["ready_page_count"] == 0
+    assert not manifest["capabilities"]["source_page_image"]
+    assert manifest["quality"]["state"] == "degraded"
+    assert client.get(url + "/markdown").status_code == 200
+
+
+def test_render_record_removed_during_read_is_missing_not_corrupt(client, sample_pdf, monkeypatch):
+    jid, root = _ko_layout_job(client, sample_pdf)
+    marker = root / "pages/render_failures.json"
+    marker.write_bytes(b"[2]")
+    read = Path.read_bytes
+
+    def disappear(path):
+        if path == marker:
+            marker.unlink(missing_ok=True)
+        return read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", disappear)
+    assert client.get(f"/api/jobs/{jid}/page/2").status_code == 200
+    assert not marker.exists()
+
+
+def test_source_quarantine_allows_only_explicit_serial_retry(client, sample_pdf, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from app.pipeline import pdf, pdf_worker
+
+    jid, root = _ko_layout_job(client, sample_pdf)
+    url = f"/api/jobs/{jid}"
+    source = root / "source.pdf"
+    pages = root / "pages"
+    marker = pages / "render_failures.json"
+    marker.write_text("[2,3]")
+    pdf_worker.quarantine(source, 1)
+    pdf_worker.quarantine(source, 2)
+    good = (pages / "page_0001.png").stat()
+    render = pdf.render_page_local
+    calls = []
+    entered, resume = threading.Event(), threading.Event()
+
+    def fail_then_retry(path, index, *args):
+        calls.append(index)
+        if len(calls) == 1:
+            raise pdf_worker.PdfWorkerTimeout(1)
+        entered.set()
+        assert resume.wait(10)
+        render(path, index, *args)
+
+    monkeypatch.setattr(pdf, "render_page_local", fail_then_retry)
+    assert client.get(url + "/layout").status_code == 200
+    assert client.get(url + "/page/1").status_code == 200
+    assert not calls
+    assert client.get(url + "/page/2").status_code == 409
+    assert calls == [1] and pdf_worker.is_quarantined(source, 1)
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(client.get, url + "/page/2")
+        try:
+            assert entered.wait(10)
+            second = pool.submit(client.get, url + "/page/2")
+            assert client.get(url + "/files/pages/page_0002.png").status_code == 409
+        finally:
+            resume.set()
+        assert first.result().status_code == second.result().status_code == 200
+        assert first.result().content == second.result().content
+    assert calls == [1, 1] and not pdf_worker.is_quarantined(source, 1)
+    assert pdf_worker.is_quarantined(source, 2)
+    assert json.loads(marker.read_bytes()) == [3]
+    assert (pages / "page_0001.png").stat().st_ino == good.st_ino
+
+
+def test_quarantined_translated_page_requires_specific_page_request(client, sample_pdf, monkeypatch):
+    from app.pipeline import pdf, pdf_worker
+
+    jid, root = _ko_layout_job(client, sample_pdf)
+    url = f"/api/jobs/{jid}"
+    render = pdf.render_page_local
+    calls = []
+
+    def fail_once(path, index, *args):
+        calls.append(index)
+        if index == 1 and calls.count(index) == 1:
+            raise pdf_worker.PdfWorkerCrashed(-9)
+        render(path, index, *args)
+
+    monkeypatch.setattr(pdf, "render_page_local", fail_once)
+    assert client.get(url + "/layout?lang=ko").status_code == 200
+    assert pdf_worker.is_quarantined(root / "export.ko.pdf", 1)
+    good = (root / "rendered/ko/page_0001.png").stat()
+    assert client.get(url + "/document.html?lang=ko").status_code == 200
+    assert client.get(url + "/page/1?lang=ko").status_code == 200
+    assert calls == [0, 1, 2]
+    assert client.get(url + "/page/2?lang=ko").status_code == 200
+    assert not pdf_worker.is_quarantined(root / "export.ko.pdf", 1)
+    assert calls == [0, 1, 2, 1]
+    assert (root / "rendered/ko/page_0001.png").stat().st_ino == good.st_ino
+
+
+def test_source_recovery_uses_export_process_with_worker_limits(
+    client, sample_pdf, pdf_worker_processes, monkeypatch,
+):
+    worker = pdf_worker_processes
+    jid, root = _ko_layout_job(client, sample_pdf)
+    marker = root / "pages/render_failures.json"
+    marker.write_text("[2]")
+    worker.quarantine(root / "source.pdf", 1)
+    calls = []
+    run = worker.run
+
+    def observed(target, args=(), *extra, **kwargs):
+        if target.endswith(":render_page_local"):
+            calls.append((args[1], kwargs["pool"], kwargs["timeout"]))
+        return run(target, args, *extra, **kwargs)
+
+    monkeypatch.setattr(worker, "run", observed)
+    assert client.get(f"/api/jobs/{jid}/page/2").status_code == 200
+    assert calls == [(1, worker.POOL_EXPORT, worker.page_timeout())]
+    assert not marker.exists()

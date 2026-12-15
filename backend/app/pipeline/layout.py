@@ -30,6 +30,7 @@ from markdown_it.common.utils import escapeHtml
 
 from .render import _restore_table_tags, text_with_math_html
 from ..engine.math_delimiters import recover_math_delimiters
+from .artifacts import display_failures
 
 logger = logging.getLogger(__name__)
 
@@ -129,18 +130,7 @@ def _boxes(label: str, payload: str) -> list[tuple[int, int, int, int] | None]:
     return _image_slots(payload) if label == "image" else _quads(payload)
 
 
-def parse_page_blocks(raw: str) -> list[dict]:
-    """한 페이지 raw 출력 → 문서 순서의 블록 리스트.
-
-    image 블록의 `crop_index`는 벤더 저장 순서와 동일해야 크롭 파일과 매핑된다:
-    re_match는 ref류 매치 전체를 먼저, inline det류를 나중에 모으고
-    draw_bounding_boxes가 그 순서로 image 크롭 인덱스를 증가시킨다 —
-    image 매치마다 `_image_slots`의 자리 수만큼(상자마다 1개, 읽지 못한 페이로드는 1개)
-    그 순서를 그대로 재현한다. 크롭 파일이 없는 자리는 번호만 세고 블록을 만들지 않는다.
-    """
-    # Keep raw_pages.json as model evidence while presenting the same recovered
-    # math as the saved Markdown and live stream in layout views/exports.
-    raw = recover_math_delimiters(raw)
+def _grounding_events(raw: str) -> list[dict]:
     ref_events = []
     for m in _REF_BLOCK.finditer(raw):
         label = m.group(1).strip()
@@ -168,7 +158,27 @@ def parse_page_blocks(raw: str) -> list[dict]:
             e["crop_indices"] = list(range(crop_index, crop_index + len(e["boxes"])))
             crop_index += len(e["boxes"])
 
-    events = sorted(ref_events + det_events, key=lambda e: e["start"])
+    return sorted(ref_events + det_events, key=lambda e: e["start"])
+
+
+def figure_slots(raw: str) -> list[list[int]]:
+    """In reading order, the file indices consumed by each figure occurrence."""
+    return [e["crop_indices"] for e in _grounding_events(raw) if "crop_indices" in e]
+
+
+def parse_page_blocks(raw: str) -> list[dict]:
+    """한 페이지 raw 출력 → 문서 순서의 블록 리스트.
+
+    image 블록의 `crop_index`는 벤더 저장 순서와 동일해야 크롭 파일과 매핑된다:
+    re_match는 ref류 매치 전체를 먼저, inline det류를 나중에 모으고
+    draw_bounding_boxes가 그 순서로 image 크롭 인덱스를 증가시킨다 —
+    image 매치마다 `_image_slots`의 자리 수만큼(상자마다 1개, 읽지 못한 페이로드는 1개)
+    그 순서를 그대로 재현한다. 크롭 파일이 없는 자리는 번호만 세고 블록을 만들지 않는다.
+    """
+    # Keep raw_pages.json as model evidence while presenting the same recovered
+    # math as the saved Markdown and live stream in layout views/exports.
+    raw = recover_math_delimiters(raw)
+    events = _grounding_events(raw)
     blocks: list[dict] = []
     for i, e in enumerate(events):
         content_end = events[i + 1]["start"] if i + 1 < len(events) else len(raw)
@@ -307,8 +317,16 @@ def render_layout_html(
         page_aspect = height / width if width else 1.414
         blocks_html: list[str] = []
         page_number = int(p.get("page", 0))
-        if facsimile and page_src is not None:
-            src = escapeHtml(str(page_src(page_number)))
+        page_url = page_src(page_number) if facsimile and page_src is not None else None
+        show_image = bool(page_url and page_url != "data:,")
+        warning = ""
+        if facsimile and not show_image:
+            warning = (
+                f'<p class="layout-warning" role="status">{page_number}페이지 이미지를 '
+                '불러오지 못해 본문을 표시합니다. 원본 PDF도 확인하세요.</p>'
+            )
+        if show_image:
+            src = escapeHtml(str(page_url))
             blocks_html.append(
                 f'<img class="layout-page-image" src="{src}" '
                 f'alt="{page_number}페이지" draggable="false">'
@@ -333,9 +351,11 @@ def render_layout_html(
             if image_name and re.fullmatch(r"[\w.-]+", str(image_name)):
                 # facsimile은 완성된 페이지 이미지가 그림·표·수식까지 이미 포함한다.
                 # 크롭을 다시 얹으면 원본과 다른 크기/좌표로 중복 렌더되므로 생략한다.
-                if facsimile:
+                if show_image:
                     continue
                 src = image_src(image_name) if image_src else f"{files_base_url}/images/{image_name}"
+                if src == "data:,":
+                    warning = f'<p class="layout-warning">{page_number}페이지 그림이 누락되었습니다.</p>'
                 blocks_html.append(
                     f'<img class="layout-block layout-image" '
                     f'src="{src}" style="{style}" alt="">'
@@ -373,15 +393,15 @@ def render_layout_html(
                     fs_css += "font-weight:600;"
             else:
                 fs_css = ""
-            facsimile_cls = " facsimile-text-block" if facsimile else ""
+            facsimile_cls = " facsimile-text-block" if show_image else ""
             blocks_html.append(
                 f'<div class="layout-block layout-{btype}{vcls}{facsimile_cls}" '
                 f'style="{style}{fs_css}" '
                 f'title="{btype}">{content}</div>'
             )
-        canvas_cls = "layout-canvas facsimile-canvas" if facsimile else "layout-canvas"
+        canvas_cls = "layout-canvas facsimile-canvas" if show_image else "layout-canvas"
         sections.append(
-            f'<section class="layout-page" data-page="{page_number}">'
+            f'<section class="layout-page" data-page="{page_number}">{warning}'
             f'<div class="{canvas_cls}" style="padding-top:{aspect_pct:.2f}%">'
             + "".join(blocks_html)
             + "</div></section>"
@@ -521,8 +541,8 @@ def _page_image_data_uri(pages_dir: Path, page_number: int) -> str:
     """pages_dir/page_NNNN.png을 standalone용 data URI로 인라인한다."""
     p = pages_dir / f"page_{page_number:04d}.png"
     try:
-        b64 = base64.b64encode(p.read_bytes()).decode()
-        return f"data:image/png;base64,{b64}"
+        data = p.read_bytes()
+        return f"data:image/png;base64,{base64.b64encode(data).decode()}" if data else "data:,"
     except OSError:
         return "data:,"
 
@@ -562,9 +582,14 @@ def render_layout_standalone(
     # body에는 lang을 전달하지 않는다 — 컨테이너(<main>)에서 한 번만 부여.
     page_source = None
     if facsimile and pages_dir is not None:
-        if _facsimile_pages_fit(pages_dir, pages):
+        failed = display_failures(pages_dir)
+        if failed is None:
+            # Keep facsimile mode so each page gets a warning and visible text.
+            page_source = None
+        elif _facsimile_pages_fit(pages_dir, pages):
+
             def page_source(page_number):
-                return _page_image_data_uri(pages_dir, page_number)
+                return None if page_number in failed else _page_image_data_uri(pages_dir, page_number)
         else:
             logger.warning(
                 "facsimile 인라인 상한(%dMB) 초과 — 좌표 텍스트 렌더로 폴백 (페이지 %d개)",
@@ -594,7 +619,7 @@ def render_layout_standalone(
 
 
 # ── standalone 문서 HTML (다운로드용 단일 파일 — 미리보기 뷰) ─────────────
-# 레이아웃 좌표가 없는 figure_only 엔진(OvisOCR2·PaddleOCR-VL)의 layout.html은
+# 텍스트 좌표가 없는 이전 작업의 layout.html은
 # 빈 캔버스라 내보내기 구실을 못 한다 — 모든 엔진에서 동작하는 문서 뷰(/html과
 # 동일 렌더) 내보내기가 이것. ⚠ SYNC: frontend/styles.css의 .markdown-body 규칙과
 # 시각적으로 동기 유지할 것 (표 테두리·수식 중앙정렬·doc-page 구분선).
@@ -663,7 +688,7 @@ def render_document_standalone(
         nonlocal remaining, dropped
         name = match.group(1)
         size = _image_file_size(job_dir, name)
-        if size > remaining:
+        if not size or size > remaining:
             dropped += 1
             return 'src="data:,"'
         remaining -= size
@@ -673,6 +698,7 @@ def render_document_standalone(
 
     body = _DOC_IMG_SRC.sub(inline, inner_html)
     if dropped:
+        body = f'<p role="status">그림 {dropped}개를 포함하지 못했습니다. 원본 PDF를 확인하세요.</p>' + body
         logger.warning(
             "document.html 그림 인라인 상한(%dMB) 초과 — 그림 참조 %d개를 빈 이미지로 둠",
             _DOCUMENT_MAX_INLINE_BYTES // (1024 * 1024), dropped,

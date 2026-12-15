@@ -1,0 +1,154 @@
+{
+  "date": "2026-12-15",
+  "workspace": "Local working tree on 0bc96d5e2f7f11f7e202a452ea4c53fc2e418d37, including uncommitted changes",
+  "platform": {
+    "backend_python": "3.12.13",
+    "node": "v22.22.1",
+    "playwright": "1.61.1",
+    "ruff": "ruff 0.16.10",
+    "docker_compose": "2.40.3+ds1-0ubuntu1"
+  },
+  "pytest": {
+    "without_optional_cpp": {
+      "passed": 2571,
+      "skipped": 34,
+      "warnings": 16,
+      "failed": 0,
+      "seconds": 270.96
+    },
+    "with_optional_cpp": {
+      "passed": 2572,
+      "skipped": 33,
+      "warnings": 16,
+      "failed": 0,
+      "seconds": 266.89
+    },
+    "native_ops_without_cpp": {
+      "passed": 42,
+      "skipped": 1,
+      "warnings": 0,
+      "failed": 0,
+      "seconds": 1.02
+    },
+    "cpp_parity_with_native_ops": {
+      "passed": 66,
+      "skipped": 0,
+      "warnings": 0,
+      "failed": 0,
+      "seconds": 1.13
+    },
+    "skip_reasons": "Platform-specific Apple Silicon, Metal, MLX, font tests, and optional extension when absent. Both full runs used the same fixed tokenizer cache."
+  },
+  "frontend": {
+    "total_passed": 422,
+    "existing": 404,
+    "added": 18,
+    "failed": 0
+  },
+  "playwright_chromium": {
+    "mock_ocr_mock_providers": 120,
+    "cuda_ocr_mock_providers": 119,
+    "mock_ocr_markdown_zip": 3,
+    "cuda_ocr_markdown_zip": 3,
+    "recovery_checks": 12,
+    "repeat_recovery_checks": [
+      12,
+      12,
+      12
+    ],
+    "delayed_image_px": {
+      "page": 2,
+      "before_top": -30.296875,
+      "after_top": -29.96875,
+      "scroll_before": 573,
+      "scroll_after": 746,
+      "browser_scroll_anchoring": false
+    }
+  },
+  "openapi": {
+    "paths": 27,
+    "methods": 29,
+    "additive_parameters": [
+      [
+        "get",
+        "/api/jobs/{job_id}/files/{file_path}",
+        [
+          "run_id"
+        ]
+      ]
+    ],
+    "schema_or_response_changes": 0
+  },
+  "queue": {
+    "jobs": 5000,
+    "limit": 500,
+    "calls_per_trial": 7,
+    "trial_medians_ms": {
+      "before": [
+        1.1390759609639645,
+        1.2332340120337903,
+        1.1431830353103578,
+        1.871066982857883,
+        1.2180859921500087,
+        1.1959329713135958,
+        1.165865978691727,
+        1.2150790425948799
+      ],
+      "after": [
+        1.164043031167239,
+        1.2106509529985487,
+        2.160797012038529,
+        1.2379739782772958,
+        1.203457999508828,
+        1.1845409753732383,
+        1.1642429744824767,
+        1.2111629475839436
+      ]
+    },
+    "median_ms": {
+      "before": 1.2055060069542378,
+      "after": 1.2070544762536883
+    },
+    "conditions": "Synthetic handler calls with queue position assertions. Alternating order, no network or JSON encoding. Concurrent CPU pytest."
+  },
+  "qa_loopback": {
+    "disconnected": 6,
+    "succeeded": 6,
+    "connection_close_ms": [
+      1.42,
+      0.56,
+      1.45,
+      0.96,
+      1.49,
+      0.74
+    ],
+    "max_concurrent": 1,
+    "setup": "Uvicorn, real local HTTP, mock provider, 3 cancellations before headers and 3 during response body"
+  },
+  "cuda_functional": {
+    "paper_first_six_pages_150_dpi": 46,
+    "synthetic_mock_translation_failures_and_worker_recovery": 33,
+    "failed": 0
+  },
+  "other_checks": {
+    "ruff_backend_services_benchmark": "passed",
+    "uv_lock_offline": true,
+    "backend_uv_pip_check": 60,
+    "cuda_hashed_packages_and_uv_pip_check": 208,
+    "npm_ci_offline": true,
+    "compose_config": [
+      "cpu",
+      "cuda",
+      "cuda GPU_DEVICE=1",
+      "ollama overlay"
+    ],
+    "local_ci_and_release_version": "v0.1.0",
+    "protected_mlx_sha256": "30/30",
+    "protected_manifest": "../2026-12-13/protected.sha256",
+    "dotenv_unchanged": true,
+    "diskcache_exception_changed": false,
+    "diskcache_exception_expiry": "2026-11-30",
+    "push_or_deployment": false
+  },
+  "live_provider": "blocked-auth"
+}

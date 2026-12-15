@@ -1,3 +1,4 @@
+import { captureView as loadContext, currentView as isCurrentLoad } from './document.js';
 import { ICON } from './constants.js';
 import { busyWaitMessage, docLayoutIsFigureOnly, langFetchVerdict, withLangUrl } from './core.js';
 import { el, state } from './state.js';
@@ -42,7 +43,7 @@ export function refitDocLayout() {
   window.uocrFitLayout(el.doclayoutBody);
 }
 
-// figure_only 엔진(OvisOCR2·PaddleOCR-VL 등)은 본문 텍스트에 좌표가 없어 서버 레이아웃
+// 그림 전용으로 저장된 이전 작업은 본문 텍스트에 좌표가 없어 서버 레이아웃
 // 재구성이 "빈 흰 페이지 + 그림 사각형 몇 개"로 나온다 — 사용자에겐 변환이 깨진 것처럼
 // 보인다. 오해를 주는 캔버스 대신, 전체 내용은 미리보기/Markdown에 있고 그림 위치는
 // 감지 박스 탭에 있음을 분명히 안내하는 카드를 그린다.
@@ -73,15 +74,6 @@ export function renderFigureOnlyDocLayout() {
 // 진행 중인 탭 로드 — (탭, 잡, 언어, 잡 열기 세대)별 1건. 바쁨 재시도로 수십 초를
 // 기다리는 동안 탭을 다시 눌러도 같은 요청을 겹쳐 보내지 않는다.
 const tabLoads = new Set();
-
-function loadContext() {
-  return { id: state.currentJobId, lang: state.currentLang, gen: state.openGen };
-}
-
-function isCurrentLoad(ctx) {
-  return state.currentJobId === ctx.id && state.currentLang === ctx.lang
-    && state.openGen === ctx.gen;
-}
 
 async function guardedTabLoad(kind, ctx, run) {
   const key = `${kind}|${ctx.id}|${ctx.lang}|${ctx.gen}`;
@@ -127,7 +119,8 @@ export async function loadDocLayout() {
   if (!ctx.id) return;
   // figure_only 엔진은 캔버스가 비어 "흰 바탕에 그림만" 나온다 — 캔버스를 아예 그리지 않고
   // 안내 카드로 대체(전체 내용은 미리보기/Markdown, 그림 위치는 감지 박스로 유도).
-  if (docLayoutIsFigureOnly(state.layoutCapability, state.currentJobEngine, state.healthEngine)) {
+  if (state.resultHasLayout === false || (state.resultHasLayout == null
+      && docLayoutIsFigureOnly(state.layoutCapability, state.currentJobEngine, state.healthEngine))) {
     state.docLayoutLoaded = true;
     renderFigureOnlyDocLayout();
     return;
@@ -137,7 +130,7 @@ export async function loadDocLayout() {
     setPanelNote(el.doclayoutBody, '레이아웃을 불러오는 중…');
     const r = await fetchTextWithBusyRetry(withLangUrl(`/api/jobs/${ctx.id}/layout`, ctx.lang), {
       accept: 'text/html',
-      isCurrent: () => isCurrentLoad(ctx),
+      isCurrent: () => isCurrentLoad(ctx), signal: ctx.signal,
       onWait: busyNotifier(ctx, ko ? '한국어 레이아웃' : '레이아웃',
         (text) => setPanelNote(el.doclayoutBody, text)),
     });
@@ -187,7 +180,7 @@ export async function loadPreview() {
     setPanelNote(el.previewBody, '미리보기를 불러오는 중…');
     const r = await fetchTextWithBusyRetry(withLangUrl(`/api/jobs/${ctx.id}/html`, ctx.lang), {
       accept: 'text/html',
-      isCurrent: () => isCurrentLoad(ctx),
+      isCurrent: () => isCurrentLoad(ctx), signal: ctx.signal,
       onWait: busyNotifier(ctx, ko ? '한국어 미리보기' : '미리보기',
         (text) => setPanelNote(el.previewBody, text)),
     });
@@ -220,7 +213,7 @@ export async function loadMarkdown() {
     el.mdCode.textContent = '불러오는 중…';
     const r = await fetchTextWithBusyRetry(withLangUrl(`/api/jobs/${ctx.id}/markdown`, ctx.lang), {
       accept: 'text/markdown',
-      isCurrent: () => isCurrentLoad(ctx),
+      isCurrent: () => isCurrentLoad(ctx), signal: ctx.signal,
       onWait: busyNotifier(ctx, ko ? '한국어 Markdown' : 'Markdown',
         (text) => { el.mdCode.textContent = text; }),
     });

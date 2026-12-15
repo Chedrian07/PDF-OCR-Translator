@@ -14,9 +14,64 @@ import assert from 'node:assert/strict';
 
 import { railPagesToRender, splitHtmlTables } from '../js/core.js';
 import { el, state } from '../js/state.js';
-import { renderRailPage, renderReaderDocument } from '../js/reader.js';
+import {
+  captureRailAnchor, readerRailLayoutIndex, renderRailFlowContent, renderRailPage, renderReaderDocument,
+} from '../js/reader.js';
 import { assertNotSameNode, assertSameNode } from './helpers/fake-dom.mjs';
 import { alignment, setupReader } from './helpers/reader-setup.mjs';
+
+for (const sync of [false, true]) {
+  test(`lazy figure registers before src and keeps the reading position (sync=${sync})`, (t) => {
+    const doc = setupReader(t);
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const rail = el.readerContent;
+    const first = doc.createElement('section');
+    const second = doc.createElement('section');
+    const body = doc.createElement('div');
+    first.appendChild(body);
+    rail.append(first, second);
+    first.offsetHeight = 200;
+    second.offsetHeight = 400;
+    first.getBoundingClientRect = () => ({ top: -rail.scrollTop, height: first.offsetHeight });
+    second.getBoundingClientRect = () => ({ top: first.offsetHeight - rail.scrollTop, height: 400 });
+    rail.scrollTop = el.readerPagePane.scrollTop = 260;
+    rail.clientHeight = el.readerPagePane.clientHeight = 100;
+    Object.assign(state, {
+      readerSync: sync, readerRailPage: 2, readerRailEls: new Map([[1, first], [2, second]]),
+      readerBands: [{ page: 1, top: 0, height: 200 }, { page: 2, top: 200, height: 400 }],
+      readerRailIndexDirty: true,
+    });
+    const image = doc.createElement('img');
+    image.setAttribute('src', 'data:image/png;base64,AQ==');
+    // An inert template and an image without src both report complete=true.
+    image.complete = true;
+    const create = doc.createElement.bind(doc);
+    t.mock.method(doc, 'createElement', (tag) => {
+      const node = create(tag);
+      if (tag === 'template') node.content.appendChild(image);
+      return node;
+    });
+    const set = image.setAttribute.bind(image);
+    t.mock.method(image, 'setAttribute', (name, value) => {
+      set(name, value);
+      if (name !== 'src') return;
+      assert.ok(image.listeners.get('load')?.length);
+      assert.ok(image.listeners.get('error')?.length);
+      first.offsetHeight += 120;
+      image.dispatch('load');
+    });
+    renderRailFlowContent(1, first, body, [{ page: 1, html: '<img>' }]);
+    assert.equal(image.hasAttribute('src'), false);
+    assert.equal(readerRailLayoutIndex().bands[1].top, 200);
+    captureRailAnchor();
+    t.mock.timers.tick(350);
+    doc.runFrames();
+    assert.equal(image.hasAttribute('src'), true);
+    assert.equal(readerRailLayoutIndex().bands[1].top, 320);
+    assert.equal(rail.scrollTop, 380);
+    assert.equal(el.readerPagePane.scrollTop, 260);
+  });
+}
 
 test('railPagesToRender: 새 레일이면 전부, 그대로면 아직 안 그린 페이지만', () => {
   const rendered = new Set([1, 3]);
@@ -50,7 +105,7 @@ test('재진입: 새로 캐시된(아직 빈) 섹션만 채운다', (t) => {
   state.readerAlignments.orig.set(1, alignment(1, ['p1-b1']));
   renderReaderDocument();
   const card = el.readerContent.querySelector('[data-block-id="p1-b1"]');
-  assert.ok(state.readerRailEls.get(3).querySelector('.reader-rail-pending'), '3쪽은 아직 자리표시자');
+  assert.equal(state.readerRailEls.get(3).dataset.mode, 'awaiting-alignment', '좌표 응답 전에도 본문부터 표시한다');
   state.readerAlignments.orig.set(3, alignment(3, ['p3-b1']));
   renderReaderDocument();
   assert.ok(el.readerContent.querySelector('[data-block-id="p3-b1"]'), '새 캐시 페이지는 그린다');

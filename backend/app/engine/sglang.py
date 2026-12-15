@@ -25,6 +25,7 @@ from .base import (
     OutputLimitError,
     RepetitiveOutputError,
 )
+from .page_budget import PageOutputLimit, StreamTokens, first_capped_page, through_page
 from .postprocess import (
     BlockStream,
     _split_multi_pages,
@@ -63,20 +64,12 @@ class SGLangUnavailable(EngineError):
     retry_same_page = False
 
 
-class SGLangPageLimit(OutputLimitError):
-    limit_label = "MAX_PAGE_OUTPUT_TOKENS"
+class SGLangPageLimit(PageOutputLimit):
+    """Page limit reported by the SGLang token guard."""
 
 
 def page_budget_reached(ids, limit):
-    count = 0
-    for token in ids:
-        if token == 128827:
-            count = 0
-        elif token != 1:
-            count += 1
-            if count >= limit:
-                return True
-    return False
+    return first_capped_page(ids, limit) is not None
 
 
 class SGLangEngine(OCREngine):
@@ -309,8 +302,15 @@ class SGLangEngine(OCREngine):
         ) as client:
 
             async def consume():
-                chunks, finish, seen_done, size = [], None, False, 0
-                page_capped = False
+                chunks, finish, size = [], None, 0
+                tokens = StreamTokens()
+
+                def check_repetition(text, *, end=False):
+                    if repetition.feed(text, stream_end=end):
+                        error = RepetitiveOutputError(repetition.message)
+                        error.partial_text = "".join(chunks)
+                        raise error
+
                 async with client.stream(
                     "POST", "/v1/chat/completions", json=payload
                 ) as response:
@@ -330,34 +330,54 @@ class SGLangEngine(OCREngine):
                                 continue
                             data = line[5:].strip()
                             if data == b"[DONE]":
-                                seen_done = True
-                                continue
-                            event = json.loads(data)
-                            ids = (event.get("sglext") or {}).get("output_ids") or []
-                            if any(page_budget_reached(row, cap) for row in ids):
-                                page_capped = True
-                            if "error" in event:
+                                if finish not in ("stop", "length"):
+                                    raise EngineError("SGLang stream ended without a valid finish reason")
+                                if payload.get("return_output_ids_in_sglext") and not tokens.ids:
+                                    raise EngineError("SGLang stream ended without token metadata")
+                                raw = "".join(chunks)
+                                capped = first_capped_page(tokens.ids, cap)
+                                if capped is not None:
+                                    return through_page(raw, capped), "page_limit"
+                                check_repetition("", end=True)
+                                return raw, finish
+                            try:
+                                event = json.loads(data)
+                            except ValueError as exc:
+                                raise EngineError("Invalid SGLang stream JSON") from exc
+                            if not isinstance(event, dict) or "error" in event:
                                 raise EngineError("SGLang generation failed")
-                            for choice in event.get("choices", []):
-                                delta = choice.get("delta", {}).get("content") or ""
+                            ext = event.get("sglext")
+                            if ext is not None:
+                                if not isinstance(ext, dict):
+                                    raise EngineError("Malformed SGLang extension")
+                                if "output_ids" in ext:
+                                    tokens.append(ext["output_ids"])
+                            choices = event.get("choices", [])
+                            if not isinstance(choices, list) or len(choices) > 1:
+                                raise EngineError("Unexpected SGLang choices")
+                            for choice in choices:
+                                if (not isinstance(choice, dict) or choice.get("index", 0) != 0
+                                        or not isinstance(choice.get("delta", {}), dict)):
+                                    raise EngineError("Malformed SGLang choice")
+                                delta = choice.get("delta", {}).get("content")
+                                if delta is not None and not isinstance(delta, str):
+                                    raise EngineError("Malformed SGLang text")
+                                reason = choice.get("finish_reason")
+                                if finish is not None and (delta or reason is not None):
+                                    raise EngineError("SGLang content after finish")
                                 if delta:
                                     chunks.append(delta)
-                                    if repetition.feed(delta):
-                                        error = RepetitiveOutputError(repetition.message)
-                                        # 영역 재처리는 루프 직전까지 끝낸 블록과 루프 블록의
-                                        # 좌표를 이어 읽기에 쓴다(문서 내용이라 메시지엔 없다)
-                                        error.partial_text = "".join(chunks)
-                                        raise error
+                                    check_repetition(delta)
                                     sink.on_text(delta)
-                                finish = choice.get("finish_reason") or finish
-                if not seen_done or finish not in ("stop", "length"):
-                    raise EngineError(
-                        "SGLang stream ended without a valid finish reason"
-                    )
-                return "".join(chunks), "page_limit" if page_capped else finish
+                                if reason is not None:
+                                    if reason not in ("stop", "length"):
+                                        raise EngineError("Invalid SGLang finish reason")
+                                    finish = reason
+                raise EngineError("SGLang stream ended without [DONE]")
 
             task = asyncio.create_task(consume())
             deadline = time.monotonic() + s.sidecar_read_timeout_s
+            completed = False
             try:
                 while not task.done():
                     if cancel.is_set():
@@ -365,19 +385,22 @@ class SGLangEngine(OCREngine):
                     if time.monotonic() >= deadline:
                         raise SGLangUnavailable("SGLang OCR timeout")
                     await asyncio.wait({task}, timeout=0.1)
-                return await task
+                result = await task
+                completed = True
+                return result
             finally:
                 # Cancel closes the streaming socket; the wheel's document-window
                 # finally releases its internal reuse session and prefetched windows.
                 if not task.done():
                     task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
-                try:
-                    await client.post(
-                        "/abort_request", json={"rid": payload["rid"]}, timeout=5
-                    )
-                except httpx.HTTPError:
-                    pass  # Socket-disconnect cleanup is still owned by SGLang.
+                if not completed:
+                    try:
+                        await client.post(
+                            "/abort_request", json={"rid": payload["rid"]}, timeout=5
+                        )
+                    except httpx.HTTPError:
+                        pass  # Socket-disconnect cleanup is still owned by SGLang.
 
     def _run(self, paths, out_dir, sink, cancel, *, single):
         if cancel.is_set():
@@ -417,7 +440,9 @@ class SGLangEngine(OCREngine):
             for image in images:
                 image.close()
         if finish == "page_limit":
-            raise SGLangPageLimit("SGLang per-page output cap reached")
+            raise SGLangPageLimit(
+                max(1, len(_split_multi_pages(raw))), output=None if single else output
+            )
         if finish == "length":
             raise OutputLimitError(
                 "SGLang output token limit reached",

@@ -1,5 +1,7 @@
+import { resetViewRequests } from './document.js';
+import { syncDownloads } from './downloads.js';
 import {
-  rateLimitNotice, translateErrorText, translateKeptSummary, translateUiStateFor, translateWarnings,
+  rateLimitNotice, ssePromoteDelay, translateErrorText, translateKeptSummary, translateUiStateFor, translateWarnings,
   withLangUrl,
 } from './core.js';
 import { el, state } from './state.js';
@@ -7,7 +9,7 @@ import {
   applyRetryLock, h, lockRetry, parseEventData, retryLockRemaining, safeParse, setDownload,
   showToast,
 } from './ui.js';
-import { POLL_TIMEOUT_MS, apiGet } from './api.js';
+import { POLL_TIMEOUT_MS, apiGet, requestSignal } from './api.js';
 import {
   applyPdfExport, applyReaderTranslateCta, clearReaderAlignmentRetryLanguage, loadReader,
 } from './reader.js';
@@ -25,6 +27,8 @@ import { loadDocLayout, loadMarkdown, loadPreview } from './tabs.js';
 
 
 export function teardownTranslate() {
+  clearTimeout(state.translateOpeningTimer);
+  state.translateOpeningTimer = 0;
   state.translateGen += 1;
   state.translateRequestPending = false;
   if (state.translateEs) { try { state.translateEs.close(); } catch (_) { /* ignore */ } state.translateEs = null; }
@@ -37,6 +41,9 @@ export function resetTranslateUI() {
   teardownTranslate();
   state.currentLang = 'orig';
   state.translateState = 'none';
+  state.translationRunId = null;
+  state.translatePromoteAttempts = 0;
+  state.lastSuccess = null;
   el.translateBtn.hidden = true;
   el.translateProgress.hidden = true;
   setViewerProgressHidden(true);
@@ -59,7 +66,7 @@ export function applyTranslateAvailability() {
     btn.title = '번역 프로바이더가 설정되지 않았습니다 (.env 설정 후 재시작)';
     btn.dataset.unavailable = '1';
   } else {
-    btn.removeAttribute('title');
+    btn.title = '영어 문장을 한국어로 번역합니다. 코드와 수식은 원문을 유지합니다.';
     delete btn.dataset.unavailable;
   }
   btn.disabled = state.translateAvailable === false || state.translateRequestPending
@@ -103,9 +110,10 @@ function renderTranslateWarnings(items) {
 export async function refreshTranslateSummary(id) {
   const gen = state.translateGen;
   let st = null;
-  try { st = await apiGet(`/api/jobs/${id}/translate/state?lang=ko`); }
+  try { st = await apiGet(`/api/jobs/${id}/translate/state?lang=ko`, { timeoutMs: POLL_TIMEOUT_MS }); }
   catch (_) { return; } // 부가 정보 — 실패해도 직전 요약을 그대로 둔다
   if (state.currentJobId !== id || state.translateGen !== gen || state.translateState !== 'done') return;
+  if (st?.needs_repair) { showTranslateFailure(st); return; }
   renderTranslateSummary(st);
 }
 
@@ -211,13 +219,43 @@ export function applyDownloadLangs() {
   const base = state.currentBaseName || 'document';
   const suffix = state.currentLang === 'ko' ? '.ko' : '';
   setDownload(el.dlMd, u.markdown ? withLangUrl(u.markdown, state.currentLang) : null, `${base}${suffix}.md`);
-  setDownload(el.dlZip, u.archive || null, `${base}.md.zip`);
+  setDownload(el.dlZip, u.archive || null, `${base}.markdown.zip`);
   setDownload(el.dlDoc, u.documentHtml || null, `${base}.html`);
   setDownload(
     el.viewerDlHtml,
     u.documentHtml ? withLangUrl(u.documentHtml, state.currentLang) : null,
     `${base}${suffix}.html`,
   );
+  syncDownloads();
+}
+
+function showNoTargets(data) {
+  state.translateState = 'no-targets';
+  el.translateBtn.hidden = true;
+  el.translateProgress.hidden = true;
+  setViewerProgressHidden(true);
+  el.langToggle.hidden = true;
+  el.viewerLangToggle.hidden = true;
+  renderTranslateSummary(data);
+  const reason = data.no_target_reason || '번역할 영어 문장이 없습니다. 원문을 유지합니다.';
+  for (const node of [el.translateSummary, el.viewerTranslateSummary]) {
+    if (node) node.textContent = `대상 0개 · ${reason}`;
+  }
+  applyReaderTranslateCta();
+  applyPdfExport();
+}
+
+function restoreLastSuccess(data) {
+  const previous = data?.last_success;
+  if (data?.needs_repair || !previous || previous.no_targets
+      || !(previous.legacy === true || (typeof previous.run_id === 'string' && previous.run_id))) return false;
+  state.lastSuccess = previous;
+  state.translateState = 'done';
+  state.translationRunId = previous.run_id;
+  showLangToggle();
+  applyPdfExport();
+  if (data?.error || data?.message) renderTranslateError(data.error || data.message);
+  return true;
 }
 
 // 결과 뷰 진입 시 번역 상태를 조회해 알맞은 컨트롤을 노출한다 (done 잡에서만 호출).
@@ -227,10 +265,14 @@ export async function initTranslateForJob() {
   const gen = state.translateGen;
   let st = null;
   try {
-    st = await apiGet(`/api/jobs/${id}/translate/state?lang=ko`);
+    st = await apiGet(`/api/jobs/${id}/translate/state?lang=ko`, { timeoutMs: POLL_TIMEOUT_MS });
   } catch (_) { /* state 엔드포인트 불가 → 버튼 노출로 폴백 */ }
   if (state.currentJobId !== id || state.translateGen !== gen) return;
-  const status = (st && st.status) || 'none';
+  const status = st?.status === 'done' && st.needs_repair ? 'error' : st?.status || 'none';
+  state.translationRunId = st?.run_id || null;
+  state.lastSuccess = st?.needs_repair ? null : st?.last_success || null;
+  if (status === 'done' && st.no_targets) { showNoTargets(st); return; }
+  if (['error', 'canceled'].includes(status) && restoreLastSuccess(st)) return;
   state.translateState = status;
   const ui = translateUiStateFor(status);
   if (ui === 'progress') {
@@ -251,7 +293,7 @@ export async function initTranslateForJob() {
 // [한국어 번역] / 리더 [한국어로 읽기] 클릭 → 번역 시작 (공용 경로).
 export async function startTranslate() {
   const id = state.currentJobId;
-  if (state.currentWorkflow === 'markdown_zip' || !id || state.displayedStatus !== 'done' || state.translateRequestPending
+  if (state.opening || state.currentWorkflow === 'markdown_zip' || !id || state.displayedStatus !== 'done' || state.translateRequestPending
       || state.translateState === 'running' || state.translateAvailable === false) return;
   const gen = state.translateGen;
   const waiting = retryLockRemaining('translateRetryAt');
@@ -267,15 +309,18 @@ export async function startTranslate() {
     res = await fetch(`/api/jobs/${id}/translate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({ lang: 'ko', force: false }),
+      body: JSON.stringify({ lang: 'ko', force: false }), signal: requestSignal(POLL_TIMEOUT_MS),
     });
-    const text = await res.text().catch(() => '');
+    const text = await res.text();
     data = text ? safeParse(text) : null;
   } catch (_) {
     if (state.currentJobId !== id || state.translateGen !== gen) return;
     state.translateRequestPending = false;
     applyTranslateAvailability();
-    showToast('번역 요청 중 네트워크 오류가 발생했습니다.', 'error');
+    showToast('번역 요청 접수 여부를 확인하고 있습니다.', 'warn');
+    state.translateState = 'running';
+    showTranslateProgress(0, 0);
+    startTranslatePolling(id);
     return;
   }
   if (state.currentJobId !== id || state.translateGen !== gen) return;
@@ -299,7 +344,15 @@ export async function startTranslate() {
 
   // 202/200 — 이미 번역돼 있으면(done) 바로 토글, 아니면 진행 UI + 구독.
   state.translateState = 'running';
-  if (data && data.status === 'done') { onTranslateDone(id); return; }
+  if (!data || !['done', 'running'].includes(data.status) || (data.job_id && data.job_id !== id)) {
+    // POST may already have been accepted. Recheck status without resubmission.
+    showTranslateProgress(0, 0);
+    startTranslatePolling(id);
+    return;
+  }
+  state.translationRunId = data.run_id || null;
+  state.lastSuccess = data.last_success || null;
+  if (data.status === 'done') { onTranslateDone(id, data); return; }
   showTranslateProgress(0, 0);
   connectTranslateEvents(id);
 }
@@ -316,15 +369,29 @@ export function connectTranslateEvents(id) {
   const isCurrent = () => state.currentJobId === id && state.translateGen === gen
     && state.translateEs === es;
 
+  state.translateOpeningTimer = setTimeout(() => {
+    if (isCurrent()) startTranslatePolling(id);
+  }, POLL_TIMEOUT_MS);
+  const connected = () => {
+    if (!isCurrent()) return;
+    clearTimeout(state.translateOpeningTimer);
+    state.translateOpeningTimer = 0;
+    state.translatePromoteAttempts = 0;
+  };
+  es.addEventListener('open', connected);
   es.addEventListener('progress', (e) => {
     if (!isCurrent()) return;
+    connected();
     state.translateSseErrors = 0;
     const d = parseEventData(e);
+    if (d?.run_id && state.translationRunId && d.run_id !== state.translationRunId) { startTranslatePolling(id); return; }
     if (d) { state.translateState = 'running'; showTranslateProgress(d.current, d.total); }
   });
   es.addEventListener('done', (e) => {
     if (!isCurrent()) return;
-    onTranslateDone(id, parseEventData(e)); // counts(원문 유지·건너뜀)를 요약에 쓴다
+    const payload = parseEventData(e);
+    if (!payload) { startTranslatePolling(id); return; }
+    onTranslateDone(id, payload);
   });
   es.addEventListener('error', (e) => {
     if (!isCurrent()) return;
@@ -335,12 +402,12 @@ export function connectTranslateEvents(id) {
 }
 
 export function handleTranslateConnError(id, es) {
-  if (state.currentJobId !== id || !state.translateEs) return;
+  if (state.currentJobId !== id || !state.translateEs || (es && es !== state.translateEs)) return;
   state.translateSseErrors += 1;
   // 첫 응답이 비-200이면 EventSource는 CLOSED(2)로 오류를 한 번만 내고 재접속하지 않는다 —
   // 번역에는 목록 폴링 같은 보조 경로가 없어 '번역 중 x/y'가 영구히 남았다(frontend-1).
   const closed = !!es && es.readyState === 2;
-  if (closed || state.translateSseErrors >= 2) { teardownTranslate(); startTranslatePolling(id); }
+  if (closed || state.translateSseErrors >= 2) startTranslatePolling(id);
 }
 
 // SSE 불가/불안정 시 state를 폴링해 진행/완료/오류를 반영하는 폴백.
@@ -348,25 +415,38 @@ export function startTranslatePolling(id) {
   teardownTranslate();
   const gen = state.translateGen;
   let inFlight = false;
+  const promoteAt = Date.now() + ssePromoteDelay(state.translatePromoteAttempts);
   const timer = setInterval(async () => {
-    if (state.currentJobId !== id || state.translateGen !== gen || inFlight) return;
+    if (state.currentJobId !== id || state.translateGen !== gen || inFlight
+        || (typeof document !== 'undefined' && document.hidden)) return;
     let st;
     inFlight = true;
     try { st = await apiGet(`/api/jobs/${id}/translate/state?lang=ko`, { timeoutMs: POLL_TIMEOUT_MS }); }
-    catch (_) { return; }
+    catch (error) {
+      if (state.currentJobId === id && state.translateGen === gen && error.status === 404) {
+        teardownTranslate();
+        state.translateState = 'none';
+        showTranslateButton();
+      }
+      return;
+    }
     finally { inFlight = false; }
     if (state.currentJobId !== id || state.translateGen !== gen) return;
     const status = st && st.status;
+    if (st?.run_id) state.translationRunId = st.run_id;
     if (status === 'running') {
       state.translateState = 'running';
       showTranslateProgress(st.current, st.total);
+      if (typeof EventSource !== 'undefined' && Date.now() >= promoteAt) {
+        state.translatePromoteAttempts += 1;
+        connectTranslateEvents(id);
+      }
       return;
     }
     clearInterval(timer);
     if (state.translatePollTimer === timer) state.translatePollTimer = 0;
     if (status === 'done') onTranslateDone(id, st); // 폴백 경로의 state에도 사유별 집계가 있다
-    else if (status === 'error') onTranslateError(id, { message: st.error });
-    else if (status === 'canceled') onTranslateError(id, { canceled: true });
+    else if (status === 'error' || status === 'canceled') showTranslateFailure(st);
     else { state.translateState = status || 'none'; showTranslateButton(); }
   }, 1500);
   state.translatePollTimer = timer;
@@ -374,7 +454,13 @@ export function startTranslatePolling(id) {
 
 export function onTranslateDone(id, payload) {
   if (state.currentJobId !== id) return;
+  if (payload?.needs_repair) { showTranslateFailure(payload); return; }
+  if (payload?.run_id && state.translationRunId && payload.run_id !== state.translationRunId) {
+    startTranslatePolling(id);
+    return;
+  }
   teardownTranslate();
+  if (payload?.no_targets) { showNoTargets(payload); return; }
   state.translateState = 'done';
   showLangToggle();
   applyPdfExport(); // 번역이 끝나는 즉시 원문·한국어 대조 PDF 내보내기 노출
@@ -384,18 +470,42 @@ export function onTranslateDone(id, payload) {
   setLang('ko'); // 완료 직후 자동으로 한국어 뷰로 전환
 }
 
-export function onTranslateError(id, d) {
+export async function onTranslateError(id, d) {
   if (state.currentJobId !== id) return;
   teardownTranslate();
-  const canceled = !!(d && d.canceled);
+  const gen = state.translateGen;
+  // SSE reports the attempt, not whether the prior files are still usable.
+  let st;
+  try {
+    st = await apiGet(`/api/jobs/${id}/translate/state?lang=ko`, { timeoutMs: POLL_TIMEOUT_MS });
+  } catch (_) {
+    // No verified output. Keep the retry button available.
+  }
+  if (state.currentJobId !== id || state.translateGen !== gen) return;
+  if (st?.run_id) state.translationRunId = st.run_id;
+  if (st?.status === 'running') { startTranslatePolling(id); return; }
+  if (st?.status === 'done' && !st.needs_repair) { onTranslateDone(id, st); return; }
+  const terminal = ['error', 'canceled'].includes(st?.status);
+  showTranslateFailure(terminal ? st : { status: d?.canceled ? 'canceled' : 'error' }, d?.message);
+}
+
+function showTranslateFailure(st, messageFromEvent) {
+  teardownTranslate();
+  const canceled = st.status === 'canceled';
+  if (restoreLastSuccess(st)) {
+    showToast('이전 번역 결과를 유지합니다.', 'warn');
+    return;
+  }
+  state.lastSuccess = null;
   state.translateState = canceled ? 'canceled' : 'error';
+  if (state.currentLang === 'ko') setLang('orig');
   showTranslateButton(); // 버튼 복원(재시도 가능)
   applyPdfExport();
   if (canceled) {
     showToast('번역이 취소되었습니다.', 'warn');
     return;
   }
-  const message = (d && d.message) || '';
+  const message = st.error || messageFromEvent || '';
   renderTranslateError(message); // 토스트가 사라져도 버튼 옆에 남는다
   showToast(`번역 실패 — ${translateErrorText(message).text}`, 'error');
 }
@@ -408,7 +518,7 @@ export async function cancelTranslate() {
   el.translateCancel.disabled = true;
   let ok = false;
   try {
-    const res = await fetch(`/api/jobs/${id}/translate/cancel?lang=ko`, { method: 'POST' });
+    const res = await fetch(`/api/jobs/${id}/translate/cancel?lang=ko`, { method: 'POST', signal: requestSignal(POLL_TIMEOUT_MS) });
     ok = res.ok || res.status === 404;
   } catch (_) { /* 네트워크 오류 */ }
   if (state.currentJobId !== id || state.translateGen !== gen) return;
@@ -429,6 +539,7 @@ export function setLang(lang) {
     return;
   }
   clearReaderAlignmentRetryLanguage(state.currentJobId, state.currentLang);
+  resetViewRequests();
   state.currentLang = next;
   state.readerActiveBlock = '';
   setResultLangAttr();
@@ -451,6 +562,7 @@ export function setLang(lang) {
 export function revertToOriginal(reason) {
   if (state.currentLang !== 'ko') return false;
   clearReaderAlignmentRetryLanguage(state.currentJobId, state.currentLang);
+  resetViewRequests();
   state.currentLang = 'orig';
   setLangSegActive('orig');
   setResultLangAttr();

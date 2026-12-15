@@ -11,7 +11,7 @@ import {
   applyRetryLock, h, localGet, localSet, lockRetry, retryLockRemaining, safeParse, setTrustedHtml,
   showToast, typesetMath,
 } from './ui.js';
-import { apiGet } from './api.js';
+import { POLL_TIMEOUT_MS, apiGet, requestSignal } from './api.js';
 
 /* ============================ 질문 (Q&A) ============================
  * 완료된 잡의 페이지 텍스트에 대해 선택한 LLM(OpenAI Responses/Chat·Ollama)에게
@@ -21,10 +21,38 @@ import { apiGet } from './api.js';
  * ================================================================== */
 
 
+const drafts = new Map();
+let sending = null;
+
+export function forgetQaDraft(id) {
+  drafts.delete(id);
+}
+
+export function selectionQuestion(text) {
+  const prefix = '다음 선택 문장을 문맥에 맞게 쉽게 설명해줘:\n\n';
+  // Match the textarea's UTF-16 maxlength without leaving a split surrogate.
+  return (prefix + text).slice(0, 2000).replace(/[\uD800-\uDBFF]$/, '');
+}
+
+function questionError(detail) {
+  if (typeof detail === 'string') return detail;
+  if (!Array.isArray(detail)) return '';
+  if (detail.some((e) => e.type === 'string_too_long')) return '질문은 2,000자 이내로 입력하세요.';
+  if (detail.some((e) => e.loc?.includes('page'))) return '문서의 페이지 범위를 확인하세요.';
+  return '질문 내용을 확인한 뒤 다시 시도하세요.';
+}
+
 // 잡 전환·삭제 공통 정리 훅 (teardownConnections에서 호출) — 이전 잡의 대화
 // 로그를 비우고 진행 중 요청의 응답을 무효화한다. 컨트롤/카탈로그는 잡과
 // 무관한 사용자 설정이므로 유지한다.
 export function teardownQa() {
+  const id = state.currentJobId;
+  const text = el.qaInput?.value || sending?.question || '';
+  if (id && text) drafts.set(id, { text, page: el.qaPage?.value || '1' });
+  else if (id) drafts.delete(id);
+  if (el.qaInput) el.qaInput.value = '';
+  if (sending) sending.controller.abort();
+  sending = null;
   state.qaGen += 1; // 진행 중이던 질문 응답은 도착해도 무시된다
   state.qaBusy = false;
   state.qaTotalPages = 0;
@@ -48,7 +76,10 @@ export function initQaForJob(job) {
   state.qaTotalPages = total;
   el.qaPlaceholder.hidden = true;
   el.qaBodyWrap.hidden = false;
-  el.qaPage.value = '1';
+  const draft = drafts.get(job.job_id);
+  el.qaInput.value = draft?.text || '';
+  el.qaPage.value = String(clampQaPage(draft?.page || 1, total));
+  state.qaPageTouched = !!draft;
   if (total >= 1) el.qaPage.max = String(total);
   else el.qaPage.removeAttribute('max');
 }
@@ -71,7 +102,7 @@ export async function loadQaCatalog() {
   setQaCatalogNote('공급자 확인 중…');
   let catalog = null;
   try {
-    catalog = await apiGet('/api/providers');
+    catalog = await apiGet('/api/providers', { timeoutMs: POLL_TIMEOUT_MS });
   } catch (_) { /* 아래 공통 실패 처리 */ }
   state.qaCatalogLoading = false;
   if (!catalog || !Array.isArray(catalog.providers) || !catalog.providers.length) {
@@ -195,6 +226,11 @@ export function renderQaAnswer(node, d) {
 export function setQaBusyUI(on) {
   el.qaInput.disabled = on;
   el.qaSend.disabled = on;
+  if (el.qaCancel) {
+    el.qaSend.hidden = on;
+    el.qaCancel.hidden = !on;
+    el.qaCancel.onclick = () => sending?.controller.abort();
+  }
   for (const b of el.qaSuggestions) b.disabled = on;
   // 전송 종료로 폼을 되살릴 때도 직전 429 잠금이 남아 있으면 비활성을 유지한다.
   if (!on) applyRetryLock(retryLockRemaining('qaRetryAt'), [el.qaSend, ...el.qaSuggestions]);
@@ -202,7 +238,7 @@ export function setQaBusyUI(on) {
 
 export async function submitQaQuestion() {
   const id = state.currentJobId;
-  if (!id || state.qaBusy) return;
+  if (!id || state.opening || state.qaBusy) return;
   const waiting = retryLockRemaining('qaRetryAt');
   if (waiting) { // 직전 429의 대기 시간이 남아 있다 — Enter 전송도 여기서 막힌다
     showToast(`요청이 많습니다 — ${waiting}초 후 다시 시도해 주세요.`, 'warn');
@@ -210,6 +246,10 @@ export async function submitQaQuestion() {
   }
   const question = (el.qaInput.value || '').trim();
   if (!question) return;
+  if (question.length > 2000) {
+    showToast('질문은 2,000자 이내로 입력하세요.', 'warn');
+    return;
+  }
 
   if (!state.qaCatalog) {
     // 카탈로그 없이는 공급자 가드도 요청 구성도 못 한다 — 재시도 유도
@@ -239,6 +279,8 @@ export async function submitQaQuestion() {
   });
 
   const gen = state.qaGen;
+  const controller = new AbortController();
+  sending = { controller, question: el.qaInput.value };
   state.qaBusy = true;
   setQaBusyUI(true);
   appendQaMessage('user', question);
@@ -246,30 +288,30 @@ export async function submitQaQuestion() {
     `${qaProviderLabel(state.qaProvider)} — ${page}페이지를 읽고 답변을 생성하는 중…`);
   el.qaInput.value = '';
 
-  let res = null;
-  let data = null;
+  let res, data, failure;
   try {
     res = await fetch(`/api/jobs/${id}/qa`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify(body),
+      body: JSON.stringify(body), signal: requestSignal(120000, controller.signal),
     });
-    const text = await res.text().catch(() => '');
-    data = text ? safeParse(text) : null;
-  } catch (_) {
-    if (state.currentJobId !== id || state.qaGen !== gen) return; // 잡 전환 가드
-    state.qaBusy = false;
-    setQaBusyUI(false);
-    setQaMessageError(loading, '네트워크 오류로 질문을 보내지 못했습니다. 다시 시도해 주세요.');
-    return;
+    data = safeParse(await res.text());
+    if (res.ok && (typeof data?.answer !== 'string' || !data.answer.trim())) {
+      failure = '답변을 읽지 못했습니다. 다시 시도해 주세요.';
+    }
+  } catch (error) {
+    failure = controller.signal.aborted ? '질문을 취소했습니다.'
+      : error.name === 'TimeoutError' ? '답변 시간이 초과되었습니다. 다시 시도해 주세요.'
+      : '네트워크 오류로 질문을 보내지 못했습니다. 다시 시도해 주세요.';
   }
-  if (state.currentJobId !== id || state.qaGen !== gen) return; // 잡 전환 가드
+  if (state.currentJobId !== id || state.qaGen !== gen || sending?.controller !== controller) return;
+  if (failure || !res.ok) el.qaInput.value = sending.question;
+  sending = null;
   state.qaBusy = false;
   setQaBusyUI(false);
-
+  if (failure) { setQaMessageError(loading, failure); return; }
   if (!res.ok) {
-    // 409(미완료)/422(페이지·빈 텍스트)/503(LLM 오류)의 한국어 detail을 그대로 노출
-    const detail = (data && typeof data.detail === 'string') ? data.detail : null;
+    const detail = questionError(data?.detail);
     if (res.status === 429) {
       // 질문 레이트리밋/동시 실행 상한 — 남은 대기 시간을 알리고 전송을 잠근다
       const notice = rateLimitNotice(res.headers.get('Retry-After'), detail);
@@ -290,7 +332,8 @@ export async function submitQaQuestion() {
     return;
   }
 
-  renderQaAnswer(loading, data || {});
+  drafts.delete(id);
+  renderQaAnswer(loading, data);
 }
 
 // 질문 탭 활성화 시 리더의 현재 페이지를 페이지 입력에 프리필 — 사용자가 이 잡에서

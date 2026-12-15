@@ -91,7 +91,7 @@ class EngineCapabilities:
     """엔진 메타데이터·능력 선언 — runner의 청크 크기 결정과 health/Job 메타에 쓰인다.
 
     기본값은 기존 Unlimited-OCR 의미를 보존한다(하위 호환): 멀티페이지 문맥 지원,
-    토큰 단위 스트리밍, 완전한 layout. 페이지 단위 sidecar 엔진은 이를 오버라이드한다.
+    토큰 단위 스트리밍, 완전한 layout. 이전 응답의 capability 값도 읽을 수 있다.
 
     - preferred_chunk_size: None이면 settings.pages_per_chunk 사용.
     - stream_granularity: "token"(생성 토큰 델타) | "page"(페이지 완료 시 일괄).

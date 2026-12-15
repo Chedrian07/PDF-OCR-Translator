@@ -1973,3 +1973,74 @@ def test_normal_long_translation_and_long_unsplit_thinking_are_not_cut():
     answer = [_chunk("</think>짧은 정답 번역이다."), _chunk(None, "stop"), b"data: [DONE]\n\n"]
     session = _StreamingSession(thinking + answer)
     assert _client(session).complete("s", _PROMPT, max_tokens=8192) == "짧은 정답 번역이다."
+
+
+def test_canceled_before_headers_retains_slot_until_transport_exits():
+    import concurrent.futures as cf
+
+    from app.translate.client import _RequestCancelled
+
+    entered = threading.Event()
+    release = threading.Event()
+    second = threading.Event()
+    canceled = threading.Event()
+    slots = threading.BoundedSemaphore(1)
+
+    class HoldHeaders(_Quiet):
+        def do_POST(self):
+            name = self._body()["input"]
+            if name == "first":
+                entered.set()
+                release.wait(5)
+            else:
+                second.set()
+            self._json(200, {"output_text": "정상"})
+
+    with _serve(HoldHeaders) as base, cf.ThreadPoolExecutor(max_workers=2) as pool:
+        cfg = _cfg(base_url=f"{base}/v1", api_mode="responses")
+        first = OpenAICompatClient(cfg, request_semaphore=slots, cancel_check=canceled.is_set)
+        other = OpenAICompatClient(cfg, request_semaphore=slots)
+        pending = pool.submit(first._post, "responses", {"input": "first"})
+        assert entered.wait(2)
+        canceled.set()
+        with pytest.raises(_RequestCancelled):
+            pending.result(1)
+        after = pool.submit(other._post, "responses", {"input": "second"})
+        try:
+            assert not second.wait(0.25)
+        finally:
+            release.set()
+        assert after.result(2)[0] == 200
+        assert second.is_set()
+        assert slots.acquire(blocking=False)
+        slots.release()
+
+
+@pytest.mark.parametrize(("mode", "body"), [
+    ("chat", {"choices": [{"finish_reason": "content_filter", "message": {"content": None}}]}),
+    ("responses", {"status": "incomplete", "incomplete_details": {"reason": "content_filter"},
+                   "output_text": "partial"}),
+    ("responses", {"status": "failed", "error": {"code": "content_filter"}}),
+])
+def test_filtered_completion_is_a_content_rejection(mode, body):
+    from app.translate.types import TranslateContentRejected
+
+    client = OpenAICompatClient(_cfg(api_mode=mode))
+    client._post = lambda *args, **kw: (200, body, {})
+    with pytest.raises(TranslateContentRejected):
+        client.complete("s", "u", max_tokens=100)
+
+
+def test_filtered_chat_stream_discards_partial_text():
+    from app.translate.types import TranslateContentRejected
+
+    class Filtered(_Quiet):
+        def do_POST(self):  # noqa: N802
+            self._body()
+            self._sse_head()
+            self.wfile.write(_chunk("부분") + _chunk(None, "content_filter") + b"data: [DONE]\n\n")
+
+    with _serve(Filtered) as base:
+        client = OpenAICompatClient(_cfg(base_url=f"{base}/v1", api_mode="chat"))
+        with pytest.raises(TranslateContentRejected):
+            client.complete("s", _SRC_PROMPT, max_tokens=100)

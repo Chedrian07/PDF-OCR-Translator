@@ -13,13 +13,9 @@ ARG TORCH_VARIANT=cpu
 # apt-get upgrade와 반드시 함께 간다(Dependabot docker 생태계가 갱신 PR을 연다).
 FROM ghcr.io/astral-sh/uv:0.12.23@sha256:61d393e44e249f2e4b526b6c7ddcecce245946826e608e11c93ad4f5bba55b21 AS uv
 
-# ── 1단계: 의존성 + 네이티브 모듈 빌드 ─────────────────────────
+# ── 1단계: 잠긴 웹 의존성 설치 ─────────────────────────
 FROM python:3.12-slim-bookworm@sha256:54c85f3c47607a77f32adec749d3c81d1348bf25833671f512b26a9b6d778cb3 AS builder
 COPY --from=uv /uv /uvx /bin/
-
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends build-essential cmake ninja-build \
-    && rm -rf /var/lib/apt/lists/*
 
 # UV_COMPILE_BYTECODE: /venv를 빌드 시점에 .pyc로 컴파일한다 — 런타임 사용자(app)는 root
 #   소유 /venv에 __pycache__를 못 써서, 미리 컴파일하지 않으면 기동·OOM 재기동마다
@@ -36,9 +32,6 @@ COPY backend/pyproject.toml backend/uv.lock ./
 # --frozen은 실패하지 않고 lock에 없는 의존성을 빠뜨린 채 이미지를 만들어,
 # 컨테이너 기동 시 ImportError로만 드러난다.
 RUN uv sync --locked --no-dev --no-install-project --extra "${TORCH_VARIANT}"
-
-COPY native /src/native
-RUN uv pip install -p /venv/bin/python /src/native
 
 # ── 2단계: 런타임 ──────────────────────────────────────────────
 FROM python:3.12-slim-bookworm@sha256:54c85f3c47607a77f32adec749d3c81d1348bf25833671f512b26a9b6d778cb3

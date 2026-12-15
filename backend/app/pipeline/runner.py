@@ -318,10 +318,10 @@ def chunk_length_budget_note(settings: "Settings", engine: OCREngine) -> str | N
     끝까지 생성된 앞 페이지(텍스트 레이어가 있으면 원본과 대조해 확인한 페이지)를 지키고
     잘린 페이지부터 페이지별로 다시 처리한다(시간이 더 든다). 그래서 설정 안내로 한 번만
     알린다. 대조할 텍스트 레이어가 없는 스캔은 모델의 페이지 마커를 그대로 믿으므로 '내용이
-    빠지지 않는다'고 단정하지 않는다. MAX_LENGTH를 쓰는 생성 엔진(unlimited: torch·MLX)이
+    빠지지 않는다'고 단정하지 않는다. MAX_LENGTH를 쓰는 생성 엔진(unlimited2)이
     토큰을 스트리밍하는 multi 청크에만 해당한다 — 아니면 None."""
-    if engine.name not in ("unlimited", "unlimited2"):
-        return None  # 능력 조회 전에 거른다(textlayer는 Tesseract 버전을 프로세스로 묻는다)
+    if engine.name != "unlimited2":
+        return None
     caps = engine.capabilities()
     if not caps.supports_multi_page or caps.stream_granularity != "token":
         return None
@@ -356,7 +356,7 @@ def _empty_device_cache() -> None:
     """실패한 청크 재시도 전 디바이스 캐시 반환 — OOM류 실패 후 가용 메모리 복구.
     (unlimited.py의 _release_device_cache와 동일한 best-effort empty_cache 패턴)
 
-    torch를 **이미 올린** 프로세스에서만 한다 — textlayer·sidecar 엔진만 쓰는 배포가
+    torch를 **이미 올린** 프로세스에서만 한다 — SGLang 웹 백엔드가
     첫 실패에서 무거운 torch를 새로 임포트하지 않게. MPS 캐시 반환은 ObjC 임시 객체를
     autorelease로 넘기므로 엔진과 같이 오토릴리스 풀 안에서 부른다 — 잡 워커는 끝나지
     않는 스레드라 풀 없이는 그 객체가 프로세스 수명 내내 쌓인다(objc_pool 참조)."""
@@ -474,16 +474,17 @@ def execute_job(
     sink = BrokerSink(job, store, broker)
     merger: IncrementalMerger | None = None
     try:
-        job.mark_running()
         # 엔진/모델 메타 확정 — 업로드 시점에는 sidecar health(revision 등)를 모를 수
         # 있으므로, 엔진이 로드된 실행 시작 시점에 실제 사용값으로 갱신한다.
         start_caps = engine.capabilities()
         job.engine = engine.name
         job.model_id = start_caps.model_id or job.model_id
         job.model_revision = start_caps.model_revision or job.model_revision
-        job.provider = start_caps.provider or job.provider
+        job.provider = start_caps.provider
+        job.runtime = start_caps.runtime
+        job.progress.pop("note", None)
         job.progress.update(phase="render", current_page=0, chunk=0, total_chunks=0)
-        store.save(job)
+        store.start(job)
         broker.publish_progress(job)
 
         def _render_cb(done: int, total: int) -> None:
@@ -521,7 +522,7 @@ def execute_job(
         # 복구가 그 잡의 참고(notices)로 남긴다.
         chunks = _chunked(pages, chunk_size)
         job.progress.update(total_pages=total, total_chunks=len(chunks), current_page=0)
-        store.save(job)
+        store.save_progress(job)
 
         merger = IncrementalMerger(job.dir, settings.page_separator)
         # 충실도 게이트의 단독 재처리 예산. 스캔·손상 문서에서 전 페이지를 다시
@@ -638,10 +639,8 @@ def execute_job(
             def _on_region(calls: int) -> None:
                 # 영역 호출 사이에는 토큰을 흘리지 않는다 — 진행 알림이 라이브 안내와 워커 생존
                 # 신호(worker_progress_age_s)를 함께 맡는다
-                broker.publish(job.id, "progress", {
-                    **job.progress, "status": job.status,
-                    "note": f"{page_number}페이지: 반복 생성 구간을 나눠 다시 읽는 중 (영역 {calls})",
-                })
+                job.progress["note"] = f"{page_number}페이지 반복 생성 구간을 나눠 다시 읽는 중 (영역 {calls})"
+                broker.publish_progress(job)
 
             failure = ""
             try:
@@ -659,6 +658,7 @@ def execute_job(
                 logger.warning("%d페이지 영역 재처리 실패 (%s)", page_number, _error_summary(error))
                 failure = f"영역 재처리 실패: {_error_summary(error)}"
             finally:
+                job.progress.pop("note", None)
                 shutil.rmtree(hires_dir, ignore_errors=True)
             if not failure:
                 threshold = settings.ocr_fidelity_threshold
@@ -705,7 +705,7 @@ def execute_job(
                 raise JobCanceled()
             start_page = done_pages + 1
             job.progress.update(phase="ocr", chunk=ci + 1, current_page=start_page)
-            store.save(job)
+            store.save_progress(job)
             broker.publish_progress(job)
 
             work_dir = job.dir / "work" / f"chunk_{ci:02d}"
@@ -810,8 +810,7 @@ def execute_job(
                 #    전 페이지가 0.00으로 나온다 — 전량 오탐이다.
                 #  · 이미 페이지 단위로 도는 엔진은 재처리가 **같은 호출**이라 개선 여지가
                 #    없다(중복 추론만 늘린다).
-                #  · 같은 페이지를 다시 돌려도 결과가 같은 결정적 엔진(textlayer —
-                #    텍스트 레이어·Tesseract)은 재처리가 같은 호출이다.
+                #  · 같은 입력에 항상 같은 결과를 내는 어댑터는 건너뛴다.
                 if caps.layout_capability != "full":
                     return
                 if not caps.supports_multi_page or (caps.preferred_chunk_size or 0) == 1:
@@ -1271,7 +1270,7 @@ def execute_job(
             job.progress["current_page"] = max(
                 job.progress.get("current_page", 0), done_pages
             )
-            store.save(job)
+            store.save_progress(job)
             broker.publish_progress(job)
 
         # 전 청크 실패면 부분 성공이 없으므로 기존대로 잡 오류로 마감
@@ -1285,8 +1284,9 @@ def execute_job(
         merger.finalize()
         job.warnings = merger.warnings
         job.notices = merger.notices
-        job.mark_finished("done")
-        store.save(job)
+        if cancel.is_set() or job.delete_requested:
+            raise JobCanceled()
+        store.finish(job, "done")
         broker.publish(
             job.id,
             "done",
@@ -1300,37 +1300,30 @@ def execute_job(
 
     except JobCanceled:
         sink.flush()
-        job.mark_finished("canceled", "사용자에 의해 취소되었습니다")
         # 취소·오류로 끝나도 그때까지 쌓인 경고(플레이스홀더·재처리·텍스트 레이어
         # 복구 등)는 남긴다 — 부분 결과는 보존되는데 왜 그런지가 사라지면
         # 사용자는 정상 변환된 부분과 구분할 수 없다.
         if merger is not None:
             job.warnings = merger.warnings
             job.notices = merger.notices
-        store.save(job)
-        if job.delete_requested:
-            # 실행 중 잡의 DELETE — 아래 finally가 디렉터리와 목록을 지운다. 대기 잡 DELETE
-            # (api.delete_job)와 같은 종료 이벤트를 보내야 구독자(다른 탭 등)가 화면을 닫는다.
-            # 그냥 canceled면 곧 사라질 부분 결과 화면을 그리고 404만 받는다.
-            broker.publish(job.id, "error", {
-                "message": "삭제된 작업입니다", "canceled": True, "deleted": True,
-            })
-        else:
-            broker.publish(job.id, "error", {"message": job.error, "canceled": True})
+        try:
+            store.finish(job, "canceled", "사용자에 의해 취소되었습니다")
+        except OSError as exc:
+            store.finish(job, "error", str(exc))
+        if not job.delete_requested:
+            broker.publish(job.id, "error", {"message": job.error, "canceled": job.status == "canceled"})
         logger.info("잡 취소: %s", job.id)
     except Exception as e:  # noqa: BLE001 — 잡 단위 격리
         sink.flush()
         logger.exception("잡 실패: %s", job.id)
-        job.mark_finished("error", str(e)[:2000] or e.__class__.__name__)
         if merger is not None:
             job.warnings = merger.warnings
             job.notices = merger.notices
-        store.save(job)
+        store.finish(job, "error", str(e)[:2000] or e.__class__.__name__)
         broker.publish(job.id, "error", {"message": job.error})
     finally:
         if job.delete_requested:
-            shutil.rmtree(job.dir, ignore_errors=True)
-            store.remove(job.id)
+            store.delete_dir(job)
         else:
             # 터미널 상태(done/error/canceled) 마감 시 work/ 정리 — 필요 산출물
             # (images/·layout/·result.md·layout.json)은 add_chunk 시점에 이미 잡

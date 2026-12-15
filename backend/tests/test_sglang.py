@@ -605,3 +605,58 @@ def test_run_single_rescue_surfaces_an_unrescuable_page(tmp_path, monkeypatch):
     monkeypatch.setattr(engine, "_stream", stream)
     with pytest.raises(RescueFailed):
         engine.run_single_rescue(page_path, page_path, tmp_path / "out", NullSink(), threading.Event())
+
+
+@pytest.mark.parametrize("capped", [1, 2, 3])
+def test_page_limit_uses_final_metadata_after_stop(monkeypatch, capped):
+    from app.engine.repetition import SemanticRepetitionDetector
+
+    ids = []
+    for page in range(1, 4):
+        ids.extend([128827] + [8] * (4 if page == capped else 3))
+    text = "<PAGE>A<PAGE>B<PAGE>C"
+    _mock_sse(monkeypatch, [
+        {"choices": [{"delta": {"content": text}}]},
+        {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+        {"choices": [], "sglext": {"output_ids": [ids + [1]]}},
+    ])
+    engine = SGLangEngine(Settings())
+    raw, reason = asyncio.run(engine._stream(
+        {"rid": "r", "return_output_ids_in_sglext": True}, NullSink(), threading.Event(),
+        SemanticRepetitionDetector(), page_cap=4,
+    ))
+    assert reason == "page_limit" and raw.count("<PAGE>") == capped
+
+
+@pytest.mark.parametrize("extra", [
+    {"choices": [{"delta": {"content": "late"}}]},
+    {"choices": [{"finish_reason": "length"}]},
+    {"sglext": {"output_ids": [[1, "oops"]]}},
+    {"choices": "not an array"},
+    {"choices": []},
+])
+def test_bad_or_missing_final_token_metadata_never_succeeds(monkeypatch, extra):
+    from app.engine.repetition import SemanticRepetitionDetector
+
+    _mock_sse(monkeypatch, [
+        {"choices": [{"delta": {"content": "sample"}, "finish_reason": "stop"}]}, extra,
+    ])
+    with pytest.raises(EngineError):
+        asyncio.run(SGLangEngine(Settings())._stream(
+            {"rid": "r", "return_output_ids_in_sglext": True}, NullSink(), threading.Event(),
+            SemanticRepetitionDetector(),
+        ))
+
+
+def test_v2_character_budget_excludes_coordinates_across_delta_boundaries():
+    from app.engine.repetition import SemanticRepetitionDetector
+
+    raw = "<PAGE>" + "".join(
+        f"<BLOCK>text[{i},20,123,999]<FORK>body\n" for i in range(20)
+    )
+    for text in (raw, normalize_blocks(raw)):
+        detector = SemanticRepetitionDetector(max_page_chars=150)
+        for char in text:
+            assert not detector.feed(char)
+        assert not detector.feed("", stream_end=True)
+        assert detector.page_chars == 100

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # E2E 스모크: 서버에 샘플 PDF를 업로드하고 결과 마크다운/이미지를 검증한다.
 # figure를 지원하는 엔진(health capabilities.figures=true)은 샘플의 그림 2개 중
-# 하나라도 뽑아야 통과한다 — textlayer처럼 크롭하지 않는 엔진은 확인만 건너뛴다.
+# 하나라도 뽑아야 통과한다.
 #
 #   ./scripts/smoke_e2e.sh                      # http://localhost:8000 (cpu)
 #   ./scripts/smoke_e2e.sh http://localhost:8001  # cuda
@@ -24,7 +24,8 @@ echo "$health" | python3 -m json.tool
 engine=$(echo "$health" | python3 -c "import json,sys;print(json.load(sys.stdin)['engine'])")
 
 echo "── 2. 모델 로딩 대기 (engine=$engine)"
-if [ "$engine" = "unlimited" ]; then
+preload=$(echo "$health" | python3 -c "import json,sys;print(int(json.load(sys.stdin).get('preload_model', True)))")
+if [ "$engine" = "unlimited2" ] && [ "$preload" = 1 ]; then
   start=$(date +%s)
   until curl -sf "$BASE_URL/api/health" | python3 -c "import json,sys;d=json.load(sys.stdin);exit(0 if d['model_loaded'] else 1)"; do
     err=$(curl -sf "$BASE_URL/api/health" | python3 -c "import json,sys;print(json.load(sys.stdin).get('model_load_error') or '')")
@@ -32,8 +33,12 @@ if [ "$engine" = "unlimited" ]; then
     now=$(date +%s); [ $((now - start)) -gt "$TIMEOUT_SECS" ] && { echo "모델 로딩 타임아웃"; exit 1; }
     echo "  ... 로딩 중 ($((now - start))s)"; sleep 10
   done
+  echo "  모델 준비 완료"
+elif [ "$preload" = 0 ]; then
+  echo "  지연 로딩 — 업로드 후 완료를 확인합니다"
+else
+  echo "  테스트 엔진 $engine"
 fi
-echo "  모델 준비 완료"
 
 echo "── 3. 업로드: $PDF"
 job=$(curl -sf -X POST "$BASE_URL/api/jobs" -F "file=@$PDF;type=application/pdf" -F "mode=multi")
@@ -62,7 +67,7 @@ curl -sf "$BASE_URL/api/jobs/$job_id/archive" -o "$OUT_DIR/result.zip"
 wc -c "$OUT_DIR/result.md" "$OUT_DIR/result.zip"
 
 python3 - "$OUT_DIR" "$BASE_URL" "$job_id" <<'PY'
-import json, sys, urllib.request, zipfile
+import json, re, sys, urllib.request, zipfile
 out, base, jid = sys.argv[1], sys.argv[2], sys.argv[3]
 health = json.load(urllib.request.urlopen(f"{base}/api/health"))
 caps = health.get("capabilities", {})
@@ -70,8 +75,10 @@ md = open(f"{out}/result.md", encoding="utf-8").read()
 assert md.strip(), "마크다운이 비어 있음"
 zf = zipfile.ZipFile(f"{out}/result.zip")
 names = zf.namelist()
-assert "result.md" in names, names
-images = [n for n in names if n.startswith("images/")]
+assert zf.testzip() is None and "result.md" in names, names
+assert zf.read("result.md").decode() == md
+assert all(ref in names for ref in re.findall(r"!\[[^\]]*\]\((images/[^)]+)\)", md))
+images = [n for n in names if n.startswith("images/") and not n.endswith(".json")]
 print(f"  markdown {len(md)}자, zip 항목 {len(names)}개 (figure {len(images)}개)")
 if "![](images/" in md:
     assert images, "마크다운은 이미지를 참조하는데 zip에 이미지가 없음"
@@ -87,8 +94,7 @@ else:
 body = json.load(urllib.request.urlopen(f"{base}/api/jobs/{jid}"))
 res = body["result"]
 assert res["pages"], "페이지 산출물 누락"
-# textlayer는 레이아웃 PNG 대신 layout.json 좌표를 제공한다. capability와
-# 실제 alignment 응답을 검증해 정상 엔진을 PNG 유무로 실패시키지 않는다.
+# 실제 좌표 응답까지 확인한다.
 if caps.get("layout") == "full":
     assert res.get("has_layout"), "레이아웃 좌표 산출물 누락"
     alignment = json.load(urllib.request.urlopen(f"{base}/api/jobs/{jid}/alignment?page=1"))

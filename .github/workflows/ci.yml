@@ -1,5 +1,5 @@
 # CI — backend pytest(+커버리지)·backend×native 통합·native 패리티·frontend
-# node --test·sidecar 파서 테스트 + ruff 린트(backend·services) + 의존성 감사(pip-audit)
+# node --test·Unlimited-OCR-2 계약 검사 + ruff 린트(backend·services) + 의존성 감사(pip-audit)
 # + CPU 이미지 빌드·하드닝 스모크(amd64·arm64, push 없음). PR을 뺀 모든 실행(main
 # push·nightly·수동)에서는 hermetic 브라우저
 # E2E(e2e-mock)까지 — release.yml은 태그 커밋의 push CI 성공을 요구하므로 e2e-mock도
@@ -48,6 +48,11 @@ jobs:
       # 실패 대신 의존성을 빠뜨린 채 빌드해 컨테이너 기동 시 ImportError로 드러난다.
       - name: Install (torch CPU 휠)
         run: uv sync --locked --extra cpu
+      - name: Verify package and OCR release pins
+        run: |
+          export REF_TYPE=tag
+          export RELEASE_TAG="v$(.venv/bin/python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          .venv/bin/python ../scripts/verify_release.py
       # Docker 런타임(backend/Dockerfile)과 동일한 Noto CJK 경로로 폰트 해석을
       # 검증한다 — 없으면 내장 폴백 경고가 result.warnings에 남아 테스트가 깨진다.
       - name: Install CJK fonts (Docker 런타임과 동일 경로)
@@ -63,12 +68,7 @@ jobs:
           path: backend/coverage.xml
           if-no-files-found: ignore
 
-  # backend × uocr_native 통합 — **프로덕션이 실제로 쓰는 조합**이다.
-  # backend/Dockerfile이 `uv pip install /src/native`로 네이티브 모듈을 venv에 넣지만
-  # uocr-native는 backend/pyproject.toml의 의존성 그래프 밖이라, 위 backend 잡은
-  # 언제나 `HAVE_NATIVE=False`(순수 파이썬 폴백)로만 돌았다. 즉 컨테이너에서 도는
-  # 코드 경로는 CI에서 한 번도 실행되지 않았고, test_native_ops.py의 패리티 검사도
-  # skipif로 통째로 건너뛰었다(native 잡은 native/tests만 돈다 — 백엔드 래퍼 미검증).
+  # 기본 Docker 이미지와 별도로 선택 설치 경로를 검증한다.
   backend-native:
     runs-on: ubuntu-latest
     defaults:
@@ -86,11 +86,11 @@ jobs:
         run: uv sync --locked --extra cpu
       - name: Install CJK fonts (Docker 런타임과 동일 경로)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-noto-cjk
-      # Dockerfile과 같은 방식으로 backend venv에 직접 설치한다. 이후 스텝은
+      # 선택 모듈을 backend venv에 직접 설치한다. 이후 스텝은
       # `uv run`(환경을 uv.lock에 맞춰 재동기화한다) 대신 .venv/bin/python을 직접
       # 부른다 — uocr-native는 lock 밖 패키지라 정리 대상이 될지가 uv 버전·설정에
       # 달려 있고, 조용히 되돌려지면 이 잡은 backend 잡의 복제가 된다.
-      - name: Install uocr_native into backend venv (backend/Dockerfile과 동일)
+      - name: Install optional uocr_native into backend venv
         run: uv pip install --python .venv/bin/python ../native
       # 게이트: 설치가 실패했거나 import가 깨졌는데 pytest가 skip으로 넘어가면
       # 이 잡은 초록인 채 아무것도 검증하지 않는다. 먼저 단언한다.
@@ -119,7 +119,6 @@ jobs:
       # dev 그룹만 설치(--only-group) — ruff에 base 의존성(transformers 등)은 불필요.
       # sidecar(services/*)는 자체 dev 그룹이 없어 backend uv.lock에 고정된 ruff를
       # 그대로 재사용한다 (버전 미고정으로 돌리면 최신 룰셋에 바로 red가 된다).
-      # ruff는 파일별로 가장 가까운 [tool.ruff](services/*/pyproject.toml, py310)를 쓴다.
       - name: ruff check (backend + sidecar)
         run: uv run --locked --only-group dev ruff check . ../services
 
@@ -256,6 +255,12 @@ jobs:
         working-directory: frontend
       - name: mock full-flow E2E
         run: npm run test:e2e-mock
+        working-directory: frontend
+      - name: Browser lifecycle and failure recovery
+        run: npm run test:e2e-resilience
+        working-directory: frontend
+      - name: Markdown ZIP E2E without model weights
+        run: npm run test:e2e-markdown
         working-directory: frontend
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: failure()

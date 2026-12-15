@@ -633,7 +633,7 @@ def test_output_limit_in_per_page_mode_names_the_cause(tmp_path):
 class _UnlimitedNamedEngine(FakeEngine):
     """MAX_LENGTH를 쓰는 생성 엔진(unlimited)과 같은 이름·능력 — 기동 안내 판정용."""
 
-    name = "unlimited"
+    name = "unlimited2"
 
 
 def _budget_settings(tmp_path, **overrides) -> Settings:

@@ -37,7 +37,6 @@ _OPENERS = {
 }
 
 _REF_HEADING_RE = re.compile(r"(?i)^(references?|bibliography|acknowledg\w*)$")
-_HR_LINE_RE = re.compile(r"^\s*-{3,}\s*$")
 
 
 @dataclass
@@ -91,9 +90,10 @@ def _mark_references(annotated: list[tuple[Unit, dict]]) -> None:
             unit.skip_reason = "references"
 
 
-def split_markdown(md_text: str, page_separator: str) -> list[Unit]:
+def split_markdown(md_text: str, page_separator: str, *, pages: list[str] | None = None) -> list[Unit]:
     """result.md를 페이지별 블록 유닛으로 분리(문서 순서)."""
-    pages = md_text.split(page_separator)
+    if pages is None:
+        pages = md_text.split(page_separator)
     annotated: list[tuple[Unit, dict]] = []
     for page_idx, page in enumerate(pages):
         lines = page.split("\n")
@@ -105,26 +105,60 @@ def split_markdown(md_text: str, page_separator: str) -> list[Unit]:
     return [u for u, _ in annotated]
 
 
-def _sanitize_unit(text: str) -> str:
-    """번역문 새니타이즈 — 페이지 구분자 오염 방지.
+_ITEM_PREFIX = re.compile(r"^[ \t]*(?:(?:>[ \t]*|[-+*][ \t]+|\d{1,9}[.)][ \t]+))+")
+_LABEL_REF = re.compile(r"\[[^\]\n]+\]\[([^\]\n]+)\]")
 
-    유닛 내부의 `---`(3+ 대시만 있는 줄)를 "⸻"로 바꾸고 앞뒤 빈 줄을 제거한다.
-    (identity 케이스에서 유닛 src는 대시 전용 줄·앞뒤 빈 줄을 포함하지 않으므로 무변화.)
-    """
-    lines = text.split("\n")
-    lines = ["⸻" if _HR_LINE_RE.match(ln) else ln for ln in lines]
-    while lines and not lines[0].strip():
-        lines.pop(0)
-    while lines and not lines[-1].strip():
-        lines.pop()
-    return "\n".join(lines)
+
+def _destinations(text: str) -> list[tuple[str, str]]:
+    """Include the label syntax, since a URL alone need not form a link."""
+    return [
+        (part.type, part.attrGet("href") or part.attrGet("src") or "")
+        for block in _md.parse(text)
+        for part in block.children or []
+        if part.type in ("link_open", "image")
+    ]
+
+
+def _restore_structure(source: str, translated: str, kind: str) -> str | None:
+    """Return None if preserving the original syntax requires keeping the source."""
+    if source == translated or kind == "fence":
+        return source
+    text = translated.strip("\n")
+    if kind == "heading":
+        underline = re.search(r"\n( {0,3}(?:=+|-+)[ \t]*)\Z", source)
+        if underline:
+            title = re.sub(r"\n {0,3}(?:=+|-+)[ \t]*\Z", "", text)
+            text = re.sub(r"^ {0,3}#{1,6}[ \t]+", "", title) + underline[0]
+        marker = re.match(r"^ {0,3}#{1,6}[ \t]+", source)
+        if marker:
+            text = marker[0] + re.sub(r"^ {0,3}#{1,6}[ \t]+", "", text)
+    elif kind in ("list", "blockquote", "table"):
+        original, target = source.splitlines(), text.splitlines()
+        if len(original) != len(target):
+            return None
+        for n, line in enumerate(original):
+            if kind == "table":
+                if n == 1:
+                    target[n] = line
+                elif target[n].count("|") != line.count("|"):
+                    return None
+            else:
+                marker = _ITEM_PREFIX.match(line)
+                if marker:
+                    target[n] = marker[0] + _ITEM_PREFIX.sub("", target[n])
+        text = "\n".join(target)
+    if "](" in source and _destinations(source) != _destinations(text):
+        return None
+    if "][" in source and _LABEL_REF.findall(source) != _LABEL_REF.findall(text):
+        return None
+    return text
 
 
 def _trailing_blank_lines(lines: list[str], start: int, end: int) -> int:
     """[start, end) 줄 범위 끝에 붙은 빈 줄 수 — 번역문으로 바꿀 때 그대로 되살린다.
 
-    markdown-it은 목록(bullet·ordered) 토큰의 줄 범위에 뒤따르는 빈 줄까지 넣는다. 번역문은
-    _sanitize_unit이 앞뒤 빈 줄을 걷어내므로, 범위를 통째로 바꾸면 목록과 다음 블록을 가르는
+    markdown-it은 목록(bullet·ordered) 토큰의 줄 범위에 뒤따르는 빈 줄까지 넣는다.
+    번역문은 끝 빈 줄이 없을 수 있어 범위를 통째로 바꾸면 목록과 다음 블록을 가르는
     빈 줄이 사라져 다음 문단이 마지막 목록 항목(lazy continuation)으로 흡수됐다(fresh-user-1).
     유닛 src·캐시 키는 그대로 두고 조립에서만 원문의 빈 줄을 보존한다."""
     count = 0
@@ -134,12 +168,20 @@ def _trailing_blank_lines(lines: list[str], start: int, end: int) -> int:
 
 
 def assemble_markdown(md_text: str, page_separator: str, translations: dict[str, str]) -> str:
-    """원문에서 유닛 줄 범위만 번역문으로 교체(페이지별 뒤→앞), 나머지 보존.
-
-    페이지 수가 원본과 달라지면 ValueError(최후 방어). 새니타이즈와 유닛 단위
-    page_separator 검사가 선방어한다.
-    """
+    """기존 문자열 API에서는 분리자와 실제 충돌하는 새 본문만 거절한다."""
     pages = md_text.split(page_separator)
+    out = assemble_pages(pages, translations, separator=page_separator)
+    result = page_separator.join(out)
+    if len(result.split(page_separator)) != len(pages):
+        raise ValueError("조립 후 페이지 수 불일치")
+    return result
+
+
+def assemble_pages(
+    pages: list[str], translations: dict[str, str], *,
+    separator: str = "", rejected: set[str] | None = None,
+) -> list[str]:
+    """페이지 단위로만 교체한다. 인덱스가 있으면 본문의 구분자도 원문 그대로 둔다."""
     out_pages: list[str] = []
     for page_idx, page in enumerate(pages):
         lines = page.split("\n")
@@ -148,19 +190,19 @@ def assemble_markdown(md_text: str, page_separator: str, translations: dict[str,
             uid = f"md:{page_idx}:{b['i']}"
             if uid not in translations:
                 continue
-            new_text = _sanitize_unit(translations[uid])
-            if page_separator and page_separator in new_text:
+            original = "\n".join(lines[b["s"]:b["e"]])
+            if original == translations[uid]:
+                continue
+            new_text = _restore_structure(original.rstrip("\n"), translations[uid], b["kind"])
+            if new_text is None or (separator and separator in new_text):
+                if rejected is not None:
+                    rejected.add(uid)
                 continue  # 유닛 단위 선방어 — 구분자 유발 유닛은 원문 유지
             lines[b["s"]:b["e"]] = new_text.split("\n") + [""] * _trailing_blank_lines(
                 lines, b["s"], b["e"],
             )
         out_pages.append("\n".join(lines))
-    result = page_separator.join(out_pages)
-    if len(result.split(page_separator)) != len(pages):
-        raise ValueError(
-            f"조립 후 페이지 수 불일치: {len(result.split(page_separator))} != {len(pages)}"
-        )
-    return result
+    return out_pages
 
 
 _LAYOUT_SKIP = {"ref_text": "references", "unreadable": "unreadable"}
@@ -323,7 +365,7 @@ def layout_line_sources(source_pages: list, *, multiline: bool = False) -> set[s
     """layout 번역으로 md를 덮을 수 있는 원문 집합 (엔진의 md 유닛 지연 판단용).
 
     기본은 단일 줄 블록 원문(줄 매핑). multiline=True면 여러 줄 블록의 원문 전체도
-    넣는다 — md 유닛 하나가 layout 블록 하나와 통째로 같은 경우(textlayer 잡의 저자
+    넣는다 — md 유닛 하나가 layout 블록 하나와 통째로 같은 경우(이전 작업의 저자
     블록·여러 줄 문단, 실측 456개 중 241개)도 그 번역을 그대로 쓴다.
     같은 원문이 여러 블록에 등장하면 번역이 상충할 수 있어(layout_line_map도 그때
     매핑하지 않는다) 보수적으로 제외한다.

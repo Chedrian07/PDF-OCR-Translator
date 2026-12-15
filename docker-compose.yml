@@ -1,4 +1,10 @@
-# Unlimited-OCR-2: CPU backend; CUDA backend + pinned SGLang runtime.
+# Unlimited-OCR-2. The web backends share ocr-data. Stop one before starting the other.
+# CPU → CUDA
+#   docker compose stop ocr-cpu
+#   docker compose --profile cuda up -d --build ocr-cuda
+# CUDA → CPU
+#   docker compose --profile cuda stop ocr-cuda unlimited-ocr2
+#   docker compose up -d --build ocr-cpu
 x-logging: &default-logging
   driver: json-file
   options:
@@ -17,15 +23,14 @@ services:
       # 기본 외부 노출(0.0.0.0) — ⚠ 이 서비스는 인증이 없다 (README §보안).
       # 신뢰 네트워크(VPN/Tailscale/방화벽 뒤)에서만 쓰고, 공개망 노출 시 반드시
       # 인증 리버스 프록시를 앞에 둘 것. 루프백 전용으로 되돌리려면 .env에
-      # BIND_HOST=127.0.0.1 (네 백엔드 서비스 공통).
+      # BIND_HOST=127.0.0.1 (두 웹 서비스 공통).
       - "${BIND_HOST:-0.0.0.0}:8000:8000"
     environment:
       OCR_DEVICE: cpu
       OCR_DTYPE: ${OCR_DTYPE:-auto}
       OCR_ENGINE: ${OCR_ENGINE:-unlimited2}
       MODEL_ID: ${MODEL_ID:-baidu/Unlimited-OCR-2}
-      # MODEL_ID를 다른 저장소/포크로 바꾸면 그에 맞는 revision도 함께 지정해야
-      # 한다 — 빈 값이면 config.py의 기본 고정 SHA(공식 저장소용)를 쓴다.
+      # 고정된 baidu/Unlimited-OCR-2 리비전만 허용한다. 빈 값은 기본 SHA다.
       MODEL_REVISION: ${MODEL_REVISION:-}
       PRELOAD_MODEL: ${PRELOAD_MODEL:-1}
       PAGES_PER_CHUNK: ${PAGES_PER_CHUNK:-8}
@@ -46,7 +51,6 @@ services:
       JOB_TTL_DAYS: ${JOB_TTL_DAYS:-0}    # 0 = 잡 자동 삭제 비활성 (opt-in)
       HF_TOKEN: ${HF_TOKEN:-}
       OCR_CPU_THREADS: ${OCR_CPU_THREADS:-0}
-      CUDA_LAUNCH_BLOCKING: ${CUDA_LAUNCH_BLOCKING:-}
       # ── 한국어 번역 (OpenAI 호환 API) — 미설정 시 번역 기능만 비활성 ──
       OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
@@ -98,7 +102,7 @@ services:
       # 그 헤더를 믿을 직접 연결 피어(프록시) IP·CIDR — 비우면 루프백만. 목록 밖 피어가
       # 보낸 X-Forwarded-For는 위조로 보고 무시한다(호스트 프록시는 브리지 주소로 보인다).
       TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-}
-      # ── textlayer 엔진 · 페이지 Q&A (Localight 통합) ──
+      # ── 페이지 Q&A ──
       # 컨테이너의 기본 Ollama 주소는 host.docker.internal(allowlist 등재) = 호스트 Ollama.
       # 완전 격리(컨테이너 Ollama)는 compose.ollama.yaml overlay가 이 값을 덮어쓴다.
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
@@ -194,14 +198,6 @@ services:
       ALLOWED_HOSTS: ${ALLOWED_HOSTS:-*}
       JOB_TTL_DAYS: ${JOB_TTL_DAYS:-0}    # 0 = 잡 자동 삭제 비활성 (opt-in)
       HF_TOKEN: ${HF_TOKEN:-}
-      # GPU_DEVICE=N 으로 GPU 선택 (기본 0) — CUDA_DEVICE_ORDER=PCI_BUS_ID로
-      # 인덱스를 nvidia-smi와 동일한 PCI 순서에 고정한다 (미설정 시 CUDA 기본
-      # FASTEST_FIRST 휴리스틱이라 다중 GPU 호스트에서 인덱스가 비결정적).
-      # 적용 후 헤더 배지/GET /api/health의 gpu_name으로 의도한 카드인지 확인할 것.
-      CUDA_DEVICE_ORDER: PCI_BUS_ID
-      CUDA_VISIBLE_DEVICES: ${GPU_DEVICE:-0}
-      PYTORCH_CUDA_ALLOC_CONF: expandable_segments:True
-      CUDA_LAUNCH_BLOCKING: ${CUDA_LAUNCH_BLOCKING:-}
       # ── 한국어 번역 (OpenAI 호환 API) — 미설정 시 번역 기능만 비활성 ──
       OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
@@ -241,7 +237,7 @@ services:
       TRANSLATE_MAX_ACTIVE: ${TRANSLATE_MAX_ACTIVE:-4}
       TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:-0}
       TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-}   # 신뢰 프록시 주소 — 설명은 ocr-cpu 참조
-      # ── textlayer 엔진 · 페이지 Q&A (Localight 통합) — 설명은 ocr-cpu 참조 ──
+      # ── 페이지 Q&A — 설명은 ocr-cpu 참조 ──
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
       OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3:8b}
       LLM_LOCAL_OPENAI_BASE_URL: ${LLM_LOCAL_OPENAI_BASE_URL:-}
@@ -287,7 +283,10 @@ services:
     profiles: ["cuda"]
     gpus: all
     environment:
+      # 사용자 선택은 실제 추론 프로세스에 적용한다.
+      CUDA_DEVICE_ORDER: PCI_BUS_ID
       CUDA_VISIBLE_DEVICES: ${GPU_DEVICE:-0}
+      CUDA_LAUNCH_BLOCKING: ${CUDA_LAUNCH_BLOCKING:-}
       HF_TOKEN: ${HF_TOKEN:-}
       SGLANG_MEM_FRACTION: ${SGLANG_MEM_FRACTION:-0.65}
       SGLANG_CONCURRENCY: ${SGLANG_CONCURRENCY:-1}

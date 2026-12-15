@@ -177,7 +177,17 @@ def test_정상잡_프로세스지표_report와_일치(job):
 
 # ── 2. 플레이스홀더 잔재 주입 → 하드 불변식 실패 ──────────────────────────
 
-def test_플레이스홀더_잔재_감지(job):
+@pytest.fixture
+def legacy_job(job):
+    # These tests intentionally edit flat Markdown. Versioned output would
+    # fail the manifest hash check before its contents could be inspected.
+    (job / "translations" / "ko" / "state.json").unlink()
+    (job / "result.ko.pages.json").unlink()
+    return job
+
+
+def test_플레이스홀더_잔재_감지(legacy_job):
+    job = legacy_job
     ko = job / "result.ko.md"
     ko.write_text(ko.read_text(encoding="utf-8") + '\n\n<m1 v="leak"/>\n', encoding="utf-8")
 
@@ -187,8 +197,9 @@ def test_플레이스홀더_잔재_감지(job):
     assert report["hard_ok"] is False
 
 
-def test_수식_초과_감지(job):
+def test_수식_초과_감지(legacy_job):
     """모델이 없던 수식을 발명한 경우(초과)도 실패로 잡는다."""
+    job = legacy_job
     ko = job / "result.ko.md"
     ko.write_text(ko.read_text(encoding="utf-8") + "\n\n추가 수식 \\( z \\) 발명.\n",
                   encoding="utf-8")
@@ -338,3 +349,94 @@ def test_judge는_dotenv를_읽어_프로바이더를_찾는다(job, tmp_path, m
 
     assert seen.get("model") == "env-model"        # .env가 실제로 반영됐다
     assert "채점 실패" not in capsys.readouterr().err
+
+
+def test_evaluation_follows_published_run_even_after_failed_rerun(job):
+    tdir = job / "translations" / "ko"
+    state = json.loads((tdir / "state.json").read_bytes())
+    folder = tdir / "runs" / state["run_id"]
+    for path in [job / "result.ko.md", job / "layout.ko.json", tdir / "report.json"]:
+        path.unlink()
+    (tdir / "state.json").write_text(json.dumps({
+        **state, "status": "error", "run_id": "f" * 32, "model": "failed-model",
+    }))
+    loaded = load_job(job)
+    assert loaded.ko_text == (folder / "result.ko.md").read_text()
+    assert loaded.layout_ko_pages == json.loads((folder / "layout.ko.json").read_bytes())
+    assert loaded.report["run_id"] == state["run_id"]
+    report = evaluate(job)
+    assert report["hard_ok"] and report["model"] == state["model"]
+    assert report["quality"]["unverified"] == 0
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_evaluation_uses_index_and_custom_separator(tmp_path, cfg, legacy):
+    from app.pipeline.page_index import write_index
+
+    sep = "\r\n\r\n[페이지🌊]\r\n\r\n"
+    pages = ["We sailed to the nearest harbor at sunrise.", "Later we found a small shop downtown."]
+    if not legacy:
+        pages[0] += sep + "These words still belong to the first page."
+    md = tmp_path / "result.md"
+    md.write_bytes(sep.join(pages).encode())
+    (tmp_path / "meta.json").write_text(json.dumps({"page_separator": sep}))
+    if not legacy:
+        write_index(md, pages, sep)
+    run_translation(tmp_path, "ko", cfg, client=EchoClient(), page_separator=sep)
+    if legacy:
+        tdir = tmp_path / "translations" / "ko"
+        state = json.loads((tdir / "state.json").read_bytes())
+        (tdir / "state.json").write_text(json.dumps({
+            k: v for k, v in state.items() if k not in {"run_id", "last_success"}
+        }))
+        (tmp_path / "result.ko.pages.json").unlink()
+    report = evaluate(tmp_path)
+    assert report["hard_ok"]
+    check = next(c for c in report["hard_invariants"] if c["name"] == "페이지 수(md)")
+    assert check["detail"] == "원문 2 · 번역 2"
+    assert report["quality"]["unverified"] == 0
+    assert any(uid.startswith("md:1:") for uid in reconstruct(load_job(tmp_path)).md_ids)
+
+
+def test_evaluation_fails_damaged_index_without_scoring_stale_flat_copy(job):
+    tdir = job / "translations" / "ko"
+    state = json.loads((tdir / "state.json").read_bytes())
+    (tdir / "runs" / state["run_id"] / "result.ko.pages.json").write_bytes(b"{")
+    assert not evaluate(job)["hard_ok"]
+
+
+def test_evaluator_allows_preservation_notes_but_still_checks_geometry(tmp_path, cfg):
+    source = "한국어로 작성된 본문입니다."
+    block = {"type": "text", "bbox": [10, 20, 300, 450], "content": source}
+    _build(tmp_path, cfg, source, [{"page": 1, "blocks": [block]}])
+    loaded = load_job(tmp_path)
+    assert loaded.layout_ko_pages[0]["blocks"][0]["preserved"] == "already-korean"
+    assert evaluate(tmp_path)["hard_ok"]
+    loaded.layout_ko_pages[0]["blocks"][0]["bbox"][0] += 10
+    assert not next(c for c in check_hard_invariants(loaded) if c.name == "레이아웃 필드 보존").ok
+
+
+def test_evaluator_recognizes_markdown_covered_by_layout_without_double_counting(tmp_path, cfg):
+    source = "We watched the fishing boats from the harbor at sunrise."
+    block = {"type": "text", "bbox": [10, 20, 300, 450], "content": source}
+    _build(tmp_path, cfg, source, [{"page": 1, "blocks": [block]}])
+    report = evaluate(tmp_path)
+    assert report["hard_ok"]
+    assert report["process"]["total"] == report["quality"]["found"] == 1
+    assert report["quality"]["unverified"] == 0
+    assert report["quality"]["layout_derived"] == 1
+
+
+def test_invalid_state_does_not_silently_select_the_legacy_copy(job):
+    (job / "translations/ko/state.json").write_bytes(b"{")
+    assert not evaluate(job)["hard_ok"]
+
+
+def test_standalone_publication_keeps_its_separator_without_job_metadata(tmp_path, cfg):
+    separator = "\n끝📌\n"
+    text = separator.join(["We sailed to the nearest harbor.", "We stopped for lunch on the pier."])
+    (tmp_path / "result.md").write_text(text)
+    run_translation(tmp_path, "ko", cfg, client=EchoClient(), page_separator=separator)
+    report = evaluate(tmp_path)
+    assert report["hard_ok"] and report["quality"]["unverified"] == 0
+    assert next(c for c in report["hard_invariants"] if c["name"] == "페이지 수(md)")["detail"] == "원문 2 · 번역 2"

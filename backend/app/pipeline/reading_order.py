@@ -380,5 +380,5 @@ def extract_text_blocks(page, fitz) -> list[TextBlock]:
 
 
 def page_text_blocks(page, fitz) -> list[TextBlock]:
-    """읽기 순서로 정렬·병합된 페이지 텍스트 블록 (textlayer·텍스트 레이어 복구 공용)."""
+    """읽기 순서로 정렬·병합된 페이지 텍스트 블록 (PDF 텍스트 정합·검증용)."""
     return merge_fragments(order_blocks(extract_text_blocks(page, fitz)))

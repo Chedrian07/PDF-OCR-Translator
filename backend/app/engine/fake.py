@@ -34,6 +34,7 @@ _PAGE_MD = """## 페이지 {page} — {stem}
 
 class FakeEngine(OCREngine):
     name = "fake"
+    page_template = _PAGE_MD
 
     def __init__(self, device: str = "cpu", delay: float = 0.02) -> None:
         self.device = device
@@ -111,7 +112,7 @@ class FakeEngine(OCREngine):
             overlay = im.copy()
             ImageDraw.Draw(overlay).rectangle(crop_box, outline=(220, 30, 30), width=4)
             overlay.save(out_dir / overlay_name, quality=85)
-        md = _PAGE_MD.format(page=page_idx + 1, stem=image_path.stem, img_ref=img_name)
+        md = self.page_template.format(page=page_idx + 1, stem=image_path.stem, img_ref=img_name)
         nx1, ny1, nx2, ny2 = (
             int(crop_box[0] / w * 999), int(crop_box[1] / h * 999),
             int(crop_box[2] / w * 999), int(crop_box[3] / h * 999),

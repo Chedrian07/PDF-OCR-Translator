@@ -131,8 +131,10 @@ def test_cancel_and_delete_do_not_wait_for_a_hostile_page(
         body = wait_done(client, jid, timeout=10)
         assert body["status"] == "canceled"
     else:
-        assert client.delete(f"/api/jobs/{jid}").status_code in (200, 202, 204)
-        while client.get(f"/api/jobs/{jid}").status_code != 404:
+        assert client.delete(f"/api/jobs/{jid}").status_code == 204
+        assert client.get(f"/api/jobs/{jid}").status_code == 404
+        # Logical deletion precedes worker cleanup. Keep the same cancellation deadline.
+        while pdf_worker_processes.pool_stats()["pools"]["ocr"]["canceled"] != 1:
             assert time.monotonic() - started < 10, "삭제가 렌더를 기다렸다"
             time.sleep(0.05)
     assert time.monotonic() - started < 5

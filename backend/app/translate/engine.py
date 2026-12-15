@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import threading
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -22,7 +23,9 @@ from typing import Callable
 
 import re
 
-from ..pipeline import artifacts
+from ..pipeline import artifacts, publication
+from ..pipeline.page_index import read_markdown_text, read_pages, write_index
+from ..storage import atomic_json, sync_directory
 from . import prompts
 from .client import OpenAICompatClient
 from .flight import SingleFlight
@@ -39,7 +42,7 @@ from .masking import (
 )
 from .segment import (
     apply_layout,
-    assemble_markdown,
+    assemble_pages,
     layout_covers_unit,
     layout_line_map,
     line_runs,
@@ -188,8 +191,14 @@ def _now() -> str:
 
 def _atomic_write(path: Path, text: str) -> None:
     tmp = path.parent / (path.name + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    try:
+        with tmp.open("w", encoding="utf-8", newline="") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _atomic_write_json(path: Path, obj) -> None:
@@ -233,7 +242,7 @@ class _TranslationRun:
     # 관측용 사유별 집계 — "왜 이 문단이 영어로 남았나"를 report.json에서 구분한다.
     skip_reasons: dict[str, int] = field(default_factory=dict)   # references / already-korean / non-linguistic / identifier / unreadable
     # gate-rejected / placeholder-mismatch / empty-output / api-rejected / content-policy /
-    # truncated / timeout / degenerate-output
+    # truncated / timeout / degenerate-output / markdown-structure
     kept_reasons: dict[str, int] = field(default_factory=dict)
     # 출력 게이트가 어떤 규칙으로 몇 번 거부했는가 (scaffold / refusal / repetition /
     # hangul-ratio / length-ratio). kept_reasons는 "래더까지 소진돼 영어로 남은" 최종 결과만 세므로,
@@ -278,6 +287,13 @@ class _TranslationRun:
     fragments: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
 
     # ── 문서 상태 (execute 단계에서 채워진다) ────────────────────────────────
+    run_id: str | None = None
+    _started: bool = field(init=False, default=False)
+    run_dir: Path = field(init=False)
+    previous: dict | None = field(init=False)
+    standalone: bool = field(init=False)
+    outcomes: dict[str, str] = field(default_factory=dict)
+    md_pages: list[str] = field(default_factory=list)
     md_text: str = ""
     layout_pages: list | None = None
     md_units: list = field(default_factory=list)
@@ -310,16 +326,36 @@ class _TranslationRun:
             raise TranslateError(
                 "작업 디렉터리가 없습니다 — 삭제된 작업은 번역할 수 없습니다"
             ) from None
+        self.standalone = self.run_id is None
+        current = publication.state_for(self.job_dir, self.lang)
+        self.previous = publication.last_success(self.job_dir, self.lang, current)
+        self.run_id = self.run_id or uuid.uuid4().hex
+        self.run_dir = publication.run_dir(self.job_dir, self.lang, self.run_id)
+        self.run_dir.parent.mkdir(exist_ok=True)
+        self.run_dir.mkdir()
         self.upath = self.tdir / "units.json"
         self.started = _now()
 
     # ── 상태·취소 ────────────────────────────────────────────────────────────
 
-    def write_state(self, status: str, current: int, total_: int, error: str | None = None) -> None:
+    def write_state(self, status: str, current: int, total_: int, error: str | None = None,
+                    *, success: dict | None = None) -> None:
         cfg = self.cfg
         mode = getattr(self.client, "api_mode_used", "") or (cfg.api_mode if cfg.api_mode != "auto" else "")
-        try:
-            _atomic_write_json(self.tdir / "state.json", {
+        with publication.commit_lock:
+            active = publication.state_for(self.job_dir, self.lang)
+            if active.get("run_id") != self.run_id and not (
+                self.standalone and not self._started
+            ):
+                if self._cancel_set() or status == "error":
+                    return
+                raise TranslateError("이미 종료된 번역 실행입니다")
+            if self._cancel_set() and status == "done":
+                raise TranslateError("번역이 취소되었습니다")
+            finished = _now() if status in ("done", "error", "canceled") else None
+            atomic_json(self.tdir / "state.json", {
+                "run_id": self.run_id,
+                "last_success": {**success, "finished_at": finished} if success else self.previous,
                 "lang": self.lang,
                 "status": status,
                 "current": current,
@@ -342,10 +378,10 @@ class _TranslationRun:
                 "reasoning_style": cfg.effective_reasoning_style,
                 "request_variant": cfg.request_variant,
                 "started_at": self.started,
-                "finished_at": _now() if status in ("done", "error", "canceled") else None,
-            })
-        except FileNotFoundError:
-            pass  # 잡 삭제 경합(DELETE가 디렉터리 제거) — 상태 기록은 best-effort
+                "finished_at": finished,
+                "no_targets": status == "done" and total_ == 0,
+            }, durable=bool(self.previous or success) or status != "running" or current == 0)
+            self._started = True
 
     def _cancel_set(self) -> bool:
         return self.cancel is not None and self.cancel.is_set()
@@ -708,26 +744,22 @@ class _TranslationRun:
     def translate_unit_shared(self, u):
         """중복 유닛 single-flight 래퍼. 선점 스레드가 번역을 끝내면 그 결과를
         같이 쓰고(=cached), 선점 스레드가 실패·취소로 끝나면 오늘과 동일하게
-        같은 outcome/예외를 공유한다. force 경로는 캐시를 쓰지 않으므로 제외한다."""
-        if self.force:
-            return self.translate_unit(u)
+        같은 outcome/예외를 공유한다. force도 이전 실행의 캐시만 건너뛰고
+        한 실행 안에서는 동일한 요청을 한 번만 보낸다."""
         if self._halted():
             return u, u.src, "canceled", "", _zero_stats()
         precomputed = self._unit_key(u)
         key = precomputed[5]
-        hit, cached_text = self._read_cache(u, key, precomputed[1], precomputed[0])
-        if hit:
-            # translate_unit과 동일 — 캐시 적중은 엔드포인트 건강의 증거가 아니다.
-            return u, cached_text, "cached", key, _zero_stats()
+        if not self.force:
+            hit, cached_text = self._read_cache(u, key, precomputed[1], precomputed[0])
+            if hit:
+                return u, cached_text, "cached", key, _zero_stats()
         flight, owner = self.flights.acquire(key)
         if not owner:
             if not flight.wait_for(self._halted):
                 return u, u.src, "canceled", key, _zero_stats()
             if flight.error is not None:
                 flight.reraise()
-            hit, cached_text = self.flights.read(key)
-            if hit:
-                return u, cached_text, "cached", key, _zero_stats()
             if flight.result is not None:
                 _owner_u, text, status, result_key, _stats = flight.result
                 if status == "kept":
@@ -801,6 +833,7 @@ class _TranslationRun:
                             f.cancel()
                         break
                     self.results[u.id] = text
+                    self.outcomes[u.id] = status
                     self.retried_n += stats["retried"]
                     self.repaired_n += stats["repaired"]
                     self.split_n += stats["split"]
@@ -811,10 +844,6 @@ class _TranslationRun:
                         self.translated_n += 1
                         if stats.get("fragments"):
                             self.fragments[u.id] = list(stats["fragments"])
-                        # non-force owner는 waiter 공개 전에 이미 캐시에 썼다.
-                        # force 경로만 shared wrapper를 우회하므로 여기서 저장한다.
-                        if self.force:
-                            self.flights.publish(key, text)
                     elif status == "kept":
                         self.kept_original.append(u.id)
                         kr = stats.get("kept_reason") or "unknown"
@@ -912,16 +941,36 @@ class _TranslationRun:
             if uid not in self.kept_original:
                 self.kept_original.append(uid)
                 self.kept_reasons["degenerate-output"] = self.kept_reasons.get("degenerate-output", 0) + 1
-                self.translated_n = max(0, self.translated_n - 1)
+                self.outcomes[uid] = "kept"
+        self._count_outcomes()
         # 캐시도 함께 비운다 — 축퇴 출력이 units.json에 남으면 공급자를 고친 뒤
         # force 없이 재실행해도 같은 손실이 그대로 재사용된다.
         self.flights.purge(lambda v: " ".join(v.split()) in known)
         self.flush_cache()
 
-    # 조립 — 번역된 유닛만 교체(나머지 원문 보존)
-    def _assemble_md(self) -> str:
-        md_trans = {u.id: self.results[u.id] for u in self.md_units if u.id in self.results}
-        return assemble_markdown(self.md_text, self.page_separator, md_trans)
+    def _count_outcomes(self) -> None:
+        self.translated_n = sum(v == "translated" for v in self.outcomes.values())
+        self.cached_n = sum(v == "cached" for v in self.outcomes.values())
+
+    def _write_markdown(self, translations: dict[str, str]) -> None:
+        rejected: set[str] = set()
+        pages = assemble_pages(self.md_pages, translations, rejected=rejected)
+        if rejected:
+            # A layout-only mapping may have no separate Markdown request.
+            # Count only units already included in total, and discard the
+            # rejected cache entries so a later attempt can repair them.
+            for unit in self.md_units:
+                if unit.id in rejected and self.outcomes.get(unit.id) in ("cached", "translated"):
+                    self.kept_original.append(unit.id)
+                    self.outcomes[unit.id] = "kept"
+                    reason = "markdown-structure"
+                    self.kept_reasons[reason] = self.kept_reasons.get(reason, 0) + 1
+                    self.flights.discard(self._unit_key(unit)[5])
+            self.flush_cache()
+            self.warnings.append(f"Markdown 구조가 달라진 블록 {len(rejected)}개는 원문을 유지했습니다.")
+        target = artifacts.markdown(self.run_dir, self.lang)
+        _atomic_write(target, self.page_separator.join(pages))
+        write_index(target, pages, self.page_separator)
 
     # ── 실행 단계 ────────────────────────────────────────────────────────────
 
@@ -931,7 +980,8 @@ class _TranslationRun:
         result_md = self.job_dir / "result.md"
         if not result_md.is_file():
             raise TranslateError("번역할 결과가 없습니다 — 변환이 완료된 잡인지 확인하세요")
-        self.md_text = result_md.read_text(encoding="utf-8")
+        self.md_text = read_markdown_text(result_md)
+        self.md_pages = read_pages(result_md, self.md_text, self.page_separator)
 
         layout_path = self.job_dir / "layout.json"
         self.layout_pages = None
@@ -949,7 +999,7 @@ class _TranslationRun:
 
     def _select_units(self) -> None:
         # 유닛 분리 — md(문서 순서) + layout
-        self.md_units = split_markdown(self.md_text, self.page_separator)
+        self.md_units = split_markdown(self.md_text, self.page_separator, pages=self.md_pages)
         self.lay_units = layout_units(self.layout_pages) if self.layout_pages else []
         all_units = self.md_units + self.lay_units
 
@@ -962,7 +1012,7 @@ class _TranslationRun:
         reasons: dict[str, str] = {}
         for u in all_units:
             # 유닛 자체 사유(references)가 우선, 없으면 게이트 판정 사유를 그대로 쓴다.
-            reason = u.skip_reason or should_skip(u.src)
+            reason = u.skip_reason or ("code" if u.kind == "fence" else should_skip(u.src))
             reasons[u.id] = reason
             if reason:
                 self.skipped += 1
@@ -1044,7 +1094,7 @@ class _TranslationRun:
         gpath = self.tdir / "glossary.json"
         retry_mark = self.tdir / GLOSSARY_RETRY_MARK
         notes: list[str] = []
-        glossary = None
+        glossary = Glossary() if not self.total else None
         if gpath.is_file() and not self.force and not retry_mark.is_file():
             try:
                 glossary = Glossary.load(gpath)
@@ -1115,7 +1165,7 @@ class _TranslationRun:
     def _write_outputs(self) -> TranslateResult | None:
         """reconcile·2차 패스·조립 후 산출물 기록. 2차 패스에서 취소되면 결과를 돌려준다."""
         if self.layout_pages is None:
-            _atomic_write(self.job_dir / f"result.{self.lang}.md", self._assemble_md())
+            self._write_markdown(self.results)
             return None
         new_pages, mapping = self._layout_mapping()
         # 지연된 md 유닛 중 layout 번역으로 덮이지 않는 것(그 블록이 번역에 실패·축퇴)은
@@ -1143,14 +1193,8 @@ class _TranslationRun:
             # 유지라면서 캔드 출력이 layout.{lang}.json·result.{lang}.md에 실렸다(translate-3).
             # 새로 덮이지 않게 된 지연 md 유닛은 자기 번역이 없으므로 원문으로 남는다(무손실).
             new_pages, mapping = self._layout_mapping()
-        assembled = assemble_markdown(
-            self.md_text, self.page_separator, self._md_translations(mapping),
-        )
-        _atomic_write(
-            self.job_dir / f"layout.{self.lang}.json",
-            json.dumps(new_pages, ensure_ascii=False),
-        )
-        _atomic_write(self.job_dir / f"result.{self.lang}.md", assembled)
+        _atomic_write_json(artifacts.layout(self.run_dir, self.lang), new_pages)
+        self._write_markdown(self._md_translations(mapping))
         return None
 
     def _layout_mapping(self) -> tuple[list, dict[str, str]]:
@@ -1220,7 +1264,28 @@ class _TranslationRun:
         self.warnings = list(dict.fromkeys([
             *self.warnings, *getattr(self.client, "compatibility_warnings", ()),
         ]))
-        _atomic_write_json(self.tdir / "report.json", {
+        self._count_outcomes()
+        no_target_reason = ""
+        if not self.total:
+            if self.skipped and self.skip_reasons.get("already-korean") == self.skipped:
+                no_target_reason = "이미 한국어인 문서입니다."
+            elif self.skip_reasons.get("non-linguistic"):
+                no_target_reason = "번역할 영어 문장이 없습니다. 현재 영어에서 한국어로 번역할 수 있습니다."
+            else:
+                no_target_reason = "번역할 영어 본문이 없습니다. 코드·수식·참고문헌은 원문을 유지합니다."
+            self.warnings.append(no_target_reason)
+        _atomic_write_json(self.run_dir / "report.json", {
+            "run_id": self.run_id,
+            "page_separator": self.page_separator,
+            # A later attempt can replace state.json with different cache settings.
+            "cache_config": {
+                "model": cfg.model, "prompt_v": PROMPT_V, "context": cfg.context,
+                "temperature": cfg.temperature, "reasoning": cfg.reasoning,
+                "request_variant": cfg.request_variant,
+            },
+            "total": self.total,
+            "no_targets": not self.total,
+            "no_target_reason": no_target_reason,
             "kept_original": self.kept_original,
             "retried": self.retried_n,
             "repaired": self.repaired_n,
@@ -1251,19 +1316,46 @@ class _TranslationRun:
             "responses_input_list": bool(getattr(self.client, "responses_input_list", False)),
             "warnings": self.warnings,
         })
-        self.write_state("done", self.total, self.total)
+        success = publication.validate_run(
+            self.job_dir, self.lang, self.run_id, self.page_separator,
+            page_count=len(self.md_pages), has_layout=self.layout_pages is not None,
+        )
+        sync_directory(self.run_dir)
+        sync_directory(self.run_dir.parent)
+        # This can read a large old layout. Keep it outside the commit lock
+        # and leave the final cancellation check immediately before publication.
+        publication.remember_publication(self.job_dir, self.lang, self.previous)
+        self.write_state("done", self.total, self.total, success=success)
+        if self.standalone:
+            # Direct Python callers historically read flat files. API requests
+            # always use the pinned run and never depend on these copies.
+            for src in (
+                artifacts.markdown(self.run_dir, self.lang),
+                artifacts.markdown(self.run_dir, self.lang).with_suffix(".pages.json"),
+                self.run_dir / "report.json",
+                *([artifacts.layout(self.run_dir, self.lang)] if self.layout_pages is not None else []),
+            ):
+                target = self.tdir if src.name == "report.json" else self.job_dir
+                try:
+                    _atomic_write(target / src.name, src.read_bytes().decode("utf-8"))
+                except OSError:
+                    logger.warning("이전 형식의 사본을 저장하지 못했습니다: %s", src.name)
+
         logger.info(
             "번역 완료: %s (lang=%s, 번역 %d·캐시 %d·원문유지 %d)",
             self.job_dir.name, self.lang, self.translated_n, self.cached_n, len(self.kept_original),
         )
         return TranslateResult(
             status="done", total=self.total, translated=self.translated_n, cached=self.cached_n,
+            run_id=self.run_id, no_target_reason=no_target_reason,
             kept_original=self.kept_original, skipped=self.skipped, api_mode=api_mode,
         )
 
     def execute(self) -> TranslateResult:
         self._load_source()
         self._select_units()
+        if self._cancel_set():
+            return self._canceled_result()
         self._prepare_run()
 
         # 취소: 디스패치 전 선체크
@@ -1304,6 +1396,7 @@ def run_translation(
     cancel: threading.Event | None = None,
     force: bool = False,  # True면 유닛 캐시를 읽지 않고 전부 재번역 (쓰기는 함)
     client=None,  # 테스트 주입용 — None이면 cfg로 OpenAICompatClient 생성
+    run_id: str | None = None,
 ) -> TranslateResult:
     """job_dir의 result.md(+ 있으면 layout.json)를 lang으로 번역한다.
 
@@ -1320,6 +1413,7 @@ def run_translation(
         cancel=cancel,
         force=force,
         client=client,
+        run_id=run_id,
     )
     try:
         return run.execute()
@@ -1332,5 +1426,7 @@ def run_translation(
         raise
     except Exception as e:  # noqa: BLE001 — 사용자용 메시지로 감싸 재발생
         logger.exception("번역 중 오류: %s (lang=%s)", run.job_dir.name, lang)
+        if run._cancel_set():
+            return run._canceled_result()
         run.write_state("error", run.done, run.total, error=f"번역 중 오류: {e}")
         raise TranslateError(f"번역 중 오류: {e}") from e

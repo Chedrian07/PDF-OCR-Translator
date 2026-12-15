@@ -95,12 +95,12 @@ def test_registered_keys_still_have_a_source():
 
 def test_keys_read_by_tools_sharing_the_process_are_not_flagged():
     """api-4: Apple Silicon 기본 OCR 엔진(MLX)·Metal 디버그·ObjC fork 안전성 키는 같은
-    프로세스가, TESSDATA_PREFIX는 textlayer의 tesseract(자식)가 실제로 읽는다. 오버레이
+    프로세스에서 읽는다. 오버레이
     compose 키도 같은 .env에 둔다 — 이들을 '이 앱이 읽지 않는 키'로 거짓 경고했다."""
     shared = {
         "MLX_MAX_OPS_PER_BUFFER": "4", "MLX_METAL_FAST_SYNCH": "1", "MLX_DISABLE_COMPILE": "1",
         "MTL_DEBUG_LAYER": "1", "METAL_DEVICE_WRAPPER_TYPE": "1",
-        "OBJC_DISABLE_INITIALIZE_FORK_SAFETY": "YES", "TESSDATA_PREFIX": "/opt/tessdata",
+        "OBJC_DISABLE_INITIALIZE_FORK_SAFETY": "YES",
         "OLLAMA_MEM_LIMIT": "24g",
     }
     assert config.unknown_dotenv_key_warnings(shared) == []

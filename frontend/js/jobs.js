@@ -7,7 +7,7 @@ import {
 } from './core.js';
 import { armTimers, el, state } from './state.js';
 import { h, isTerminal, localGet, localRemove, safeParse, showToast } from './ui.js';
-import { POLL_TIMEOUT_MS, apiDelete, apiGet } from './api.js';
+import { POLL_TIMEOUT_MS, apiDelete, apiGet, fetchJob, requestSignal } from './api.js';
 import {
   drainGroundToUI, flushStream, renderOverlay, resetLiveState, retryPageImageIfNeeded,
   updateLeftPane,
@@ -20,6 +20,8 @@ import {
 import { closeViewer, openViewer } from './viewer.js';
 import { activateTab } from './tabs.js';
 import { forgetReaderNotes } from './notes.js';
+import { cancelJobDownloads } from './downloads.js';
+import { forgetQaDraft } from './qa.js';
 
 /* ============================ Job history ============================ */
 
@@ -53,6 +55,7 @@ export function refreshJobs() {
 
 // 5초 주기 폴링 진입점 — 이전 갱신이 아직 응답을 기다리면 이번 틱은 건너뛴다.
 export function pollJobs() {
+  if (typeof document !== 'undefined' && document.hidden) return;
   return jobsRefresh || refreshJobs();
 }
 
@@ -74,7 +77,7 @@ async function refreshJobsOnce() {
   renderJobList();
   renderJobListMore();
 
-  if (state.currentJobId) {
+  if (state.currentJobId && !state.opening) {
     const open = state.jobs.find((j) => j.job_id === state.currentJobId);
     if (open) {
       noteQueuePosition(open.status, open.queue_position);
@@ -93,7 +96,7 @@ async function refreshJobsOnce() {
         syncOpenJob();
       }
     } else if (state.displayedStatus != null
-        && !page.hasMore && (page.total != null || page.jobs.length < JOB_LIST_PAGE)) {
+        && !page.hasMore && page.total != null) {
       // 목록이 전부인데 열린 잡이 없다 — 다른 탭·API가 지웠을 수 있다. 완료 잡은 SSE가 없어
       // 삭제 알림({deleted:true})을 받지 못하므로 상세를 한 번 물어 404면 화면을 닫는다.
       confirmOpenJobGone(state.currentJobId);
@@ -102,10 +105,11 @@ async function refreshJobsOnce() {
 }
 
 async function confirmOpenJobGone(id) {
+  const gen = state.openGen;
   try {
     await apiGet(`/api/jobs/${id}`, { timeoutMs: POLL_TIMEOUT_MS });
   } catch (e) {
-    if (e && e.status === 404 && state.currentJobId === id) closeDeletedJob(id, { remote: true });
+    if (e && e.status === 404 && state.currentJobId === id && gen === state.openGen) closeDeletedJob(id, { remote: true });
   }
 }
 
@@ -309,6 +313,7 @@ export function jobListItem(job) {
     class: 'ji-del icon-btn-sm', type: 'button',
     'aria-label': `"${fname}" 삭제`, title: '삭제', html: ICON.x,
   });
+  del.disabled = !!state.opening;
   del.addEventListener('click', () => armDelete(del, job.job_id, () => deleteJob(job.job_id)));
   // 새로 만든 줄에도 살아있는 무장(armed)을 복원한다. 만료 타이머가 최신 버튼을
   // 해제하도록 참조도 교체한다. (재사용되는 줄은 같은 버튼이라 그대로 유지된다.)
@@ -368,6 +373,7 @@ export function openJobInViewer(id) {
   const page = Number.isFinite(saved) && saved >= 1 ? saved : 1;
   const lang = state.viewerIntent && state.viewerIntent.lang === 'ko' ? 'ko' : 'orig';
   const intent = { open: true, page, lang };
+  if (state.opening && id === state.currentJobId) cancelOpen();
   if (id === state.currentJobId && state.displayedStatus === 'done') {
     state.viewerIntent = intent;
     state.readerPage = clampReaderPage(page, readerTotal());
@@ -379,10 +385,12 @@ export function openJobInViewer(id) {
 
 export function disarmDeleteBtn(btn) {
   btn.classList.remove('armed');
+  if (btn === el.jobDelete) btn.textContent = '삭제';
   btn.title = btn.dataset.baseTitle || '삭제';
 }
 
 export function armDelete(btn, key, onConfirm) {
+  if (state.opening) return;
   const { confirm, clearKeys } = armTransition(
     Array.from(armTimers, ([k, e]) => [k, e.btn]), key, btn);
   for (const k of clearKeys) {
@@ -397,7 +405,10 @@ export function armDelete(btn, key, onConfirm) {
   }
   if (!btn.dataset.baseTitle) btn.dataset.baseTitle = btn.title || '삭제';
   btn.classList.add('armed');
-  btn.title = '한 번 더 클릭하면 삭제됩니다';
+  const id = key.replace(/^header:/, '');
+  const name = state.jobs.find((j) => j.job_id === id)?.filename || el.jobFilename?.textContent || id;
+  btn.title = `‘${name}’ 삭제 확인 — 한 번 더 클릭하세요`;
+  if (btn === el.jobDelete) btn.textContent = `‘${name}’ 삭제 확인`;
   const t = setTimeout(() => {
     const e = armTimers.get(key);
     armTimers.delete(key);
@@ -424,6 +435,7 @@ export function upsertJob(job) {
 const deletingJobs = new Set();
 
 export async function deleteJob(id) {
+  if (state.opening || deletingJobs.has(id)) return;
   deletingJobs.add(id);
   try {
     await apiDelete(`/api/jobs/${id}`);
@@ -460,6 +472,8 @@ export function closeDeletedJob(id, options = {}) {
     showEmptyState();
     syncJobHash(null); // 삭제된 잡을 가리키는 해시 정리
   }
+  forgetQaDraft(id);
+  cancelJobDownloads(id);
   if (options.remote && wasOpen && !deletingJobs.has(id)) {
     showToast('열려 있던 작업이 삭제되었습니다.', 'warn');
   }
@@ -508,27 +522,92 @@ export function syncJobHash(id) {
 
 // options.viewer를 주면 주소창 대신 그 의사(intent)로 연다 — 목록의 "바로 읽기"처럼
 // 잡을 열자마자 뷰어까지 이어 가는 경로용. 없으면 기존대로 주소창에서 복원한다.
-export async function openJob(id, options = {}) {
-  if (!id || id === state.currentJobId) return;
-  // A→B→A처럼 같은 잡으로 되돌아오면 id 비교만으로는 재진입을 못 걸러낸다.
-  // 세대 번호로 "가장 마지막 openJob"만 스냅샷을 적용하고 스트림을 연다.
-  const gen = ++state.openGen;
+function unlockDocument() {
+  state.opening = null;
+  if (el.openStatus) el.openStatus.hidden = true;
+  if (el.jobView) {
+    el.jobView.inert = false;
+    el.jobView.removeAttribute('aria-busy');
+    el.jobView.hidden = !state.currentJobId;
+  }
+  if (el.emptyState) el.emptyState.hidden = !!state.currentJobId;
+  if (el.jobDelete) el.jobDelete.disabled = false;
+  for (const item of el.jobList.children) {
+    if (item._row) item._row.del.disabled = false;
+  }
+}
 
-  closeViewer({ sync: false, restoreFocus: false });
-  state.viewerIntent = options.viewer || (typeof location !== 'undefined'
+export function cancelOpen() {
+  if (state.opening) state.opening.controller.abort();
+  unlockDocument();
+  syncJobHash(state.currentJobId);
+}
+
+function showOpening(id, retry, error = '') {
+  if (!el.openStatus) return;
+  const filename = state.jobs.find((job) => job.job_id === id)?.filename || '문서';
+  el.openMessage.textContent = error || `${filename} 불러오는 중…`;
+  el.openRetry.hidden = !error;
+  el.openRetry.onclick = retry;
+  el.openCancel.textContent = error ? '닫기' : '취소';
+  el.openCancel.onclick = cancelOpen;
+  el.openStatus.hidden = false;
+}
+
+export async function openJob(id, options = {}) {
+  if (!id) return;
+  if (state.opening) state.opening.controller.abort();
+  if (id === state.currentJobId) {
+    cancelOpen();
+    return;
+  }
+  const request = { id, controller: new AbortController() };
+  state.opening = request;
+  const intent = options.viewer || (typeof location !== 'undefined'
     ? parseViewerSearch(location.search)
     : { open: false, page: 1, lang: 'orig' });
-  teardownConnections();
-  state.currentJobId = id;
-  // 잡 전환 시 이전 잡의 헤더 삭제 무장 잔상 제거 — 기능상 armTransition이 키
-  // 불일치로 confirm을 거부하지만, armed 시각 표시가 남으면 거짓 안내가 된다.
-  for (const [k, e] of armTimers) {
-    if (k.startsWith('header:') && k !== `header:${id}`) {
-      clearTimeout(e.t);
-      armTimers.delete(k);
-      disarmDeleteBtn(e.btn);
-    }
+  closeViewer({ sync: false, restoreFocus: false });
+  for (const { t, btn } of armTimers.values()) {
+    clearTimeout(t);
+    disarmDeleteBtn(btn);
   }
+  armTimers.clear();
+  el.jobView.inert = true;
+  el.jobView.hidden = true;
+  el.jobView.setAttribute('aria-busy', 'true');
+  el.emptyState.hidden = true;
+  el.jobDelete.disabled = true;
+  for (const item of el.jobList.children) {
+    if (item._row) item._row.del.disabled = true;
+  }
+  const retry = () => openJob(id, options);
+  showOpening(id, retry);
+  let job;
+  try {
+    job = await fetchJob(id, request.controller.signal);
+  } catch (error) {
+    if (state.opening !== request) return;
+    unlockDocument();
+    syncJobHash(state.currentJobId);
+    if (error.status === 404) {
+      removeJobFromList(id);
+      showToast('해당 작업을 찾을 수 없습니다.', 'warn');
+    } else {
+      const message = error.name === 'TimeoutError'
+        ? '문서 응답 시간이 초과되었습니다.' : '작업 정보를 불러오지 못했습니다.';
+      showOpening(id, retry, message);
+    }
+    return;
+  }
+  if (state.opening !== request) return;
+
+  // Commit the identity, visible header and all action targets in one turn.
+  teardownConnections();
+  state.currentJobId = job.job_id;
+  state.viewerIntent = intent;
+  state.cancelRequestedFor = null;
+  state.resultUrls = null;
+  unlockDocument();
   state.displayedStatus = null;
   state.displayedPhase = null;
   state.queuePos = null; // 이전 잡의 대기열 위치가 새 잡 칩에 새지 않도록
@@ -544,25 +623,6 @@ export async function openJob(id, options = {}) {
   showJobView();
   renderJobList(); // refresh active highlight
 
-  let job;
-  try {
-    job = await apiGet(`/api/jobs/${id}`);
-  } catch (e) {
-    if (state.currentJobId !== id || state.openGen !== gen) return;
-    if (e.status === 404) {
-      showToast('해당 작업을 찾을 수 없습니다.', 'warn');
-      removeJobFromList(id);
-      syncJobHash(null); // 사라진 잡을 가리키는 해시(공유 링크 등) 정리
-    } else {
-      showToast('작업 정보를 불러오지 못했습니다.', 'error');
-    }
-    state.currentJobId = null;
-    showEmptyState();
-    return;
-  }
-  // 늦게 도착한 stale 스냅샷이 새 UI에 주입되지 않게 세대까지 확인한다.
-  if (state.currentJobId !== id || state.openGen !== gen) return; // user switched away during await
-
   renderWorkflowChoice(job.workflow === 'markdown_zip' ? 'markdown_zip' : 'reader');
   syncJobHash(id); // 성공 경로에서만 해시 동기화 — 새로고침 복원·링크 공유
   renderJob(job);
@@ -572,14 +632,15 @@ export async function openJob(id, options = {}) {
 // Re-render the currently open job without tearing down the live panes.
 export async function syncOpenJob() {
   const id = state.currentJobId;
-  if (!id) return;
+  const gen = state.openGen;
+  if (!id || state.opening) return;
   let job;
   try {
-    job = await apiGet(`/api/jobs/${id}`);
+    job = await fetchJob(id);
   } catch (_) {
     return;
   }
-  if (state.currentJobId !== id) return;
+  if (state.currentJobId !== id || state.openGen !== gen || state.opening) return;
   if (isTerminal(job.status)) {
     flushStream(true);
     drainGroundToUI(true);
@@ -828,8 +889,9 @@ export function setStopButton(status) {
 export async function requestCancel() {
   const id = state.currentJobId;
   if (!id) return;
+  const gen = state.openGen;
   const status = state.displayedStatus;
-  if (status !== 'queued' && status !== 'running') return;
+  if (state.opening || (status !== 'queued' && status !== 'running')) return;
 
   state.cancelRequestedFor = id;
   setStopButton(status);
@@ -838,7 +900,7 @@ export async function requestCancel() {
   let gone = false;
   let reported = ''; // 202 본문의 status — 'canceling' | 'canceled' | 이미 끝난 잡의 터미널 상태
   try {
-    const res = await fetch(`/api/jobs/${id}/cancel`, { method: 'POST' });
+    const res = await fetch(`/api/jobs/${id}/cancel`, { method: 'POST', signal: requestSignal(POLL_TIMEOUT_MS) });
     ok = res.ok;
     gone = res.status === 404;
     if (ok) {
@@ -847,7 +909,7 @@ export async function requestCancel() {
     }
   } catch (_) { /* network error (본문 읽기 실패는 status 미상 — SSE·폴링이 마감한다) */ }
 
-  if (state.currentJobId !== id) return;
+  if (state.currentJobId !== id || state.openGen !== gen) return;
   if (gone) {
     removeJobFromList(id);
     teardownConnections();
@@ -877,16 +939,17 @@ export async function requestCancel() {
 // 서버가 끝났다고 답한 열린 잡을 마감한다 — 상세를 다시 받아 결과·오류·취소 화면을 그린다
 // (조회가 실패해도 취소는 응답대로 취소 화면으로). 그사이 SSE가 먼저 마감했으면 손대지 않는다.
 async function finalizeTerminalJob(id, reported) {
+  const gen = state.openGen;
   let job = null;
   try {
-    job = await apiGet(`/api/jobs/${id}`, { timeoutMs: POLL_TIMEOUT_MS });
+    job = await fetchJob(id);
   } catch (e) {
     if (e && e.status === 404 && state.currentJobId === id) {
       closeDeletedJob(id, { remote: true }); // 취소 직후 삭제됨
       return;
     }
   }
-  if (state.currentJobId !== id || isTerminal(state.displayedStatus)) return;
+  if (state.currentJobId !== id || state.openGen !== gen || isTerminal(state.displayedStatus)) return;
   if (job && isTerminal(job.status)) {
     flushStream(true);
     drainGroundToUI(true);

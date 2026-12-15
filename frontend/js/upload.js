@@ -70,6 +70,7 @@ export function hideUploadError() {
 
 export function setUploading(on) {
   state.uploading = on;
+  if (el.uploadCancel) el.uploadCancel.hidden = !on;
   el.uploadBtn.disabled = on || !state.selectedFiles.length;
   el.uploadBtn.textContent = on ? '업로드 중…' : '변환 시작';
   el.dropzone.classList.toggle('disabled', on);
@@ -121,7 +122,7 @@ export function uploadFailureMessage(status, data) {
 // 순차 다중 업로드 — 파일별로 기존 XHR 경로(uploadWithProgress)를 재사용하고
 // 진행바는 파일 단위로 리셋한다. 첫 성공 잡은 즉시 openJob(대기하지 않음 —
 // 업로드 도중 잡 전환이 일어나도 루프는 계속), 이후 성공은 목록 upsert만.
-// 개별 실패는 수집해 끝에 요약하고, 실패분만 선택에 남겨 재시도할 수 있게 한다.
+// 서버가 접수했을 수도 있는 파일은 목록부터 확인한다. 미전송·명확한 실패만 선택에 남긴다.
 export async function handleUpload() {
   if (state.uploading || !state.selectedFiles.length) return; // 재진입 가드
   hideUploadError();
@@ -138,11 +139,20 @@ export async function handleUpload() {
   const workflow = readWorkflow();
   const dpi = readDpi();
   const failures = skipped.slice(); // {file, name, reason} — 뒤늦게 걸러진 파일도 요약에 포함
+  const unknown = [];
+  const unsent = [];
   let successCount = 0;
   let firstJobId = null;
 
+  const controller = new AbortController();
+  if (el.uploadCancel) el.uploadCancel.onclick = () => controller.abort();
+  const openGen = state.openGen;
   setUploading(true);
   for (let i = 0; i < valid.length; i += 1) {
+    if (controller.signal.aborted) {
+      unsent.push(...valid.slice(i));
+      break;
+    }
     const file = valid[i];
     if (valid.length > 1) el.uploadBtn.textContent = `업로드 중… (${i + 1}/${valid.length})`;
     showUploadProgress(0); // 파일 단위 리셋
@@ -155,19 +165,27 @@ export async function handleUpload() {
 
     let res;
     try {
-      res = await uploadWithProgress('/api/jobs', form, showUploadProgress);
-    } catch (_) {
-      failures.push({ file, name: file.name, reason: '네트워크 오류가 발생했습니다. 다시 시도해 주세요.' });
+      res = await uploadWithProgress('/api/jobs', form, showUploadProgress, controller.signal);
+    } catch (error) {
+      // Aborting XHR cannot undo a server-side submission. The next iteration
+      // handles just the files for which send() was never called.
+      const reason = controller.signal.aborted ? '업로드 연결을 중지했습니다.'
+        : error.name === 'TimeoutError' ? '응답 시간이 초과되었습니다.' : '연결이 끊겼습니다.';
+      unknown.push({ name: file.name, reason });
       continue;
     }
     const data = res.text ? safeParse(res.text) : null;
+    if ([0, 408, 502, 504].includes(res.status)) {
+      unknown.push({ name: file.name, reason: '서버 응답을 받지 못했습니다.' });
+      continue;
+    }
     if (!(res.status >= 200 && res.status < 300)) {
       failures.push({ file, name: file.name, reason: uploadFailureMessage(res.status, data) });
       continue;
     }
     const jobId = data && data.job_id;
-    if (!jobId) {
-      failures.push({ file, name: file.name, reason: '서버 응답이 올바르지 않습니다.' });
+    if (typeof jobId !== 'string' || !jobId.trim()) {
+      unknown.push({ name: file.name, reason: '서버 응답에서 작업 번호를 확인할 수 없습니다.' });
       continue;
     }
 
@@ -186,23 +204,34 @@ export async function handleUpload() {
     });
     if (firstJobId === null) {
       firstJobId = jobId;
-      openJob(jobId); // 나머지 업로드와 병행 — 루프는 currentJobId에 의존하지 않는다
+      if (openGen === state.openGen && !state.opening) openJob(jobId);
     }
   }
   hideUploadProgress();
+  if (el.uploadCancel) el.uploadCancel.onclick = null;
 
   // 업로드 도중 사용자가 선택을 바꿨다면(드롭 등) 그 새 선택은 건드리지 않는다.
   if (state.selectedFiles === selectionAtStart) {
-    state.selectedFiles = failures.map((f) => f.file); // 실패분만 남겨 재시도 가능
-    if (!failures.length) el.fileInput.value = '';
+    state.selectedFiles = [...failures.map((f) => f.file), ...unsent];
+    if (!state.selectedFiles.length || unknown.length) el.fileInput.value = '';
     renderFileInfo();
   }
   setUploading(false);
 
-  if (failures.length) {
-    showUploadError(summarizeIssues('업로드 실패', failures));
-    showToast(`업로드 요약 — 성공 ${successCount} · 실패 ${failures.length}`,
-      successCount ? 'warn' : 'error');
+  if (failures.length || unknown.length || unsent.length) {
+    const summary = [summarizeIssues('업로드 실패', failures)];
+    if (unknown.length) {
+      summary.push(summarizeIssues('접수 여부 미확인', unknown), '다시 올리기 전에 작업 목록을 확인하세요.');
+    }
+    if (unsent.length) {
+      summary.push(`전송 전 취소 · ${unsent[0].name}${unsent.length > 1 ? ' 외 ' + (unsent.length - 1) + '건' : ''}`);
+    }
+    showUploadError(summary.filter(Boolean).join(' '));
+    const counts = [
+      `성공 ${successCount}`, failures.length && `실패 ${failures.length}`,
+      unknown.length && `접수 여부 미확인 ${unknown.length}`, unsent.length && `전송 전 취소 ${unsent.length}`,
+    ];
+    showToast(`업로드 요약 — ${counts.filter(Boolean).join(' · ')}`, successCount || unknown.length ? 'warn' : 'error');
   } else if (valid.length > 1) {
     showToast(`${successCount}개 파일이 업로드되었습니다.`);
   }

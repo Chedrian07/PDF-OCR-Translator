@@ -446,3 +446,21 @@ def test_ollama는_프록시_env를_따르지_않고_직접_보낸다(loopback_l
     ))
     assert result.content == "올라마 답"
     assert [path for path, _auth in seen] == ["/api/tags", "/api/tags", "/api/chat"]
+
+
+@pytest.mark.parametrize("provider,body", [
+    ("openai-chat", {"choices": []}),
+    ("openai-chat", {"choices": [{"message": {"content": None}}]}),
+    ("openai-chat", {"choices": [{"message": {"content": "partial"}, "finish_reason": "length"}]}),
+    ("openai-responses", {"output_text": "partial", "status": "incomplete"}),
+    ("openai-responses", {"output": [None]}),
+    ("openai-responses", {"output": [{"type": "message", "content": "oops"}]}),
+    ("openai-chat", []),
+])
+def test_invalid_or_unfinished_answers_raise_llm_error(provider, body):
+    client = openai_client(lambda _: httpx.Response(200, json=body))
+    with pytest.raises(LlmError):
+        asyncio.run(client.generate(
+            provider=provider, model=None, system="test", prompt="question",
+            reasoning_effort="low", reasoning_summary="none", thinking=False,
+        ))

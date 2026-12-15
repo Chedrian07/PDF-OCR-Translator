@@ -5,7 +5,6 @@
 # - transformers·torch·torchvision: 모델 카드 고정이다. 벤더 모델 코드(backend/app/vendor)가
 #   그 API·수치 동작에 묶여 있어 올리려면 패리티 재검증이 필요하다(backend/pyproject.toml 주석).
 #   남은 권고는 CI dependency-audit 잡과 release trivy 게이트가 이유·기한과 함께 관리한다.
-# - vllm/vllm-openai: OvisOCR2 모델 카드 공식 버전(v0.22.1)이다. GPU 호스트 재검증 뒤에만 올린다.
 # - sidecar Python 잠금(services/*/requirements.lock): 검증 시점 날짜 창(--exclude-newer)과
 #   CDN 휠 URL을 쓰는 uv pip compile 결과라 Dependabot이 같은 방식으로 다시 만들 수 없다.
 #   새 권고는 CI dependency-audit 잡이 잡고, 갱신은 lock 머리말의 명령으로 사람이 한다.
@@ -57,7 +56,6 @@ updates:
       timezone: Asia/Seoul
     open-pull-requests-limit: 2
     ignore:
-      - dependency-name: vllm/vllm-openai
       - dependency-name: python
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
     groups:

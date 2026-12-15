@@ -2323,3 +2323,133 @@ def test_거부된_출력도_축퇴_증거로_센다(tmp_path, cfg):
     assert canned not in out
     assert report["kept_reasons"].get("degenerate-output") == 2
     assert not json.loads((tmp_path / "translations/ko/units.json").read_text(encoding="utf-8"))
+
+
+def test_final_counts_exclude_all_discarded_duplicate_hits(tmp_path, cfg):
+    source = "\n\n".join(["Abstract", "Introduction", "Results", "Abstract", "Results"])
+    result, report, out = _run_md(tmp_path, cfg, source, _CannedClient())
+    assert result.total == 5
+    assert report["cached"] + report["translated"] + len(report["kept_original"]) == 5
+    assert report["cached"] == report["translated"] == 0
+    assert source == out
+
+
+@pytest.mark.parametrize("text", ["日本語の文章です。", "这是一个测试。", "이미 한국어인 문서입니다."])
+def test_no_english_targets_skip_provider_and_explain(tmp_path, cfg, text):
+    client = EchoClient()
+    result, report, out = _run_md(tmp_path, cfg, text, client)
+    assert result.total == client.calls == 0
+    assert report["no_targets"] and report["no_target_reason"] and out == text
+
+
+@pytest.mark.parametrize("sep", ["[page]", "\r\n=== page ===\r\n", "\n🗎 쪽 경계\n"])
+def test_page_index_controls_qa_html_and_translation(tmp_path, cfg, sep):
+    from app.pipeline.merge import ChunkResult, IncrementalMerger
+    from app.pipeline.page_index import read_pages
+    from app.pipeline.render import render_document_html
+    from app.qa import get_page_context
+
+    work = tmp_path / "chunk"
+    work.mkdir()
+    merger = IncrementalMerger(tmp_path, sep)
+    merger.add_chunk(ChunkResult(work, 1, 2, "<PAGE>first [page] tail<PAGE>actual page two"))
+    text = merger.finalize()
+    assert get_page_context(tmp_path, 2, sep) == (2, "actual page two")
+    pages = read_pages(tmp_path / "result.md", text, sep)
+    html = render_document_html(text, "/files", page_separator=sep, pages=pages)
+    assert html.count('class="doc-page"') == 2 and "[page] tail" in html
+    result = run_translation(tmp_path, "ko", cfg, page_separator=sep, client=EchoClient())
+    md = tmp_path / "result.ko.md"
+    translated = md.read_bytes().decode("utf-8")
+    assert result.status == "done" and len(read_pages(md, translated, sep, strict=True)) == 2
+
+
+def test_legacy_markdown_from_windows_uses_the_stored_separator(tmp_path):
+    from app.qa import get_page_context
+
+    (tmp_path / "result.md").write_bytes(b"first\r\n\r\n---\r\n\r\nlast\r\n")
+    assert get_page_context(tmp_path, 2, SEP) == (2, "last")
+
+
+def test_force_bypasses_old_cache_but_coalesces_identical_units(tmp_path, cfg):
+    source = "\n\n".join(["This sentence appears three times in the document."] * 3)
+    (tmp_path / "result.md").write_text(source)
+    run_translation(tmp_path, "ko", cfg, client=EchoClient())
+    forced = MarkerClient()
+    calls = []
+    original = forced.complete
+
+    def complete(system, user, **kwargs):
+        if _marker(user):
+            calls.append(user)
+        return original(system, user, **kwargs)
+
+    forced.complete = complete
+    result = run_translation(tmp_path, "ko", cfg, client=forced, force=True)
+    assert len(calls) == result.translated == 1
+    assert result.cached == 2 and result.total == 3
+    assert (tmp_path / "result.ko.md").read_text().count("§") == 3
+
+
+@pytest.mark.parametrize("block", [
+    "- The first part of the English list.\n- The second part of the English list.",
+    "| Test words | Table headers |\n|---|---|\n| Paper size | Standard size |",
+    "The paper uses [a linked chapter](../notes/chapter_(A).md) as a reference.",
+])
+def test_rejected_markdown_is_kept_for_original_and_duplicate(tmp_path, cfg, block):
+    class BrokenStructure(EchoClient):
+        def complete(self, system, user, *, max_tokens):
+            text = super().complete(system, user, max_tokens=max_tokens)
+            return text.replace("\n", " ").replace("[", "").replace("]", "")
+
+    source = block + SEP + block + "\n"
+    broken = BrokenStructure()
+    result, report, output = _run_md(tmp_path, cfg, source, broken)
+    assert output == source
+    assert result.total == 2 and result.translated == result.cached == 0
+    assert sorted(result.kept_original) == ["md:0:0", "md:1:0"]
+    assert report["kept_reasons"] == {"markdown-structure": 2}
+    assert broken.unit_calls == 1
+    # The unusable response must not prevent a later, well-formed translation.
+    good = EchoClient()
+    repaired, _, output = _run_md(tmp_path, cfg, source, good)
+    assert repaired.translated == repaired.cached == good.unit_calls == 1
+    assert not repaired.kept_original and output == ko_expected(source)
+
+
+def test_progress_durably_preserves_success_pointer(tmp_path, cfg, monkeypatch):
+    from app.translate import engine
+
+    md = "\n\n".join(f"This is a sentence to translate in section number {i}." for i in range(14))
+    _run_md(tmp_path, cfg, md, EchoClient())
+    writes = []
+    write = engine.atomic_json
+
+    def observe(path, value, *, durable=True):
+        if path.name == "state.json" and value.get("last_success"):
+            writes.append((value["status"], value["current"], durable))
+        write(path, value, durable=durable)
+
+    monkeypatch.setattr(engine, "atomic_json", observe)
+    _run_md(tmp_path, cfg, md, EchoClient())
+    assert any(status == "running" and current > 0 for status, current, _ in writes)
+    assert all(durable for _, _, durable in writes)
+
+
+def test_content_filtered_completion_is_local_to_the_paragraph(tmp_path, cfg):
+    from app.translate.client import OpenAICompatClient
+
+    class Filtered(EchoClient):
+        def complete(self, system, user, *, max_tokens):
+            if "flagged" in (_marker(user) or ""):
+                return OpenAICompatClient(cfg)._parse("chat", {
+                    "choices": [{"finish_reason": "content_filter", "message": {"content": "partial"}}]
+                })[0]
+            return super().complete(system, user, max_tokens=max_tokens)
+
+    first = "This flagged paragraph is rejected by the mock provider."
+    second = "The next paragraph explains the training procedure in detail."
+    result, report, md = _run_md(tmp_path, cfg, first + "\n\n" + second, Filtered())
+    assert result.status == "done" and result.translated == 1
+    assert report["kept_reasons"] == {"content-policy": 1}
+    assert first in md and koreanize(second) in md and "partial" not in md

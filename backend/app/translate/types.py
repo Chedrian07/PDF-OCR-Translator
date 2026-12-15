@@ -6,9 +6,10 @@
                                     first_unit=md 순서, first_unit_lay=layout 순서의 첫 등장
   translations/{lang}/glossary.incomplete  용어집 LLM 판정 실패 표식 — 있으면 다음 실행이 재판정
   translations/{lang}/units.json    유닛 캐시 {cache_key: 번역문}
-  translations/{lang}/report.json   품질 리포트 {"kept_original":[...],"retried":n,"skipped":n,...}
-  result.{lang}.md                  번역된 마크다운 — page_separator 구조·페이지 수 보존
-  layout.{lang}.json                blocks[].content만 교체된 layout.json (그 외 필드 동일)
+  translations/{lang}/runs/{run_id}/ 안에 report.json, result.{lang}.md,
+  result.{lang}.pages.json 및 선택적 layout.{lang}.json을 함께 검증한다.
+  state.json의 last_success가 현재 성공본이다. 교체 전 성공본은 published.json으로
+  공개 이력을 확인한 페이지 이미지만 제공한다. 이전 평면 파일도 읽을 수 있다.
 
 설계 불변식:
   * 플레이스홀더(<m1 v="…"/> 형식) 복원 실패 유닛은 **원문 유지** — 내용을 잃지 않는다.
@@ -436,6 +437,8 @@ class TranslateResult:
     kept_original: list[str] = field(default_factory=list)  # 복원 실패 → 원문 유지 유닛 id
     skipped: int = 0  # 정책상 번역 제외 (references·수식뿐인 블록 등)
     api_mode: str = ""  # 실제 사용된 모드 (auto가 확정된 결과)
+    run_id: str | None = None
+    no_target_reason: str = ""
 
 
 def cache_key(

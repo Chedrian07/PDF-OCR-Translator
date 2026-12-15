@@ -47,6 +47,7 @@ MOCK_PORT = 0
 API_PORT = 0
 BASE = ""
 MOCK = ""
+OCR_OPTIONS = {}
 
 
 def _free_port() -> int:
@@ -344,6 +345,19 @@ def _read_json(path: Path):
         return None
 
 
+def _translation_dir(jd: Path, lang: str = "ko") -> Path:
+    from app.pipeline.publication import published_dir, state_for
+
+    return published_dir(jd, lang, state_for(jd, lang))
+
+
+def _translation_report(jd: Path, lang: str = "ko") -> Path:
+    current = _translation_dir(jd, lang)
+    if current == jd:
+        return jd / "translations" / lang / "report.json"
+    return current / "report.json"
+
+
 def _job_sources(jd: Path) -> tuple[str, list | None, str]:
     """잡의 번역 원천 — (result.md, layout.json 페이지 또는 None, 잡에 고정된 페이지 구분자)."""
     meta = _read_json(jd / "meta.json") or {}
@@ -359,8 +373,8 @@ def d1_plan_for_job(jd: Path, lang: str) -> tuple[dict[str, int], set[str], int]
     """잡 디렉터리의 산출물(result.md·layout.json·layout.{lang}.json·report.json·meta.json)로
     d1_unit_plan을 돌린다."""
     md_text, layout, separator = _job_sources(jd)
-    report = _read_json(jd / "translations" / lang / "report.json") or {}
-    translated = _read_json(jd / f"layout.{lang}.json")
+    report = _read_json(_translation_report(jd, lang)) or {}
+    translated = _read_json(_translation_dir(jd, lang) / f"layout.{lang}.json")
     return d1_unit_plan(
         md_text, layout, separator,
         layout_pages(translated) if translated is not None else None,
@@ -619,7 +633,7 @@ def backend_env(base, data_dir: Path, mock_url: str, extra: dict[str, str]) -> d
 class Servers:
     def __init__(self, data_dir: Path, env_extra: dict[str, str]):
         self.data_dir = data_dir
-        self.env_extra = env_extra
+        self.env_extra = {**OCR_OPTIONS, **env_extra}
         self.mock = None
         self.api = None
         self.api_log = None
@@ -730,7 +744,7 @@ def verify_translation(job_id: str, jd: Path, expect_pages: int) -> None:
     _, stats, _ = req("GET", f"{MOCK}/__stats")
     verify_d1(jd, stats)
 
-    ko = jd / "result.ko.md"
+    ko = _translation_dir(jd) / "result.ko.md"
     check("result.ko.md 생성", ko.is_file())
     if ko.is_file():
         kt = ko.read_text(encoding="utf-8")
@@ -738,7 +752,7 @@ def verify_translation(job_id: str, jd: Path, expect_pages: int) -> None:
         check("번역문에 한글이 실제로 들어있음", hangul > 200, f"한글 {hangul}자")
         check("번역본 페이지 구분자 수 보존", kt.count("\n\n---\n\n") == expect_pages - 1,
               f"{kt.count(chr(10)+chr(10)+'---'+chr(10)+chr(10))}")
-    kl = jd / "layout.ko.json"
+    kl = _translation_dir(jd) / "layout.ko.json"
     check("layout.ko.json 생성", kl.is_file())
     if kl.is_file() and (jd / "layout.json").is_file():
         pa = layout_pages(json.loads((jd / "layout.json").read_text()))
@@ -755,7 +769,7 @@ def verify_translation(job_id: str, jd: Path, expect_pages: int) -> None:
         check("번역문 길이가 실제 한국어 압축률 범위 (목 압축 모드 동작 확인)",
               0.25 <= ratio <= 0.75, f"ko/원문 길이비 {ratio:.2f}")
 
-    rep = jd / "translations/ko/report.json"
+    rep = _translation_report(jd)
     if rep.is_file():
         r = json.loads(rep.read_text())
         kept = len(r.get("kept_original", []))
@@ -831,7 +845,7 @@ def verify_pdf_reflects_translation(jd: Path, page_texts: list[str], lang: str) 
     한글 91~99%인데 export.ko.pdf는 p16 0%, p15 32%였다. 총합(한글 200자 이상)만 보면
     전 페이지가 통째로 원문으로 남아도 통과한다. 이 단언 하나가 그 결함 유형을 잡는다.
     """
-    kl = jd / f"layout.{lang}.json"
+    kl = _translation_dir(jd, lang) / f"layout.{lang}.json"
     if not kl.is_file():
         check(f"layout.{lang}.json 존재 (PDF 반영 대조용)", False)
         return
@@ -846,7 +860,7 @@ def verify_pdf_reflects_translation(jd: Path, page_texts: list[str], lang: str) 
     # export report의 kept_reasons/경고가 그 페이지를 설명한다(예: 의사코드 리스팅을
     # 리플로우하면 줄 구조가 깨지므로 보존하는 편이 옳다). 잡아야 할 회귀는
     # **아무 사유도 남기지 않고 사라지는** 유실이다 — 그건 사용자가 원인을 알 수 없다.
-    rep_path = jd / f"export.{lang}.report.json"
+    rep_path = _translation_dir(jd, lang) / f"export.{lang}.report.json"
     explained_pages: set[int] = set()
     if rep_path.is_file():
         explained_pages = explained_loss_pages(json.loads(rep_path.read_text(encoding="utf-8")))
@@ -858,7 +872,7 @@ def verify_pdf_reflects_translation(jd: Path, page_texts: list[str], lang: str) 
           not silent,
           f"무성 유실 {len(silent)}페이지 (페이지, layout비, pdf비)={silent[:6]}")
 
-    rep = jd / f"export.{lang}.report.json"
+    rep = _translation_dir(jd, lang) / f"export.{lang}.report.json"
     if rep.is_file():
         report = json.loads(rep.read_text(encoding="utf-8"))
         info(f"export report: replaced={report.get('replaced')} kept={report.get('kept')} "
@@ -896,8 +910,9 @@ def verify_cropbox(jd: Path, expect_pages: int) -> None:
     work.mkdir(parents=True)
     shutil.copy(cropped, work / "source.pdf")
     for name in ("layout.json", "layout.ko.json", "result.md", "result.ko.md"):
-        if (jd / name).is_file():
-            shutil.copy(jd / name, work / name)
+        directory = _translation_dir(jd) if ".ko." in name else jd
+        if (directory / name).is_file():
+            shutil.copy(directory / name, work / name)
 
     try:
         report = build_translated_pdf(work, "ko")
@@ -1061,13 +1076,13 @@ def verify_translation_faults(pdf: Path, data_dir: Path) -> None:
             req("POST", f"/api/jobs/{job_id}/translate", body={"lang": "ko"})
             st = wait_translate(job_id)
             jd = dd / "jobs" / job_id
-            rep = jd / "translations/ko/report.json"
+            rep = _translation_report(jd)
             units = jd / "translations/ko/units.json"
             kept = []
             if rep.is_file():
                 kept = json.loads(rep.read_text()).get("kept_original", [])
             n_units = len(json.loads(units.read_text())) if units.is_file() else 0
-            ko = (jd / "result.ko.md")
+            ko = (_translation_dir(jd) / "result.ko.md")
             body = ko.read_text(encoding="utf-8") if ko.is_file() else ""
             src = (jd / "result.md").read_text(encoding="utf-8") if (jd / "result.md").is_file() else ""
 
@@ -1198,6 +1213,8 @@ def main() -> int:
 
     ap = argparse.ArgumentParser()
     ap.add_argument("--pdf", default=str(REPO / "sample/2504.19874v1.pdf"))
+    ap.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    ap.add_argument("--runtime-url", default="http://127.0.0.1:10000")
     ap.add_argument("--pages", type=int, default=0, help="앞 N페이지만 사용 (0=전체)")
     ap.add_argument("--skip", default="", help="건너뛸 단계 쉼표 구분 (faults,worker,cropbox)")
     ap.add_argument("--work", default=str(REPO / "tmp" / "verify-e2e"),
@@ -1208,6 +1225,9 @@ def main() -> int:
     ap.add_argument("--api-port", type=int, default=0,
                     help="하네스 백엔드 포트 (기본 0 = 빈 포트 자동)")
     args = ap.parse_args()
+    OCR_OPTIONS.clear()
+    if args.device == "cuda":
+        OCR_OPTIONS.update(OCR_DEVICE="cuda", OCR_SIDECAR_URL=args.runtime_url)
     for name in ("mock_port", "api_port"):
         if not 0 <= getattr(args, name) <= 65535:
             ap.error(f"--{name.replace('_', '-')}는 0–65535여야 합니다")

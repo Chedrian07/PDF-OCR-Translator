@@ -283,7 +283,7 @@ class _OverBudgetModel:
 
 def _engine_with_model(monkeypatch, model) -> UnlimitedEngine:
     settings = Settings(
-        engine="unlimited",
+        engine="unlimited2",
         device="cpu",
         preload_model=False,
     )

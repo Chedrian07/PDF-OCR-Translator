@@ -8,9 +8,9 @@
 의존성: pymupdf, pillow  (backend 환경: cd backend && uv run python ../scripts/make_sample_pdf.py)
       PyMuPDF는 `import pymupdf as fitz`로 쓴다 — 레거시 `fitz` 모듈은 1.28+에서 폐지 경고를 찍는다.
 
-`--korean`은 PaddleOCR-VL의 한국어 보존을 검증하기 위한 문서를 만든다 — 한글 음절·
+`--korean`은 Unlimited-OCR-2의 한국어 보존을 검증하기 위한 문서를 만든다 — 한글 음절·
 자모·한자 혼용·숫자와 단위·표(셀 줄바꿈 포함)·수식 주변 한글·figure·각주·페이지
-번호를 한 페이지에 담는다 (docs/PADDLEOCR_VL_BLACKWELL_5070TI.md §검증 상태).
+번호를 한 페이지에 담는다.
 """
 
 from __future__ import annotations

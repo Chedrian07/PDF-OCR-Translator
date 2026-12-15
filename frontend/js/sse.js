@@ -1,16 +1,16 @@
 import { ssePromoteDelay, syncedStreamPageNo } from './core.js';
 import { el, state } from './state.js';
 import { isTerminal, parseEventData } from './ui.js';
-import { POLL_TIMEOUT_MS, apiGet } from './api.js';
+import { POLL_TIMEOUT_MS, checkedJob, fetchJob } from './api.js';
 import {
   appendSystemLine, applyStreamReset, drainGroundToUI, enqueueToken, flushStream,
   restoreTokenReplay,
 } from './live.js';
 import {
-  applyProgress, closeDeletedJob, hasLiveContent, refreshJobs, removeJobFromList, renderJob,
-  setStopButton, showEmptyState, syncJobHash, updateHeaderChip,
+  applyProgress, closeDeletedJob, hasLiveContent, refreshJobs, renderJob,
+  setStopButton, updateHeaderChip,
 } from './jobs.js';
-import { renderError, renderPartialResult, renderResult } from './results.js';
+import { renderError, renderPartialResult } from './results.js';
 import { teardownTranslate } from './translate.js';
 import { teardownQa } from './qa.js';
 import { teardownReader } from './reader.js';
@@ -18,7 +18,13 @@ import { teardownReader } from './reader.js';
 /* ============================ SSE + fallback ============================ */
 
 
+function clearOpeningTimer() {
+  clearTimeout(state.sseOpeningTimer);
+  state.sseOpeningTimer = 0;
+}
+
 export function teardownConnections() {
+  clearOpeningTimer();
   if (state.es) { try { state.es.close(); } catch (_) { /* ignore */ } state.es = null; }
   if (state.fallbackTimer) { clearInterval(state.fallbackTimer); state.fallbackTimer = 0; }
   clearSsePromote(); // 잡 전환·삭제·터미널 상태에서 재승격 재시도도 함께 정리
@@ -36,6 +42,7 @@ export function teardownConnections() {
 // 최초 구독(selectJob 경로)과 폴링 강등 후 재승격 시도가 공유하는 진입점.
 // 재승격 중에는 fallbackActive를 건드리지 않는다 — open 성공까지 폴링 유지.
 export function startStream(id) {
+  clearOpeningTimer();
   // 중복 구독 방지 — 이미 열린 연결을 덮어쓰면 그 EventSource는 참조를 잃고도
   // 서버 retry(3초) 주기로 영원히 재접속하며 token/done을 두 번씩 배달한다.
   if (state.es) { try { state.es.close(); } catch (_) { /* ignore */ } state.es = null; }
@@ -56,9 +63,17 @@ export function startStream(id) {
     return;
   }
   state.es = es;
+  const gen = state.openGen;
+  const current = () => state.currentJobId === id && state.openGen === gen && state.es === es;
 
+  state.sseOpeningTimer = setTimeout(() => {
+    if (!current()) return;
+    es.close();
+    handleSseConnError(id, es);
+  }, POLL_TIMEOUT_MS);
   es.addEventListener('open', () => {
-    if (state.currentJobId !== id) return;
+    if (!current()) return;
+    clearOpeningTimer();
     state.sseErrorCount = 0;
     clearSsePromote(); // 재승격 성공 — 백오프 단계 리셋
     if (state.fallbackActive) stopFallbackPolling(); // 폴링 해제, 정상 복귀
@@ -76,36 +91,36 @@ export function startStream(id) {
   });
 
   es.addEventListener('progress', (e) => {
-    if (state.currentJobId !== id) return;
+    if (!current()) return;
     const d = parseEventData(e);
     if (d) applyProgress(d);
   });
 
   es.addEventListener('token', (e) => {
-    if (state.currentJobId !== id) return;
+    if (!current()) return;
     const d = parseEventData(e);
     if (d && typeof d.text === 'string') enqueueToken(d.text);
   });
 
   es.addEventListener('replay', (e) => {
-    if (state.currentJobId !== id) return;
+    if (!current()) return;
     restoreTokenReplay(parseEventData(e));
   });
 
   // 서버가 이미 보낸 출력을 폐기하고 그 페이지부터 다시 처리한다 (재시도·
   // 반복 감지 폴백·텍스트 레이어 복구·실패 플레이스홀더).
   es.addEventListener('reset', (e) => {
-    if (state.currentJobId !== id) return;
+    if (!current()) return;
     applyStreamReset(parseEventData(e));
   });
 
   es.addEventListener('done', (e) => {
-    if (state.currentJobId !== id) return;
+    if (!current()) return;
     onJobDone(id, parseEventData(e) || {});
   });
 
   es.addEventListener('error', (e) => {
-    if (state.currentJobId !== id) return;
+    if (!current()) return;
     const d = parseEventData(e);
     if (d) onJobError(id, d);          // server-sent job error (has JSON data)
     else handleSseConnError(id, es);   // transport-level error (no data)
@@ -119,6 +134,7 @@ export function handleSseConnError(id, es) {
   if (state.currentJobId !== id) return;
   if (es && es !== state.es) return; // 이미 교체·정리된 옛 연결의 늦은 오류
   if (state.fallbackActive) {
+    clearOpeningTimer();
     // 폴링 중의 재승격 시도가 실패 — es를 닫고(브라우저 자동 재시도 차단)
     // 다음 백오프 단계로 재시도만 예약한다. 폴링은 그대로 유지된다.
     if (state.es) { try { state.es.close(); } catch (_) { /* ignore */ } state.es = null; }
@@ -132,6 +148,7 @@ export function handleSseConnError(id, es) {
   // 연결 도중 끊김(CONNECTING, 브라우저가 스스로 재접속)에만 2회 규칙을 쓴다.
   const closed = !!es && es.readyState === SSE_CLOSED;
   if (closed || state.sseErrorCount >= 2) {
+    clearOpeningTimer();
     if (state.es) { try { state.es.close(); } catch (_) { /* ignore */ } state.es = null; }
     appendSystemLine('라이브 스트림을 사용할 수 없어 상태 폴링으로 전환했습니다 — 주기적으로 재연결을 시도합니다.', 'warn');
     startFallbackPolling(id);
@@ -149,6 +166,10 @@ export function scheduleSsePromote(id) {
     state.ssePromoteTimer = 0;
     // 잡 전환·터미널(폴링 해제)·이미 복귀한 경우에는 시도하지 않는다
     if (state.currentJobId !== id || !state.fallbackActive) return;
+    if (typeof document !== 'undefined' && document.hidden) {
+      scheduleSsePromote(id);
+      return;
+    }
     startStream(id);
   }, delay);
 }
@@ -178,11 +199,11 @@ export function startFallbackPolling(id) {
       if (state.fallbackTimer === timer) state.fallbackTimer = 0;
       return;
     }
-    if (inFlight) return;
+    if (inFlight || (typeof document !== 'undefined' && document.hidden)) return;
     inFlight = true;
     let job;
     try {
-      job = await apiGet(`/api/jobs/${id}`, { timeoutMs: POLL_TIMEOUT_MS });
+      job = await fetchJob(id);
     } catch (e) {
       if (e.status === 404 && current()) {
         clearInterval(timer);
@@ -190,10 +211,7 @@ export function startFallbackPolling(id) {
         state.fallbackActive = false;
         clearSsePromote();
         if (state.es) { try { state.es.close(); } catch (_) { /* ignore */ } state.es = null; } // 재승격 시도 중이던 es
-        removeJobFromList(id);
-        state.currentJobId = null;
-        showEmptyState();
-        syncJobHash(null);
+        closeDeletedJob(id, { remote: true });
       }
       return;
     } finally {
@@ -234,24 +252,29 @@ export async function onJobDone(id, data) {
   setStopButton('done');
 
   let job = null;
+  const gen = state.openGen;
   try {
-    job = await apiGet(`/api/jobs/${id}`);
-  } catch (_) { /* fall back to event data below */ }
-  if (state.currentJobId !== id) return;
-
-  if (job && job.result) {
-    renderJob(job);
-  } else {
-    // Minimal render from the done event payload (URLs only).
-    el.progressSection.hidden = true;
-    el.errorSection.hidden = true;
-    el.resultSection.hidden = false;
-    el.liveDetails.open = false;
-    renderResult({
-      job_id: id, filename: el.jobFilename.textContent || 'document.pdf',
-      workflow: state.currentWorkflow, status: 'done', result: data,
-    });
+    job = await fetchJob(id);
+  } catch (error) {
+    if (gen !== state.openGen || state.currentJobId !== id) return;
+    if (error.status === 404) { closeDeletedJob(id, { remote: true }); return; }
+    // A valid done event carries the same job-specific URLs as the detail.
+    // Retain the original ZIP workflow if the final detail is temporarily down.
+    try {
+      job = checkedJob({
+        job_id: id, filename: el.jobFilename.textContent || 'document.pdf',
+        workflow: state.currentWorkflow, status: 'done', result: data,
+      }, id);
+    } catch (_) {
+      state.displayedStatus = 'running';
+      startFallbackPolling(id);
+      return;
+    }
   }
+  if (state.currentJobId !== id || gen !== state.openGen) return;
+
+  renderJob(job);
+  if (!isTerminal(job.status)) startFallbackPolling(id);
   refreshJobs();
 }
 

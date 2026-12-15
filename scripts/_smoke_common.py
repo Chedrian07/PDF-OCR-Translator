@@ -84,7 +84,7 @@ def upload_pdf(base_url: str, pdf_path: Path, mode: str = "multi", timeout: floa
 
 
 # 잡 상태 폴링 간격(초) = 시간 측정 해상도. 예전 2초 고정 폴링은 짧은 문서의 처리 시간을
-# 2초 단위로 뭉갰다 — OvisOCR2 '1.1s/p'(2쪽 2.2초)는 업로드 + 폴링 한 번 간격 그 자체였다.
+# 2초 단위로 반올림하는 오차가 있었다.
 POLL_INTERVAL_S = 0.25
 
 
@@ -123,7 +123,7 @@ def wait_model_loaded(base_url: str, timeout_s: float) -> dict:
         except SmokeError:
             time.sleep(3.0)
             continue
-        if last.get("model_loaded"):
+        if last.get("model_loaded") or last.get("preload_model") is False:
             return last
         ph = last.get("provider_health") or {}
         print(f"  … 모델 로딩 대기 (provider={ph.get('status', 'n/a')}, "

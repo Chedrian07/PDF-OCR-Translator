@@ -610,3 +610,78 @@ def test_health_qa_available은_local_openai_구성을_반영한다(client):
 
     configured.local_openai = None
     assert client.get("/api/health").json()["qa_available"] is False
+
+
+def test_qa_disconnect_cancels_transport_and_waits_for_cleanup_before_releasing_slot(client, sample_pdf):
+    import asyncio
+
+    import httpx
+
+    client.app.state.settings.qa_max_concurrent = 1
+    jid = _done_job(client, sample_pdf)
+    path = f"/api/jobs/{jid}/qa"
+    payload = {"provider": "local-openai", "question": "first"}
+
+    async def exercise():
+        started, disconnect = asyncio.Event(), asyncio.Event()
+        closing, release, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        calls = []
+
+        async def provider(request):
+            calls.append(request.url.path)
+            if len(calls) == 1:
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    closing.set()
+                    await release.wait()
+                    closed.set()
+                    raise
+            assert closed.is_set()
+            return httpx.Response(200, json={"choices": [{"message": {"content": "next answer"}}]})
+
+        client.app.state.llm_router = _real_router_with_local(provider)
+        body = json.dumps(payload).encode()
+        sent = []
+        scope = {
+            "type": "http", "method": "POST", "path": path, "scheme": "http",
+            "query_string": b"", "client": ("127.0.0.1", 1), "server": ("testserver", 80),
+            "headers": [(b"host", b"testserver"), (b"content-type", b"application/json")],
+        }
+
+        async def receive():
+            nonlocal body
+            if body is not None:
+                data, body = body, None
+                return {"type": "http.request", "body": data, "more_body": False}
+            await disconnect.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            sent.append(message)
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=client.app), base_url="http://testserver",
+        ) as http:
+            task = asyncio.create_task(client.app(scope, receive, send))
+            try:
+                await asyncio.wait_for(started.wait(), 3)
+                disconnect.set()
+                await asyncio.wait_for(closing.wait(), 2)
+                assert (await http.post(path, json=payload)).status_code == 429
+                assert len(calls) == 1
+                release.set()
+                await asyncio.wait_for(task, 2)
+                assert closed.is_set()
+                assert not any(m.get("status") == 200 for m in sent)
+                next_response = await http.post(path, json={**payload, "question": "next"})
+                assert next_response.status_code == 200 and next_response.json()["answer"] == "next answer"
+                assert len(calls) == 2
+            finally:
+                release.set()
+                if not task.done():
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(exercise())

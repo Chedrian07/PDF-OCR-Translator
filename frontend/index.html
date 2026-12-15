@@ -88,6 +88,7 @@
         <button id="upload-btn" class="btn btn-primary btn-block" type="button" disabled>변환 시작</button>
 
         <!-- 업로드 전송 진행률 (XHR upload.onprogress; JS가 표시/숨김) -->
+        <button type="button" id="upload-cancel" class="btn btn-ghost" hidden>업로드 취소</button>
         <div id="upload-progress" class="progress-track upload-progress" hidden>
           <div id="upload-progress-fill" class="progress-fill"></div>
         </div>
@@ -134,6 +135,11 @@
     </aside>
 
     <main class="main" aria-label="작업 상세">
+      <div class="panel open-status" id="open-status" hidden>
+        <span role="status" id="open-message"></span>
+        <button class="btn btn-secondary btn-small" id="open-retry" type="button" hidden>다시 시도</button>
+        <button class="btn btn-ghost btn-small" id="open-cancel" type="button">취소</button>
+      </div>
       <!-- Empty state -->
       <div id="empty-state" class="empty-state">
         <span class="es-badge" aria-hidden="true">
@@ -276,6 +282,7 @@
             <a id="dl-doc-ko" class="btn btn-primary" download hidden>한국어 HTML</a>
             <!-- 번역 완료(+레이아웃 있음) 잡에만 노출 — JS(applyPdfExport)가 표시/숨김 -->
             <a id="dl-pdf" class="btn btn-primary" download hidden>원문·한국어 PDF</a>
+            <button type="button" class="btn btn-ghost btn-small" id="pdf-cancel" hidden>PDF 취소</button>
             <a id="dl-md" class="btn btn-secondary" download>Markdown</a>
             <a id="dl-zip" class="btn btn-secondary" download>전체 ZIP</a>
 
@@ -289,7 +296,7 @@
                   <path d="M5 9c0 2.5 2.5 4.5 6 5"/>
                   <path d="M13 21l4-9 4 9M14.5 17h5"/>
                 </svg>
-                <span>한국어 번역</span>
+                <span>영어 → 한국어 번역</span>
               </button>
               <div id="translate-progress" class="translate-progress" role="status" aria-live="polite" hidden>
                 <span id="translate-progress-label" class="tp-label">번역 중…</span>
@@ -360,6 +367,7 @@
                 <button id="viewer-translate-summary" class="translate-summary viewer-only" type="button" hidden></button>
                 <a id="viewer-dl-html" class="btn btn-small viewer-only" download>HTML</a>
                 <a id="viewer-dl-pdf" class="btn btn-small viewer-only" download hidden>대조 PDF</a>
+                <button type="button" class="btn btn-ghost btn-small viewer-only" id="viewer-pdf-cancel" hidden>PDF 취소</button>
                 <button id="viewer-toggle-rail" class="btn btn-small viewer-only viewer-panel-toggle" type="button" aria-pressed="true" aria-controls="viewer-translation">번역문</button>
                 <!-- 전체 화면 뷰어는 결과 툴바를 덮는다 — 번역 진행·실패를 여기서도 보인다 (JS가 표시/숨김) -->
                 <div id="viewer-translate-progress" class="translate-progress viewer-only" role="status" aria-live="polite" hidden>
@@ -505,6 +513,7 @@
                 <div id="qa-log" class="qa-log" role="log" aria-live="polite" aria-label="질문/답변 로그"></div>
                 <form id="qa-form" class="qa-form">
                   <textarea id="qa-input" rows="2" maxlength="2000" placeholder="현재 페이지에 대해 질문하기…" aria-label="질문 입력"></textarea>
+                  <button id="qa-cancel" class="btn btn-secondary" type="button" hidden>질문 취소</button>
                   <button id="qa-send" class="btn btn-primary" type="submit">질문</button>
                 </form>
               </div>

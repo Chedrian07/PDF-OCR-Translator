@@ -45,7 +45,7 @@ export function renderResult(job) {
   const noLayoutData = r.has_layout === false;
   // 원문·한국어 대조 PDF 내보내기 가드 — figure_only 엔진은 서버도 409(no-layout)라 함께 숨긴다.
   // has_layout 미제공(구버전 응답)은 undefined 유지 = fail-open.
-  state.resultHasLayout = (noLayoutData || figOnlyLayout) ? false : r.has_layout;
+  state.resultHasLayout = (noLayoutData || (r.has_layout == null && figOnlyLayout)) ? false : r.has_layout;
   state.resultUrls = {
     markdown: r.markdown_url,
     archive: compact ? (r.original_archive_url || `/api/jobs/${job.job_id}/archive?scope=original`) : r.archive_url,

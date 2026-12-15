@@ -26,11 +26,13 @@ from pathlib import Path
 
 from .artifacts import layout_has_text_blocks
 from .fidelity import normalize as _comparable_text
+from .page_index import write_index
 
 logger = logging.getLogger(__name__)
 
 _IMG_MULTI = re.compile(r"!\[\]\(images/page_(\d+)_(\d+)\.jpg\)")
 _IMG_SINGLE = re.compile(r"!\[\]\(images/(\d+)\.jpg\)")
+_GLOBAL_IMAGE = re.compile(r"!\[\]\(images/(p\d+_(?:x\d+_)?\d+\.jpg)\)")
 _FILE_MULTI = re.compile(r"^page_(\d+)_(\d+)\.jpg$")
 _FILE_SINGLE = re.compile(r"^(\d+)\.jpg$")
 _BOXES_FILE = re.compile(r"^result_with_boxes_(\d+)\.jpg$")
@@ -333,8 +335,8 @@ def _fenced_lines(lines: list[str]) -> list[bool]:
 def _neutralize_separator(page_md: str, page_separator: str) -> str:
     """페이지 본문에서 page_separator와 리터럴로 충돌하는 줄을 무해화한다.
 
-    result.md는 "N페이지 = 구분자 N-1개" 계약을 지켜야 한다 — qa.get_page_context,
-    render_document_html의 doc-page 분할, 번역 조립이 전부 이 split에 의존한다.
+    새 작업은 별도 페이지 인덱스를 사용한다. 구분자만 아는 기존 Markdown 독자를 위해
+    문서 안의 수평선도 가능한 한 구분자와 구별한다.
     OCR이 각주선·구분선을 `---` 한 줄로 뱉기만 해도 그 뒤 모든 페이지 인덱스가
     경고 없이 밀려 엉뚱한 페이지가 Q&A 컨텍스트로 들어간다.
 
@@ -615,7 +617,7 @@ class IncrementalMerger:
             if boxes.is_file():
                 shutil.move(str(boxes), str(self.layout_dir / f"page_{chunk.start_page:04d}.jpg"))
         else:
-            for f in sorted(chunk.chunk_dir.iterdir()):
+            for f in sorted(chunk.chunk_dir.glob("result_with_boxes_*.jpg")):
                 m = _BOXES_FILE.match(f.name)
                 if m:
                     k = int(m.group(1))
@@ -814,6 +816,8 @@ class IncrementalMerger:
                     if "crop_index" in b:
                         # 벤더 크롭 순서 == boxes/이미지 저장 순서 → 글로벌 이미지명 매핑
                         b["image"] = self._crop_name(chunk, placement, k, b.pop("crop_index"))
+                        if not (self.images_dir / b["image"]).is_file():
+                            continue
                         self._apply_refined_figure_bbox(b)
                     blocks.append(b)
             w, h = self._page_size(g)
@@ -904,10 +908,11 @@ class IncrementalMerger:
         self._drop_page_artifacts(page_number)
         self._move_chunk_files(chunk)
 
-        page_md = _clean(self._rewrite_refs(chunk.markdown, chunk), self.page_separator)
-        self.pages_md[index] = page_md
-
         raw = str(raw_pages[0]) if raw_pages else ""
+        page_md = self._figure_links(chunk.markdown, raw, single=True)
+        page_md = _clean(self._rewrite_refs(page_md, chunk), self.page_separator)
+        self.pages_md[index] = self._check_crops(page_md, page_number)
+
         self._replace_layout_page(page_number, raw)
         self._write_partial()
         return True
@@ -919,6 +924,7 @@ class IncrementalMerger:
             if "crop_index" in b:
                 b["image"] = _global_image_name(page_number, b.pop("crop_index"))
                 self._apply_refined_figure_bbox(b)
+        blocks = [b for b in blocks if "image" not in b or (self.images_dir / b["image"]).is_file()]
         width, height = self._page_size(page_number)
         page = {"page": page_number, "width": width, "height": height, "blocks": blocks}
         try:
@@ -947,6 +953,59 @@ class IncrementalMerger:
 
     # ── 마크다운 재작성 ────────────────────────────────────────
 
+    @staticmethod
+    def _figure_links(markdown: str, raw: str, *, single: bool) -> str:
+        """Expand occurrences at merge time, keeping the shared MLX output contract."""
+        if not raw or "image" not in raw or "images/" not in markdown:
+            return markdown
+        from .layout import figure_slots
+
+        slots = figure_slots(raw)
+        pattern = _IMG_SINGLE if single else _IMG_MULTI
+        # Preserve unrelated Markdown examples or ungrounded legacy results.
+        if not slots or len(slots) != len(pattern.findall(markdown)):
+            return markdown
+        indices = iter(slots)
+
+        def expand(match: re.Match) -> str:
+            prefix = "" if single else f"page_{match[1]}_"
+            return "\n".join(f"![](images/{prefix}{i}.jpg)" for i in next(indices))
+
+        return pattern.sub(expand, markdown)
+
+    def _check_crops(self, markdown: str, page: int) -> str:
+        def available(match: re.Match) -> str:
+            if (self.images_dir / match[1]).is_file():
+                return match[0]
+            message = f"{page}페이지 그림을 저장하지 못했습니다. 원본 페이지를 확인하세요."
+            if message not in self.warnings:
+                self.warnings.append(message)
+            return f"[{message}]"
+
+        return _GLOBAL_IMAGE.sub(available, markdown)
+
+    def _warn_empty_pages(self) -> None:
+        from PIL import Image
+
+        for number, text in enumerate(self.pages_md, 1):
+            if text.strip():
+                continue
+            source = self.job_dir / "pages" / f"page_{number:04d}.png"
+            if not source.is_file():
+                continue
+            try:
+                with Image.open(source) as image:
+                    # Count ink only for empty outputs. A true white page is valid.
+                    histogram = image.convert("L").histogram()
+                    if sum(histogram[:225]) < max(8, image.width * image.height // 100000):
+                        continue
+            except OSError:
+                self.warnings.append(f"{number}페이지 원본 이미지를 확인하지 못했습니다.")
+                continue
+            self.warnings.append(
+                f"{number}페이지에 내용이 있지만 OCR 본문과 그림이 비어 있습니다. 원본을 확인하세요."
+            )
+
     def _rewrite_refs(
         self, page_md: str, chunk: ChunkResult, placement: _Placement | None = None
     ) -> str:
@@ -974,6 +1033,8 @@ class IncrementalMerger:
         notes: list[str] = []
         pages = [chunk.markdown] if chunk.single else split_pages(chunk.markdown)
         raw_pages = self._load_raw_pages(chunk)
+        for index, raw in enumerate(raw_pages[:len(pages)]):
+            pages[index] = self._figure_links(pages[index], str(raw), single=chunk.single)
 
         if chunk.single:
             placement = None
@@ -1038,7 +1099,10 @@ class IncrementalMerger:
             recropped = self._recrop_moved_pages(chunk, placement, raw_pages)
             self._move_chunk_files(chunk, placement, recropped)
             self._ingest_layout(chunk, slot_raws, placement)
-        self.pages_md.extend(_clean(p, self.page_separator) for p in pages)
+        self.pages_md.extend(
+            self._check_crops(_clean(text, self.page_separator), chunk.start_page + offset)
+            for offset, text in enumerate(pages)
+        )
         self._write_partial()
         if warn:
             self.warnings.extend(notes)
@@ -1051,21 +1115,20 @@ class IncrementalMerger:
         # 페이지 인덱스가 밀린다. 페이지별 양끝 공백은 _clean()이 이미 제거했다.
         return self.page_separator.join(self.pages_md) + "\n"
 
-    def _write_partial(self) -> None:
+    def _write_partial(self, *, final: bool = False) -> None:
         tmp = self.job_dir / ".result.md.tmp"
-        tmp.write_text(self.markdown, encoding="utf-8")
-        os.replace(tmp, self.job_dir / "result.md")
+        markdown = self.job_dir / "result.md"
+        with tmp.open("w", encoding="utf-8", newline="") as handle:
+            handle.write(self.markdown)
+            if final:
+                handle.flush()
+                os.fsync(handle)
+        os.replace(tmp, markdown)
+        pages = self.pages_md.copy() or [""]
+        pages[-1] += "\n"
+        write_index(markdown, pages, self.page_separator, durable=final)
 
     def finalize(self) -> str:
-        self._write_partial()
-        md = self.markdown
-        # 페이지 경계 계약 검증(N페이지 = 구분자 N-1개). _clean의 무해화가 놓친
-        # 케이스를 조용히 넘기지 않고 경고로 남긴다 — 밀린 인덱스는 Q&A·문서 뷰가
-        # "확신에 찬 오답"을 내는 형태로만 드러나기 때문.
-        if self.page_separator and self.pages_md:
-            got = len(md.split(self.page_separator))
-            if got != len(self.pages_md):
-                self.warnings.append(
-                    f"result.md 페이지 경계 불일치: 분할 {got}개 ≠ 페이지 {len(self.pages_md)}개"
-                )
-        return md
+        self._warn_empty_pages()
+        self._write_partial(final=True)
+        return self.markdown

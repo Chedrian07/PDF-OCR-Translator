@@ -2701,7 +2701,7 @@ def _run_isolated_build(
 
 
 def build_translated_pdf(
-    job_dir: Path, lang: str, *, fontfile: str = "",
+    job_dir: Path, lang: str, *, fontfile: str = "", output_dir: Path | None = None,
 ) -> PdfExportResult:
     """source.pdf + layout.json + layout.{lang}.json → export.{lang}.pdf (원자적 교체).
 
@@ -2710,13 +2710,13 @@ def build_translated_pdf(
     """
     return _run_isolated_build(
         "app.pipeline.pdf_export.build:translated_pdf_local",
-        (job_dir, lang, fontfile),
+        (job_dir, lang, fontfile, output_dir),
         what="번역 PDF 생성",
-        leftovers=(job_dir, (f".export.{lang}.*.tmp",)),
+        leftovers=(output_dir or job_dir, (f".export.{lang}.*.tmp",)),
     )
 
 
-def translated_pdf_local(job_dir: Path, lang: str, fontfile: str = "") -> PdfExportResult:
+def translated_pdf_local(job_dir: Path, lang: str, fontfile: str = "", output_dir: Path | None = None) -> PdfExportResult:
     """(PDF 워커) build_translated_pdf의 본체.
 
     실패는 전부 PdfExportError로 낸다. 예전에는 fitz.open만 감싸 페이지 조판·저장 중의
@@ -2725,7 +2725,7 @@ def translated_pdf_local(job_dir: Path, lang: str, fontfile: str = "") -> PdfExp
     로그와 예외 사슬(__cause__)에 남긴다.
     """
     try:
-        return _build_translated_pdf(job_dir, lang, fontfile=fontfile)
+        return _build_translated_pdf(job_dir, lang, fontfile=fontfile, output_dir=output_dir)
     except PdfExportError:
         raise
     except Exception as error:  # noqa: BLE001 — MuPDF·조판 예외를 사용자 메시지로 정규화
@@ -2735,11 +2735,12 @@ def translated_pdf_local(job_dir: Path, lang: str, fontfile: str = "") -> PdfExp
         ) from error
 
 
-def _build_translated_pdf(job_dir: Path, lang: str, *, fontfile: str) -> PdfExportResult:
+def _build_translated_pdf(job_dir: Path, lang: str, *, fontfile: str, output_dir: Path | None = None) -> PdfExportResult:
     fitz = quiet_fitz()
     src = job_dir / "source.pdf"
     orig_path = job_dir / "layout.json"
-    trans_path = job_dir / f"layout.{lang}.json"
+    output_dir = output_dir or job_dir
+    trans_path = output_dir / f"layout.{lang}.json"
     for p, msg in (
         (src, "원본 PDF가 없습니다"),
         (orig_path, "레이아웃 정보가 없습니다"),
@@ -2757,7 +2758,7 @@ def _build_translated_pdf(job_dir: Path, lang: str, *, fontfile: str) -> PdfExpo
     orig_pages = {p.get("page"): p for p in orig_page_list}
     fonts = _resolve_export_fonts(fontfile)
 
-    result = PdfExportResult(path=job_dir / f"export.{lang}.pdf")
+    result = PdfExportResult(path=output_dir / f"export.{lang}.pdf")
     if fonts.serif_ff is None and fonts.sans_ff is None:
         # 내장 CJK(비임베드 Dotum)는 라틴 포함 전 문자를 1em 전각으로 조판해
         # "R e i n f o r c e m e n t"처럼 자간이 찢어진다. 내보내기는 계속하되
@@ -2790,7 +2791,7 @@ def _build_translated_pdf(job_dir: Path, lang: str, *, fontfile: str) -> PdfExpo
         try:
             with trial_pages():  # 조판 시험은 기하가 같은 빈 페이지에서(fitting._trial_page)
                 _process_pages(fitz, doc, trans_pages, orig_pages, fonts, result, misregistered)
-            tmp = job_dir / f".export.{lang}.{uuid.uuid4().hex}.tmp"
+            tmp = output_dir / f".export.{lang}.{uuid.uuid4().hex}.tmp"
             try:
                 _restore_space_tounicode(doc, fonts)
                 # 원본의 문서 열기 스크립트·추가 동작·첨부 파일은 번역 PDF로 옮기지 않는다
@@ -2813,7 +2814,7 @@ def _build_translated_pdf(job_dir: Path, lang: str, *, fontfile: str) -> PdfExpo
     if result.warnings:
         for w in result.warnings[:5]:
             logger.warning("PDF 내보내기: %s", w)
-    _write_export_report(job_dir, lang, result)
+    _write_export_report(output_dir, lang, result)
     return result
 
 

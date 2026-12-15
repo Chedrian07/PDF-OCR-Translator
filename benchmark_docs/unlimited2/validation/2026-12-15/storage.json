@@ -1,0 +1,114 @@
+{
+  "scenario": "Isolated application with a synthetic PDF. Three queued jobs, middle directory chmod 0555 before startup, followed by one new submission.",
+  "storage": [
+    "tmpfs",
+    "ext4"
+  ],
+  "method": "Inject errors in file synchronization, replacement, directory synchronization, guard removal, rollback and physical cleanup. Reopen the store twice per case and compare the live API to restored state. Verify original PDF and Markdown bytes when retained. Read-only transitions after either marker replacement are simulated.",
+  "mismatches": 0,
+  "real_readonly_directory": [
+    "done",
+    "error",
+    "done",
+    "done"
+  ],
+  "restart_count_per_fault": 2,
+  "faults": [
+    {
+      "fault": "guard_file",
+      "delete_http": 507,
+      "detail_http": 200,
+      "restart": "visible"
+    },
+    {
+      "fault": "guard_replace",
+      "delete_http": 507,
+      "detail_http": 200,
+      "restart": "visible"
+    },
+    {
+      "fault": "guard_dir_once",
+      "delete_http": 204,
+      "detail_http": 404,
+      "restart": "deleted"
+    },
+    {
+      "fault": "guard_dir_twice",
+      "delete_http": 507,
+      "detail_http": 200,
+      "restart": "visible"
+    },
+    {
+      "fault": "marker_file",
+      "delete_http": 507,
+      "detail_http": 200,
+      "restart": "visible"
+    },
+    {
+      "fault": "marker_replace",
+      "delete_http": 507,
+      "detail_http": 200,
+      "restart": "visible"
+    },
+    {
+      "fault": "marker_dir_once",
+      "delete_http": 204,
+      "detail_http": 404,
+      "restart": "deleted"
+    },
+    {
+      "fault": "marker_dir_twice",
+      "delete_http": 507,
+      "detail_http": 200,
+      "restart": "visible"
+    },
+    {
+      "fault": "guard_release",
+      "delete_http": 507,
+      "detail_http": 200,
+      "restart": "visible"
+    },
+    {
+      "fault": "guard_release_always",
+      "delete_http": 507,
+      "detail_http": 404,
+      "restart": "isolated"
+    },
+    {
+      "fault": "marker_unlink",
+      "delete_http": 507,
+      "detail_http": 404,
+      "restart": "isolated"
+    },
+    {
+      "fault": "marker_rollback_sync",
+      "delete_http": 507,
+      "detail_http": 404,
+      "restart": "isolated"
+    },
+    {
+      "fault": "guard_rollback_sync",
+      "delete_http": 507,
+      "detail_http": 404,
+      "restart": "isolated"
+    },
+    {
+      "fault": "guard_readonly",
+      "delete_http": 507,
+      "detail_http": 404,
+      "restart": "isolated"
+    },
+    {
+      "fault": "marker_readonly",
+      "delete_http": 507,
+      "detail_http": 404,
+      "restart": "isolated"
+    },
+    {
+      "fault": "purge_failure",
+      "delete_http": 204,
+      "detail_http": 404,
+      "restart": "deleted"
+    }
+  ]
+}

@@ -64,7 +64,7 @@ _md.add_render_rule("math_block", _render_math_block)
 _md.add_render_rule("image", _render_image)
 
 # 표 구조 태그만 복원한다. 여는 태그의 **임의 속성**(border/style/class/onclick 등)은
-# 전부 버리고 colspan/rowspan(숫자)만 유지한다 — OvisOCR2처럼 모델이 `<table border="1">`
+# 전부 버리고 colspan/rowspan(숫자)만 유지한다 — 모델이 `<table border="1">`
 # 로 속성을 붙여도 여는 태그가 통째로 이스케이프돼 표가 깨지던 것을 고친다.
 # 태그명 **직후에 경계**(공백/`/`/`&gt;`)를 룩어헤드로 강제한다 — 이게 없으면 `<threshold>`·
 # `<trace>` 같은 본문/코드 플레이스홀더의 접두 `th`/`tr`가 표 태그로 오인돼 가운데 텍스트가
@@ -139,7 +139,7 @@ def _balance_table_tags(html: str) -> str:
 # ── 수식 델리미터 정규화 (렌더 전용) ──────────────────────────────────
 # 엔진별 수식 표기가 다르다 (둘 다 지원해야 한다):
 #   Unlimited-OCR: 인라인 `\( … \)`, 디스플레이 `\[ … \]`
-#   OvisOCR2·PaddleOCR-VL: 인라인 `$ … $`, 디스플레이 `$$ … $$` (표준 LaTeX)
+#   이전 작업과 Markdown: 인라인 `$ … $`, 디스플레이 `$$ … $$` (표준 LaTeX)
 # `$`는 통화($5)와 수식이 모두 쓰는 모호한 문자다 — `$$`는 항상 수식으로, `$…$`는
 # 내용이 LaTeX스러울 때(\^_{} 포함)만 수식으로, 그 외 bare `$`는 통화로 이스케이프한다.
 # 결과 md(result.md)는 원본 표기를 그대로 보존하고, 변환은 렌더에서만 한다.
@@ -246,7 +246,7 @@ def _normalize_math_delimiters(md_text: str) -> str:
     # 1) 코드펜스/인라인 코드 보호
     md_text = _mask_code_regions(md_text, _mask_literal)
 
-    # 2) 모델이 `$$`/`$`로 낸 수식을 **통화 이스케이프 전에** 마스킹(Ovis/Paddle).
+    # 2) 모델이 `$$`/`$`로 낸 수식을 **통화 이스케이프 전에** 마스킹.
     #    $$는 항상 수식, $…$는 LaTeX스러운 내용일 때만(그 외는 통화로 남겨 이스케이프).
     def _mask_dollar_display(m: re.Match) -> str:
         tex = m.group(1).strip()
@@ -349,12 +349,18 @@ def _inject_figure_widths(html: str, figure_boxes: dict) -> str:
     return _IMG_TAG.sub(_repl, html)
 
 
+def markdown_tokens(markdown_text: str, env: dict | None = None):
+    """Use the same raw-HTML policy, extensions and math normalization for ZIP and HTML."""
+    return _md.parse(_normalize_math_delimiters(markdown_text), env)
+
+
 def render_markdown_html(
     markdown_text: str, files_base_url: str, figure_boxes: dict | None = None
 ) -> str:
     """`![](images/...)` 상대 참조를 잡 파일 서빙 URL로 재작성해 렌더.
     figure_boxes(images/boxes.json)가 있으면 figure에 원본 상대 폭을 주입한다."""
-    html = _md.render(_normalize_math_delimiters(markdown_text))
+    env = {}
+    html = _md.renderer.render(markdown_tokens(markdown_text, env), _md.options, env)
     html = _restore_table_tags(html)
     html = html.replace('src="images/', f'src="{files_base_url}/images/')
     if figure_boxes:
@@ -367,17 +373,14 @@ def render_document_html(
     files_base_url: str,
     figure_boxes: dict | None = None,
     page_separator: str = "\n\n---\n\n",
+    *, pages: list[str] | None = None,
 ) -> str:
-    """최종 문서 렌더(/html 전용): 페이지 경계를 `<section class="doc-page">`로 승격.
-
-    소스(result.md)는 포터빌리티를 위해 `---` 구분자를 유지하고, 경계 해석은
-    렌더에서만 한다. 본문이 우연히 구분자와 동일한 텍스트를 포함하면 초과
-    분할될 수 있는 best-effort 휴리스틱 (실측 코퍼스에서 미관측).
-    라이브 프리뷰(/render-preview)는 기존 flat 렌더를 그대로 쓴다.
-    """
+    """최종 HTML은 저장된 페이지 경계를 따른다. 구형 문서는 구분자를 쓴다."""
     if not markdown_text.strip():
         return ""
-    segments = markdown_text.split(page_separator) if page_separator else [markdown_text]
+    segments = pages if pages is not None else (
+        markdown_text.split(page_separator) if page_separator else [markdown_text]
+    )
     if len(segments) == 1:
         return render_markdown_html(markdown_text, files_base_url, figure_boxes)
     parts = []

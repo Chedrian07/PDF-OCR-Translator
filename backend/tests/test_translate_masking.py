@@ -874,3 +874,15 @@ def test_출력_맨앞의_원문_헤더_한_줄만_걷어낸다():
     echo = "[용어집 — 반드시 이 역어 사용]\n- learning rate → 학습률\n\n[번역할 원문]\n번역"
     assert sanitize_translation(echo) == (echo, 0)
     assert sanitize_translation("앞 [번역할 원문]\n뒤")[1] == 0
+
+
+def test_markdown_link_destinations_are_protected():
+    from app.translate.masking import mask, unmask
+
+    src = "Read [the chapter](../docs/chapter_(A).md#introduction) or [notes][label]."
+    masked, mapping = mask(src)
+    assert "(../docs/chapter_(A).md#introduction)" in mapping.values()
+    assert "[label]" in mapping.values()
+    restored, missing, dup = unmask(masked.replace("the chapter", "장"), mapping)
+    assert not missing and not dup
+    assert restored == src.replace("the chapter", "장")

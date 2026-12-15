@@ -9,6 +9,8 @@ import os
 import threading
 import time
 
+import pytest
+
 from app.config import Settings
 from app.engine.fake import FakeEngine
 from app.jobs import EventBroker, JobStore, Worker
@@ -202,13 +204,13 @@ def test_잡_예외에도_워커가_살아남아_다음_잡을_처리한다(tmp_
 
     bad = store.create("bad.pdf", "multi", dpi=72)
     (bad.dir / "source.pdf").write_bytes(make_pdf_bytes(pages=1, with_image=False))
-    store.fail_ids.add(bad.id)  # 이 잡의 모든 save가 실패 → 오류 마감 경로까지 붕괴
     good = store.create("good.pdf", "multi", dpi=72)
     (good.dir / "source.pdf").write_bytes(make_pdf_bytes(pages=1, with_image=False))
 
+    worker.submit(bad)
+    store.fail_ids.add(bad.id)  # 접수 이후 실행 기록부터 실패한다
     worker.start()
     try:
-        worker.submit(bad)
         worker.submit(good)
         deadline = time.monotonic() + 20.0
         while time.monotonic() < deadline and good.status not in ("done", "error"):
@@ -263,8 +265,8 @@ def test_queued_cancellation_publishes_terminal_sse_event(tmp_path):
     broker.unsubscribe(job.id, reconnected)
 
 
-def test_메타_기록_실패는_잡_흐름을_깨지_않는다(tmp_path, monkeypatch, caplog):
-    """save는 best-effort — FileNotFoundError(삭제 경합)는 조용히, 그 외 OSError는
+def test_진행률_기록_실패는_잡_흐름을_깨지_않는다(tmp_path, monkeypatch, caplog):
+    """save_progress는 best-effort — FileNotFoundError(삭제 경합)는 조용히, 그 외 OSError는
     경고만 남기고 삼킨다(호출자·워커로 전파 금지)."""
     store = JobStore(tmp_path / "jobs")
     job = store.create("doc.pdf", "multi", dpi=72)
@@ -274,7 +276,9 @@ def test_메타_기록_실패는_잡_흐름을_깨지_않는다(tmp_path, monkey
 
     monkeypatch.setattr("app.jobs.os.replace", _no_space)
     with caplog.at_level(logging.WARNING, logger="app.jobs"):
-        store.save(job)  # 예외가 새어 나오지 않는다
+        store.save_progress(job)  # 진행률만 예외를 흡수한다
+        with pytest.raises(OSError):
+            store.save(job)
     assert "잡 메타 기록 실패" in caplog.text
 
     monkeypatch.undo()
@@ -484,13 +488,14 @@ def test_restart_orders_jobs_without_a_submit_order_by_creation_time(tmp_path):
     assert [job.id for job in restored] == [earlier.id, broken.id, later.id]
 
 
-def test_submit_survives_a_failed_submitted_marker_write(tmp_path):
-    """제출 표식 기록 실패가 제출 자체를 막으면 업로드가 유령 queued 잡이 된다."""
+def test_submit_requires_a_durable_marker(tmp_path):
+    """필수 저장 실패 시 제출 순번과 제출 상태 모두 공개하지 않는다."""
     store = _SaveFailingStore(tmp_path / "jobs")
     job = store.create("doc.pdf", "multi", dpi=72)
     store.fail_ids.add(job.id)
-    store.mark_submitted(job)                          # 예외가 새지 않는다
-    assert job.submitted and job.submit_seq == 1
+    with pytest.raises(OSError):
+        store.mark_submitted(job)
+    assert not job.submitted and job.submit_seq is None
 
 
 # ── 잡별 페이지 구분자 (api-jobs-6) ──────────────────────────────────────────

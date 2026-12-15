@@ -40,7 +40,7 @@ def _make_fake(*, gate: threading.Event | None = None, wait_cancel: bool = False
     """
     md = "# 번역본\n\n안녕하세요. 번역된 문서입니다.\n"
     def fake(job_dir, lang, cfg, *, page_separator="\n\n---\n\n",
-             progress=None, cancel=None, force=False, client=None):
+             progress=None, cancel=None, force=False, client=None, run_id=None):
         job_dir = Path(job_dir)
         tdir = job_dir / "translations" / lang
         tdir.mkdir(parents=True, exist_ok=True)
@@ -74,9 +74,12 @@ def _make_fake(*, gate: threading.Event | None = None, wait_cancel: bool = False
             write_state(status="running", current=1, total=total)
             progress(total, total)
 
-        (job_dir / f"result.{lang}.md").write_text(md, encoding="utf-8")
         # 실제 번역 계약처럼 원문 레이아웃을 깊은 복사하고 content만 바꾼다.
         layout = json.loads((job_dir / "layout.json").read_text(encoding="utf-8"))
+        (job_dir / f"result.{lang}.md").write_text(page_separator.join([md] * len(layout)), encoding="utf-8")
+        (tdir / "report.json").write_text(json.dumps({
+            "translated": total, "cached": 0, "kept_original": [],
+        }))
         first = True
         for page in layout:
             for block in page.get("blocks", []):
@@ -363,6 +366,7 @@ def test_translation_failure_logs_never_print_the_base_url_query(
     job_dir = client.app.state.store.get(jid).dir
     english = "This paragraph explains how the model reads each page of the paper in detail.\n"
     (job_dir / "result.md").write_text(english, encoding="utf-8")
+    (job_dir / "result.pages.json").unlink()  # 이 테스트는 단일 페이지의 기존 Markdown으로 교체한다
     with caplog.at_level(logging.DEBUG):
         r = client.post(f"/api/jobs/{jid}/translate", json={"lang": "ko"})
         assert r.status_code == 202, r.text
@@ -500,9 +504,7 @@ def test_translate_state_race_done_preserved(client, sample_pdf, settings, monke
             fired.set()
             # 스레드 완료 시퀀스 재현: 최종 state 기록 → 레지스트리 제거 (이 순서 그대로).
             # 호출자가 translate_lock을 쥔 채일 수 있으므로 락 없이 직접 pop한다.
-            state_path.write_text(json.dumps({
-                "lang": "ko", "status": "done", "current": 3, "total": 3, "error": None,
-            }), encoding="utf-8")
+            _make_fake(total=3)(job.dir, lang, None)
             st.translate_tasks.pop((jid, "ko"), None)
         return state
 
@@ -889,13 +891,16 @@ _REPORT = {
     "skip_reasons": {"references": 2, "already-korean": 1},
     "kept_reasons": {"gate-rejected": 1},
     "reference_rule": {"md_only": 0, "layout_only": 4, "sample_units": ["lay:9:2"]},
-    "cached": 0, "translated": 5, "api_mode": "chat", "warnings": ["참고문헌 규칙 불일치"],
+    "cached": 0, "translated": 4, "api_mode": "chat", "warnings": ["참고문헌 규칙 불일치"],
 }
 
 
 def _write_report(settings, jid, lang="ko") -> Path:
     tdir = settings.jobs_dir / jid / "translations" / lang
     tdir.mkdir(parents=True, exist_ok=True)
+    root = settings.jobs_dir / jid
+    for stem, ext in [("result", "md"), ("layout", "json")]:
+        (root / f"{stem}.{lang}.{ext}").write_bytes((root / f"{stem}.{ext}").read_bytes())
     (tdir / "state.json").write_text(json.dumps({
         "lang": lang, "status": "done", "current": 5, "total": 5, "error": None,
     }), encoding="utf-8")
@@ -1002,3 +1007,16 @@ def test_번역이_끝나면_내보내기_PDF를_미리_만들어_둔다(
     r = client.get(f"/api/jobs/{jid}/pdf?lang=ko")
     assert r.status_code == 200, r.text
     assert r.content[:4] == b"%PDF"
+
+
+@pytest.mark.parametrize("raw", [
+    b'{"force":"false"}', b'{"force":"0"}', b'{"force":0}', b'{"force":null}',
+    b'{"lang":true}', b'{"lang":[]}', b'{"force":', b'[]', b'null', b'bad',
+])
+def test_malformed_translation_never_starts_a_request(client, sample_pdf, provider_env, monkeypatch, raw):
+    calls = []
+    monkeypatch.setattr("app.api.run_translation", lambda *a, **kw: calls.append(kw))
+    jid = _done_job(client, sample_pdf)
+    response = client.post(f"/api/jobs/{jid}/translate", content=raw)
+    assert response.status_code == 422
+    assert not calls and not client.app.state.translate_tasks

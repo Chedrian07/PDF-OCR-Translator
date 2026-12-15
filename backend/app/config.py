@@ -82,7 +82,7 @@ _APP_ENV_KEYS = frozenset("""
 # huggingface_hub가 읽는다 — HF_TOKEN과 같은 처지).
 _DEPLOY_ENV_KEYS = frozenset("""
     BIND_HOST GPU_DEVICE HF_TOKEN HF_HUB_CACHE HF_HUB_OFFLINE CUDA_LAUNCH_BLOCKING
-    OCR_CPU_MEM_LIMIT OCR_CUDA_MEM_LIMIT OCR_WEB_MEM_LIMIT
+    OCR_CPU_MEM_LIMIT OCR_CUDA_MEM_LIMIT
     OLLAMA_MEM_LIMIT
     SGLANG_MEM_FRACTION SGLANG_CONCURRENCY
 """.split())
@@ -96,7 +96,7 @@ KNOWN_ENV_KEYS: frozenset[str] = _APP_ENV_KEYS | _DEPLOY_ENV_KEYS | _HARNESS_ENV
 
 # 다른 도구가 읽는 키 — 같은 .env에 두는 일이 흔하다(HF 캐시·torch·프록시·compose). 경고하지 않는다.
 # MLX_(libmlx 런타임 노브 — Apple Silicon 기본 OCR 엔진이 같은 프로세스에서 읽는다)·MTL_·
-# METAL_(Metal 디버그)·OBJC_(fork 안전성), TESSDATA_PREFIX(textlayer의 tesseract가 상속).
+# METAL_(Metal 디버그)·OBJC_(fork 안전성).
 _FOREIGN_ENV_PREFIXES = tuple("""
     HF_ HUGGINGFACE_ HUGGING_FACE_ TRANSFORMERS_ TOKENIZERS_ TORCH_ PYTORCH_ CUDA_ NVIDIA_
     NCCL_ OMP_ MKL_ OPENBLAS_ KMP_ COMPOSE_ DOCKER_ BUILDKIT_ UV_ PIP_ PYTHON LC_ SSL_
@@ -104,7 +104,7 @@ _FOREIGN_ENV_PREFIXES = tuple("""
 """.split())
 _FOREIGN_ENV_KEYS = frozenset("""
     TZ LANG LANGUAGE HOME PATH USER SHELL TERM TMPDIR REQUESTS_CA_BUNDLE CURL_CA_BUNDLE
-    HTTP_PROXY HTTPS_PROXY NO_PROXY ALL_PROXY TESSDATA_PREFIX
+    HTTP_PROXY HTTPS_PROXY NO_PROXY ALL_PROXY
 """.split())
 # 흔한 혼동의 명시 안내 — difflib가 엉뚱한 키를 고르는 경우(OPENAI_API_BASE → OPENAI_API_KEY)나
 # 뜻이 둘로 갈리는 경우. 키를 dict(...) 키워드로 적는 것도 위와 같은 이유(스캐너)다.
@@ -479,8 +479,8 @@ class Settings:
     sidecar_connect_timeout_s: float = 10.0
     sidecar_read_timeout_s: float = 600.0
     sidecar_health_timeout_s: float = 5.0
-    sidecar_max_response_mb: int = 20   # /v1/parse 응답 크기 상한 (response bomb 방어)
-    # 잡이 sidecar 모델 준비를 기다리는 상한(초). 최초 기동은 모델 다운로드 + vLLM
+    sidecar_max_response_mb: int = 20   # SGLang 누적 스트림 크기 상한
+    # 잡이 sidecar 모델 준비를 기다리는 상한(초). 최초 기동은 모델 다운로드 + SGLang
     # 그래프 컴파일로 수 분 걸릴 수 있어 넉넉히 잡는다 — 이 시간 안에 업로드하면
     # 잡이 실패하지 않고 대기했다가 처리된다(취소 가능).
     sidecar_model_wait_s: float = 900.0

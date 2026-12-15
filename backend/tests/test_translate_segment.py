@@ -109,7 +109,7 @@ def test_references_구간_상위heading에서_종료():
 
 
 def test_hr_새니타이즈_페이지수_불변():
-    """번역문에 '---' 줄이 생겨도 ⸻로 치환되어 페이지 수가 유지된다."""
+    """실제 구분자와 충돌하지 않는 대시 줄은 그대로 둔다."""
     units = split_markdown(MD, SEP)
     trans = {}
     for u in units:
@@ -119,7 +119,7 @@ def test_hr_새니타이즈_페이지수_불변():
             trans[u.id] = u.src
     out = assemble_markdown(MD, SEP, trans)
     assert len(out.split(SEP)) == 3       # 페이지 수 보존
-    assert "⸻" in out                     # hr → ⸻ 치환
+    assert "번역 첫 줄\n---\n번역 둘째 줄" in out
     assert "\n---\n다시" not in out
 
 
@@ -467,3 +467,22 @@ def test_여러_줄_블록_번역의_빈_줄은_md_문단을_가르지_않는다
     assert mapped.split("\n")[1:3] == ["아미르 잔디에", "구글 리서치"]
     # 미리 만든 묶음(runs)을 넘겨도 결과는 같다 — 엔진은 유닛마다 다시 만들지 않는다
     assert map_unit_lines(src, mapping, runs=line_runs(mapping)) == mapped
+
+
+def test_setext_fence_and_quote_survive_reassembly():
+    source = "English heading\n---\n\n```yaml\n---\nkey: value\n```\n\n> A paragraph.\n"
+    units = split_markdown(source, SEP)
+    assert assemble_markdown(source, SEP, {u.id: u.src for u in units}) == source
+    output = assemble_markdown(source, SEP, {
+        units[0].id: "한국어 제목", units[1].id: "changed", units[2].id: "인용문.",
+    })
+    assert output == "한국어 제목\n---\n\n```yaml\n---\nkey: value\n```\n\n> 인용문.\n"
+
+
+def test_nested_quote_prefixes_and_reference_links_are_preserved():
+    source = "A heading\n---\n\n> > The conclusion.\n\nRead [the guide][docs].\n"
+    units = split_markdown(source, SEP)
+    output = assemble_markdown(source, SEP, {
+        units[0].id: "## 제목", units[1].id: "> 결론.", units[2].id: "안내서[docs] 읽기.",
+    })
+    assert output == "제목\n---\n\n> > 결론.\n\nRead [the guide][docs].\n"

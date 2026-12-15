@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import hashlib
 import ipaddress
@@ -10,9 +11,12 @@ import logging
 import math
 import os
 import queue
+import re
+import shutil
 import threading
 import time
 import typing
+import uuid
 import zipfile
 from datetime import datetime, timezone
 from http import HTTPMethod
@@ -21,6 +25,7 @@ from pathlib import Path
 import anyio
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.routing import APIRoute
+from pydantic import BaseModel, StrictBool, StrictStr, ValidationError
 from fastapi.responses import (
     FileResponse,
     HTMLResponse,
@@ -33,10 +38,13 @@ from fastapi.responses import (
 
 from . import native_ops
 from .config import RENDER_DPI_MAX, RENDER_DPI_MIN
-from .jobs import SubscriberLimitError
-from .pipeline import artifacts, derived, pdf_worker
+from .jobs import DeleteUncertainError, SubscriberLimitError
+from .pipeline import artifacts, derived, pdf_worker, publication
+from .pipeline.publication import output_dir
+from .storage import atomic_json
 from .pipeline.derived import PdfExportBusyError
 from .pipeline.pdf import probe_pdf, render_pdf_pages
+from .pipeline.page_index import PageIndexError, read_markdown_text, read_pages
 from .pipeline.pdf_export import (
     PdfExportError,
     build_dual_pdf,
@@ -340,10 +348,16 @@ def _state(request: Request):
     return request.app.state
 
 
-def _get_job(request: Request, job_id: str):
+def _get_job(request: Request, job_id: str, lang: str | None = None):
     job = _state(request).store.get(job_id)
     if job is None:
         raise HTTPException(404, "잡을 찾을 수 없습니다")
+    if lang is not None:
+        _check_lang(lang)
+        try:
+            return publication.pin(job, lang, _state(request).writers)
+        except ValueError as exc:
+            raise HTTPException(409, "번역 성공본 정보를 확인할 수 없습니다") from exc
     return job
 
 
@@ -391,10 +405,10 @@ def _translate_channel(job_id: str, lang: str) -> str:
 
 
 def _translated_markdown_or_404(job, lang: str) -> str:
-    p = artifacts.markdown(job.dir, lang)
+    p = artifacts.markdown(output_dir(job, lang), lang)
     if not p.is_file():
         raise HTTPException(404, "한국어 번역본이 없습니다 — 먼저 번역을 실행하세요")
-    return p.read_text(encoding="utf-8")
+    return read_markdown_text(p)
 
 
 def _read_translate_state(job, lang: str) -> dict | None:
@@ -411,7 +425,7 @@ def _read_translate_state(job, lang: str) -> dict | None:
 
 def _read_translate_report(job, lang: str) -> dict | None:
     """translations/{lang}/report.json 로드 (없거나 손상되면 None)."""
-    p = artifacts.translate_report(job.dir, lang)
+    p = publication.report_path(job, lang)
     if not p.is_file():
         return None
     try:
@@ -434,9 +448,8 @@ def _write_translate_state(job, lang: str, state: dict) -> None:
     # 고아를 만들지 않는다. 잡 디렉터리가 없으면 FileNotFoundError(OSError)다.
     d.parent.mkdir(exist_ok=True)
     d.mkdir(exist_ok=True)
-    tmp = artifacts.translate_state_tmp(job.dir, lang)
-    tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
-    os.replace(tmp, artifacts.translate_state(job.dir, lang))
+    with publication.commit_lock:
+        atomic_json(artifacts.translate_state(job.dir, lang), state)
 
 
 def _stale_adjusted_state(request: Request, job, lang: str) -> dict | None:
@@ -457,11 +470,14 @@ def _stale_adjusted_state(request: Request, job, lang: str) -> dict | None:
         if not alive and state.get("status") == "running":
             state["status"] = "error"
             state["error"] = "서버가 재시작되어 번역이 중단되었습니다 — 다시 실행하세요"
-            _write_translate_state(job, lang, state)
+            try:
+                _write_translate_state(job, lang, state)
+            except OSError:
+                state["error"] = "번역 상태를 저장하지 못했습니다. 저장 공간과 권한을 확인하세요."
     return state
 
 
-def _record_translate_failure(st, job, lang: str, message: str) -> None:
+def _record_translate_failure(st, job, lang: str, run_id: str, message: str) -> None:
     """엔진이 상태를 마감하지 못한 채 끝난 번역을 실제 사유로 마감한다.
 
     run_translation은 run.execute() 안에서 난 실패만 state.json에 기록한다. 그 밖
@@ -472,7 +488,7 @@ def _record_translate_failure(st, job, lang: str, message: str) -> None:
     _stale_adjusted_state의 '최종 state 기록 → 레지스트리 이탈' 순서를 지킨다."""
     with st.translate_lock:
         state = _read_translate_state(job, lang)
-        if state is None or state.get("status") != "running":
+        if not state or state.get("status") != "running" or state.get("run_id") != run_id:
             return
         try:
             _write_translate_state(job, lang, {
@@ -487,7 +503,7 @@ def _record_translate_failure(st, job, lang: str, message: str) -> None:
 
 def _run_translate_thread(
     st, job, lang: str, cfg: TranslateConfig,
-    cancel: threading.Event, force: bool, page_separator: str,
+    cancel: threading.Event, force: bool, page_separator: str, run_id: str,
 ) -> None:
     """번역 워커 스레드 본문. 진행/완료/오류를 브로커 채널로 중계하고 레지스트리를 정리한다.
     state.json은 run_translation(엔진)이 직접 기록한다 — 엔진 밖에서 난 실패로 'running'이
@@ -498,41 +514,37 @@ def _run_translate_thread(
     def _progress(current: int, total: int) -> None:
         broker.publish(channel, "progress", {
             "phase": "translate", "lang": lang,
-            "current": current, "total": total, "status": "running",
+            "current": current, "total": total, "status": "running", "run_id": run_id,
         })
 
     try:
-        client = OpenAICompatClient(cfg, request_semaphore=st.translate_api_slots)
+        client = OpenAICompatClient(
+            cfg, request_semaphore=st.translate_api_slots, transport_group=st.writers,
+        )
         result = run_translation(
             job.dir, lang, cfg,
             page_separator=page_separator,
             progress=_progress,
             cancel=cancel,
             force=force,
-            client=client,
+            client=client, run_id=run_id,
         )
         if getattr(result, "status", None) == "canceled":
             broker.publish(channel, "error", {
-                "message": "번역이 취소되었습니다", "canceled": True,
+                "message": "번역이 취소되었습니다", "canceled": True, "run_id": run_id,
             })
         else:
-            # 'done'을 알리기 **전에** 캐시를 무효화한다 — 예전에는 발행 뒤에 지워서,
-            # done을 받은 직후의 다운로드나 번역 완료 직전에 시작된 빌드가 옛 번역(또는
-            # 번역 없는) archive.zip·PDF를 가져갈 창이 있었다.
-            # ko 번역본을 포함해 다시 만들도록 archive.zip 캐시를 무효화한다(내용 지문
-            # 판정 — job_archive — 이 그 사이 시작된 빌드의 결과도 거른다).
-            artifacts.archive(job.dir).unlink(missing_ok=True)
-            # 번역이 갱신됐으므로 내보내기 PDF·대조 PDF·리포트와, 그 PDF에서 만든
-            # HTML 기준면 캐시까지 한 곳(artifacts)에서 무효화한다.
-            artifacts.invalidate_language_artifacts(job.dir, lang)
-            # 방금 지운 그 캐시를 곧바로 다시 만들어 둔다. 사용자가 다운로드
-            # 버튼을 누르는 시점이 정확히 'done' 직후라, 예열하지 않으면 첫 클릭이
-            # 빌드 전체를 요청 안에서 기다린다. done 발행 전에 띄워 두면 그 클릭은
-            # 예열 대기 상한으로 이 예열을 기다린다. 경합하면 조용히 포기하므로
-            # 진짜 클릭을 밀어내지 않는다(derived.warm_translated_pdf 참조).
-            _warm_export_pdf(st, job, lang)
+            # New output directories have their own PDF and page caches.
+            published = publication.pin(job, lang, st.writers)
+            if published.run_id is None:
+                artifacts.invalidate_language_artifacts(job.dir, lang)
+            if (not job.delete_requested and not st.shutdown.requested
+                    and getattr(result, "total", 0)):
+                _warm_export_pdf(st, published, lang)
             broker.publish(channel, "done", {
-                "phase": "translate", "lang": lang,
+                "phase": "translate", "lang": lang, "run_id": run_id,
+                "no_targets": not getattr(result, "total", 0),
+                "no_target_reason": getattr(result, "no_target_reason", ""),
                 "markdown_url": f"/api/jobs/{job.id}/markdown?lang={lang}",
                 "html_url": f"/api/jobs/{job.id}/html?lang={lang}",
                 "layout_url": f"/api/jobs/{job.id}/layout?lang={lang}",
@@ -547,15 +559,17 @@ def _run_translate_thread(
     except TranslateError as e:
         # SSE는 구독자가 없으면 이벤트를 버린다 — 서버 로그에도 반드시 남긴다
         logger.exception("번역 실패: %s (lang=%s)", job.id, lang)
-        _record_translate_failure(st, job, lang, str(e))
-        broker.publish(channel, "error", {"message": str(e), "canceled": False})
+        _record_translate_failure(st, job, lang, run_id, str(e))
+        broker.publish(channel, "error", {"message": str(e), "canceled": False, "run_id": run_id})
     except Exception as e:  # noqa: BLE001 — 스레드가 조용히 죽지 않도록 SSE로 중계
         logger.exception("번역 실패: %s (lang=%s)", job.id, lang)
-        _record_translate_failure(st, job, lang, str(e) or e.__class__.__name__)
-        broker.publish(channel, "error", {"message": str(e), "canceled": False})
+        _record_translate_failure(st, job, lang, run_id, str(e) or e.__class__.__name__)
+        broker.publish(channel, "error", {"message": str(e), "canceled": False, "run_id": run_id})
     finally:
         with st.translate_lock:
-            st.translate_tasks.pop((job.id, lang), None)
+            task = st.translate_tasks.get((job.id, lang))
+            if task and task.get("run_id") == run_id:
+                st.translate_tasks.pop((job.id, lang), None)
 
 
 def _translate_available() -> bool:
@@ -639,6 +653,7 @@ def health(request: Request) -> dict:
         "dtype": engine.dtype_name or st.settings.dtype,
         "model_id": caps.model_id or st.settings.model_id,
         "model_loaded": engine.loaded,
+        "preload_model": st.settings.preload_model,
         # 프리로드 실패 후 워커 재시도가 성공하면 과거 오류는 더 이상 유효하지 않다
         "model_load_error": None if engine.loaded else st.load_state.get("error"),
         "gpu_name": engine.gpu_name(),
@@ -699,19 +714,22 @@ async def create_job(
         raise HTTPException(400, "PDF 파일만 업로드할 수 있습니다")
 
     caps = st.engine.capabilities()
-    job = st.store.create(
-        filename=filename, mode=mode, dpi=dpi, workflow=workflow,
-        engine_info={
-            "engine": st.engine.name,
-            "model_id": caps.model_id or settings.model_id,
-            "model_revision": caps.model_revision or None,
-            "provider": caps.provider,
-        "runtime": caps.runtime,
-        },
-        # 이 잡의 result.md를 조립할 구분자를 지금 값으로 고정한다 — 읽는 쪽(/html·
-        # Q&A·번역)이 이후 설정 변경과 무관하게 같은 페이지 경계를 본다.
-        page_separator=settings.page_separator,
-    )
+    if _sse_should_stop(request):
+        raise HTTPException(503, "서버가 종료 중입니다")
+    try:
+        job = st.store.create(
+            filename=filename, mode=mode, dpi=dpi, workflow=workflow, staged=True,
+            engine_info={
+                "engine": st.engine.name,
+                "model_id": caps.model_id or settings.model_id,
+                "model_revision": caps.model_revision or None,
+                "provider": caps.provider,
+                "runtime": caps.runtime,
+            },
+            page_separator=settings.page_separator,
+        )
+    except OSError as exc:
+        raise HTTPException(507, "업로드 저장 공간을 준비하지 못했습니다") from exc
     dest = artifacts.source_pdf(job.dir)
     size = 0
     try:
@@ -723,6 +741,8 @@ async def create_job(
                 if size > settings.max_upload_bytes:
                     raise HTTPException(413, f"업로드 상한({settings.max_upload_mb}MB)을 초과했습니다")
                 await out.write(chunk)
+            await out.flush()
+            await anyio.to_thread.run_sync(os.fsync, out.fileno())
         if size == 0:
             raise HTTPException(400, "빈 파일입니다")
         with dest.open("rb") as f:
@@ -740,18 +760,18 @@ async def create_job(
         except pdf_worker.PdfWorkerUnavailable as e:
             # 워커가 빈 작업도 못 끝낸다 — 서버 설정 문제(재시도로 낫지 않는다, Retry-After 없음)
             raise HTTPException(500, str(e)) from e
-    except HTTPException:
-        await anyio.to_thread.run_sync(st.store.delete_dir, job)
-        raise
-    except BaseException:
-        # 검증 실패(HTTPException) 외의 어떤 중단에서도 유령 queued 잡이 남으면 안 된다:
-        # 디스크 오류(ENOSPC)나 업로드 중 연결 끊김(CancelledError)으로 여기 오면 잡은
-        # 영원히 submit되지 않은 채 목록·대기열 위치만 왜곡한다. 취소된 스코프에서는
-        # await가 즉시 다시 취소되므로 정리는 동기로 수행한다.
-        st.store.delete_dir(job)
-        raise
+        try:
+            # submit이 기록하고 공개한 작업을 연결 종료 때문에 다시 지우지 않는다.
+            with anyio.CancelScope(shield=True):
+                await anyio.to_thread.run_sync(st.worker.submit, job)
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(503, "작업을 접수할 수 없습니다") from exc
+    except OSError as exc:
+        raise HTTPException(507, "PDF 또는 작업 정보를 저장하지 못했습니다") from exc
+    finally:
+        if not job.submitted:
+            shutil.rmtree(job.dir, ignore_errors=True)
 
-    st.worker.submit(job)
     return {"job_id": job.id, "status": job.status}
 
 
@@ -775,9 +795,10 @@ def list_jobs(request: Request, limit: int = 50, before: str | None = None) -> d
         raise HTTPException(
             422, "before에 해당하는 잡이 없습니다 — 목록을 처음부터 다시 조회하세요",
         ) from None
+    positions = store.queue_positions() if any(j.status == "queued" for j in jobs) else {}
     return {
         "jobs": [
-            j.to_dict(queue_position=store.queue_position(j), include_files=False)
+            j.to_dict(queue_position=positions.get(j.id), include_files=False)
             for j in jobs
         ],
         "has_more": has_more,
@@ -931,7 +952,7 @@ def _job_page_separator(job, settings) -> str:
 
 def _read_markdown(job) -> tuple[str, bool]:
     md_path = artifacts.markdown(job.dir)
-    text = md_path.read_text(encoding="utf-8") if md_path.is_file() else ""
+    text = read_markdown_text(md_path) if md_path.is_file() else ""
     return text, job.status != "done"
 
 
@@ -949,7 +970,7 @@ def _load_figure_boxes(job) -> dict | None:
 
 @router.get("/jobs/{job_id}/markdown")
 def job_markdown(request: Request, job_id: str, lang: str | None = None) -> PlainTextResponse:
-    job = _get_job(request, job_id)
+    job = _get_job(request, job_id, lang)
     if lang is not None:
         _check_lang(lang)
         text = _translated_markdown_or_404(job, lang)
@@ -959,22 +980,37 @@ def job_markdown(request: Request, job_id: str, lang: str | None = None) -> Plai
     return PlainTextResponse(text, media_type="text/markdown; charset=utf-8", headers=headers)
 
 
+def _render_pages(job, lang, text, separator):
+    try:
+        return read_pages(artifacts.markdown(output_dir(job, lang), lang), text, separator)
+    except PageIndexError as exc:
+        if job.status != "done":
+            return [text]  # a newer partial chunk can be published between reads
+        raise HTTPException(409, str(exc)) from exc
+
+
+def _page_failures(directory: Path) -> set[int]:
+    try:
+        return artifacts.render_failures(directory)
+    except artifacts.RenderFailureRecordError as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+_RENDER_RECORD_WARNING = "페이지 렌더 기록을 확인할 수 없어 본문만 표시합니다."
+
+
 @router.get("/jobs/{job_id}/html")
 def job_html(request: Request, job_id: str, lang: str | None = None) -> HTMLResponse:
-    job = _get_job(request, job_id)
+    job = _get_job(request, job_id, lang)
     base = f"/api/jobs/{job_id}/files"
     sep = _job_page_separator(job, _state(request).settings)
-    if lang is not None:
-        _check_lang(lang)
-        text = _translated_markdown_or_404(job, lang)
-        html = render_document_html(
-            text, base, figure_boxes=_load_figure_boxes(job), page_separator=sep,
-        )
-        return HTMLResponse(html)
-    text, partial = _read_markdown(job)
+    text, partial = (_translated_markdown_or_404(job, lang), False) if lang else _read_markdown(job)
     html = render_document_html(
         text, base, figure_boxes=_load_figure_boxes(job), page_separator=sep,
+        pages=_render_pages(job, lang, text, sep),
     )
+    if artifacts.display_failures(artifacts.pages_dir(job.dir)) is None:
+        html = f'<p role="status">{_RENDER_RECORD_WARNING}</p>' + html
     headers = {"X-Partial": "true"} if partial else {}
     return HTMLResponse(html, headers=headers)
 
@@ -1047,7 +1083,7 @@ def _backfill_layout_fonts(
     # 기존 잡도 1회 재백필된다. 스탬프가 최신이면 매 요청 재스캔하지 않는다.
     if not _has_stale_font_pages(pages, ENRICH_VERSION):
         return
-    target = artifacts.layout(job.dir, lang)
+    target = artifacts.layout(output_dir(job, lang), lang)
     task = _start_font_backfill(job, lang, st, target)
     if task is None or not wait:
         return
@@ -1071,10 +1107,14 @@ def _start_font_backfill(job, lang: str | None, st, target: Path) -> _FontBackfi
             return task
         task = _FONT_BACKFILLS[key] = _FontBackfill()
     try:
-        threading.Thread(
+        thread = threading.Thread(
             target=_run_font_backfill, args=(task, key, job, lang, st, target),
             name=f"font-backfill-{job.id}-{lang or 'src'}", daemon=True,
-        ).start()
+        )
+        if st is None:
+            thread.start()
+        else:
+            st.writers.start(thread)
     except Exception:  # noqa: BLE001 — 스레드를 못 띄우면 이번 응답은 백필 없이 낸다
         logger.warning("폰트 백필 시작 실패: %s", target, exc_info=True)
         _finish_font_backfill(task, key)
@@ -1126,17 +1166,20 @@ def _font_backfill_once(job, lang: str | None, st, target: Path) -> None:
     if getattr(getattr(st, "shutdown", None), "requested", False):
         return
     # 요청별 고유 tmp — 병합 워커의 .layout.json.tmp와도 이름이 겹치지 않는다.
-    tmp = artifacts.layout_tmp(job.dir)
+    tmp = artifacts.layout_tmp(target.parent)
     try:
         tmp.write_text(json.dumps(pages, ensure_ascii=False), encoding="utf-8")
         # 기다리는 사이 다른 쓰기(재번역·재병합)가 산출물을 바꿨으면 낡은 입력의 결과로 덮지
         # 않는다 — 새 산출물은 그것을 읽는 다음 요청이 다시 백필한다.
-        current = target.stat()
-        if (current.st_ino, current.st_size, current.st_mtime_ns) != (
-            seen.st_ino, seen.st_size, seen.st_mtime_ns
-        ):
-            return
-        os.replace(tmp, target)
+        with _job_render_guard(job.id):
+            if job.delete_requested or getattr(getattr(st, "shutdown", None), "requested", False):
+                return
+            current = target.stat()
+            if (current.st_ino, current.st_size, current.st_mtime_ns) != (
+                seen.st_ino, seen.st_size, seen.st_mtime_ns
+            ):
+                return
+            os.replace(tmp, target)
     except OSError:
         return  # 잡이 지워졌다 — 쓸 곳이 없다
     finally:
@@ -1149,11 +1192,14 @@ def _font_backfill_once(job, lang: str | None, st, target: Path) -> None:
     # 원본 백필이 끝난 때도(lang=None) 번역된 언어마다 예열한다(migration-1).
     if st is not None:
         langs = [lang] if lang is not None else [
-            code for code in SUPPORTED_LANGS if artifacts.layout(job.dir, code).is_file()
+            code for code in SUPPORTED_LANGS if artifacts.layout(
+                output_dir(publication.pin(job, code), code), code,
+            ).is_file()
         ]
         for code in langs:
-            if _layout_fonts_stale(job, None) is False and _layout_fonts_stale(job, code) is False:
-                _warm_export_pdf(st, job, code)
+            published = publication.pin(job, code, st.writers)
+            if _layout_fonts_stale(job, None) is False and _layout_fonts_stale(published, code) is False:
+                _warm_export_pdf(st, published, code)
 
 
 def _layout_fonts_stale(job, lang: str | None) -> bool | None:
@@ -1161,7 +1207,7 @@ def _layout_fonts_stale(job, lang: str | None) -> bool | None:
     from .pipeline.pdf_fonts import ENRICH_VERSION
 
     try:
-        pages = json.loads(artifacts.layout(job.dir, lang).read_text(encoding="utf-8"))
+        pages = json.loads(artifacts.layout(output_dir(job, lang), lang).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     if not isinstance(pages, list):
@@ -1191,7 +1237,7 @@ def _await_export_layout_fonts(job, lang: str | None, st, settings) -> None:
         task
         for which in (None, lang)
         if _layout_fonts_stale(job, which)
-        and (task := _start_font_backfill(job, which, st, artifacts.layout(job.dir, which)))
+        and (task := _start_font_backfill(job, which, st, artifacts.layout(output_dir(job, which), which)))
     ]
     for task in tasks:
         task.done.wait(max(0.0, deadline - time.monotonic()))
@@ -1215,7 +1261,7 @@ def _load_layout_pages(
     st(앱 상태)는 폰트 백필의 종료 확인·내보내기 예열에 쓴다. wait_fonts=False면 백필을
     시작만 하고 기다리지 않는다(_backfill_layout_fonts)."""
     if lang is not None:
-        p = artifacts.layout(job.dir, lang)
+        p = artifacts.layout(output_dir(job, lang), lang)
         missing = "한국어 번역본이 없습니다 — 먼저 번역을 실행하세요"
     else:
         p = artifacts.layout(job.dir)
@@ -1249,12 +1295,12 @@ def _ensure_dual_pdf(job, lang: str, translated_pdf: Path) -> Path:
 
 
 def _ensure_facsimile_pages(
-    job, page_numbers: list[int], lang: str | None, settings, st=None,
+    job, page_numbers: list[int], lang: str | None, settings, st=None, *, retry_page: int | None = None,
 ) -> Path:
     _await_export_layout_fonts(job, lang, st, settings)
     return derived._ensure_facsimile_pages(
         job, page_numbers, lang, settings,
-        render=render_pdf_pages, build=build_translated_pdf,
+        render=render_pdf_pages, build=build_translated_pdf, retry_page=retry_page,
     )
 
 
@@ -1277,12 +1323,21 @@ def _warm_export_pdf(st, job, lang: str) -> bool:
     번역이 끝날 때마다 'PDF 예열 실패' 경고와 traceback만 남겼다.
     """
     if not (
-        artifacts.has_usable_layout(job.dir) and artifacts.has_usable_layout(job.dir, lang)
+        artifacts.has_usable_layout(job.dir) and artifacts.has_usable_layout(output_dir(job, lang), lang)
     ):
+        return False
+    if job.delete_requested or st.shutdown.requested:
+        return False
+    # The last completed backfill will request the warmup. Starting a build
+    # with either stale input would immediately invalidate the resulting PDF.
+    stale = [which for which in (None, lang) if _layout_fonts_stale(job, which)]
+    if stale:
+        for which in stale:
+            _start_font_backfill(job, which, st, artifacts.layout(output_dir(job, which), which))
         return False
     try:
         return derived.warm_translated_pdf_async(
-            job, lang, st.settings, build=build_translated_pdf,
+            job, lang, st.settings, build=build_translated_pdf, writers=st.writers,
         )
     except Exception:  # noqa: BLE001 — 예열은 어떤 경우에도 본 요청을 깨지 않는다
         logger.warning("PDF 예열 시작 실패: %s/%s", job.id, lang, exc_info=True)
@@ -1301,7 +1356,7 @@ def _cached_page_numbers(job, lang: str | None, st=None) -> list[int]:
     예전에는 페이지 이미지 요청마다 layout.json 전체를 재파싱했다. 파일 크기·mtime을
     키에 넣어 산출물이 갱신되면 자동으로 다시 읽는다. 페이지 번호는 폰트 메타와 무관하다 —
     낡은 산출물이면 폰트 백필만 시작하고 기다리지 않는다."""
-    path = artifacts.layout(job.dir, lang)
+    path = artifacts.layout(output_dir(job, lang), lang)
     try:
         stat = path.stat()
     except OSError:
@@ -1346,7 +1401,7 @@ def job_document_download(request: Request, job_id: str, lang: str | None = None
     """
     from urllib.parse import quote
 
-    job = _get_job(request, job_id)
+    job = _get_job(request, job_id, lang)
     st = _state(request)
     if lang is not None:
         _check_lang(lang)
@@ -1355,7 +1410,8 @@ def job_document_download(request: Request, job_id: str, lang: str | None = None
         text, _partial = _read_markdown(job)  # 미완료 잡도 부분 결과 내보내기 허용(/markdown과 동일)
     # 파일 존재가 아니라 '텍스트 블록이 있는가'로 고른다 — image 블록뿐인 옛 figure_only
     # 잡이 OCR 텍스트 없는 facsimile로 나가지 않고 읽기용 semantic HTML로 폴백한다.
-    if job.status == "done" and artifacts.has_usable_layout(job.dir, lang):
+    layout_available = job.status == "done" and artifacts.has_usable_layout(output_dir(job, lang), lang)
+    if layout_available:
         pages = _load_layout_pages(job, lang, _state(request))
         try:
             pages_dir = _try_facsimile_pages(job, pages, lang, st.settings, st)
@@ -1383,8 +1439,13 @@ def job_document_download(request: Request, job_id: str, lang: str | None = None
         text, f"/api/jobs/{job_id}/files",
         figure_boxes=_load_figure_boxes(job),
         page_separator=_job_page_separator(job, st.settings),
+        pages=_render_pages(job, lang, text, _job_page_separator(job, st.settings)),
     )
     stem = Path(job.filename).stem or "document"
+    if layout_available:
+        inner = '<p role="status">페이지 이미지를 만들 수 없어 본문을 표시합니다.</p>' + inner
+    elif artifacts.display_failures(artifacts.pages_dir(job.dir)) is None:
+        inner = f'<p role="status">{_RENDER_RECORD_WARNING}</p>' + inner
     html = render_document_standalone(
         inner, job.dir, stem, st.settings.resolve_frontend_dir(), lang=lang,
     )
@@ -1399,7 +1460,7 @@ def job_document_download(request: Request, job_id: str, lang: str | None = None
 @router.get("/jobs/{job_id}/layout")
 def job_layout(request: Request, job_id: str, lang: str | None = None) -> HTMLResponse:
     """PDF facsimile 레이아웃 뷰 — 페이지 기준면 + 검색 가능한 OCR 텍스트 레이어."""
-    job = _get_job(request, job_id)
+    job = _get_job(request, job_id, lang)
     if lang is not None:
         _check_lang(lang)
     pages = _load_layout_pages(job, lang, _state(request))
@@ -1410,11 +1471,17 @@ def job_layout(request: Request, job_id: str, lang: str | None = None) -> HTMLRe
         raise _busy_as_503(e) from e
     page_src = None
     if pages_dir is not None:
-        rel = pages_dir.relative_to(job.dir).as_posix()
+        rel = pages_dir.relative_to(output_dir(job, lang)).as_posix()
+
+        failed = artifacts.display_failures(pages_dir)
 
         def page_src(page_number):
-            name = artifacts.page_image(pages_dir, page_number).name
-            return f"/api/jobs/{job_id}/files/{rel}/{name}"
+            path = artifacts.page_image(pages_dir, page_number)
+            if failed is None or page_number in failed or not path.is_file():
+                return None
+            name = path.name
+            version = f"?run_id={job.run_id}" if lang and job.run_id else ""
+            return f"/api/jobs/{job_id}/files/{rel}/{name}{version}"
     return HTMLResponse(render_layout_html(
         pages,
         f"/api/jobs/{job_id}/files",
@@ -1436,11 +1503,29 @@ def job_page_image(
     원문은 source 렌더, lang=ko는 번역 PDF 렌더를 반환한다. 프런트가 언어를
     바꿔도 왼쪽 페이지가 계속 영문으로 남던 기존 경로를 대체한다.
     """
-    job = _get_job(request, job_id)
+    job = _get_job(request, job_id, lang)
     if lang is not None:
         _check_lang(lang)
         _translated_markdown_or_404(job, lang)
-    if not artifacts.has_usable_layout(job.dir, lang):
+    source_pages = artifacts.pages_dir(job.dir)
+    has_layout = artifacts.has_usable_layout(output_dir(job, lang), lang)
+    failed = _page_failures(source_pages) if lang is None or not has_layout else set()
+    if (job.status == "done" and lang is None
+            and 1 <= page_number <= int(job.progress.get("total_pages") or 0)
+            and (not artifacts.page_image(source_pages, page_number).is_file()
+                 or page_number in failed)):
+        try:
+            retried = derived.retry_source_page(
+                job, page_number, _state(request).settings, render=render_pdf_pages,
+            )
+        except PdfExportBusyError as exc:
+            raise _busy_as_503(exc) from exc
+        except (OSError, PdfExportError, artifacts.RenderFailureRecordError) as exc:
+            raise HTTPException(409, "원본 페이지를 다시 만들지 못했습니다") from exc
+        return _JobFileResponse(retried, media_type="image/png")
+    if page_number in failed:
+        raise HTTPException(409, "원본 페이지 이미지 렌더에 실패했습니다")
+    if not has_layout:
         # figure_only 엔진은 번역 텍스트 좌표가 없어 최종 페이지 합성이 불가능하다
         # (옛 잡의 image 블록뿐인 layout도 같다). 기존 원본 페이지를 유지하고 오른쪽
         # semantic 번역문을 계속 제공한다.
@@ -1455,16 +1540,22 @@ def job_page_image(
 
     def _prepare() -> Path:
         try:
-            return _ensure_facsimile_pages(job, page_numbers, lang, settings, _state(request))
+            return _ensure_facsimile_pages(
+                job, page_numbers, lang, settings, _state(request), retry_page=page_number,
+            )
         except PdfExportBusyError as e:
             raise _busy_as_503(e) from e
-        except PdfExportError as e:
+        except (PdfExportError, artifacts.RenderFailureRecordError) as e:
             # 내보내기 불가는 서버 결함이 아니라 잡 상태(입력 누락·손상) 문제다 —
             # 500 대신 사용자에게 그대로 보여줄 수 있는 409로 알린다.
             raise HTTPException(409, str(e)) from e
 
     pages_dir = _prepare()
     path = artifacts.page_image(pages_dir, page_number)
+    if page_number in _page_failures(pages_dir) or (
+        not path.is_file() and (pages_dir / ".pending.json").is_file()
+    ):
+        raise HTTPException(409, "페이지 이미지를 렌더하지 못했습니다. 다시 시도해주세요.")
     if not path.is_file() and lang is not None:
         # marker는 그대로인데 PNG만 사라진 상태(외부 정리·부분 유실)에서는 프로세스
         # 내 메모가 "검증됨"으로 굳어 재렌더를 막는다 — 메모를 버리고 한 번만 다시
@@ -1572,7 +1663,7 @@ def job_alignment(
     """
     if page < 1:
         raise HTTPException(422, "페이지 번호는 1 이상이어야 합니다")
-    job = _get_job(request, job_id)
+    job = _get_job(request, job_id, lang)
     if lang is not None:
         _check_lang(lang)
 
@@ -1596,20 +1687,22 @@ def _viewer_artifact_revision(job, lang: str | None) -> str:
     파일명·크기·mtime을 묶는다. 강제 재번역/재병합 시 URL 계약이 즉시 바뀐다."""
     paths = [
         artifacts.meta(job.dir),
+        artifacts.pages_dir(job.dir) / "render_failures.json",
         artifacts.layout(job.dir),
         artifacts.markdown(job.dir),
     ]
     if lang is not None:
         paths.extend([
-            artifacts.layout(job.dir, lang),
-            artifacts.markdown(job.dir, lang),
+            artifacts.layout(output_dir(job, lang), lang),
+            artifacts.markdown(output_dir(job, lang), lang),
             artifacts.translate_state(job.dir, lang),
             # facsimile marker는 capabilities.translated_page_image의 유일한 근거다.
             # 빠뜨리면 false→true로 바뀌어도 ETag가 그대로라 조건부 요청이 영구히
             # 304(옛 false 본문)를 받아 뷰어가 "번역 이미지 준비 안 됨"에 고착됐다.
-            artifacts.facsimile_marker(job.dir, lang),
+            artifacts.facsimile_marker(output_dir(job, lang), lang),
         ])
-    parts = []
+    parts = [job.status, str(job.progress.get("total_pages"))]
+    parts.extend(sorted(p.name for p in artifacts.pages_dir(job.dir).glob("page_*.png")))
     for path in paths:
         # 해시 입력에는 경로가 아니라 잡 디렉터리 기준 상대 이름을 넣는다 —
         # 잡 디렉터리를 옮겨도(데이터 볼륨 마이그레이션) ETag가 흔들리지 않는다.
@@ -1659,7 +1752,7 @@ def job_viewer_manifest(
     번역/좌표 capability를 분리한다. 변경 가능한 로컬 산출물이므로 조건부 재검증을
     강제하고, ETag가 일치하면 본문 없이 304를 반환한다.
     """
-    job = _get_job(request, job_id)
+    job = _get_job(request, job_id, lang)
     if lang is not None:
         _check_lang(lang)
     revision = _viewer_artifact_revision(job, lang)
@@ -1670,8 +1763,12 @@ def job_viewer_manifest(
     # 좌표 기능은 파일 존재가 아니라 텍스트 블록이 있는 layout일 때만 켠다(has_layout과
     # 같은 기준) — image 블록뿐인 옛 figure_only 잡에 빈 정렬·개요를 약속하지 않는다.
     source_layout_ok = artifacts.has_usable_layout(job.dir)
-    target_layout_ok = artifacts.has_usable_layout(job.dir, lang) if lang else source_layout_ok
+    target_layout_ok = artifacts.has_usable_layout(output_dir(job, lang), lang) if lang else source_layout_ok
+    failed_source = artifacts.display_failures(artifacts.pages_dir(job.dir))
     source_images = sorted(artifacts.pages_dir(job.dir).glob("page_*.png"))
+    ready_count = 0 if failed_source is None else sum(
+        int(path.stem[5:]) not in failed_source for path in source_images if path.stem[5:].isdecimal()
+    )
     page_count = 0
     try:
         page_count = int(job.progress.get("total_pages") or 0)
@@ -1685,6 +1782,8 @@ def job_viewer_manifest(
         if lang else "ready"
     )
     warnings = list(job.warnings)
+    if failed_source is None:
+        warnings.append(_RENDER_RECORD_WARNING)
     body = {
         "schema_version": 1,
         "artifact_revision": revision,
@@ -1694,20 +1793,20 @@ def job_viewer_manifest(
         "document": {
             "filename": job.filename,
             "page_count": page_count,
-            "ready_page_count": len(source_images),
+            "ready_page_count": ready_count,
         },
         "language": {
             "requested": lang or "orig",
             "status": language_status,
         },
         "capabilities": {
-            "source_page_image": bool(source_images),
+            "source_page_image": ready_count > 0,
             # 뷰어 좌측 기준면은 항상 source다. 번역 PDF raster 준비 여부는 별도 표기해
             # 원문 이미지를 한국어 이미지로 잘못 라벨링하는 200 fallback을 막는다.
             "translated_page_image": bool(
                 lang
                 and target_layout_ok
-                and artifacts.facsimile_marker(job.dir, lang).is_file()
+                and artifacts.facsimile_marker(output_dir(job, lang), lang).is_file()
             ),
             "alignment": source_layout_ok and target_layout_ok,
             "outline": target_layout_ok,
@@ -1750,7 +1849,7 @@ def job_viewer_pages(
         raise HTTPException(422, "페이지 배치 크기는 1에서 16 사이여야 합니다")
     if include not in ("none", "alignment"):
         raise HTTPException(422, "include는 none 또는 alignment여야 합니다")
-    job = _get_job(request, job_id)
+    job = _get_job(request, job_id, lang)
     if lang is not None:
         _check_lang(lang)
     # ETag를 보내면서 If-None-Match를 보지 않아, 재검증 때마다 레이아웃 JSON 두 개를
@@ -1808,7 +1907,7 @@ def job_viewer_pages(
 @router.get("/jobs/{job_id}/outline")
 def job_outline(request: Request, job_id: str, lang: str | None = None) -> dict:
     """OCR title 블록으로 문서 목차를 만든다 — reader 연구 도구의 탐색 기준."""
-    job = _get_job(request, job_id)
+    job = _get_job(request, job_id, lang)
     if lang is not None:
         _check_lang(lang)
     pages = _load_layout_pages(job, lang, _state(request))
@@ -1836,19 +1935,33 @@ def job_outline(request: Request, job_id: str, lang: str | None = None) -> dict:
 
 
 @router.get("/jobs/{job_id}/files/{file_path:path}")
-def job_file(request: Request, job_id: str, file_path: str) -> FileResponse:
+def job_file(request: Request, job_id: str, file_path: str, run_id: str | None = None) -> FileResponse:
     job = _get_job(request, job_id)
     # 정규화(상위참조 해석 + 심볼릭 링크 추적)를 **먼저** 하고, 그 결과가 허용
     # 디렉터리 하위인지 검사한다. 첫 경로 세그먼트만 allowlist와 비교하면
     # `pages/../source.pdf`처럼 잡 디렉터리 안의 임의 파일(원본 업로드 PDF,
     # meta.json, translations/**)이 그대로 서빙된다.
     try:
-        full = (job.dir / file_path).resolve(strict=True)
+        root = job.dir
+        parts = Path(file_path).parts
+        if len(parts) == 3 and parts[0] == "rendered" and parts[1] in SUPPORTED_LANGS:
+            if run_id is None:
+                root = publication.published_dir(job.dir, parts[1], publication.state_for(job.dir, parts[1]))
+            elif re.fullmatch(r"page_[0-9]{4,}\.png", parts[2]):
+                root = publication.published_image_dir(job.dir, parts[1], run_id)
+            else:
+                raise ValueError
+        elif run_id is not None:
+            raise ValueError
+        full = (root / file_path).resolve(strict=True)
     except (OSError, RuntimeError, ValueError):
         raise HTTPException(404, "파일을 찾을 수 없습니다") from None
-    roots = [(job.dir / name).resolve() for name in _ALLOWED_FILE_DIRS]
+    roots = [(root / name).resolve() for name in _ALLOWED_FILE_DIRS]
     if not any(full.is_relative_to(root) for root in roots) or not full.is_file():
         raise HTTPException(404, "파일을 찾을 수 없습니다")
+    page = re.fullmatch(r"page_([0-9]+)\.png", full.name)
+    if page and int(page[1]) in _page_failures(full.parent):
+        raise HTTPException(409, "페이지 이미지 렌더에 실패했습니다")
     # is_file() → 실제 전송 사이에 잡이 삭제되면 500이 아니라 404여야 한다.
     return _JobFileResponse(full)
 
@@ -1861,6 +1974,8 @@ def _original_archive_members(job) -> list[tuple[Path, str]]:
     total = job.progress.get("total_pages", 0)
     if not isinstance(total, int) or total < 1 or not md.is_file():
         raise HTTPException(409, "원문 아카이브에 필요한 결과가 없습니다")
+    if _page_failures(artifacts.pages_dir(job.dir)):
+        raise HTTPException(409, "원문 페이지 이미지 렌더에 실패했습니다")
     members = [(md, "result.md")]
     images = artifacts.images_dir(job.dir)
     if images.is_dir():
@@ -1869,21 +1984,6 @@ def _original_archive_members(job) -> list[tuple[Path, str]]:
             for image in sorted(images.iterdir())
             if image.is_file() and image.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp", ".gif")
         )
-    # Markdown parser handles inline/reference images while ignoring code examples.
-    from markdown_it import MarkdownIt
-
-    try:
-        tokens = list(MarkdownIt("commonmark").parse(md.read_text(encoding="utf-8")))
-    except FileNotFoundError:
-        raise HTTPException(409, "원문 Markdown이 없습니다") from None
-    available = {name for _, name in members}
-    while tokens:
-        token = tokens.pop()
-        tokens.extend(token.children or [])
-        if token.type == "image":
-            source = token.attrGet("src") or ""
-            if source.startswith("images/") and source not in available:
-                raise HTTPException(409, "원문 Markdown에서 참조하는 본문 이미지가 없습니다")
     for number in range(1, total + 1):
         name = f"page_{number:04d}.png"
         page = job.dir / "pages" / name
@@ -1895,17 +1995,28 @@ def _original_archive_members(job) -> list[tuple[Path, str]]:
 
 def _archive_members(job) -> list[tuple[Path, str]]:
     """archive.zip에 담을 (파일, zip 안 이름) — 순서가 곧 zip 순서다."""
+    _page_failures(artifacts.pages_dir(job.dir))  # A corrupt render record invalidates both ZIP scopes.
     members: list[tuple[Path, str]] = []
     md = artifacts.markdown(job.dir)
-    if md.is_file():
-        members.append((md, "result.md"))
+    if not md.is_file():
+        raise HTTPException(409, "아카이브에 필요한 원문 Markdown이 없습니다")
+    members.append((md, "result.md"))
     # 변환 메타(엔진/모델/경고)도 동봉 — 어떤 모델로 변환했는지 아카이브만으로 확인 가능
     meta = artifacts.meta(job.dir)
-    if meta.is_file():
-        members.append((meta, "meta.json"))
+    if not meta.is_file():
+        raise HTTPException(409, "작업 메타데이터가 없습니다")
+    members.append((meta, "meta.json"))
     # 번역본(result.ko.md 등)도 포함 (glob은 result.md 자신은 제외)
-    for extra in sorted(job.dir.glob("result.*.md")):
-        members.append((extra, extra.name))
+    translated = {p.name: p for p in job.dir.glob("result.*.md")}
+    for lang in SUPPORTED_LANGS:
+        try:
+            published = publication.pin(job, lang)
+        except ValueError as exc:
+            raise HTTPException(409, "번역 아카이브에 필요한 결과가 없습니다") from exc
+        if published.run_id:
+            md_path = artifacts.markdown(published.published, lang)
+            translated[md_path.name] = md_path
+    members.extend((path, name) for name, path in sorted(translated.items()))
     images = artifacts.images_dir(job.dir)
     if images.is_dir():
         for f in sorted(images.iterdir()):
@@ -1959,6 +2070,10 @@ def job_archive(request: Request, job_id: str, scope: str = "all") -> FileRespon
     zip_path = artifacts.archive(job.dir, scope)
     for _attempt in range(3):
         members = members_for_job(job)
+        try:
+            artifacts.validate_archive(members, page_separator=_job_page_separator(job, _state(request).settings))
+        except (OSError, ValueError) as exc:
+            raise HTTPException(409, "필수 파일이나 Markdown에서 참조하는 이미지가 없습니다") from exc
         stamp = _archive_stamp(members)
         if _archive_current(zip_path, stamp):
             break
@@ -1972,11 +2087,11 @@ def job_archive(request: Request, job_id: str, scope: str = "all") -> FileRespon
                     try:
                         zf.write(path, name)
                     except FileNotFoundError:
-                        if scope == "original":
-                            if not job.dir.is_dir():
-                                raise HTTPException(404, "잡을 찾을 수 없습니다") from None
-                            raise HTTPException(409, "아카이브 파일이 변경되었습니다. 다시 시도해주세요") from None
-                        continue  # 그 사이 교체·삭제 — 지문이 달라져 다음 회차가 다시 만든다
+                        if not job.dir.is_dir():
+                            raise HTTPException(404, "잡을 찾을 수 없습니다") from None
+                        raise HTTPException(409, "아카이브 파일이 변경되었습니다. 다시 시도해주세요") from None
+            if _archive_stamp(members_for_job(job)) != stamp:
+                continue
             tmp.replace(zip_path)
         except FileNotFoundError:
             raise HTTPException(404, "잡을 찾을 수 없습니다") from None  # 삭제 경합
@@ -1985,8 +2100,7 @@ def job_archive(request: Request, job_id: str, scope: str = "all") -> FileRespon
         if _archive_stamp(members_for_job(job)) == stamp:
             break  # 빌드 중 입력이 그대로였다 — 방금 만든 zip이 최신이다
     else:
-        if scope == "original":
-            raise HTTPException(409, "아카이브 파일이 변경 중입니다. 다시 시도해주세요")
+        raise HTTPException(409, "아카이브 파일이 변경 중입니다. 다시 시도해주세요")
     stem = Path(job.filename).stem or "result"
     # 확인과 전송 사이에 무효화(번역 완료)·삭제가 끼면 500이 아니라 404다.
     return _JobFileResponse(
@@ -2007,7 +2121,7 @@ def job_pdf(
     번역된 텍스트 블록만 원본 PDF에서 교체한다(수식·그림·표는 원본 유지).
     ``view=dual``이면 원본과 번역 페이지를 좌우로 붙인 대조 PDF를 반환한다.
     캐시는 번역 완료 시(_run_translate_thread) 무효화된다."""
-    job = _get_job(request, job_id)
+    job = _get_job(request, job_id, lang)
     _check_lang(lang)
     if view not in ("single", "dual"):
         raise HTTPException(400, "지원하지 않는 PDF 보기 형식")
@@ -2016,7 +2130,7 @@ def job_pdf(
     _translated_markdown_or_404(job, lang)
     # 파일 존재가 아니라 텍스트 블록으로 판정한다 — image 블록뿐인 옛 figure_only 잡이
     # 409 대신 번역되지 않은 원문 PDF를 내던 경로다.
-    if not artifacts.has_usable_layout(job.dir) or not artifacts.has_usable_layout(job.dir, lang):
+    if not artifacts.has_usable_layout(job.dir) or not artifacts.has_usable_layout(output_dir(job, lang), lang):
         raise HTTPException(
             409,
             "이 잡에는 좌표 레이아웃이 없어 PDF 내보내기를 지원하지 않습니다"
@@ -2046,6 +2160,7 @@ def job_pdf(
     if not isinstance(specialist, dict):
         specialist = {}
     headers = {
+        **({"X-UOCR-Run-ID": job.run_id} if job.run_id else {}),
         "X-UOCR-PDF-Replaced": str(int(report.get("replaced") or 0)),
         "X-UOCR-PDF-Preserved": str(int(report.get("kept") or 0)),
         "X-UOCR-PDF-Relocated": str(int(report.get("relocated") or 0)),
@@ -2078,14 +2193,14 @@ def job_pdf_report(request: Request, job_id: str, lang: str = "ko") -> dict:
     (migration-2). 번역 완료 무효화는 리포트 파일도 지운다.
     """
     st = _state(request)
-    job = _get_job(request, job_id)
+    job = _get_job(request, job_id, lang)
     _check_lang(lang)
     current, _out, report = derived._translated_pdf_cache(
         job, lang, derived._pdf_export_font_id(st.settings),
     )
     if not report or not current:
         raise HTTPException(404, "PDF 생성 리포트가 없습니다 — 번역 PDF를 먼저 내보내세요")
-    return {"job_id": job_id, "lang": lang, **report}
+    return {"job_id": job_id, "lang": lang, "run_id": job.run_id, **report}
 
 
 @router.post("/jobs/{job_id}/cancel", status_code=202)
@@ -2099,14 +2214,23 @@ def cancel_job(request: Request, job_id: str) -> dict:
     job = _get_job(request, job_id)
     if job.status in ("done", "error", "canceled"):
         return {"job_id": job_id, "status": job.status}
+    try:
+        canceled = st.store.try_cancel_queued(job, "사용자에 의해 취소되었습니다")
+    except OSError as exc:
+        raise HTTPException(507, "취소 상태를 저장하지 못했습니다") from exc
     st.cancel_events.setdefault(job_id, threading.Event()).set()
-    if st.store.try_cancel_queued(job, "사용자에 의해 취소되었습니다"):
+    if canceled:
         st.broker.publish(job_id, "error", {"message": job.error, "canceled": True})
         return {"job_id": job_id, "status": "canceled"}
     return {"job_id": job_id, "status": "canceling"}
 
 
 # ── 번역(한국어) 라우트 ───────────────────────────────────────────────────
+class TranslateRequest(BaseModel):
+    lang: StrictStr = "ko"
+    force: StrictBool = False
+
+
 @router.post("/jobs/{job_id}/translate")
 async def translate_start(request: Request, job_id: str) -> JSONResponse:
     """번역 시작. body JSON {"lang":"ko","force":false} (기본 lang="ko").
@@ -2114,33 +2238,51 @@ async def translate_start(request: Request, job_id: str) -> JSONResponse:
     반환: 이미 실행 중이면 200 {"status":"running"}, state가 done이고 force가
     아니면 200 {"status":"done"}, 그 외에는 데몬 스레드를 띄우고 202 {"status":"running"}.
     """
-    st = _state(request)
     job = _get_job(request, job_id)
+    raw = await request.body()
     try:
-        body = await request.json()
-    except Exception:
-        body = None
-    if not isinstance(body, dict):
-        body = {}
-    lang = body.get("lang") or "ko"
-    force = bool(body.get("force", False))
+        body = TranslateRequest.model_validate_json(raw) if raw else TranslateRequest()
+    except ValidationError as exc:
+        raise HTTPException(422, "JSON 객체에 언어 문자열과 force 불리언을 지정하세요") from exc
+    return await anyio.to_thread.run_sync(_start_translation, request, job, body)
 
+
+def _start_translation(request: Request, job, body: TranslateRequest) -> JSONResponse:
+    # Validating a completed document can read megabytes of Markdown and
+    # layout data. Keep this work off the async request loop.
+    st = _state(request)
+    job_id, lang, force = job.id, body.lang, body.force
     _check_lang(lang)
     if job.status != "done":
         raise HTTPException(409, "변환이 완료된 잡만 번역할 수 있습니다")
     # 무인증 서비스의 비용 상한: 잡·IP 단위 레이트리밋(초과 시 429 + Retry-After).
     guard = _abuse_guard(st, "translate")
     guard.check_rate((f"translate:job:{job_id}", f"translate:ip:{_client_key(request)}"))
-    try:
-        cfg = TranslateConfig.from_env()
-    except TranslateError as e:
-        raise HTTPException(503, str(e)) from e
-
+    separator = _job_page_separator(job, st.settings)
+    observed = _read_translate_state(job, lang) or {}
+    reusable = not force and publication.reusable(job.dir, lang, observed, separator)
     with st.translate_lock:
+        if _sse_should_stop(request):
+            raise HTTPException(503, "서버가 종료 중입니다")
+        if job.delete_requested:
+            raise HTTPException(404, "삭제된 작업입니다")
         if (job_id, lang) in st.translate_tasks:
+            task = st.translate_tasks[(job_id, lang)]
             return JSONResponse(
-                {"job_id": job_id, "lang": lang, "status": "running"}, status_code=200
+                {"job_id": job_id, "lang": lang, "status": "running", "run_id": task.get("run_id")},
+                status_code=200,
             )
+        state = _read_translate_state(job, lang) or {}
+        previous = publication.last_success(job.dir, lang, state)
+        if not force and state != observed:
+            reusable = publication.reusable(job.dir, lang, state, separator)
+        if previous and reusable:
+            return JSONResponse({
+                "job_id": job_id, "lang": lang, "status": "done",
+                "run_id": previous.get("run_id"), "last_success": previous,
+                "no_targets": previous.get("no_targets", False),
+                "no_target_reason": previous.get("no_target_reason", ""),
+            })
         # 번역 스레드는 잡마다 병렬로 뜬다 — 동시에 도는 번역 수 자체에도 상한을
         # 둬야 유료 API 호출과 스레드가 무한히 늘지 않는다.
         if 0 < guard.max_concurrent <= len(st.translate_tasks):
@@ -2149,21 +2291,23 @@ async def translate_start(request: Request, job_id: str) -> JSONResponse:
                 "동시에 실행 중인 번역이 너무 많습니다 — 잠시 후 다시 시도하세요",
                 headers={"Retry-After": "30"},
             )
-        state = _read_translate_state(job, lang)
-        if not force and state is not None and state.get("status") == "done":
-            return JSONResponse(
-                {"job_id": job_id, "lang": lang, "status": "done"}, status_code=200
-            )
+        try:
+            cfg = TranslateConfig.from_env()
+        except TranslateError as e:
+            raise HTTPException(503, str(e)) from e
+
+        run_id = uuid.uuid4().hex
         cancel = threading.Event()
         thread = threading.Thread(
             target=_run_translate_thread,
-            args=(st, job, lang, cfg, cancel, force, _job_page_separator(job, st.settings)),
+            args=(st, job, lang, cfg, cancel, force, separator, run_id),
             name=f"translate-{job_id}-{lang}", daemon=True,
         )
-        st.translate_tasks[(job_id, lang)] = {"thread": thread, "cancel": cancel}
+        st.translate_tasks[(job_id, lang)] = {"thread": thread, "cancel": cancel, "run_id": run_id}
         # 재실행의 접수와 초기 상태 게시를 같은 락으로 묶는다. 워커가 초기 상태를
         # 쓰기 전까지 이전 done/error가 남으면 202 직후의 SSE가 즉시 종료된다.
         initial_state = {
+            "run_id": run_id, "last_success": previous,
             "lang": lang, "status": "running", "current": 0, "total": 0,
             "error": None, "model": cfg.model,
             "api_mode": cfg.api_mode if cfg.api_mode != "auto" else "",
@@ -2174,7 +2318,7 @@ async def translate_start(request: Request, job_id: str) -> JSONResponse:
         }
         try:
             _write_translate_state(job, lang, initial_state)
-            thread.start()
+            st.writers.start(thread)
         except (OSError, RuntimeError) as e:
             # 디스크/스레드 자원 부족으로 시작하지 못한 태스크는 슬롯을 점유하면
             # 안 된다. 실패를 상태에도 남겨 재시작 중단으로 오판하지 않게 한다.
@@ -2191,7 +2335,10 @@ async def translate_start(request: Request, job_id: str) -> JSONResponse:
             # 일시적 자원 부족 — 재시도 대상이므로 Retry-After를 붙인다(503 + Retry-After =
             # 재시도, Retry-After 없는 503 = 미구성 등 기다려도 안 되는 상태).
             raise HTTPException(503, message, headers={"Retry-After": "5"}) from e
-    return JSONResponse({"job_id": job_id, "lang": lang, "status": "running"}, status_code=202)
+    return JSONResponse({
+        "job_id": job_id, "lang": lang, "status": "running",
+        "run_id": run_id, "last_success": previous,
+    }, status_code=202)
 
 
 @router.get("/jobs/{job_id}/translate/state")
@@ -2206,11 +2353,45 @@ def translate_state(request: Request, job_id: str, lang: str = "ko") -> dict:
     """
     job = _get_job(request, job_id)
     _check_lang(lang)
+    return _verified_translate_state(request, job, lang)
+
+
+def _verified_translate_state(request: Request, job, lang: str) -> dict:
+    """Use the same snapshot for polling and SSE, even after headers have been sent."""
     state = _stale_adjusted_state(request, job, lang)
+    if job.delete_requested:
+        return {"status": "canceled", "lang": lang, "error": "작업이 종료되었습니다."}
     if state is None:
         return {"status": "none", "lang": lang}
-    report = _read_translate_report(job, lang)
-    if report is not None:
+    status = state.get("status")
+    if status == "running":
+        if state.get("last_success"):
+            try:
+                publication.published_dir(job.dir, lang, state)
+            except ValueError:
+                state["needs_repair"] = True
+        return state
+    # A terminal error/cancellation can restore the previous version only if
+    # the same checks as a non-forced POST still pass.
+    if status != "done" and not state.get("last_success"):
+        return state
+    separator = _job_page_separator(job, _state(request).settings)
+    if not publication.reusable(job.dir, lang, state, separator):
+        state["needs_repair"] = True
+        if status == "done":
+            state.update(status="error", error="번역 결과가 손상되어 다시 생성해야 합니다.")
+        return state
+    if status != "done":
+        return state
+    try:
+        published = publication.pin(job, lang, state=state)
+    except ValueError:
+        return {**state, "status": "error", "needs_repair": True, "error": "번역 결과가 손상되어 다시 생성해야 합니다."}
+    report = _read_translate_report(published, lang)
+    if report is not None and report.get("run_id") == state.get("run_id"):
+        for key in ("translated", "cached", "skipped", "no_targets", "no_target_reason"):
+            if key in report:
+                state[key] = report[key]
         for key in _TRANSLATE_REASON_KEYS:
             if key in report:
                 state[key] = report[key]
@@ -2231,12 +2412,12 @@ def translate_report(request: Request, job_id: str, lang: str = "ko") -> dict:
 
     kept_original(원문 유지 유닛 id)·사유별 집계·경고를 그대로 노출한다.
     """
-    job = _get_job(request, job_id)
+    job = _get_job(request, job_id, lang)
     _check_lang(lang)
     report = _read_translate_report(job, lang)
     if report is None:
         raise HTTPException(404, "번역 리포트가 없습니다 — 먼저 번역을 실행하세요")
-    return {"job_id": job_id, "lang": lang, **report}
+    return {"job_id": job_id, "lang": lang, "run_id": job.run_id, **report}
 
 
 @router.post("/jobs/{job_id}/translate/cancel")
@@ -2245,9 +2426,10 @@ def translate_cancel(request: Request, job_id: str, lang: str = "ko") -> JSONRes
     st = _state(request)
     job = _get_job(request, job_id)
     _check_lang(lang)
-    with st.translate_lock:
+    with st.translate_lock, publication.commit_lock:
         task = st.translate_tasks.get((job_id, lang))
-        if task is not None:
+        state = _read_translate_state(job, lang) or {}
+        if task is not None and state.get("status") == "running":
             task["cancel"].set()
             return JSONResponse(
                 {"job_id": job_id, "lang": lang, "status": "canceling"}, status_code=202
@@ -2278,8 +2460,10 @@ async def translate_events(request: Request, job_id: str, lang: str = "ko") -> S
     channel = _translate_channel(job_id, lang)
     _require_sse_room(broker, channel)
 
-    def _done_data() -> dict:
+    def _done_data(state: dict) -> dict:
         return {
+            "run_id": state.get("run_id"), "no_targets": state.get("no_targets", False),
+            "no_target_reason": (state.get("last_success") or {}).get("no_target_reason", ""),
             "phase": "translate", "lang": lang,
             "markdown_url": f"/api/jobs/{job_id}/markdown?lang={lang}",
             "html_url": f"/api/jobs/{job_id}/html?lang={lang}",
@@ -2297,19 +2481,21 @@ async def translate_events(request: Request, job_id: str, lang: str = "ko") -> S
             return
         try:
             yield "retry: 3000\n\n"
-            state = _stale_adjusted_state(request, job, lang) or {"status": "none"}
+            state = await anyio.to_thread.run_sync(_verified_translate_state, request, job, lang)
             status = state.get("status")
             if status == "done":
-                yield _sse_format("done", _done_data())
+                yield _sse_format("done", _done_data(state))
                 return
             if status in ("error", "canceled"):
                 yield _sse_format("error", {
                     "message": state.get("error") or "오류",
                     "canceled": status == "canceled",
+                    "run_id": state.get("run_id"),
                 })
                 return
             yield _sse_format("progress", {
                 "phase": "translate", "lang": lang,
+                "run_id": state.get("run_id"),
                 "current": state.get("current") or 0,
                 "total": state.get("total") or 0,
                 "status": "running",
@@ -2371,6 +2557,32 @@ def _llm_error_status(message: str) -> int:
     return 400 if any(marker in message for marker in _LLM_INPUT_ERROR_MARKERS) else 503
 
 
+async def _ask_while_connected(request: Request, router, **kwargs):
+    # FastAPI has already read and validated the JSON body. There is no other
+    # consumer of receive() here, so a disconnect can interrupt a header wait.
+    async def disconnected():
+        while (await request.receive())["type"] != "http.disconnect":
+            continue
+
+    if await request.is_disconnected():
+        raise HTTPException(499, "질문 연결이 종료되었습니다")
+    answer = asyncio.create_task(router.ask(**kwargs))
+    listener = asyncio.create_task(disconnected())
+    try:
+        done, _ = await asyncio.wait((answer, listener), return_when=asyncio.FIRST_COMPLETED)
+        if answer in done:
+            return answer.result()
+        listener.result()
+        raise HTTPException(499, "질문 연결이 종료되었습니다")
+    finally:
+        # The caller holds the concurrency slot until httpx exits its async
+        # context. Also drain both tasks on server-side cancellation.
+        for task in (answer, listener):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(answer, listener, return_exceptions=True)
+
+
 @router.post("/jobs/{job_id}/qa")
 async def job_qa(request: Request, job_id: str, body: AskRequest) -> dict:
     """완료된 잡의 단일 페이지 텍스트를 컨텍스트로 질문에 답한다 (Localight /ask 계약).
@@ -2392,9 +2604,16 @@ async def job_qa(request: Request, job_id: str, body: AskRequest) -> dict:
     llm_router = st.llm_router
     page = body.page or 1
     # result.md 읽기+분할은 blocking 파일 IO — async 핸들러의 루프를 막지 않게 오프로드
-    page_count, text = await anyio.to_thread.run_sync(
-        get_page_context, job.dir, page, _job_page_separator(job, st.settings)
-    )
+    try:
+        page_count, text = await anyio.to_thread.run_sync(
+            get_page_context, job.dir, page, _job_page_separator(job, st.settings)
+        )
+    except PageIndexError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    expected = job.progress.get("total_pages")
+    if expected and page_count and expected != page_count:
+        raise HTTPException(409, "원문과 Markdown 페이지 수가 달라 질문할 페이지를 확인할 수 없습니다")
+
     if not (1 <= page <= page_count):
         raise HTTPException(422, f"페이지 {page}은 1-{page_count} 범위를 벗어났습니다")
     if not text:
@@ -2413,7 +2632,8 @@ async def job_qa(request: Request, job_id: str, body: AskRequest) -> dict:
             headers={"Retry-After": "5"},
         )
     try:
-        result = await llm_router.ask(
+        result = await _ask_while_connected(
+            request, llm_router,
             question=body.question,
             context=context,
             provider=provider,
@@ -2499,7 +2719,15 @@ async def render_preview(request: Request, job_id: str) -> HTMLResponse:
 def delete_job(request: Request, job_id: str) -> Response:
     st = _state(request)
     job = _get_job(request, job_id)
-    job.delete_requested = True
+    try:
+        st.store.request_delete(job)
+    except DeleteUncertainError:
+        # 일반 저장 실패와 달리 작업은 이미 격리됐다. 실행 중인 쓰기도 중단한다.
+        pass
+    except OSError as exc:
+        raise HTTPException(507, "삭제 요청을 기록하지 못했습니다") from exc
+    except KeyError as exc:
+        raise HTTPException(404, "잡을 찾을 수 없습니다") from exc
     ev = st.cancel_events.get(job_id)
     if ev is not None:
         ev.set()
@@ -2509,15 +2737,15 @@ def delete_job(request: Request, job_id: str) -> Response:
         for (jid, _lang), task in st.translate_tasks.items():
             if jid == job_id:
                 task["cancel"].set()
-    if job.status != "running":
-        # 이 잡의 SSE 구독자(다른 탭 등)에게 종료 이벤트를 보내 스트림을 닫는다 —
-        # 예전에는 대기 잡을 지우면 구독자가 ping만 받으며 '대기 중'에 영원히 머물렀다.
-        # 실행 중 잡은 러너가 취소를 마감하며 같은 이벤트를 발행한다.
-        st.broker.publish(job_id, "error", {
-            "message": "삭제된 작업입니다", "canceled": True, "deleted": True,
-        })
-        # queued 잡은 워커가 dequeue 시 delete_requested를 보고 정리하지만,
-        # 디렉터리와 목록은 지금 바로 제거해 UI에서 사라지게 한다.
+    if job.delete_uncertain:
+        message = "삭제 결과를 확인할 수 없어 작업을 격리했습니다. 저장소와 .recovery를 확인하세요."
+        st.broker.publish(job_id, "error", {"message": message})
+        _forget_job_caches(job_id)
+        raise HTTPException(507, message)
+    st.broker.publish(job_id, "error", {
+        "message": "삭제된 작업입니다", "canceled": True, "deleted": True,
+    })
+    if not job.claimed or job.status not in ("queued", "running"):
         st.store.delete_dir(job)
     _forget_job_caches(job_id)
     return Response(status_code=204)

@@ -1,8 +1,8 @@
-// Real textlayer engine + browser + ZIP contents; no translation provider or model download.
+// Offline by default. Set E2E_OCR_ENGINE=unlimited2 for the pinned real model.
 // Run: node tests/e2e/markdown-zip.e2e.mjs
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -11,6 +11,10 @@ import { chromium } from 'playwright';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 const PYTHON = path.join(ROOT, 'backend/.venv/bin/python');
+const ENGINE = process.env.E2E_OCR_ENGINE || 'fake';
+assert(['fake', 'unlimited2'].includes(ENGINE));
+const REAL = ENGINE === 'unlimited2';
+const TIMEOUT = (REAL ? 900 : 60) * 1000;
 const DATA = mkdtempSync(path.join(tmpdir(), 'markdown-zip-e2e-'));
 const PDF = path.join(DATA, 'photos.pdf');
 const SHOTS = path.join(ROOT, 'frontend/tests/e2e/shots');
@@ -36,11 +40,15 @@ async function freePort() {
 }
 
 async function ready(base) {
-  for (let i = 0; i < 150; i++) {
+  const deadline = Date.now() + TIMEOUT;
+  while (Date.now() < deadline) {
     assert.equal(backend.exitCode, null, logs.slice(-4000));
     try {
       const response = await fetch(`${base}/api/health`);
-      if (response.ok) return response.json();
+      if (response.ok) {
+        const health = await response.json();
+        if (!REAL || health.model_loaded) return health;
+      }
     } catch { /* startup */ }
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
@@ -59,7 +67,10 @@ with zipfile.ZipFile(sys.argv[1]) as z:
     assert 'meta.json' not in names and 'source.pdf' not in names
     assert not any(n.startswith('result.') and n != 'result.md' for n in names)
     md = z.read('result.md').decode('utf-8')
-    assert 'Original language page 1' in md and 'Original language page 2' in md
+    if sys.argv[2] == 'fake':
+        assert 'FakeEngine' in md and 'page_0001' in md and 'page_0002' in md
+    else:
+        assert 'End-to-End Sample' in md and 'Section 2' in md
     refs = re.findall(r'!\\[[^\\]]*\\]\\((images/[^)]+)\\)', md)
     assert refs, md
     for ref in refs:
@@ -67,7 +78,7 @@ with zipfile.ZipFile(sys.argv[1]) as z:
         with z.open(ref) as image:
             Image.open(image).verify()
     print(json.dumps({'pages': 2, 'figures': len(refs)}))
-`, [file]));
+`, [file, ENGINE]));
 }
 
 try {
@@ -89,13 +100,14 @@ for i in range(2):
 doc.save(sys.argv[1])
 doc.close()
 `, [PDF]);
+  if (REAL) copyFileSync(path.join(ROOT, 'benchmark_docs/unlimited2/en-mixed.pdf'), PDF);
   const base = `http://127.0.0.1:${await freePort()}`;
   backend = spawn(PYTHON, ['-m', 'uvicorn', 'app.main:app', '--app-dir', 'backend',
     '--host', '127.0.0.1', '--port', new URL(base).port], {
     cwd: ROOT,
     env: {
       ...process.env, DISABLE_DOTENV: '1', DATA_DIR: path.join(DATA, 'data'),
-      OCR_ENGINE: 'unlimited2', OCR_DEVICE: process.env.E2E_OCR_DEVICE || 'cpu', PRELOAD_MODEL: '1',
+      OCR_TEST_MODE: REAL ? '0' : '1', OCR_ENGINE: ENGINE, OCR_DEVICE: process.env.E2E_OCR_DEVICE || 'cpu', PRELOAD_MODEL: '1',
       OPENAI_API_KEY: '', LLM_OPENAI_API_KEY: '', LLM_LOCAL_OPENAI_API_KEY: '',
       OPENAI_BASE_URL: 'https://api.openai.com/v1', LLM_OPENAI_BASE_URL: 'https://api.openai.com/v1',
       LLM_LOCAL_OPENAI_BASE_URL: '', LLM_PROVIDER: 'openai-responses',
@@ -107,7 +119,7 @@ doc.close()
   backend.stderr.on('data', (chunk) => { logs += chunk; });
   const health = await ready(base);
   assert.equal(health.translate_available, false);
-  assert.equal(health.engine, 'unlimited2');
+  assert.equal(health.engine, ENGINE);
   browser = await chromium.launch({ executablePath: process.env.E2E_CHROMIUM_PATH || undefined });
 
   for (const polling of [false, true]) {
@@ -128,7 +140,7 @@ doc.close()
     assert.equal(response.status(), 202);
     const { job_id: id } = await response.json();
     assert.equal((await (await fetch(`${base}/api/jobs/${id}`)).json()).workflow, 'markdown_zip');
-    await page.waitForSelector('#result-section:not([hidden])', { timeout: 60000 });
+    await page.waitForSelector('#result-section:not([hidden])', { timeout: TIMEOUT });
     await page.waitForSelector('#preview-body img', { timeout: 10000 });
     assert.equal(await page.locator('#viewer-open').isVisible(), false);
     assert.equal(await page.locator('[data-tab="qa"]').isVisible(), false);
@@ -156,7 +168,7 @@ doc.close()
       await page.locator('input[name="workflow"][value="reader"]').check();
       await page.setInputFiles('#file-input', PDF);
       await page.click('#upload-btn');
-      await page.waitForSelector('#viewer-open:not([hidden])', { timeout: 60000 });
+      await page.waitForSelector('#viewer-open:not([hidden])', { timeout: TIMEOUT });
       assert.equal(await page.locator('[data-tab="reader"]').isVisible(), true);
       assert.doesNotMatch(await page.locator('#dl-zip').getAttribute('href'), /scope=original/);
       await page.goto(`${base}/#${id}`);

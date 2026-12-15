@@ -1,0 +1,753 @@
+{
+  "baseline": {
+    "390": {
+      "ms": 862,
+      "widths": {},
+      "viewer": {
+        "html": [
+          390,
+          0,
+          0
+        ],
+        ".main": [
+          390,
+          0,
+          0
+        ],
+        "#production-viewer": [
+          390,
+          0,
+          0
+        ],
+        "#reader-content": [
+          389,
+          0,
+          390
+        ],
+        ".viewer-column-source": [
+          389,
+          0,
+          0
+        ],
+        "#viewer-navigation": [
+          269,
+          0,
+          0
+        ]
+      },
+      "hidden_requests": [
+        "/api/jobs",
+        "/api/jobs"
+      ],
+      "requests": [
+        "/api/health",
+        "/api/jobs",
+        "/api/jobs",
+        "/api/jobs/JOB",
+        "/api/jobs",
+        "/api/jobs/JOB/events",
+        "/api/jobs/JOB/files/pages/page_0001.png",
+        "/api/jobs/JOB/files/pages/page_0002.png",
+        "/api/jobs/JOB",
+        "/api/jobs/JOB/outline",
+        "/api/jobs/JOB/html",
+        "/api/jobs/JOB/translate/state?lang=ko",
+        "/api/jobs",
+        "/api/jobs/JOB/viewer/pages?start=1&limit=2&include=alignment",
+        "/api/jobs/JOB/viewer-manifest",
+        "/api/jobs/JOB/page/1",
+        "/api/jobs/JOB/viewer-manifest",
+        "/api/jobs/JOB/page/2"
+      ]
+    },
+    "1187": {
+      "ms": 851,
+      "widths": {
+        "768": {
+          "html": [
+            768,
+            0,
+            0
+          ],
+          ".main": [
+            768,
+            0,
+            0
+          ],
+          "#production-viewer": [
+            736,
+            0,
+            16
+          ],
+          "#reader-content": [
+            734,
+            0,
+            17
+          ],
+          ".viewer-column-source": [
+            734,
+            0,
+            16
+          ],
+          "#viewer-navigation": [
+            0,
+            0,
+            0
+          ]
+        },
+        "1024": {
+          "html": [
+            1024,
+            0,
+            0
+          ],
+          ".main": [
+            704,
+            0,
+            320
+          ],
+          "#production-viewer": [
+            656,
+            0,
+            344
+          ],
+          "#reader-content": [
+            654,
+            0,
+            345
+          ],
+          ".viewer-column-source": [
+            654,
+            0,
+            344
+          ],
+          "#viewer-navigation": [
+            0,
+            0,
+            0
+          ]
+        },
+        "1050": {
+          "html": [
+            1050,
+            0,
+            0
+          ],
+          ".main": [
+            730,
+            0,
+            320
+          ],
+          "#production-viewer": [
+            682,
+            0,
+            344
+          ],
+          "#reader-content": [
+            680,
+            0,
+            345
+          ],
+          ".viewer-column-source": [
+            680,
+            0,
+            344
+          ],
+          "#viewer-navigation": [
+            0,
+            0,
+            0
+          ]
+        },
+        "1051": {
+          "html": [
+            1051,
+            0,
+            0
+          ],
+          ".main": [
+            731,
+            277,
+            320
+          ],
+          "#production-viewer": [
+            683,
+            301,
+            344
+          ],
+          "#reader-content": [
+            388,
+            0,
+            939
+          ],
+          ".viewer-column-source": [
+            578,
+            0,
+            344
+          ],
+          "#viewer-navigation": [
+            0,
+            0,
+            0
+          ]
+        },
+        "1100": {
+          "html": [
+            1100,
+            0,
+            0
+          ],
+          ".main": [
+            780,
+            228,
+            320
+          ],
+          "#production-viewer": [
+            732,
+            252,
+            344
+          ],
+          "#reader-content": [
+            388,
+            0,
+            939
+          ],
+          ".viewer-column-source": [
+            578,
+            0,
+            344
+          ],
+          "#viewer-navigation": [
+            0,
+            0,
+            0
+          ]
+        },
+        "1187": {
+          "html": [
+            1187,
+            0,
+            0
+          ],
+          ".main": [
+            867,
+            141,
+            320
+          ],
+          "#production-viewer": [
+            819,
+            165,
+            344
+          ],
+          "#reader-content": [
+            388,
+            0,
+            939
+          ],
+          ".viewer-column-source": [
+            578,
+            0,
+            344
+          ],
+          "#viewer-navigation": [
+            0,
+            0,
+            0
+          ]
+        },
+        "1280": {
+          "html": [
+            1280,
+            0,
+            0
+          ],
+          ".main": [
+            960,
+            48,
+            320
+          ],
+          "#production-viewer": [
+            912,
+            72,
+            344
+          ],
+          "#reader-content": [
+            388,
+            0,
+            939
+          ],
+          ".viewer-column-source": [
+            578,
+            0,
+            344
+          ],
+          "#viewer-navigation": [
+            0,
+            0,
+            0
+          ]
+        },
+        "1366": {
+          "html": [
+            1366,
+            0,
+            0
+          ],
+          ".main": [
+            1046,
+            0,
+            320
+          ],
+          "#production-viewer": [
+            998,
+            0,
+            344
+          ],
+          "#reader-content": [
+            388,
+            0,
+            953
+          ],
+          ".viewer-column-source": [
+            592,
+            0,
+            344
+          ],
+          "#viewer-navigation": [
+            0,
+            0,
+            0
+          ]
+        },
+        "1600": {
+          "html": [
+            1600,
+            0,
+            0
+          ],
+          ".main": [
+            1280,
+            0,
+            320
+          ],
+          "#production-viewer": [
+            1232,
+            0,
+            344
+          ],
+          "#reader-content": [
+            433,
+            0,
+            1142
+          ],
+          ".viewer-column-source": [
+            781,
+            0,
+            344
+          ],
+          "#viewer-navigation": [
+            0,
+            0,
+            0
+          ]
+        }
+      },
+      "hidden_requests": [
+        "/api/jobs",
+        "/api/jobs",
+        "/api/jobs"
+      ],
+      "requests": [
+        "/api/health",
+        "/api/jobs",
+        "/api/jobs",
+        "/api/jobs/JOB",
+        "/api/jobs",
+        "/api/jobs/JOB/events",
+        "/api/jobs/JOB/files/pages/page_0001.png",
+        "/api/jobs/JOB/files/pages/page_0002.png",
+        "/api/jobs/JOB",
+        "/api/jobs/JOB/outline",
+        "/api/jobs/JOB/html",
+        "/api/jobs/JOB/translate/state?lang=ko",
+        "/api/jobs",
+        "/api/jobs/JOB/viewer/pages?start=1&limit=2&include=alignment",
+        "/api/jobs/JOB/viewer-manifest",
+        "/api/jobs/JOB/page/1",
+        "/api/jobs/JOB/page/2"
+      ]
+    }
+  },
+  "after": {
+    "390": {
+      "ms": 851,
+      "widths": {},
+      "viewer": {
+        "html": [
+          390,
+          0,
+          0
+        ],
+        ".main": [
+          390,
+          0,
+          0
+        ],
+        "#production-viewer": [
+          390,
+          0,
+          0
+        ],
+        "#reader-content": [
+          389,
+          0,
+          390
+        ],
+        ".viewer-column-source": [
+          389,
+          0,
+          0
+        ],
+        "#viewer-navigation": [
+          269,
+          0,
+          -283.5
+        ]
+      },
+      "hidden_requests": [],
+      "requests": [
+        "/api/health",
+        "/api/jobs",
+        "/api/jobs",
+        "/api/jobs/JOB",
+        "/api/jobs",
+        "/api/jobs/JOB/events",
+        "/api/jobs/JOB/files/pages/page_0001.png",
+        "/api/jobs/JOB/files/pages/page_0002.png",
+        "/api/jobs/JOB",
+        "/api/jobs/JOB/outline",
+        "/api/jobs/JOB/html",
+        "/api/jobs/JOB/translate/state?lang=ko",
+        "/api/jobs",
+        "/api/jobs/JOB/viewer/pages?start=1&limit=2&include=alignment",
+        "/api/jobs/JOB/viewer-manifest",
+        "/api/jobs/JOB/page/1",
+        "/api/jobs/JOB/viewer-manifest",
+        "/api/jobs/JOB/page/2"
+      ]
+    },
+    "1187": {
+      "ms": 852,
+      "widths": {
+        "768": {
+          "html": [
+            768,
+            0,
+            0
+          ],
+          ".main": [
+            768,
+            0,
+            0
+          ],
+          "#production-viewer": [
+            736,
+            0,
+            16
+          ],
+          "#reader-content": [
+            734,
+            0,
+            17
+          ],
+          ".viewer-column-source": [
+            734,
+            0,
+            16
+          ],
+          "#viewer-navigation": [
+            0,
+            0,
+            0
+          ]
+        },
+        "1024": {
+          "html": [
+            1024,
+            0,
+            0
+          ],
+          ".main": [
+            704,
+            0,
+            320
+          ],
+          "#production-viewer": [
+            656,
+            0,
+            344
+          ],
+          "#reader-content": [
+            654,
+            0,
+            345
+          ],
+          ".viewer-column-source": [
+            654,
+            0,
+            344
+          ],
+          "#viewer-navigation": [
+            0,
+            0,
+            0
+          ]
+        },
+        "1050": {
+          "html": [
+            1050,
+            0,
+            0
+          ],
+          ".main": [
+            730,
+            0,
+            320
+          ],
+          "#production-viewer": [
+            682,
+            0,
+            344
+          ],
+          "#reader-content": [
+            680,
+            0,
+            345
+          ],
+          ".viewer-column-source": [
+            680,
+            0,
+            344
+          ],
+          "#viewer-navigation": [
+            0,
+            0,
+            0
+          ]
+        },
+        "1051": {
+          "html": [
+            1051,
+            0,
+            0
+          ],
+          ".main": [
+            731,
+            0,
+            320
+          ],
+          "#production-viewer": [
+            683,
+            0,
+            344
+          ],
+          "#reader-content": [
+            681,
+            0,
+            345
+          ],
+          ".viewer-column-source": [
+            681,
+            0,
+            344
+          ],
+          "#viewer-navigation": [
+            0,
+            0,
+            0
+          ]
+        },
+        "1100": {
+          "html": [
+            1100,
+            0,
+            0
+          ],
+          ".main": [
+            780,
+            0,
+            320
+          ],
+          "#production-viewer": [
+            732,
+            0,
+            344
+          ],
+          "#reader-content": [
+            730,
+            0,
+            345
+          ],
+          ".viewer-column-source": [
+            730,
+            0,
+            344
+          ],
+          "#viewer-navigation": [
+            0,
+            0,
+            0
+          ]
+        },
+        "1187": {
+          "html": [
+            1187,
+            0,
+            0
+          ],
+          ".main": [
+            867,
+            0,
+            320
+          ],
+          "#production-viewer": [
+            819,
+            0,
+            344
+          ],
+          "#reader-content": [
+            356,
+            0,
+            806.21875
+          ],
+          ".viewer-column-source": [
+            445,
+            0,
+            344
+          ],
+          "#viewer-navigation": [
+            0,
+            0,
+            0
+          ]
+        },
+        "1280": {
+          "html": [
+            1280,
+            0,
+            0
+          ],
+          ".main": [
+            960,
+            0,
+            320
+          ],
+          "#production-viewer": [
+            912,
+            0,
+            344
+          ],
+          "#reader-content": [
+            397,
+            0,
+            857.875
+          ],
+          ".viewer-column-source": [
+            497,
+            0,
+            344
+          ],
+          "#viewer-navigation": [
+            0,
+            0,
+            0
+          ]
+        },
+        "1366": {
+          "html": [
+            1366,
+            0,
+            0
+          ],
+          ".main": [
+            1046,
+            0,
+            320
+          ],
+          "#production-viewer": [
+            998,
+            0,
+            344
+          ],
+          "#reader-content": [
+            435,
+            0,
+            905.65625
+          ],
+          ".viewer-column-source": [
+            545,
+            0,
+            344
+          ],
+          "#viewer-navigation": [
+            0,
+            0,
+            0
+          ]
+        },
+        "1600": {
+          "html": [
+            1600,
+            0,
+            0
+          ],
+          ".main": [
+            1280,
+            0,
+            320
+          ],
+          "#production-viewer": [
+            1232,
+            0,
+            344
+          ],
+          "#reader-content": [
+            433,
+            0,
+            1142
+          ],
+          ".viewer-column-source": [
+            781,
+            0,
+            344
+          ],
+          "#viewer-navigation": [
+            0,
+            0,
+            0
+          ]
+        }
+      },
+      "hidden_requests": [],
+      "requests": [
+        "/api/health",
+        "/api/jobs",
+        "/api/jobs",
+        "/api/jobs/JOB",
+        "/api/jobs",
+        "/api/jobs/JOB/events",
+        "/api/jobs/JOB/files/pages/page_0001.png",
+        "/api/jobs/JOB/files/pages/page_0002.png",
+        "/api/jobs/JOB",
+        "/api/jobs/JOB/outline",
+        "/api/jobs/JOB/html",
+        "/api/jobs/JOB/translate/state?lang=ko",
+        "/api/jobs",
+        "/api/jobs/JOB/viewer/pages?start=1&limit=2&include=alignment",
+        "/api/jobs/JOB/viewer-manifest",
+        "/api/jobs/JOB/page/1",
+        "/api/jobs/JOB/page/2"
+      ]
+    }
+  }
+}

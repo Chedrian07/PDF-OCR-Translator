@@ -1,0 +1,123 @@
+{
+  "baseline_commit": "0bc96d5e2f7f11f7e202a452ea4c53fc2e418d37",
+  "platform": "Linux x86_64",
+  "backend_python": "3.12.13",
+  "node": "v22.22.1",
+  "pytest": {
+    "backend_python": {
+      "passed": 2504,
+      "skipped": 35,
+      "warnings": 16,
+      "elapsed_s": 268.59
+    },
+    "backend_native_with_tokenizer": {
+      "passed": 2506,
+      "skipped": 33,
+      "warnings": 16,
+      "elapsed_s": 275.44
+    },
+    "native_parity": {
+      "passed": 66,
+      "skipped": 0,
+      "warnings": 0,
+      "elapsed_s": 1.62
+    },
+    "native_fallback": {
+      "passed": 42,
+      "skipped": 1,
+      "warnings": 0,
+      "elapsed_s": 1.16
+    },
+    "mlx_linux_cpu": {
+      "passed": 84,
+      "skipped": 29,
+      "warnings": 15,
+      "elapsed_s": 5.67
+    },
+    "docs_config_release": {
+      "passed": 117,
+      "skipped": 0,
+      "warnings": 1,
+      "elapsed_s": 0.8
+    },
+    "translation_publication": {
+      "passed": 9,
+      "skipped": 0,
+      "warnings": 1,
+      "elapsed_s": 6.45
+    }
+  },
+  "frontend": {
+    "passed": 404,
+    "failed": 0
+  },
+  "chromium": {
+    "mock_full_flow_passed": 120,
+    "cuda_ocr_mock_providers_passed": 119,
+    "markdown_zip_mock_passed": 3,
+    "markdown_zip_cuda_passed": 3,
+    "resilience_passed": [
+      "text visible before alignment",
+      "nine viewport widths and mobile navigation",
+      "hidden tabs skip list polling and refresh on return",
+      "a stalled JSON response body times out and retry opens the requested job",
+      "delayed switch, A to B to A, malformed 200, mismatched ID and 404",
+      "per-document drafts, error restoration and 2,000-character selection request",
+      "canceled question and upload retain a retryable draft and file",
+      "zero translation targets keep the source view and show a reason",
+      "independent PDF progress and cancellation",
+      "deletion and restart restore only the surviving document"
+    ]
+  },
+  "real_ocr_local_mock_translation": {
+    "input": "sample/2504.19874v1.pdf",
+    "pages": 6,
+    "dpi": 150,
+    "passed": 46
+  },
+  "real_ocr": {
+    "input": "en-mixed.pdf",
+    "dpi": 200,
+    "cuda": {
+      "capped_page_at_15_tokens": 1,
+      "cancel_after_first_delta_ms": 25.1,
+      "post_cancel_bytes_match": true,
+      "window_input": "long-32.pdf (first 12 pages)",
+      "window_page_markers": 12,
+      "window_figures": 12
+    },
+    "cpu_first_page": {
+      "dtype": "float32",
+      "threads": 4,
+      "load_s": 7.811,
+      "capped_page_at_14_tokens": 1,
+      "ocr_s_6144_tokens": 34.548,
+      "peak_process_kib": 16197744
+    }
+  },
+  "docker": {
+    "web_smoke": {
+      "native_ops": false,
+      "pages": 2,
+      "figures": 2
+    },
+    "gpu_device_checks": [
+      "2.13.0+cu130 0.28.0+cu130 PCI_BUS_ID 0 1 NVIDIA GeForce RTX 5070 Ti",
+      "PCI_BUS_ID 1 1 NVIDIA GeForce RTX 5060 Ti"
+    ],
+    "cpu_first_page_cold": {
+      "provider": "in-process",
+      "runtime": "torch",
+      "pages": 1,
+      "elapsed_s": 87.51,
+      "markdown_sha256": "8fc55556477e81d2f73b74dbb254b7c8abd184cdcf48eaad4ed4565b8ef8ccca"
+    },
+    "cuda_two_pages_warm_repeat": {
+      "provider": "sglang",
+      "runtime": "sglang-0.5.20.dev13+g75b9b06b02",
+      "pages": 2,
+      "elapsed_s": 2.309,
+      "markdown_sha256": "7ab1054c53c5858d2aa65f2d49dd88b7f0ff7e4bc131e2dfd0a4e71dd7ea7290"
+    }
+  }
+}

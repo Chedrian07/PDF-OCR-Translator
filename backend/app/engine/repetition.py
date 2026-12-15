@@ -37,12 +37,13 @@ _COUNTER_MAX_ALPHA_RATIO = 0.05
 _DIGITS = re.compile(r"\d+")
 _WHITESPACE = re.compile(r"\s+")
 _ATOM = re.compile(r"\w+|[^\w\s]", flags=re.UNICODE)
+_V2_HEADER = r"<BLOCK>\s*[\w-]+(?:<LEVEL[1-6]>)?\s*\[[^<>]{1,300}\]\s*<FORK>"
 _LAYOUT_BLOCK = re.compile(
-    r"<\|(?:ref|det)\|>.*?<\|/(?:ref|det)\|>",
+    _V2_HEADER + r"|<\|(?:ref|det)\|>.*?<\|/(?:ref|det)\|>",
     flags=re.IGNORECASE | re.DOTALL,
 )
 _INCOMPLETE_LAYOUT_BLOCK = re.compile(
-    r"<\|(?:ref|det)\|>[^\n]*\Z",
+    r"(?:<BLOCK>(?![^\n]*<FORK>)|<\|(?:ref|det)\|>)[^\n]*\Z",
     flags=re.IGNORECASE,
 )
 _COUNTER = re.compile(r"#\s*(\d{1,7})\s*\.")
@@ -51,11 +52,10 @@ _PAGE_MARKER = "<PAGE>"
 # 정상 표 페이지는 원문의 대부분이 마크업이라(fidelity.py 실측 p18: 12,716자 중
 # 12,427자가 <table> 마크업) 원문 길이로 세면 토큰 상한보다 먼저 문자 상한에 걸렸다.
 _BUDGET_MARKUP = re.compile(
-    r"<\|(?:ref|det)\|>.*?<\|/(?:ref|det)\|>"
-    r"|</?(?:table|thead|tbody|tfoot|tr|td|th)\b[^<>]*>",
+    _LAYOUT_BLOCK.pattern + r"|</?(?:table|thead|tbody|tfoot|tr|td|th)\b[^<>]*>",
     flags=re.IGNORECASE | re.DOTALL,
 )
-_LAYOUT_OPENERS = (("<|ref|>", "<|/ref|>"), ("<|det|>", "<|/det|>"))
+_LAYOUT_OPENERS = (("<BLOCK>", "<FORK>"), ("<|ref|>", "<|/ref|>"), ("<|det|>", "<|/det|>"))
 # 델타 경계에서 쪼개진 마크업을 닫힐 때까지 보류하는 최대 길이 — 넘으면 내용으로 센다
 _MARKUP_HOLD_CHARS = 512
 

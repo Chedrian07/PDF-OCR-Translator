@@ -1286,6 +1286,7 @@ export const TRANSLATE_KEPT_LABELS = {
   truncated: '출력 잘림',
   timeout: '응답 시간 초과',
   'degenerate-output': '같은 출력 반복(축퇴)',
+  'markdown-structure': 'Markdown 구조 불일치',
   unknown: '원인 미상',
 };
 export const TRANSLATE_SKIP_LABELS = {
@@ -1293,6 +1294,8 @@ export const TRANSLATE_SKIP_LABELS = {
   'already-korean': '이미 한국어',
   'non-linguistic': '수식·기호만',
   identifier: '식별자·코드',
+  'identifier-list': '식별자 목록',
+  code: '코드',
   unreadable: '인식 못 한 줄',
 };
 
@@ -1317,6 +1320,10 @@ export function reasonText(pairs, labels) {
 export function translateKeptSummary(data) {
   const d = data && typeof data === 'object' ? data : null;
   if (!d) return null;
+  if (d.no_targets) {
+    const reason = d.no_target_reason || '번역할 영어 문장이 없습니다. 원문을 유지합니다.';
+    return { kept: 0, skipped: d.skipped || 0, total: 0, text: '영어 번역 대상 0개', detail: reason, tone: '' };
+  }
   const counts = d.counts && typeof d.counts === 'object' ? d.counts : null;
   const keptPairs = reasonPairs(d.kept_reasons);
   const skipPairs = reasonPairs(d.skip_reasons);
@@ -1576,7 +1583,8 @@ export function healthStatus(d) {
   const raw = typeof data.model_load_error === 'string' ? data.model_load_error.trim() : '';
   const loadError = data.model_loaded === false && raw ? raw.slice(0, 300) : '';
   return {
-    loading: data.model_loaded === false && !loadError,
+    loading: data.model_loaded === false && !loadError
+      && (data.preload_model !== false || !!data.worker_job_id || data.provider_health?.status === 'starting'),
     loadError,
     workerDead: data.worker_alive === false,
   };

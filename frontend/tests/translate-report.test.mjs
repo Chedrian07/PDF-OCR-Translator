@@ -113,3 +113,12 @@ test('translateKeptSummary: 안전 필터 거부로 남은 문단은 그 이유�
   assert.equal(s.kept, 2);
   assert.ok(s.detail.includes('번역 API 안전 필터 거부 2'), s.detail);
 });
+
+test('Markdown 구조가 깨진 응답을 원문 유지로 표시한다', () => {
+  const summary = translateKeptSummary({
+    total: 2, kept_reasons: { 'markdown-structure': 2 }, skip_reasons: { code: 1 },
+  });
+  assert.equal(summary.kept, 2);
+  assert.match(summary.detail, /Markdown 구조 불일치 2/);
+  assert.match(summary.detail, /코드 1/);
+});

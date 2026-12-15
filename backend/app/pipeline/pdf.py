@@ -312,7 +312,7 @@ def embedded_page_markdown_local(pdf_path: Path, page_index: int) -> str | None:
         truncated = False
         for block in blocks:
             text = block.text.replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ")
-            # `<PAGE>`·`<|…|>`는 파이프라인 제어 문법이라 textlayer 엔진과 같은 정화를 거친다
+            # `<PAGE>`·`<|…|>`는 파이프라인 제어 문법이라 제어 토큰으로 읽히지 않게 정리한다
             text = sanitize_text(_UNSAFE_TEXT_CONTROLS.sub("", text)).strip()
             if not text:
                 continue
@@ -508,8 +508,10 @@ def render_pdf_pages(
     progress_cb: Callable[[int, int], None] | None = None,
     *,
     should_cancel: Callable[[], bool] | None = None,
+    only_pages: set[int] | None = None,
+    retry_page: int | None = None,
 ) -> list[Path]:
-    """모든 페이지를 pages_dir/page_%04d.png (1-based)로 렌더.
+    """pages_dir/page_%04d.png에 렌더한다. only_pages는 재시도할 쪽 번호(1부터)다.
 
     MuPDF 작업은 PDF 워커 프로세스에서 페이지마다 하나씩 돈다(pdf_worker.run_page — 풀은
     호출 맥락을 따른다: OCR 입력은 ocr, facsimile은 export). 그래서 렌더가 서버의 GIL을 쥐지
@@ -520,9 +522,11 @@ def render_pdf_pages(
     MAX_RENDER_PIXELS를 넘으면 비율을 유지한 채 축소한다. progress_cb의 예외는 그대로
     전파된다(러너의 페이지 사이 취소). should_cancel이 참이 되면 진행 중인 페이지의 워커까지
     끝내고 JobCanceled — 페이지 하나가 수십 초 걸려도 취소가 기다리지 않는다."""
+    from ..storage import atomic_json
     from . import pdf_worker
 
     pages_dir.mkdir(parents=True, exist_ok=True)
+    failures_path = pages_dir / "render_failures.json"
     pool = pdf_worker.current_pool()
     timeout = pdf_worker.page_timeout()
     try:
@@ -545,25 +549,29 @@ def render_pdf_pages(
     timed_out: list[int] = []
     last_err: Exception | None = None
     for i in range(n):
+        if only_pages is not None and i + 1 not in only_pages:
+            continue
         p = pages_dir / f"page_{i + 1:04d}.png"
         try:
             pdf_worker.run_page(
                 "app.pipeline.pdf:render_page_local", pdf_path, i, (p, dpi, n),
-                pool=pool, cancel=should_cancel,
+                pool=pool, cancel=should_cancel, retry_quarantined=retry_page == i + 1,
             )
         except pdf_worker.PdfWorkerCanceled:
             _raise_job_canceled()
-        except pdf_worker.PdfWorkerTimeout as e:  # 격리 메모(PdfPageQuarantined) 포함
-            timed_out.append(i + 1)
-            last_err = e
-            logger.warning("페이지 %d/%d 렌더가 시간 상한을 넘어 흰색 페이지로 대체 (%s)",
-                           i + 1, n, e)
-            _write_blank_page(p, sizes[i], dpi)
         except Exception as e:  # noqa: BLE001 — 페이지 단위 격리(워커 비정상 종료 포함)
-            failed_pages.append(i + 1)
             last_err = e
-            logger.warning("페이지 %d/%d 렌더 실패 (%s: %s) — 흰색 페이지로 대체",
-                           i + 1, n, e.__class__.__name__, str(e)[:200])
+            if isinstance(e, pdf_worker.PdfWorkerTimeout):  # 격리 메모(PdfPageQuarantined) 포함
+                timed_out.append(i + 1)
+                logger.warning("페이지 %d/%d 렌더가 시간 상한을 넘어 흰색 페이지로 대체 (%s)",
+                               i + 1, n, e)
+            else:
+                failed_pages.append(i + 1)
+                logger.warning("페이지 %d/%d 렌더 실패 (%s: %s) — 흰색 페이지로 대체",
+                               i + 1, n, e.__class__.__name__, str(e)[:200])
+            # A preview may arrive before the loop completes, or cancellation
+            # can interrupt it. Record the failure before exposing a blank PNG.
+            atomic_json(failures_path, sorted(failed_pages + timed_out))
             _write_blank_page(p, sizes[i], dpi)
         out.append(p)
         if progress_cb:
@@ -591,6 +599,8 @@ def render_pdf_pages(
             f"대체했습니다 ({_listed_pages(timed_out)}) — 지나치게 복잡한 페이지라 인식 결과가 "
             "비어 있습니다 (PDF_PAGE_TIMEOUT_S)"
         )
+    if not failed_pages and not timed_out:
+        failures_path.unlink(missing_ok=True)
     _write_render_warnings(pages_dir, messages)
     return out
 

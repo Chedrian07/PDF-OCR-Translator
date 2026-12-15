@@ -5,10 +5,8 @@
 "캐시 무효화는 했는데 아무것도 안 지워지는" 조용한 결함이 된다 — 이름을 여기로
 모아 무효화 전략과 생성 전략이 반드시 같은 문자열을 보게 한다.
 
-모든 함수는 `job_dir`(잡 루트)를 받아 Path를 돌려주는 순수 함수다. 파일 존재
-여부는 확인하지 않는다. 예외는 `has_usable_layout` 하나다 — "이 layout을 좌표
-내보내기에 쓸 수 있는가"는 파일 이름이 아니라 **내용**으로만 판정되므로, 그 판정도
-이름과 같은 곳에 둬서 생산자(merge)와 소비자(API·번역)가 같은 기준을 보게 한다.
+원본은 작업 루트, 번역은 publication이 고정한 실행 디렉터리를 기준으로 경로를 만든다.
+레이아웃 사용 가능 여부와 ZIP·페이지 이미지의 완전성 판정도 생산자와 소비자가 공유한다.
 """
 
 from __future__ import annotations
@@ -88,8 +86,8 @@ def layout_has_text_blocks(pages) -> bool:
 
     좌표 layout의 존재 이유는 텍스트 블록이다 — facsimile HTML·번역 PDF·한국어
     레이아웃은 전부 텍스트 블록의 좌표에 번역을 얹는다. image 블록만 있거나
-    blocks가 전부 빈 layout(figure_only 엔진인 OvisOCR2의 옛 잡, 전면 스캔을
-    Tesseract로 읽은 textlayer 잡)은 그 소비자들에게 '원문 래스터만 있는 문서'가
+    blocks가 전부 빈 layout(그림 전용으로 저장된 옛 잡·전면 스캔)은
+    그 소비자들에게 '원문 래스터만 있는 문서'가
     되므로, '레이아웃 없음'과 똑같이 취급해야 텍스트가 사라지지 않는다.
     """
     for page in pages or []:
@@ -257,3 +255,57 @@ def invalidate_language_artifacts(job_dir: Path, lang: str) -> None:
     export_report(job_dir, lang).unlink(missing_ok=True)
     export_dual_pdf(job_dir, lang).unlink(missing_ok=True)
     facsimile_marker(job_dir, lang).unlink(missing_ok=True)
+
+
+def validate_archive(members: list[tuple[Path, str]], *, page_separator: str = "\n\n---\n\n") -> None:
+    """Check both archive scopes, including translated and reference-style images."""
+    from urllib.parse import unquote, urlsplit
+
+    from .page_index import read_markdown_text, read_pages
+    from .render import markdown_tokens
+
+    available = {name for path, name in members if path.is_file() and path.stat().st_size}
+    if "result.md" not in available or len(available) != len(members):
+        raise ValueError("Incomplete archive")
+    for path, name in members:
+        if not name.endswith(".md"):
+            continue
+        pages = read_pages(path, read_markdown_text(path), page_separator)
+        for page in pages:
+            tokens = markdown_tokens(page)
+            while tokens:
+                token = tokens.pop()
+                tokens.extend(token.children or [])
+                if token.type != "image":
+                    continue
+                url = urlsplit(token.attrGet("src") or "")
+                if url.scheme or url.netloc:
+                    continue
+                src = unquote(url.path).removeprefix("./")
+                if src not in available:
+                    raise ValueError("Missing local Markdown image")
+
+
+class RenderFailureRecordError(ValueError):
+    """The failure list exists but cannot be trusted, so no page is verified."""
+
+
+def render_failures(directory: Path) -> set[int]:
+    path = directory / "render_failures.json"
+    try:
+        pages = json.loads(path.read_bytes())
+    except FileNotFoundError:
+        return set()
+    except (OSError, ValueError, RecursionError) as exc:
+        raise RenderFailureRecordError("페이지 렌더 기록을 읽을 수 없습니다") from exc
+    if not isinstance(pages, list) or any(type(n) is not int or n < 1 for n in pages):
+        raise RenderFailureRecordError("페이지 렌더 기록이 손상되었습니다")
+    return set(pages)
+
+
+def display_failures(directory: Path) -> set[int] | None:
+    """Text views can still open. None means that no raster is safe to display."""
+    try:
+        return render_failures(directory)
+    except RenderFailureRecordError:
+        return None

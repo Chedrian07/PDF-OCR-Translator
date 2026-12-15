@@ -11,7 +11,7 @@ function element() {
   const attributes = new Map();
   return {
     disabled: false, hidden: false, dataset: {}, style: {}, textContent: '',
-    classList: { toggle() {} },
+    classList: { toggle() {}, add() {}, remove() {} },
     setAttribute(name, value) { attributes.set(name, value); },
     removeAttribute(name) { attributes.delete(name); },
   };
@@ -200,12 +200,19 @@ function withFailureControls(t) {
 
 const PROXY_500 = "번역 API 오류 (HTTP 500): {'error': {'message': \"litellm.BadRequestError: litellm.Co";
 
+function mockTerminalState(t, status) {
+  t.mock.method(globalThis, 'fetch', async (url) => String(url).includes('/translate/state')
+    ? response(200, { status, error: status === 'error' ? PROXY_500 : null })
+    : response(202, { status: 'running' }));
+}
+
 test('a failed translation keeps its reason next to the restored button after the toast', async (t) => {
   const sources = withFailureControls(t);
-  t.mock.method(globalThis, 'fetch', async () => response(202, { status: 'running' }));
+  mockTerminalState(t, 'error');
 
   await startTranslate();
   sources[0].emit('error', { message: PROXY_500 });
+  await new Promise(setImmediate);
 
   assert.equal(el.translateBtn.hidden, false);
   for (const node of [el.translateError, el.viewerTranslateError]) {
@@ -232,10 +239,11 @@ test('reopening a job whose last translation failed shows the stored reason', as
 
 test('a canceled translation is not shown as a failure', async (t) => {
   const sources = withFailureControls(t);
-  t.mock.method(globalThis, 'fetch', async () => response(202, { status: 'running' }));
+  mockTerminalState(t, 'canceled');
 
   await startTranslate();
   sources[0].emit('error', { message: '번역이 취소되었습니다', canceled: true });
+  await new Promise(setImmediate);
 
   assert.equal(el.translateError.hidden, true);
   assert.equal(el.toast.textContent, '번역이 취소되었습니다.');
@@ -243,9 +251,10 @@ test('a canceled translation is not shown as a failure', async (t) => {
 
 test('the full-screen viewer shows translation progress and a retry clears the old failure', async (t) => {
   const sources = withFailureControls(t);
-  t.mock.method(globalThis, 'fetch', async () => response(202, { status: 'running' }));
+  mockTerminalState(t, 'error');
   await startTranslate();
   sources[0].emit('error', { message: PROXY_500 });
+  await new Promise(setImmediate);
   assert.equal(el.viewerTranslateProgress.hidden, true);
 
   await startTranslate();
@@ -256,4 +265,18 @@ test('the full-screen viewer shows translation progress and a retry clears the o
   assert.equal(el.viewerTranslateProgressFill.style.width, `${(1075 / 2580) * 100}%`);
   assert.equal(el.translateError.hidden, true);
   assert.equal(el.viewerTranslateError.hidden, true);
+});
+
+test('a damaged result never activates downloads even with a stale done status', async (t) => {
+  withFailureControls(t);
+  t.mock.method(globalThis, 'fetch', async () => response(200, {
+    status: 'done', needs_repair: true, last_success: { run_id: 'old' },
+    error: '번역 결과를 다시 생성하세요.',
+  }));
+  await initTranslateForJob();
+  assert.equal(state.translateState, 'error');
+  assert.equal(el.translateBtn.hidden, false);
+  assert.equal(el.langToggle.hidden, true);
+  assert.equal(el.dlDocKo.hidden, true);
+  assert.equal(el.dlPdf.hidden, true);
 });

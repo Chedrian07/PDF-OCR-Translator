@@ -9,7 +9,7 @@
 띄워 같은 --out 디렉터리에 이어서 실행한다 (결과는 endpoint별로 병합·누적).
 
 시간: 측정 전에 health의 model_loaded를 기다리고, --warmup N개 잡(기록 안 함)으로
-콜드 스타트(모델 다운로드·vLLM 컴파일, 첫 요청 수십 초)를 결과에서 뺀다. s/page는
+콜드 스타트(모델 다운로드·SGLang 컴파일, 첫 요청 수십 초)를 결과에서 뺀다. s/page는
 서버 처리 시간(running 관측 → 완료 관측, 오차 ≤ 0.25초)을 페이지 수로 나눈 값이고,
 업로드·큐 대기를 포함한 벽시계는 total_s로 따로 남긴다.
 
@@ -240,7 +240,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--endpoint", action="append", required=True,
-                    metavar="NAME=URL", help="예: ovis=http://127.0.0.1:8002 (반복 가능)")
+                    metavar="NAME=URL", help="예: cuda=http://127.0.0.1:8001 (반복 가능)")
     ap.add_argument("--input", type=Path, required=True, help="PDF 파일 또는 디렉터리")
     ap.add_argument("--out", type=Path, default=Path("bench_out"))
     ap.add_argument("--ground-truth", type=Path, default=None,

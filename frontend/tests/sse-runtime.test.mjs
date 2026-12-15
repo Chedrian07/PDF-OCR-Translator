@@ -452,3 +452,70 @@ test('Markdown cancellation preserves compact service and disables ZIP', async (
   assert.equal(el.dlDoc.hidden, true);
   assert.equal(el.viewerOpen.hidden, true);
 });
+
+test('stalled SSE handshake falls back to polling and ignores events from the closed source', (t) => {
+  setup(t, { fetchImpl: () => new Promise(() => {}) });
+  startStream('job-a');
+  const old = MockEventSource.instances[0];
+  t.mock.timers.tick(20_000);
+  assert.equal(state.fallbackActive, true);
+  old.emit('progress', { status: 'running', phase: 'merge', current_page: 4, total_pages: 4 });
+  assert.equal(state.displayedPhase, 'ocr');
+});
+
+test('hidden tabs defer both list and fallback work', async (t) => {
+  const { calls } = setup(t);
+  document.hidden = true;
+  startFallbackPolling('job-a');
+  t.mock.timers.tick(5000);
+  await flush();
+  assert.deepEqual(calls, []);
+  document.hidden = false;
+  t.mock.timers.tick(1000);
+  await flush();
+  assert(calls.includes('/api/jobs/job-a'));
+});
+
+for (const canceled of [true, false]) {
+  for (const outcome of ['repair', 'valid', 'absent', 'unreachable']) {
+    test(`번역 SSE ${canceled ? '취소' : '오류'} 뒤 서버에서 성공본을 검증한다 (${outcome})`, async (t) => {
+      const { calls } = setup(t, {
+        fetchImpl: () => response(outcome === 'unreachable' ? 503 : 200, {
+          status: canceled ? 'canceled' : 'error', run_id: 'attempt', error: 'failed',
+          last_success: outcome === 'absent' ? null : { run_id: 'verified' },
+          needs_repair: outcome === 'repair',
+        }),
+      });
+      Object.assign(state, {
+        displayedStatus: 'done', translateState: 'running', resultHasLayout: true,
+        translationRunId: 'attempt', lastSuccess: { run_id: 'cached' },
+        resultUrls: { pdf: '/api/jobs/job-a/pdf', documentHtml: '/api/jobs/job-a/document.html' },
+      });
+      connectTranslateEvents('job-a');
+      state.translateEs.emit('error', { message: 'failed', canceled, run_id: 'attempt' });
+      assert.notEqual(state.translateState, 'done');
+      await flush();
+      assert.deepEqual(calls, ['/api/jobs/job-a/translate/state?lang=ko']);
+      const restored = outcome === 'valid';
+      assert.equal(state.translateState === 'done', restored);
+      if (restored) assert.equal(state.translationRunId, 'verified');
+      else assert.equal(state.lastSuccess, null);
+      assert.equal(el.translateBtn.hidden, restored);
+      assert.equal(el.langToggle.hidden, !restored);
+      for (const button of [el.dlDocKo, el.dlPdf, el.viewerDlPdf]) assert.equal(button.hidden, !restored);
+    });
+  }
+}
+
+test('이전 잡의 늦은 번역 상태 응답은 새 잡을 바꾸지 않는다', async (t) => {
+  let resolve;
+  setup(t, { fetchImpl: () => new Promise((done) => { resolve = done; }) });
+  state.translateState = 'running';
+  connectTranslateEvents('job-a');
+  state.translateEs.emit('error', { message: 'failure' });
+  teardownTranslate();
+  Object.assign(state, { currentJobId: 'job-b', translateState: 'none' });
+  resolve(response(200, { status: 'error', last_success: { run_id: 'old' } }));
+  await flush();
+  assert.equal(state.translateState, 'none');
+});

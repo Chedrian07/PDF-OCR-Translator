@@ -84,9 +84,13 @@ if translated:
     assert rendered.tables == original.tables
     with pymupdf.open(sys.argv[3]) as source:
         source_pages = len(source)
-    with pymupdf.open(root / 'translated.pdf') as pdf:
-        assert len(pdf) == source_pages and not pdf.is_encrypted
-        assert any(re.search('[가-힣]', page.get_text()) for page in pdf)
+    for filename in ('translated.pdf', 'comparison.pdf'):
+        with pymupdf.open(root / filename) as pdf:
+            assert len(pdf) == source_pages and not pdf.is_encrypted
+            assert any(re.search('[가-힣]', page.get_text()) for page in pdf)
+    with pymupdf.open(root / 'translated.pdf') as single, pymupdf.open(root / 'comparison.pdf') as dual:
+        assert dual[0].rect.width > single[0].rect.width
+    assert rendered.math and rendered.tables and rendered.images
 print(json.dumps({'valid': True}))
 `, OUT, translated ? '1' : '0', PDF], { encoding: 'utf8', timeout: 60000 });
   assert(result.status === 0, 'Downloaded ZIP/PDF contents failed validation');
@@ -190,6 +194,7 @@ try {
   passed('real-provider-authenticated');
 
   stage = 'browser-translation';
+  const translationStart = Date.now();
   const translating = page.waitForResponse((r) => r.request().method() === 'POST'
     && new URL(r.url()).pathname === `/api/jobs/${id}/translate`);
   await page.click('#translate-btn');
@@ -202,7 +207,12 @@ try {
     if (state.status === 'error') blocked(/인증 실패/.test(String(state.error)) ? 'blocked-auth' : 'blocked-provider');
     await pause(500);
   }
-  assert(state?.status === 'done', 'Real translation must finish');
+  assert(state?.status === 'done' && !state.no_targets, 'Real translation must finish');
+  report.translation_ms = Date.now() - translationStart;
+  report.units = { total: state.total, translated: state.translated, cached: state.cached };
+  const quality = await (await context.request.get(`${base}/api/jobs/${id}/translate/report`)).json();
+  assert.equal(quality.run_id, state.last_success?.run_id);
+  assert.equal(quality.translated + quality.cached + quality.kept_original.length, quality.total);
   await page.waitForSelector('#lang-toggle:not([hidden])');
   await page.click('#lang-ko');
   await page.waitForFunction(() => /[가-힣]/.test(document.getElementById('preview-body')?.innerText || ''));
@@ -219,6 +229,9 @@ try {
   assert(/[가-힣]/.test(readFileSync(path.join(OUT, 'translated.md'), 'utf8')), 'Translated Markdown must contain Korean');
   await apiDownload('archive', 'translated.zip');
   await apiDownload('pdf?lang=ko', 'translated.pdf');
+  await uiDownload('#dl-pdf', 'comparison.pdf');
+  const pdfReport = await (await context.request.get(`${base}/api/jobs/${id}/pdf/report`)).json();
+  assert.equal(pdfReport.run_id, quality.run_id);
   inspectArtifacts(true);
   assert(browserErrors.length === 0, 'Browser must not have unhandled errors');
   passed('translated-html-markdown-zip-pdf-downloads');

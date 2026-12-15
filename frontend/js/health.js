@@ -62,8 +62,8 @@ export function renderHealth(d) {
   state.maxUploadMb = typeof d.max_upload_mb === 'number' ? d.max_upload_mb : undefined;
   state.translateAvailable = typeof d.translate_available === 'boolean' ? d.translate_available : undefined;
   // 모델 로드 여부 — 업로드 영역의 "로딩 중" 안내 표시에 사용 (필드 부재는 로드된 것으로 간주)
-  state.modelLoaded = d.model_loaded === false ? false : true;
   const status = healthStatus(d);
+  state.modelLoaded = !status.loading && !status.loadError && !providerIssue(d);
   state.modelLoadError = status.loadError;
   state.providerIssue = providerIssue(d) || '';
   applyTranslateAvailability(); // 잡 뷰가 열려 있는 동안의 health 갱신도 버튼에 반영

@@ -109,6 +109,7 @@ class SingleFlight:
         with self._cache_lock:
             for ckey in [k for k, v in self.cache.items() if matches(v)]:
                 self.cache.pop(ckey, None)
+                self.prior_hits.discard(ckey)
 
     def acquire(self, key: str) -> tuple[Flight, bool]:
         """키의 flight를 얻는다. (flight, owner) — owner면 이 스레드가 번역을 수행한다."""

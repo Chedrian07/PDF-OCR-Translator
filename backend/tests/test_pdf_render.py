@@ -652,3 +652,24 @@ def test_page_texts_treat_a_quarantined_page_as_empty(tmp_path):
     assert texts is not None and texts[1] == ""
     assert "Sample page 1" in texts[0] and "Sample page 3" in texts[2]
     assert page_plain_texts(tmp_path / "missing.pdf", [0]) is None
+
+
+def test_placeholder_is_marked_before_exposure_even_if_render_is_interrupted(tmp_path, monkeypatch):
+    from app.pipeline import artifacts, pdf
+    from conftest import make_pdf_bytes
+
+    source = tmp_path / "source.pdf"
+    source.write_bytes(make_pdf_bytes(pages=2))
+    directory = tmp_path / "pages"
+
+    def fail(*args):
+        raise RuntimeError("temporary failure")
+
+    def cancel(number, _total):
+        assert number == 1 and artifacts.render_failures(directory) == {1}
+        raise InterruptedError
+
+    monkeypatch.setattr(pdf, "render_page_local", fail)
+    with pytest.raises(InterruptedError):
+        pdf.render_pdf_pages(source, directory, dpi=72, max_pages=2, progress_cb=cancel)
+    assert artifacts.render_failures(directory) == {1}

@@ -10,6 +10,8 @@ export const state = {
   jobsTotal: null,          // 전체 잡 수 (모르면 null)
   jobsLoadingMore: false,   // '더 보기' 요청 중 — 연타·중복 요청 방지
   currentJobId: null,
+  opening: null, // { id, controller } until a validated snapshot replaces the view
+  viewController: null,
   currentWorkflow: 'reader',
   displayedStatus: null,
   displayedPhase: null,   // 마지막 진행 phase — loading→render 전이에서 라이브 뷰 오픈 판정
@@ -21,7 +23,7 @@ export const state = {
   maxUploadMb: undefined,
   translateAvailable: undefined,
   // 엔진 capability 스냅샷 (신규 health 계약 — 구버전 서버는 undefined 유지)
-  healthEngine: undefined,        // 현재 활성 엔진 이름 ('unlimited'|'ovisocr2'|…)
+  healthEngine: undefined,        // 현재 활성 엔진 이름 ('unlimited2' 또는 테스트용 'fake')
   streamGranularity: undefined,   // 'token' | 'page'
   layoutCapability: undefined,    // 'full' | 'figure_only' | 'none'
   modelLoaded: true,              // 모델 로드 여부 — false면 업로드 영역에 로딩 안내
@@ -66,6 +68,7 @@ export const state = {
   sseErrorCount: 0,
   fallbackActive: false,
   fallbackTimer: 0,
+  sseOpeningTimer: 0,
   ssePromoteTimer: 0,     // 폴링 강등 후 SSE 재승격 재시도 타이머
   ssePromoteAttempts: 0,  // 재승격 백오프 단계 — 성공(open)·teardown 시 0으로
   // result tab caches
@@ -74,6 +77,8 @@ export const state = {
   markdownLoaded: false,
   // translation (완료된 잡 결과 화면 전용 — 잡 전환 시 초기화)
   currentLang: 'orig',      // 'orig' | 'ko' — 현재 결과 뷰 언어
+  lastSuccess: null,
+  translationRunId: null,
   translateState: 'none',   // none|running|done|error|canceled
   translateSummary: null,   // 원문 유지/건너뜀 요약 (translateKeptSummary 결과, 없으면 null)
   translateGen: 0,          // 요청/구독 교체 시 이전 비동기 응답 무효화 (A→B→A 전환 포함)
@@ -81,6 +86,8 @@ export const state = {
   translateEs: null,        // 번역 진행 EventSource
   translatePollTimer: 0,    // SSE 불가/실패 시 state 폴링 폴백
   translateSseErrors: 0,
+  translateOpeningTimer: 0,
+  translatePromoteAttempts: 0,
   resultUrls: null,         // { markdown, archive, documentHtml, pdf } — 다운로드 빌드용
   currentBaseName: 'document',
   resultHasLayout: undefined, // r.has_layout(+figure_only 판정 반영) — PDF 내보내기 가드
@@ -161,7 +168,7 @@ export const state = {
   qaRetryTimer: 0,
   translateRetryAt: 0,
   translateRetryTimer: 0,
-  pdfDownloadBusy: false,
+
 };
 
 // 2단계 삭제 확인의 무장(armed) 상태: key → { t: 만료 타이머, btn: 현재 버튼 }.
@@ -186,6 +193,7 @@ export const EL_IDS = {
   uploadModelNoticeText: 'upload-model-notice-text',
   uploadModelNoticeSpinner: 'upload-model-notice-spinner',
   uploadBtn: 'upload-btn',
+  uploadCancel: 'upload-cancel',
   uploadProgress: 'upload-progress',
   uploadProgressFill: 'upload-progress-fill',
   dpiInput: 'dpi-input',
@@ -198,6 +206,10 @@ export const EL_IDS = {
   serviceDescription: 'service-description',
   readerFeatures: 'reader-features',
   jobView: 'job-view',
+  openStatus: 'open-status',
+  openMessage: 'open-message',
+  openCancel: 'open-cancel',
+  openRetry: 'open-retry',
   jobChip: 'job-status-chip',
   jobFilename: 'job-filename',
   jobTime: 'job-time',
@@ -239,6 +251,8 @@ export const EL_IDS = {
   dlDoc: 'dl-doc',
   dlDocKo: 'dl-doc-ko',
   dlPdf: 'dl-pdf',
+  pdfCancel: 'pdf-cancel',
+  viewerPdfCancel: 'viewer-pdf-cancel',
   pdfReport: 'pdf-report',
   pdfReportSummary: 'pdf-report-summary',
   pdfReportList: 'pdf-report-list',
@@ -323,6 +337,7 @@ export const EL_IDS = {
   qaForm: 'qa-form',
   qaInput: 'qa-input',
   qaSend: 'qa-send',
+  qaCancel: 'qa-cancel',
   toast: 'toast',
 };
 

@@ -1,7 +1,6 @@
 # Unlimited-OCR-2 운영 및 검증
 
-이 문서는 v2 전환 이후 OCR 설치·운영의 기준이다. 과거 v1/Ovis/Paddle 측정값은
-새 모델의 성능·품질 근거로 사용하지 않는다.
+설치·장치 선택은 이 문서를, 작업 저장과 번역 버전·복구는 [서비스 구조](SERVICE_ARCHITECTURE.md)를 따른다.
 
 ## 고정 배포물
 
@@ -14,6 +13,7 @@
   `services/unlimited_ocr2/Dockerfile`, `requirements.lock`에 고정했다.
 - 공식 wheel의 torch 2.13 / torchaudio 2.11 의존성 충돌은 `overrides.txt`로
   torch를 공식 OCR 버전에 유지한다. 오디오 추론은 이 서비스에서 사용하지 않는다.
+- CUDA의 torchvision은 torch 2.13.0과 짝이 맞는 0.28.0이다. 이미지 빌드에서 `uv pip check`로 확인한다.
 
 출처: [공식 모델 배포](https://huggingface.co/baidu/Unlimited-OCR-2/tree/c14071b549f4fcab10909f3c4acc6a2edb366947).
 원격 코드를 실행하는 대신 CPU·Metal은 저장소의 검토 가능한 벤더 코드를 읽는다.
@@ -48,29 +48,59 @@ SGLang의 Outlines 0.1.11이 요구하는 DiskCache 5.6.3에는
 읽기는 발견되지 않았으며, `none`에서 문법 제약 요청은 거절된다. 이는 수정 완료
 선언이 아니다. Compose에서 모델 포트를 외부에 공개하지 않고 신뢰하는 OCR 어댑터만
 호출하는 구성을 전제로 하며, SGLang 직접 공개나 관리자·동일 UID 침해는 포함하지 않는다.
-기한 전 업스트림 수정판과 런타임 경로를 다시 검토해야 한다.
+**이 예외는 2026-11-30에 만료되었다.** 새 검토 없이 예외를 연장하지 않았다.
+릴리스 태그 검증과 별도로 의존성 감사 단계에서 검토가 필요하다.
 
 ## 실행
 
+두 웹 서비스가 `ocr-data:/data`와 `hf-cache-v2:/data/hf`를 공유한다. 같은 프로젝트 안에서
+전환하며, 실행 중인 작업이 끝날 때까지 기다린 후 기존 웹 서비스를 먼저 멈춘다. 한 번에
+웹 서비스 하나만 기동한다. 모델 이름은 명령행에 따로 쓰지 않아도 CUDA 의존성으로 시작한다.
+
 ```bash
-cp .env.example .env
-# CPU
-make setup
+cp -n .env.example .env
+# CPU에서 CUDA로 전환
+python3 scripts/check_cuda_environment.py
+docker compose stop ocr-cpu
+docker compose --profile cuda up -d --build ocr-cuda
+docker compose --profile cuda exec -T unlimited-ocr2 python -c 'import torch; print(torch.cuda.get_device_name(0))'
+curl -fsS http://127.0.0.1:8001/api/health
+```
+
+`GPU_DEVICE`는 PCI 버스 순서의 GPU 번호 한 개 또는 고유한 NVIDIA GPU UUID로 지정한다.
+셸 값이 없으면 사전 점검 도구와 벤치마크, Compose가 프로젝트의 `.env`를 읽고, 미지정 시 0이다.
+`CUDA_DEVICE_ORDER=PCI_BUS_ID`, `CUDA_VISIBLE_DEVICES`는 실제 추론을 맡은 `unlimited-ocr2`에
+설정한다. 프로세스 내부의 장치 0은 선택한 카드다. 기동 로그는
+`docker compose --profile cuda logs -f unlimited-ocr2`로 확인한다. `/api/health`의
+`model_loaded`, `runtime`, `model_revision`을 확인하고 카드 이름은 위의 exec 명령으로 확인한다.
+CPU 웹 메모리 기본값은 24g, CUDA 웹 메모리 기본값은 16g다. 이 값은 호스트 RAM 상한이다.
+
+```bash
+# CUDA에서 CPU로 전환
+docker compose --profile cuda stop ocr-cuda unlimited-ocr2
 docker compose up -d --build ocr-cpu
-# CUDA (웹 :8001, 내부 SGLang :10000)
-docker compose --profile cuda up -d --build unlimited-ocr2 ocr-cuda
+curl -fsS http://127.0.0.1:8000/api/health
+```
+
+```bash
 # Apple Silicon: MLX 기본, 명시적 torch Metal도 동일 모델
 make setup-mlx
 make dev
 OCR_DEVICE=metal make dev
 ```
 
-CUDA를 로컬에서 실행할 때는 웹과 모델 런타임을 분리한다.
+CUDA를 로컬에서 실행할 때는 웹과 모델 런타임을 분리한다. 이 명령은 셸의 `GPU_DEVICE`를 사용한다. 첫 기동 전에 빌드 도구와 libnuma, libgomp를 설치한다.
 
 ```bash
 uv venv .venv-sglang --python 3.12
 uv pip sync --python .venv-sglang/bin/python --require-hashes services/unlimited_ocr2/requirements.lock
-.venv-sglang/bin/python services/unlimited_ocr2/launch.py
+uv pip check --python .venv-sglang/bin/python
+export CUDA_HOME="$PWD/.venv-sglang/lib/python3.12/site-packages/nvidia/cu13"
+export PATH="$CUDA_HOME/bin:$PATH"
+export LD_LIBRARY_PATH="$CUDA_HOME/lib:${LD_LIBRARY_PATH:-}"
+test -e "$CUDA_HOME/lib64" || ln -s lib "$CUDA_HOME/lib64"
+test -e "$CUDA_HOME/lib/libcudart.so" || ln -s libcudart.so.13 "$CUDA_HOME/lib/libcudart.so"
+CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES="${GPU_DEVICE:-0}" .venv-sglang/bin/python services/unlimited_ocr2/launch.py
 # 다른 터미널
 cd backend
 DISABLE_DOTENV=1 OCR_ENGINE=unlimited2 OCR_DEVICE=cuda \
@@ -101,8 +131,7 @@ abort한다. SGLang의 내부 문서 창 세션은 wheel의 disconnect/finally �
 CPU·Metal은 직렬화된 공식 생성 루프가 DASH 상태를 복원하며, MLX 캐시는 요청마다 새로 만든다.
 
 출력 길이 제한은 `OutputLimitError`로 페이지별 재처리에 연결한다. 원본 텍스트 레이어는
-충실도 비교와 페이지 정렬에만 사용한다. 실패한 모델 출력은 원본 텍스트/Tesseract로
-대체하지 않는다. 실패 페이지는 경고와 자리표시자를 유지하며 전부 실패하면 작업이 실패한다.
+충실도 비교와 페이지 정렬, 글꼴 크기 측정에 사용한다. 실패한 페이지 전체를 추출 텍스트로 대체하지 않는다. 실패 페이지는 경고와 자리표시자를 유지하며 전부 실패하면 작업이 실패한다.
 유일한 예외는 아래 영역 재처리로도 모델이 끝내 못 읽은 한두 줄이다 — 그 줄은 원본 줄
 이미지와 함께, 출처를 표시해 원본 텍스트를 싣는다(페이지·문단 단위 대체는 하지 않는다).
 
@@ -165,15 +194,19 @@ uv run --extra cpu pytest
 cd ../frontend
 npm test
 npm run test:e2e-mock
+npm run test:e2e-resilience
+npm run test:e2e-markdown
 E2E_BASE_URL=http://127.0.0.1:8001 npm run test:e2e
 ```
 
 실제 번역 공급자까지 쓰는 옵트인 브라우저 검증은 다음 명령이다. `.env`의 등록된
 `OPENAI_`/`TRANSLATE_` 설정만 격리된 테스트 백엔드에 전달하며, 공개 합성 문서를 쓴다.
-인증 실패는 `blocked-auth`, 종료 코드 2로 기록하고 모의 공급자로 대체하지 않는다.
+인증 실패는 `blocked-auth`, 설정 오류는 `blocked-config`, 공급자 장애는
+`blocked-provider`로 기록하고 종료 코드 2를 반환한다. 실행별 기록은
+`tmp/live-e2e-*/report.json`에 남는다. 이 명령은 실제 공급자 비용이 발생할 수 있다.
 
 ```bash
-OCR_SIDECAR_URL=http://127.0.0.1:10000 npm --prefix frontend run test:e2e-live
+E2E_OCR_DEVICE=cuda OCR_SIDECAR_URL=http://127.0.0.1:10000 npm --prefix frontend run test:e2e-live
 ```
 
 모델 포트는 Compose 내부 전용이므로, 이 호스트 하네스는 로컬 SGLang 주소나 해당
@@ -183,12 +216,34 @@ OCR_SIDECAR_URL=http://127.0.0.1:10000 npm --prefix frontend run test:e2e-live
 수식 구분자가 없는 출력은 제한된 문법으로만 조판을 복구한다. 원 모델 출력은 보존하며
 코드·URL·기존 수식은 바꾸지 않는다. 흐린 흰 종이의 모델 입력에는 제한적 명암 확장을,
 직사각형 그림에는 네 변의 픽셀 근거에 따른 경계 정제를 적용한다. 원본 이미지와 해상도는
-유지한다. [최신 검증 기록](UNLIMITED_OCR_2_VALIDATION.md)에 범위와 실제 지표를 남겼다.
+유지한다. [개발 보고서](DEVELOPMENT_REPORT.md)에 범위와 실제 지표를 남겼다.
 
 실모델 비교는 `scripts/benchmark_unlimited2.py`로 PDF를 같은 DPI로 렌더하고 준비 실행
 1회 후 3회를 측정한다. JSON에는 입력·래스터 해시, 실제 GPU, OCR 시간 중앙값,
 첫 텍스트 시간, 페이지 처리량, VRAM 최대값, 페이지 마커와 그림 수를 기록한다.
-`--baseline`은 변경 전 체크아웃의 `PYTHONPATH`와 v1 CUDA 환경에서만 사용한다.
+추론 서버와 같은 호스트에서 같은 `GPU_DEVICE`를 지정한다. PCI 순서와 NVIDIA 인덱스가
+다를 수 있어 사전 점검과 벤치마크는 PCI 순번을 같은 장치 UUID로 변환한다.
+
+```bash
+export GPU_DEVICE=0
+python3 scripts/check_cuda_environment.py
+PYTHONPATH=backend DISABLE_DOTENV=1 backend/.venv/bin/python scripts/benchmark_unlimited2.py \
+  --runtime-url http://127.0.0.1:10000 --pdf benchmark_docs/unlimited2/en-mixed.pdf --out /tmp/ocr-en-mixed
+```
+
+`BENCH_GPU`를 지정하면 측정에만 우선한다. 여기서 숫자는 `nvidia-smi`가 표시하는
+인덱스이며, 고유한 `GPU-…` UUID도 사용할 수 있다. 예를 들어 PCI 0번이 NVIDIA 1번인
+경우 `GPU_DEVICE=0`만 지정하면 1번 카드를 측정한다. `BENCH_GPU=0`까지 지정하면
+NVIDIA 0번 카드의 전체 사용량을 읽게 된다. 원격 추론 서버를 가리키는 URL만으로
+그 서버의 GPU를 확인할 수 없다.
+
+`measurements.json`의 `gpu_device`와 `bench_gpu`는 입력값이고 `gpu_index`, `gpu_uuid`,
+`pci_bus_id`, `gpu`는 확인한 장치다. 각 표본의 인덱스·UUID·PCI 주소를 모두 대조한다.
+장치를 확인하지 못하면 `gpu_error`를 남긴다. 실행별 유효 표본이 없으면
+`vram_samples=0`, `peak_vram_mib=null`과 `vram_error`가 기록된다. 다른 카드의 수치로
+대체하지 않는다. VRAM은 해당 카드 전체의 사용량이므로 같은 카드의 다른 작업도 포함된다.
+
+비교할 체크아웃마다 같은 명령을 실행한 뒤 `score_unlimited2.py`에 두 결과 경로를 전달한다.
 품질 평가는 동일 평가셋의 정답·표 구조·수식·읽기 순서·좌표와 함께 수행해야 한다.
 단순 구조 개수나 텍스트 레이어 유사도만으로 품질 비퇴행을 판정하지 않는다.
 

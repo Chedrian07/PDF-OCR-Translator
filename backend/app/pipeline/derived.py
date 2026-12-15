@@ -21,11 +21,14 @@ import logging
 import os
 import shutil
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
 
 from . import artifacts, pdf_worker
+from .publication import output_dir
+from ..storage import atomic_json
 from .pdf import render_pdf_pages
 from .pdf_export import (
     PDF_EXPORT_FORMAT_VERSION,
@@ -461,7 +464,7 @@ def _read_text_or_none(path: Path) -> str | None:
 def _load_pdf_export_report(job, lang: str) -> dict:
     try:
         loaded = json.loads(
-            artifacts.export_report(job.dir, lang).read_text(encoding="utf-8")
+            artifacts.export_report(output_dir(job, lang), lang).read_text(encoding="utf-8")
         )
         return loaded if isinstance(loaded, dict) else {}
     except (OSError, ValueError):
@@ -542,7 +545,7 @@ def _pdf_export_font_id(settings) -> str:
 
 
 def _font_marker_path(job, lang: str) -> Path:
-    return artifacts.export_font_marker(job.dir, lang)
+    return artifacts.export_font_marker(output_dir(job, lang), lang)
 
 
 # ── 빌드 표식(build stamp): 이 PDF를 무엇으로 만들었는가 ─────────────────────
@@ -574,7 +577,7 @@ def _translated_pdf_inputs(job, lang: str) -> dict | None:
     for path in (
         artifacts.source_pdf(job.dir),
         artifacts.layout(job.dir),
-        artifacts.layout(job.dir, lang),
+        artifacts.layout(output_dir(job, lang), lang),
     ):
         try:
             inputs[path.name] = _file_signature(path)
@@ -601,7 +604,7 @@ def _read_build_stamp(job, lang: str) -> dict | None:
 def _write_build_stamp(job, lang: str, font_id: str, inputs: dict) -> None:
     """빌드 표식을 원자적으로 남긴다. 기록 실패는 다음 요청의 재빌드로만 이어진다."""
     marker = _font_marker_path(job, lang)
-    tmp = artifacts.export_font_marker_tmp(job.dir, lang)
+    tmp = artifacts.export_font_marker_tmp(output_dir(job, lang), lang)
     try:
         tmp.write_text(
             json.dumps(_build_stamp(font_id, inputs), sort_keys=True), encoding="utf-8",
@@ -671,7 +674,8 @@ def _discard_if_deleted(job) -> None:
     판정한다.
     """
     if getattr(job, "delete_requested", False):
-        shutil.rmtree(job.dir, ignore_errors=True)
+        if not getattr(job, "delete_uncertain", False):
+            shutil.rmtree(job.dir, ignore_errors=True)
         raise PdfExportError("삭제된 작업입니다")
 
 
@@ -685,7 +689,7 @@ def _translated_pdf_cache(job, lang: str, font_id: str) -> tuple[bool, Path, dic
     아직 안 써진 찰나를 봐서 '낡음'으로 판정하는데, 그러면 락을 잡고 다시 확인하게
     되므로 안전한 방향의 오판이다.
     """
-    out = artifacts.export_pdf(job.dir, lang)
+    out = artifacts.export_pdf(output_dir(job, lang), lang)
     report = _load_pdf_export_report(job, lang)
     inputs = _translated_pdf_inputs(job, lang)
     current = (
@@ -732,6 +736,7 @@ def _ensure_translated_pdf(job, lang: str, settings, *, build=build_translated_p
         with export_build_slot():
             built = _call_builder(
                 build, job.dir, lang, fontfile=settings.pdf_export_font,
+                **({"output_dir": out.parent} if out.parent != job.dir else {}),
                 message="번역 PDF를 만들 수 없습니다 — PDF 처리 중 오류가 났습니다",
             )
         _discard_if_deleted(job)
@@ -749,7 +754,9 @@ def _ensure_translated_pdf(job, lang: str, settings, *, build=build_translated_p
 
         def _rewarm() -> None:
             try:
-                warm_translated_pdf_async(job, lang, settings, build=build)
+                warm_translated_pdf_async(
+                    job, lang, settings, build=build, writers=getattr(job, "writers", None),
+                )
             except Exception:  # noqa: BLE001 — 재예열 실패가 이미 만든 결과를 깨지 않는다
                 logger.warning("PDF 재예열 시작 실패: %s/%s", job.id, lang, exc_info=True)
 
@@ -778,7 +785,7 @@ def _ensure_dual_pdf(job, lang: str, translated_pdf: Path, *, build=build_dual_p
     캐시 적중 판정은 `_ensure_translated_pdf`와 같은 이유로 락 밖에서 먼저 한다.
     """
     source_pdf = artifacts.source_pdf(job.dir)
-    out = artifacts.export_dual_pdf(job.dir, lang)
+    out = artifacts.export_dual_pdf(output_dir(job, lang), lang)
     if _dual_pdf_cache_current(source_pdf, translated_pdf, out):
         return out
     with _job_render_guard(job.id):
@@ -827,9 +834,42 @@ def _sweep_stale_staging(rendered_dir: Path, lang: str) -> int:
     return removed
 
 
+def retry_source_page(job, number: int, settings, *, render=render_pdf_pages) -> Path:
+    """Re-render one failed or lost source PNG without running OCR again."""
+    directory = artifacts.pages_dir(job.dir)
+    path = artifacts.page_image(directory, number)
+    with _job_render_guard(job.id):
+        _require_job_dir(job)
+        failed = artifacts.render_failures(directory)
+        if path.is_file() and number not in failed:
+            return path
+        if not 1 <= number <= int(job.progress.get("total_pages") or 0):
+            raise PdfExportError("페이지 번호를 확인하세요")
+        directory.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=job.dir, prefix=".page-retry-") as tmp:
+            staging = Path(tmp)
+            with export_build_slot():
+                _render_pages(
+                    render, artifacts.source_pdf(job.dir), staging, dpi=int(job.dpi),
+                    max_pages=settings.max_pages, only_pages={number}, retry_page=number,
+                )
+            _discard_if_deleted(job)
+            fresh = artifacts.page_image(staging, number)
+            if artifacts.render_failures(staging) or not fresh.is_file():
+                raise PdfExportError(f"{number}페이지 이미지를 만들지 못했습니다")
+            os.replace(fresh, path)
+            failed.discard(number)
+            marker = directory / "render_failures.json"
+            if failed:
+                atomic_json(marker, sorted(failed), durable=False)
+            else:
+                marker.unlink(missing_ok=True)
+    return path
+
+
 def _ensure_facsimile_pages(
     job, page_numbers: list[int], lang: str | None, settings,
-    *, render=render_pdf_pages, build=build_translated_pdf,
+    *, render=render_pdf_pages, build=build_translated_pdf, retry_page: int | None = None,
 ) -> Path:
     """HTML의 시각 기준면이 될 페이지 PNG 디렉터리를 보장한다.
 
@@ -843,8 +883,8 @@ def _ensure_facsimile_pages(
             raise PdfExportError("원본 페이지 이미지가 없습니다")
         return pages_dir
 
-    target = artifacts.rendered_dir(job.dir, lang)
-    marker = artifacts.facsimile_marker(job.dir, lang)
+    target = artifacts.rendered_dir(output_dir(job, lang), lang)
+    marker = artifacts.facsimile_marker(output_dir(job, lang), lang)
     memo_key = (job.id, lang)
     # 캐시 적중 판정은 락 밖에서 먼저 한다(_ensure_translated_pdf와 같은 이유) —
     # 이미 렌더해 둔 페이지를 받으러 온 요청이 같은 잡의 다른 빌드(대조 PDF 등)가
@@ -864,11 +904,11 @@ def _ensure_facsimile_pages(
         if _facsimile_valid(memo_key, marker, target, signature, page_numbers):
             return target
         _require_job_dir(job)
-        root = artifacts.rendered_root(job.dir)
+        root = artifacts.rendered_root(output_dir(job, lang))
         # 재생성은 파일 단위로 원자적이어야 한다. 예전에는 기존 PNG를 먼저 지우고
         # 같은 자리에 다시 렌더해, 그 사이 /files 요청이 404나 반쯤 쓰인 이미지를
         # 받았다. 임시 디렉터리에 렌더한 뒤 os.replace로 갈아끼운다.
-        staging = artifacts.facsimile_staging(job.dir, lang)
+        staging = artifacts.facsimile_staging(output_dir(job, lang), lang)
         try:
             # parents=False — 그 사이 삭제된 잡 디렉터리를 되살리지 않는다.
             root.mkdir(exist_ok=True)
@@ -877,35 +917,56 @@ def _ensure_facsimile_pages(
             staging.mkdir()
         except FileNotFoundError as error:
             raise PdfExportError("삭제된 작업입니다") from error
+        pending = target / ".pending.json"
+        wanted = set(page_numbers)
+        # A failed page is absent from the partial cache. Only reuse successful
+        # pages if the signature belongs to exactly the same PDF generation.
+        retry = wanted
+        for info in (pending, marker):
+            try:
+                if json.loads(info.read_bytes()) == signature:
+                    retry = {n for n in wanted if not artifacts.page_image(target, n).is_file()}
+                    break
+            except (OSError, ValueError):
+                continue
         try:
-            # 래스터도 빌드와 같은 전역 상한 아래에 둔다 — 리더 기본 경로는
-            # 빌드 1회 + 전 페이지 래스터 1회인데 예전에는 앞의 절반만 상한을
-            # 받아, 상한 1인데도 서로 다른 잡 4개의 래스터가 함께 돌았다(실측).
-            with export_build_slot():
-                _render_pages(
-                    render, pdf_path, staging, dpi=int(job.dpi), max_pages=settings.max_pages,
-                )
+            if retry:
+                with export_build_slot():
+                    _render_pages(
+                        render, pdf_path, staging, dpi=int(job.dpi), max_pages=settings.max_pages,
+                        only_pages=retry if retry != wanted else None,
+                        retry_page=retry_page if retry_page in retry else None,
+                    )
             _discard_if_deleted(job)
-            fresh = sorted(staging.glob("page_*.png"))
-            for path in fresh:
-                os.replace(path, target / path.name)
-            keep = {path.name for path in fresh}
+            failures = artifacts.render_failures(staging)
+            if (staging / "render_warnings.json").exists() and not failures:
+                raise PdfExportError("페이지 렌더 상태가 불명확합니다. 다시 시도하세요.")
+            ready = {n for n in retry - failures if artifacts.page_image(staging, n).is_file()}
+            missing = retry - ready
+            # A crash while replacing individual PNGs must not leave an old
+            # marker qualifying a mixed set.
+            marker.unlink(missing_ok=True)
+            pending.unlink(missing_ok=True)
+            for n in ready:
+                os.replace(artifacts.page_image(staging, n), artifacts.page_image(target, n))
+            keep = {artifacts.page_image(target, n).name for n in wanted - missing}
             for old in target.glob("page_*.png"):
                 if old.name not in keep:
                     old.unlink(missing_ok=True)
-            tmp = artifacts.facsimile_marker_tmp(job.dir, lang)
-            try:
-                tmp.write_text(json.dumps(signature, sort_keys=True), encoding="utf-8")
-                os.replace(tmp, marker)
-            finally:
-                tmp.unlink(missing_ok=True)
+            if missing:
+                atomic_json(pending, signature, durable=False)
+                _forget_facsimile_memo(job.id, lang)
+                logger.warning("번역 페이지 재렌더 필요: %s %s", job.id, sorted(missing))
+                return target
+            atomic_json(marker, signature, durable=False)
         finally:
             shutil.rmtree(staging, ignore_errors=True)
         _facsimile_memo_set(memo_key, signature, _marker_id(marker))
     return target
 
 
-def _render_pages(render, pdf_path: Path, out_dir: Path, *, dpi: int, max_pages: int) -> None:
+def _render_pages(render, pdf_path: Path, out_dir: Path, *, dpi: int, max_pages: int,
+                  only_pages: set[int] | None = None, retry_page: int | None = None) -> None:
     """번역 PDF 래스터 — 렌더러의 실패(전 페이지 실패·암호화·페이지 상한·시간 상한 누적은
     ValueError, 손상 PDF는 MuPDF 예외)를 사용자용 PdfExportError로 정규화한다.
     예전에는 /page?lang=ko가 이 경우 409 안내 대신 500이었다.
@@ -914,8 +975,11 @@ def _render_pages(render, pdf_path: Path, out_dir: Path, *, dpi: int, max_pages:
     주입된 대역도 그대로 쓸 수 있다). OCR 입력 렌더(ocr 풀)와 서로 기다리지 않는다."""
     try:
         with pdf_worker.pool_scope(pdf_worker.POOL_EXPORT):
+            options = {"only_pages": only_pages} if only_pages is not None else {}
+            if retry_page is not None and pdf_worker.is_quarantined(pdf_path, retry_page - 1):
+                options["retry_page"] = retry_page
             _call_builder(
-                render, pdf_path, out_dir, dpi=dpi, max_pages=max_pages,
+                render, pdf_path, out_dir, dpi=dpi, max_pages=max_pages, **options,
                 message="번역 페이지 이미지를 만들 수 없습니다 — PDF 처리 중 오류가 났습니다",
             )
     except ValueError as error:
@@ -926,6 +990,7 @@ def _facsimile_signature(job, pdf_path: Path, page_numbers: list[int]) -> dict:
     """facsimile 세대 — 원천 PDF의 크기·mtime과 렌더 조건(DPI·페이지 수)."""
     pdf_stat = pdf_path.stat()
     return {
+        "version": 2, "pdf_inode": pdf_stat.st_ino,
         "pdf_size": pdf_stat.st_size,
         "pdf_mtime_ns": pdf_stat.st_mtime_ns,
         "dpi": int(job.dpi),
@@ -1032,7 +1097,9 @@ def _try_facsimile_pages(
 #    예전에는 조용히 버려져 옛 번역 PDF가 다음 무효화 전까지 캐시로 남았다. 진행 중
 #    예열이 끝나면 한 번 더 돈다(캐시가 이미 최신이면 그 회차는 즉시 끝난다).
 _WARM_INFLIGHT: set[tuple[str, str]] = set()
-_WARM_DIRTY: set[tuple[str, str]] = set()
+# A second request may refer to a newer published run. Coalesce requests
+# while remembering which immutable output directory must be warmed next.
+_WARM_DIRTY: dict[tuple[str, str], tuple] = {}
 _WARM_GUARD = threading.Lock()
 # 같은 예열 스레드가 dirty로 다시 도는 최대 회차 — 입력이 계속 바뀌는 병적인
 # 경우에도 스레드가 끝나게 한다(남은 부탁은 다음 요청이 직접 만든다).
@@ -1060,7 +1127,7 @@ def warm_translated_pdf(job, lang: str, settings, *, build=build_translated_pdf)
     return True
 
 
-def warm_translated_pdf_async(job, lang: str, settings, *, build=build_translated_pdf) -> bool:
+def warm_translated_pdf_async(job, lang: str, settings, *, build=build_translated_pdf, writers=None) -> bool:
     """`warm_translated_pdf`를 데몬 스레드에서 돌린다. 새로 시작했으면 True.
 
     같은 (job, lang) 예열이 이미 돌고 있으면 새로 띄우지 않고 dirty로 표시한다 —
@@ -1069,28 +1136,29 @@ def warm_translated_pdf_async(job, lang: str, settings, *, build=build_translate
     key = (job.id, lang)
     with _WARM_GUARD:
         if key in _WARM_INFLIGHT:
-            _WARM_DIRTY.add(key)
+            _WARM_DIRTY[key] = (job, settings, build)
             return False
         _WARM_INFLIGHT.add(key)
 
     def _finish() -> None:
         with _WARM_GUARD:
-            _WARM_DIRTY.discard(key)
+            _WARM_DIRTY.pop(key, None)
             _WARM_INFLIGHT.discard(key)
 
     def _run() -> None:
         rounds = 0
+        current, config, builder = job, settings, build
         try:
             while True:
                 rounds += 1
-                warm_translated_pdf(job, lang, settings, build=build)
+                warm_translated_pdf(current, lang, config, build=builder)
                 # dirty 확인과 inflight 해제를 같은 락에서 한다 — 그 사이에 온 부탁은
                 # dirty로 남아 다음 회차가 되거나, 해제 뒤라면 새 스레드를 띄운다.
                 with _WARM_GUARD:
                     if key not in _WARM_DIRTY:
                         _WARM_INFLIGHT.discard(key)
                         return
-                    _WARM_DIRTY.discard(key)
+                    current, config, builder = _WARM_DIRTY.pop(key)
                     if rounds >= _WARM_MAX_ROUNDS:
                         _WARM_INFLIGHT.discard(key)
                         logger.warning("PDF 예열 재요청이 계속돼 %d회에서 멈춤: %s/%s",
@@ -1101,9 +1169,11 @@ def warm_translated_pdf_async(job, lang: str, settings, *, build=build_translate
             raise
 
     try:
-        threading.Thread(
-            target=_run, name=f"pdf-warm-{job.id}-{lang}", daemon=True,
-        ).start()
+        thread = threading.Thread(target=_run, name=f"pdf-warm-{job.id}-{lang}", daemon=True)
+        if writers is None:
+            thread.start()
+        else:
+            writers.start(thread)
     except BaseException:
         # 스레드를 못 띄우면 inflight 표식이 영구히 남아 이후 예열이 전부 '진행 중'으로
         # 건너뛰어지고 클릭이 헛되이 예열 대기 상한을 받는다 — 표식을 거둔다.

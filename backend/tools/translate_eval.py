@@ -32,13 +32,15 @@ from pathlib import Path
 # app.translate는 순수 파이썬(torch/OCR 비의존) — 계약 API만 사용한다.
 # load_dotenv_file도 순수 파이썬 python-dotenv만 쓰므로 같은 제약을 지킨다.
 from app.config import load_dotenv_file
+from app.pipeline import artifacts, publication
+from app.pipeline.page_index import index_path, read_markdown_text, read_pages
 from app.translate.client import OpenAICompatClient
 from app.translate.glossary import Glossary
 from app.translate.masking import mask, should_skip
-from app.translate.segment import layout_units, split_markdown
+from app.translate.segment import layout_line_map, layout_units, line_runs, map_unit_lines, split_markdown
 from app.translate.types import PROMPT_V, TranslateConfig, cache_key
 
-# 페이지 구분자 — 파이프라인 고정 계약.
+# 메타에 구분자가 없는 구형 잡의 기본값.
 PAGE_SEPARATOR = "\n\n---\n\n"
 
 # 플레이스홀더 잔재 패턴 (과제 명세 그대로). 마스킹 산출물 `<m1 v="…"/>`도 매칭한다.
@@ -70,10 +72,17 @@ class Job:
     cache: dict
     state: dict
     report: dict
+    separator: str = PAGE_SEPARATOR
+    md_pages: list[str] | None = None
+    ko_pages: list[str] | None = None
+    load_error: str = ""
 
 
-def _read_text(p: Path) -> str | None:
-    return p.read_text(encoding="utf-8") if p.is_file() else None
+def _markdown(path: Path, separator: str) -> tuple[str | None, list[str] | None]:
+    if not path.is_file():
+        return None, None
+    text = read_markdown_text(path)
+    return text, read_pages(path, text, separator, strict=index_path(path).is_file())
 
 
 def _read_json(p: Path, default):
@@ -96,21 +105,43 @@ def load_job(job_dir, lang: str = "ko") -> Job:
     번역이 진행 중이어서 일부 파일이 없을 수 있으므로 누락은 None/기본값으로 둔다.
     """
     job_dir = Path(job_dir)
-    tdir = job_dir / "translations" / lang
+    tdir = artifacts.translate_dir(job_dir, lang)
     gpath = tdir / "glossary.json"
     glossary = Glossary.load(gpath) if gpath.is_file() else Glossary()
-    return Job(
+    state = publication.state_for(job_dir, lang)
+    meta = _read_json(job_dir / "meta.json", {})
+    separator = meta.get("page_separator") if isinstance(meta, dict) else None
+    if not isinstance(separator, str) or not separator:
+        separator = PAGE_SEPARATOR
+    job = Job(
         job_dir=job_dir,
         lang=lang,
-        md_text=_read_text(job_dir / "result.md"),
-        ko_text=_read_text(job_dir / f"result.{lang}.md"),
-        layout_pages=_read_json_list(job_dir / "layout.json"),
-        layout_ko_pages=_read_json_list(job_dir / f"layout.{lang}.json"),
+        md_text=None, ko_text=None, separator=separator,
+        layout_pages=_read_json_list(artifacts.layout(job_dir)),
+        layout_ko_pages=None,
         glossary=glossary,
         cache=_read_json(tdir / "units.json", {}) or {},
-        state=_read_json(tdir / "state.json", {}) or {},
-        report=_read_json(tdir / "report.json", {}) or {},
+        state=state, report={},
     )
+    try:
+        if not state and artifacts.translate_state(job_dir, lang).exists():
+            raise ValueError("번역 상태 파일을 확인할 수 없습니다.")
+        if state and not publication.last_success(job_dir, lang, state):
+            raise ValueError("공개된 번역 성공본이 없습니다.")
+        folder = publication.published_dir(job_dir, lang, state)
+        report = _read_json((tdir if folder == job_dir else folder) / "report.json", {})
+        job.report = report if isinstance(report, dict) else {}
+        if folder != job_dir:
+            config = job.report.get("cache_config", {})
+            job.state = {**state, **config, "status": "done", "run_id": folder.name}
+            if isinstance(job.report.get("page_separator"), str):
+                job.separator = job.report["page_separator"]
+        job.md_text, job.md_pages = _markdown(artifacts.markdown(job_dir), job.separator)
+        job.ko_text, job.ko_pages = _markdown(artifacts.markdown(folder, lang), job.separator)
+        job.layout_ko_pages = _read_json_list(artifacts.layout(folder, lang))
+    except (OSError, ValueError) as exc:
+        job.load_error = str(exc)
+    return job
 
 
 # ── 유닛 번역 재구성 (엔진과 동일한 cache_key 재현법) ─────────────────────
@@ -160,6 +191,7 @@ class Recon:
     found: dict = field(default_factory=dict)          # id → 번역문(캐시 적중, 복원본)
     skipped_ids: list = field(default_factory=list)    # skip_reason/should_skip
     kept_ids: list = field(default_factory=list)       # report의 kept_original(원문유지)
+    layout_derived: list[str] = field(default_factory=list)  # layout 번역을 재사용한 Markdown
     unverified_ids: list = field(default_factory=list)  # 캐시 미적중·비skip·비kept = 구버전
 
 
@@ -168,7 +200,7 @@ def reconstruct(job: Job) -> Recon:
     rec = Recon()
     if job.md_text is None:
         return rec
-    md_units = split_markdown(job.md_text, PAGE_SEPARATOR)
+    md_units = split_markdown(job.md_text, job.separator, pages=job.md_pages)
     lay_units = layout_units(job.layout_pages) if job.layout_pages else []
     rec.units = md_units + lay_units
     rec.md_ids = [u.id for u in md_units]
@@ -190,7 +222,7 @@ def reconstruct(job: Job) -> Recon:
     request_variant = str(job.state.get("request_variant", "") or "")
     kept = set(job.report.get("kept_original", []) or [])
     for u in rec.units:
-        if u.skip_reason or should_skip(u.src):
+        if u.skip_reason or u.kind == "fence" or should_skip(u.src):
             rec.skipped_ids.append(u.id)
             continue
         key = unit_cache_key(
@@ -202,12 +234,25 @@ def reconstruct(job: Job) -> Recon:
             reasoning=reasoning,
             request_variant=request_variant,
         )
-        if key in job.cache:
-            rec.found[u.id] = job.cache[key]
-        elif u.id in kept:
+        if u.id in kept:
             rec.kept_ids.append(u.id)         # 원문 유지 유닛 — 캐시에 없는 게 정상
+        elif key in job.cache:
+            rec.found[u.id] = job.cache[key]
         else:
             rec.unverified_ids.append(u.id)   # 구버전 캐시/용어집 표류 → 재현 불가
+    # The engine skips a separate call when translated layout blocks fully
+    # cover the Markdown unit. Do not count that text twice or call it a miss.
+    if rec.unverified_ids and job.layout_pages and job.layout_ko_pages:
+        mapping = layout_line_map(
+            job.layout_pages, job.layout_ko_pages, set(rec.found) | set(rec.skipped_ids),
+        )
+        runs = line_runs(mapping)
+        rec.layout_derived = [
+            uid for uid in rec.unverified_ids if uid.startswith("md:")
+            and map_unit_lines(rec.by_id[uid].src, mapping, runs=runs) is not None
+        ]
+        derived = set(rec.layout_derived)
+        rec.unverified_ids = [uid for uid in rec.unverified_ids if uid not in derived]
     return rec
 
 
@@ -229,7 +274,7 @@ def _count_placeholders(text: str | None) -> int:
 
 
 def _layout_field_diffs(orig_pages: list, ko_pages: list) -> list[str]:
-    """content를 제외한 모든 레이아웃 필드(페이지·블록 수준)의 불일치 목록."""
+    """번역 내용과 원문 유지 사유를 제외한 레이아웃의 불일치 목록."""
     diffs: list[str] = []
     for pi, (op, kp) in enumerate(zip(orig_pages, ko_pages)):
         op_meta = {k: v for k, v in op.items() if k != "blocks"}
@@ -240,6 +285,8 @@ def _layout_field_diffs(orig_pages: list, ko_pages: list) -> list[str]:
         for bi, (o, k) in enumerate(zip(ob, kb)):
             o2 = {kk: vv for kk, vv in o.items() if kk != "content"}
             k2 = {kk: vv for kk, vv in k.items() if kk != "content"}
+            if "preserved" not in o and o.get("content") == k.get("content"):
+                k2.pop("preserved", None)
             if o2 != k2:
                 diffs.append(f"page[{pi}].block[{bi}] 필드")
     return diffs
@@ -251,13 +298,15 @@ def check_hard_invariants(job: Job) -> list[Check]:
     md, ko = job.md_text, job.ko_text
 
     # 1) 페이지 수 (result.md vs result.ko.md)
-    if md is None:
+    if job.load_error:
+        checks.append(Check("페이지 수(md)", False, job.load_error))
+    elif md is None:
         checks.append(Check("페이지 수(md)", False, "result.md 없음"))
     elif ko is None:
         checks.append(Check("페이지 수(md)", False, f"result.{job.lang}.md 없음"))
     else:
-        a = len(md.split(PAGE_SEPARATOR))
-        b = len(ko.split(PAGE_SEPARATOR))
+        a = len(job.md_pages if job.md_pages is not None else md.split(job.separator))
+        b = len(job.ko_pages if job.ko_pages is not None else ko.split(job.separator))
         checks.append(Check("페이지 수(md)", a == b, f"원문 {a} · 번역 {b}"))
 
     # 2) 레이아웃 페이지·블록 수
@@ -430,6 +479,7 @@ def quality_metrics(rec: Recon, glossary: Glossary) -> dict:
     ratio, hangul_n, total_n = hangul_ratio(rec)
     return {
         "found": len(rec.found),
+        "layout_derived": len(rec.layout_derived),
         "skipped": len(rec.skipped_ids),
         "kept_original": len(rec.kept_ids),
         "unverified": len(rec.unverified_ids),
@@ -619,7 +669,7 @@ def format_summary(report: dict) -> str:
 
     q = report["quality"]
     lines.append("\n[품질 지표]")
-    lines.append(f"  재구성: 번역 {q['found']} · 스킵 {q['skipped']} · "
+    lines.append(f"  재구성: 번역 {q['found']} · 레이아웃 재사용 {q['layout_derived']} · 스킵 {q['skipped']} · "
                  f"원문유지 {q['kept_original']} · 미확인 {q['unverified']}"
                  + (f" {q['unverified_ids']}" if q["unverified_ids"] else ""))
     lines.append(f"  합쇼체 등장 {q['hapsyo_count']}회 (유닛 {len(q['hapsyo_units'])}개)")

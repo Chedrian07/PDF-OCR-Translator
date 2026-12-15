@@ -1,10 +1,7 @@
-"""baidu/Unlimited-OCR 실엔진 (벤더링 코드 사용, CPU/CUDA/Metal 공용).
+"""Unlimited-OCR-2 torch adapter for CPU and Metal.
 
-공식 사용 파라미터 (모델 README):
-- 멀티페이지: prompt='<image>Multi page parsing.', image_size=1024,
-  no_repeat_ngram_size=35, ngram_window=1024
-- 단일(gundam): prompt='<image>document parsing.', base_size=1024,
-  image_size=640, crop_mode=True, ngram_window=128
+The application routes CUDA through SGLang. The prompt constants below are
+also imported by the existing MLX adapter.
 """
 
 from __future__ import annotations
@@ -26,6 +23,7 @@ from .base import (
 )
 from .hf_snapshot import pretrained_local_first
 from .objc_pool import autorelease_pool
+from .page_budget import PageOutputLimit, first_capped_page, through_page
 from .repetition import SemanticRepetitionDetector
 
 logger = logging.getLogger(__name__)
@@ -115,16 +113,6 @@ def _apple_chip_name() -> str:
         return out or "Apple Silicon"
     except Exception:
         return "Apple Silicon"
-
-
-class _GenerationOutcome:
-    """한 번의 infer/infer_multi 생성 결과 플래그 — generate_fn 래퍼가 채운다."""
-
-    __slots__ = ("length_capped",)
-
-    def __init__(self) -> None:
-        # EOS 없이 MAX_LENGTH(총 길이 상한)에 닿아 끝났는가 = 출력이 잘림
-        self.length_capped = False
 
 
 def _length_limit_message(max_length: int) -> str:
@@ -272,13 +260,7 @@ class UnlimitedEngine(OCREngine):
         logger.info("모델 로딩 완료")
 
     def _place_model(self, model):
-        """eval → (cuda/mps) P17 융합 MoE 스택 프리빌드 → 디바이스 이동 → MPS 캐시 반환.
-
-        스택은 이동 **전**(가중치가 CPU에 있을 때) 만든다 — expert별 디바이스 버퍼가 생기지
-        않고, 이후 .to()는 이미 디바이스에 있는 스택 뷰를 그대로 둔다(메모리 중복 0).
-        첫 디코드 때 디바이스에서 지연 재스택하던 구 동작은 MPS 힙 단편화로 드라이버
-        메모리 +1.7~3.3GB가 남고 첫 실행 피크가 15~16GB였다(audit MPS-2).
-        OCR_MOE_FUSED=0이면 프리빌드하지 않는다(legacy 개별 가중치 그대로)."""
+        """Place the pinned v2 model and release temporary MPS allocations."""
         model = model.eval().to(self.torch_device)
         self._release_device_cache()
         return model
@@ -321,15 +303,11 @@ class UnlimitedEngine(OCREngine):
         s = self._settings
         repetition = SemanticRepetitionDetector(
             max_page_chars=s.max_page_output_chars,
-            max_page_tokens=s.max_page_output_tokens,
+            max_page_tokens=None,  # token IDs, not decoded marker timing, define each page
             expected_pages=len(image_paths),
         )
 
         class SinkStreamer(TextStreamer):
-            def put(self, value):
-                super().put(value)
-                repetition.feed_tokens(int(value.numel()))
-
             def on_finalized_text(self, text, stream_end=False):
                 if not repetition.feed(text, stream_end=stream_end) and text:
                     sink.on_text(text)
@@ -360,19 +338,30 @@ class UnlimitedEngine(OCREngine):
                 raise JobCanceled()
             if repetition.detected:
                 raise RepetitiveOutputError(repetition.message)
+            forced = res.get("capped_pages") or []
+            capped = forced[0] if forced else first_capped_page(
+                res.get("token_ids", ()), s.max_page_output_tokens or 20000,
+            )
+            if res["finish_reason"] == "page_limit" and not capped:
+                capped = 1
+            if res["finish_reason"] not in ("stop", "length", "page_limit"):
+                raise EngineError("Unknown Unlimited-OCR-2 finish reason")
+            raw = through_page(res["text"], capped) if capped else res["text"]
             images = []
             try:
                 for path in image_paths:
                     with Image.open(path) as img:
                         images.append(img.convert("RGB"))
                 if single:
-                    pages = _split_multi_pages(res["text"])
+                    pages = _split_multi_pages(raw)
                     output = save_results_single("\n".join(pages), images[0], str(out_dir))
                 else:
-                    output = save_results_multi(res["text"], images, str(out_dir))
+                    output = save_results_multi(raw, images, str(out_dir))
             finally:
                 for img in images:
                     img.close()
+            if capped:
+                raise PageOutputLimit(capped, output=None if single else output)
             if res["finish_reason"] == "length":
                 raise OutputLimitError(_length_limit_message(s.max_length),
                                        partial_output=None if single else output)

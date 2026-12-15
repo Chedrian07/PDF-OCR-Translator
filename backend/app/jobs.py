@@ -18,7 +18,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from . import storage
 from .pipeline import artifacts
+from .storage import atomic_json
 
 if TYPE_CHECKING:  # pragma: no cover
     from collections.abc import Callable
@@ -29,6 +31,8 @@ if TYPE_CHECKING:  # pragma: no cover
 logger = logging.getLogger(__name__)
 
 _META_NAME = "meta.json"
+_UNCERTAIN_DELETE = ".delete-uncertain"
+_DELETE_PENDING = ".delete-pending-"
 _EVENT_QUEUE_MAX = 2000
 # EventSource 최초 연결·자동 재연결 전에 생성된 OCR 토큰을 복구한다. 페이지별
 # decoded 문자 상한(16,384) × 최대 200페이지보다 넉넉하고, 단일 OCR 워커라
@@ -52,6 +56,10 @@ _ACTIVITY_MAX_CHANNELS = 4096
 
 class SubscriberLimitError(RuntimeError):
     """SSE 구독자 상한 초과 — 라우트가 503 + Retry-After(재시도)로 옮긴다."""
+
+
+class DeleteUncertainError(OSError):
+    """삭제 표식의 롤백을 확인할 수 없어 원본을 격리했다."""
 
 
 def _now_iso() -> str:
@@ -108,6 +116,7 @@ class Job:
     warnings: list[str] = field(default_factory=list)
     notices: list[str] = field(default_factory=list)
     delete_requested: bool = False
+    delete_uncertain: bool = False  # 쓰기는 중지하되, 늦게 끝난 워커도 원본을 지우면 안 된다.
     # 변환에 사용된 엔진/모델 메타 — 완료 후에도 어떤 모델로 변환했는지 확인 가능.
     # 구버전 meta.json에는 없으므로 복원 시 None 허용 (필드 부재 = 알 수 없음).
     engine: str | None = None
@@ -125,9 +134,8 @@ class Job:
     # 조용한 오답 포함). None = 알 수 없음(호출자가 현재 설정으로 대신한다).
     page_separator: str | None = None
     # 업로드·검증(probe)을 마치고 워커 큐에 제출됐는가 — meta.json에 기록된다.
-    # create()가 업로드 본문을 받기 **전에** queued meta를 쓰므로, 재시작 시 '대기열에
-    # 들어갔지만 시작하지 못한 잡'(다시 제출해도 안전)과 '업로드 도중 죽은 잡'(부분
-    # source.pdf)을 이 표식으로 가른다. 구버전 meta에는 없다(=False, 예전처럼 오류 처리).
+    # 신규 업로드는 검증·제출 전까지 임시 디렉터리에만 존재한다.
+    # 구버전 meta에는 이 표식이 없을 수 있다(부분 업로드이므로 자동 재개 금지).
     submitted: bool = False
     # 워커 큐 제출 순서 키(time.time_ns 기반, 스토어 안에서 단조 증가) — meta.json에 남아 재시작
     # 때 대기 잡을 원래 큐 순서로 다시 제출한다. created_at은 초 단위라 같은 초에 올린 잡은
@@ -281,10 +289,10 @@ class JobStore:
 
     def create(
         self, filename: str, mode: str, dpi: int, engine_info: dict | None = None,
-        page_separator: str | None = None, workflow: str = "reader",
+        page_separator: str | None = None, workflow: str = "reader", *, staged: bool = False,
     ) -> Job:
         job_id = f"j_{uuid.uuid4().hex[:12]}"
-        job_dir = self.jobs_dir / job_id
+        job_dir = self.jobs_dir / (f".incoming-{job_id}" if staged else job_id)
         job_dir.mkdir(parents=True)
         job = Job(
             id=job_id, filename=filename, mode=mode, dpi=dpi, dir=job_dir,
@@ -296,9 +304,14 @@ class JobStore:
             job.model_revision = engine_info.get("model_revision")
             job.provider = engine_info.get("provider")
             job.runtime = engine_info.get("runtime")
-        with self._lock:
-            self._jobs[job_id] = job
-        self.save(job)
+        if not staged:
+            try:
+                with self._lock:
+                    self.save(job)
+                    self._jobs[job_id] = job
+            except OSError:
+                shutil.rmtree(job.dir, ignore_errors=True)
+                raise
         return job
 
     def get(self, job_id: str) -> Job | None:
@@ -328,45 +341,39 @@ class JobStore:
                 raise KeyError(before) from None
         return jobs[:limit], len(jobs) > limit, total
 
-    def queue_position(self, job: Job) -> int | None:
-        """queued 잡의 대기열 위치(1-base): 워커 큐 제출 순서 기준.
-
-        단일 워커 큐는 FIFO 제출 순서인데, 제출(submit)은 업로드 본문 수신이 끝난
-        뒤라 생성 순서와 어긋날 수 있다(큰 파일을 먼저 올리기 시작해도 작은 파일이
-        먼저 제출된다). 그래서 mark_submitted()가 매긴 submit_seq로 센다. 아직
-        제출 전(업로드 중)인 잡은 이미 제출된 잡들 뒤에 오도록 두고, 동률은 _jobs
-        삽입 순서(=create() 호출 순서)로 안정 정렬한다.
-        running/터미널 잡은 None(직렬화 시 필드 생략)."""
-        if job.status != "queued":
-            return None
+    def queue_positions(self) -> dict[str, int]:
+        """FIFO 순번은 목록 전체에서 한 번만 계산한다. 같은 키는 삽입 순서다."""
         with self._lock:
-            if job.id not in self._jobs:
-                return None  # 삭제 경합 — 목록에서 빠졌으면 위치 없음
-            order = sorted(
-                (j.submit_seq if j.submit_seq is not None else _UNSUBMITTED_SEQ, idx, j.id)
-                for idx, j in enumerate(self._jobs.values())
-                if j.status == "queued"
+            queued = sorted(
+                (job for job in self._jobs.values() if job.status == "queued"),
+                key=lambda j: j.submit_seq if j.submit_seq is not None else _UNSUBMITTED_SEQ,
             )
-        for pos, (_seq, _idx, jid) in enumerate(order, start=1):
-            if jid == job.id:
-                return pos
-        return None
+            return {job.id: pos for pos, job in enumerate(queued, 1)}
+
+    def queue_position(self, job: Job) -> int | None:
+        return self.queue_positions().get(job.id) if job.status == "queued" else None
 
     def mark_submitted(self, job: Job) -> None:
-        """워커 큐 제출 순번을 부여한다 — queue_position이 실제 처리 순서를 반영하게.
-
-        제출 표식(submitted)도 meta.json에 남긴다 — 재시작 때 다시 제출할 근거다.
-        기록 실패가 제출 자체를 막지는 않는다(잃는 것은 재시작 후 자동 재제출뿐이다)."""
+        """검증된 PDF와 제출 기록을 함께 공개한다. 실패 시 큐에는 들어가지 않는다."""
         with self._lock:
+            staged = job.dir == self.jobs_dir / f".incoming-{job.id}"
+            if (job.delete_requested or job.status != "queued" or job.claimed
+                    or (not staged and self._jobs.get(job.id) is not job)):
+                raise ValueError("더 이상 제출할 수 없는 작업입니다")
+            order = max(time.time_ns(), self._last_submit_order + 1)
+            pending = dataclasses.replace(job, submitted=True, submit_order=order)
+            self.save(pending)
+            if staged:
+                target = self.jobs_dir / job.id
+                job.dir.rename(target)
+                job.dir = target
+                storage.sync_directory(self.jobs_dir)
             self._submit_seq += 1
+            self._last_submit_order = order
             job.submit_seq = self._submit_seq
-            self._last_submit_order = max(time.time_ns(), self._last_submit_order + 1)
-            job.submit_order = self._last_submit_order
+            job.submit_order = order
             job.submitted = True
-        try:
-            self.save(job)
-        except OSError:
-            logger.warning("제출 표식 기록 실패 — 재시작 시 다시 제출되지 않습니다: %s", job.id)
+            self._jobs[job.id] = job
 
     def claim(self, job: Job) -> bool:
         """워커가 대기 잡의 실행을 맡는다 — 이미 취소됐거나(맡을 것 없음) 맡았으면 False.
@@ -374,7 +381,7 @@ class JobStore:
         try_cancel_queued와 같은 락에서 판정하므로 '취소'와 '실행 시작'이 동시에
         일어나도 정확히 한쪽만 이긴다."""
         with self._lock:
-            if job.status != "queued" or job.claimed:
+            if job.status != "queued" or job.claimed or job.delete_requested:
                 return False
             job.claimed = True
             return True
@@ -386,23 +393,50 @@ class JobStore:
         200쪽 Metal 잡이면 수십 분) queued·대기열 위치·'취소 중…'이 그대로였고, 그
         사이 재시작되면 canceled가 아니라 '서버 재시작으로 중단' 오류로 남았다."""
         with self._lock:
-            if job.status != "queued" or job.claimed:
+            if job.status != "queued" or job.claimed or job.delete_requested:
                 return False
-            job.mark_finished("canceled", message)
-        self.save(job)
-        return True
+            self.finish(job, "canceled", message)
+            return True
 
     def save(self, job: Job) -> None:
-        tmp = job.dir / f".{_META_NAME}.tmp"
+        """접수·실행·마감 기록은 필수다. 실패를 호출자에게 전달한다."""
+        with self._lock:
+            if not job.delete_requested:
+                atomic_json(job.dir / _META_NAME, job.meta())
+
+    def save_progress(self, job: Job) -> None:
         try:
-            tmp.write_text(json.dumps(job.meta(), ensure_ascii=False, indent=1), encoding="utf-8")
-            os.replace(tmp, job.dir / _META_NAME)
-        except OSError as e:
-            # 메타 기록은 best-effort — 디스크 만원(ENOSPC)·권한 오류가 잡 처리
-            # 흐름(특히 오류 마감 경로)이나 워커 스레드를 죽여서는 안 된다.
-            # FileNotFoundError는 삭제 경합이라 정상 경로 — 로그도 남기지 않는다.
-            if not isinstance(e, FileNotFoundError):
-                logger.warning("잡 메타 기록 실패: %s (%s)", job.id, e)
+            with self._lock:
+                if not job.delete_requested:
+                    atomic_json(job.dir / _META_NAME, job.meta(), durable=False)
+        except OSError:
+            logger.warning("잡 메타 기록 실패: %s", job.id, exc_info=True)
+
+    def start(self, job: Job) -> None:
+        with self._lock:
+            pending = dataclasses.replace(job)
+            pending.mark_running()
+            try:
+                self.save(pending)
+            except OSError as exc:
+                raise OSError("작업 실행 상태를 저장하지 못했습니다") from exc
+            job.started_at, job.legacy_warnings = pending.started_at, None
+            job.status = pending.status
+
+    def finish(self, job: Job, status: str, error: str | None = None) -> None:
+        """GET·SSE가 디스크보다 먼저 성공을 관측하지 않도록 한다."""
+        with self._lock:
+            pending = dataclasses.replace(job)
+            pending.mark_finished(status, error)
+            try:
+                self.save(pending)
+            except OSError as exc:
+                if status != "error":
+                    raise OSError("작업 종료 상태를 저장하지 못했습니다") from exc
+                logger.exception("오류 상태 저장 실패: %s", job.id)
+                pending.error = f"작업 상태를 저장하지 못했습니다. {error or ''}"[:2000]
+            job.error, job.finished_at = pending.error, pending.finished_at
+            job.status = pending.status
 
     def _save_preserving_mtime(self, job: Job, meta_path: Path) -> None:
         """meta를 다시 쓰되 mtime은 되돌린다 — 터미널 잡의 meta.json mtime은 TTL GC의
@@ -411,8 +445,8 @@ class JobStore:
             before = meta_path.stat()
         except OSError:
             return
-        self.save(job)
         try:
+            self.save(job)
             os.utime(meta_path, ns=(before.st_atime_ns, before.st_mtime_ns))
         except OSError:
             pass
@@ -421,13 +455,130 @@ class JobStore:
         with self._lock:
             self._jobs.pop(job_id, None)
 
+    def _tombstone(self, job_id: str) -> Path:
+        # 디렉터리 부분 삭제·지연 쓰기와 독립적으로 남아야 한다.
+        return self.jobs_dir / f".deleted-{job_id}"
+
+    def _delete_guard(self, job_id: str) -> Path:
+        return self.jobs_dir / f"{_DELETE_PENDING}{job_id}"
+
+    @staticmethod
+    def _write_delete_record(path: Path, job_id: str) -> None:
+        try:
+            atomic_json(path, {"id": job_id})
+        except storage.DirectorySyncError:
+            logger.warning("삭제 표식 동기화 재시도: %s", job_id)
+            storage.sync_directory(path.parent)
+
+    def _commit_delete(self, job_id: str) -> None:
+        """삭제 표식과 별개로, 미확정인 동안 원본을 보호하는 표식을 유지한다."""
+        guard = self._delete_guard(job_id)
+        marker = self._tombstone(job_id)
+        try:
+            # replace 직후 읽기 전용이 되면 롤백도 격리 이동도 불가능하다.
+            # 두 기록이 모두 남은 경우 재시작 시 guard가 우선한다.
+            self._write_delete_record(guard, job_id)
+            self._write_delete_record(marker, job_id)
+            guard.unlink()
+        except OSError:
+            if not guard.exists():
+                raise  # 첫 교체 전 실패
+            try:
+                # 삭제 표식 제거가 확정되기 전에는 보호 표식을 없애지 않는다.
+                if marker.exists():
+                    marker.unlink()
+                    storage.sync_directory(self.jobs_dir)
+                guard.unlink()
+                storage.sync_directory(self.jobs_dir)
+            except OSError as exc:
+                raise DeleteUncertainError(job_id) from exc
+            raise
+        # 확정 표식은 이미 영속화됐다. 보호 표식 정리가 전원 장애로 되돌아가도
+        # 재기동에서 작업을 다시 공개하지 않고 원본을 격리한다.
+        try:
+            storage.sync_directory(self.jobs_dir)
+        except OSError:
+            logger.warning("삭제 보호 표식 정리 동기화 실패: %s", job_id, exc_info=True)
+
+    def request_delete(self, job: Job) -> None:
+        with self._lock:
+            if job.delete_requested:
+                return
+            if self._jobs.get(job.id, job) is not job:
+                raise KeyError(job.id)
+            try:
+                self._commit_delete(job.id)
+            except DeleteUncertainError:
+                job.delete_uncertain = job.delete_requested = True
+                self._jobs.pop(job.id, None)
+                # 격리 이동까지 실패해도 다음 기동에서 삭제 표식보다 우선한다.
+                try:
+                    atomic_json(job.dir / _UNCERTAIN_DELETE, {"id": job.id})
+                except OSError:
+                    logger.exception("삭제 불확실 표식 기록 실패: %s", job.id)
+                self._quarantine(job.dir)
+                raise
+            job.delete_requested = True
+            self._jobs.pop(job.id, None)
+
+    def _purge(self, path: Path) -> None:
+        try:
+            if path.exists():
+                shutil.rmtree(path)
+            storage.sync_directory(self.jobs_dir)
+            self._tombstone(path.name).unlink(missing_ok=True)
+        except OSError:
+            logger.warning("삭제를 다음 시작 때 재시도합니다: %s", path, exc_info=True)
+
     def delete_dir(self, job: Job) -> None:
-        # 삭제 표식을 먼저 남긴다 — DELETE뿐 아니라 TTL GC도 이 경로라, 진행 중이던
-        # 내보내기 빌더·facsimile 렌더가 끝난 뒤 parents=True로 되살린 디렉터리를
-        # 스스로 치울 근거가 된다(pipeline/derived._discard_if_deleted).
-        job.delete_requested = True
-        shutil.rmtree(job.dir, ignore_errors=True)
-        self.remove(job.id)
+        self.request_delete(job)
+        if not job.delete_uncertain:
+            self._purge(job.dir)
+
+    def _quarantine(self, path: Path) -> None:
+        # 메타가 없거나 잘못돼도 사용자의 원본과 결과를 지우지 않는다.
+        recovery = self.jobs_dir / ".recovery"
+        try:
+            recovery.mkdir(exist_ok=True)
+            target = recovery / path.name
+            if target.exists():
+                target = recovery / f"{path.name}-{uuid.uuid4().hex}"
+            path.rename(target)
+            logger.warning("복구가 필요한 작업을 격리했습니다: %s", target)
+        except OSError:
+            logger.exception("작업 격리 실패, 원위치에서 보존합니다: %s", path)
+
+    def _recover_deletions(self) -> None:
+        for guard in self.jobs_dir.glob(f"{_DELETE_PENDING}j_*"):
+            name = guard.name.removeprefix(_DELETE_PENDING)
+            if not _JOB_DIR_NAME.fullmatch(name):
+                continue
+            path = self.jobs_dir / name
+            if path.is_dir():
+                self._quarantine(path)
+            if not path.exists():
+                self._quarantine(guard)
+        for marker in self.jobs_dir.glob(".deleted-j_*"):
+            name = marker.name.removeprefix(".deleted-")
+            if not _JOB_DIR_NAME.fullmatch(name):
+                continue
+            path = self.jobs_dir / name
+            try:
+                if self._delete_guard(name).exists() or (path / _UNCERTAIN_DELETE).exists():
+                    continue  # load_existing에서 격리한다.
+                # 이름만 남은 표식으로 원본을 지우지 않는다.
+                if json.loads(marker.read_bytes()) != {"id": name}:
+                    raise ValueError("미확정 또는 손상된 삭제 기록입니다")
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError, RecursionError):
+                logger.exception("삭제 기록 확인 실패, 원본 보존: %s", name)
+                if path.is_dir():
+                    self._quarantine(path)
+                if not path.exists():
+                    self._quarantine(marker)
+                continue
+            self._purge(path)
 
     def gc_expired(
         self, ttl_days: int, is_protected: "Callable[[str], bool] | None" = None
@@ -467,7 +618,11 @@ class JobStore:
                 continue
             logger.info("잡 GC: %s 삭제 (status=%s, %.1f일 경과 > TTL %d일)",
                         job.id, job.status, (now - mtime) / 86400, ttl_days)
-            self.delete_dir(job)
+            try:
+                self.delete_dir(job)
+            except OSError:
+                logger.exception("만료 작업 삭제 실패: %s", job.id)
+                continue
             removed += 1
         return removed
 
@@ -486,20 +641,30 @@ class JobStore:
         restored: list[Job] = []
         if not self.jobs_dir.is_dir():
             return restored
+        self._recover_deletions()
         for d in sorted(self.jobs_dir.iterdir()):
-            meta_path = d / _META_NAME
-            if not meta_path.is_file():
-                # meta.json 없는 잡 디렉터리 = 고아다. create()는 mkdir 직후 meta를
-                # 쓰므로 업로드 중인 잡과 구분되고, 기동 시점에는 단일 소유 락
-                # (owner_lock)으로 다른 백엔드가 만드는 중일 수도 없다. 삭제·GC 직후
-                # 끝난 빌더가 되살린 디렉터리(export PDF만 든 것)가 여기 걸린다 —
-                # 목록·GC 어디에도 없어 영구히 남던 것. 잡 ID 형식만 건드린다.
-                if _JOB_DIR_NAME.match(d.name) and d.is_dir() and not d.is_symlink():
-                    logger.info("meta.json 없는 고아 잡 디렉터리 정리: %s", d.name)
-                    shutil.rmtree(d, ignore_errors=True)
+            if not d.is_dir() or d.is_symlink():
                 continue
+            if d.name.startswith(".incoming-") and _JOB_DIR_NAME.fullmatch(d.name[10:]):
+                self._quarantine(d)
+                continue
+            if not _JOB_DIR_NAME.fullmatch(d.name):
+                continue
+            if self._delete_guard(d.name).exists() or (d / _UNCERTAIN_DELETE).exists():
+                self._quarantine(d)
+                continue
+            if self._tombstone(d.name).exists():
+                continue
+            meta_path = d / _META_NAME
             try:
                 m = json.loads(meta_path.read_text(encoding="utf-8"))
+                if (not isinstance(m, dict) or m.get("id") != d.name
+                        or not isinstance(m.get("filename"), str)
+                        or not isinstance(m.get("created_at", ""), str)
+                        or not isinstance(m.get("progress", {}), dict)
+                        or not isinstance(m.get("submitted", False), bool)
+                        or m.get("status", "error") not in ("queued", "running", "done", "error", "canceled")):
+                    raise ValueError("올바르지 않은 작업 메타데이터")
                 warnings = [str(w) for w in m.get("warnings") or []]
                 notices = m.get("notices")
                 legacy_warnings = None
@@ -527,6 +692,10 @@ class JobStore:
                     started_at=m.get("started_at"), finished_at=m.get("finished_at"),
                     legacy_warnings=legacy_warnings,
                 )
+            except (OSError, ValueError, KeyError, TypeError, OverflowError):
+                self._quarantine(d)
+                continue
+            try:
                 if job.page_separator is None and default_page_separator is not None:
                     job.page_separator = default_page_separator
                     self._save_preserving_mtime(job, meta_path)
@@ -554,15 +723,17 @@ class JobStore:
                     self.save(job)
             except Exception:
                 logger.exception("잡 메타 복원 실패: %s", d)
+        def order(job: Job) -> int:
+            return job.submit_order if job.submit_order is not None else _created_order(job.created_at)
+
+        restored.sort(key=lambda job: (order(job), job.id))
         with self._lock:
             for job in restored:
-                if job.submit_order is not None:
-                    # 시계가 뒤로 가도 다시 제출한 잡이 복원한 잡보다 앞서지 않게
-                    self._last_submit_order = max(self._last_submit_order, job.submit_order)
-        return sorted(restored, key=lambda job: (
-            job.submit_order if job.submit_order is not None else _created_order(job.created_at),
-            job.id,
-        ))
+                # 접수 기록은 이미 디스크에 있다. 런타임 순번만 복원한다.
+                self._submit_seq += 1
+                job.submit_seq = self._submit_seq
+                self._last_submit_order = max(self._last_submit_order, order(job))
+        return restored
 
 
 def _int_or_none(value) -> int | None:
@@ -828,8 +999,19 @@ class Worker(threading.Thread):
         return dataclasses.replace(self.settings, page_separator=separator)
 
     def submit(self, job: Job) -> None:
+        with self._state_lock:
+            if self._stopping or (self._stop_requested and self._stop_requested()):
+                raise RuntimeError("서버가 종료 중입니다")
+            self.store.mark_submitted(job)
+            self._enqueue(job)
+
+    def restore(self, jobs: list[Job]) -> None:
+        """워커 시작 전, load_existing이 검증한 대기열을 디스크 쓰기 없이 복구한다."""
+        for job in jobs:
+            self._enqueue(job)
+
+    def _enqueue(self, job: Job) -> None:
         self.cancel_events.setdefault(job.id, threading.Event())
-        self.store.mark_submitted(job)
         self._queue.put(job.id)
 
     def stop(self) -> None:
@@ -891,6 +1073,7 @@ class Worker(threading.Thread):
             # 예외가 새어 나와도 워커 스레드가 죽으면 안 된다. 죽으면 이후 제출되는
             # 모든 잡이 영구 queued로 남고 프로세스 재시작 외에 복구 수단이 없다.
             # cancel_events 정리는 finally로 일원화한다(모든 종료 경로 공통).
+            job = None
             try:
                 job = self.store.get(job_id)
                 if job is None:
@@ -902,25 +1085,19 @@ class Worker(threading.Thread):
                 cancel = self.cancel_events.setdefault(job_id, threading.Event())
                 self._beat()
                 if job.delete_requested or cancel.is_set():
-                    job.mark_finished("canceled", "사용자에 의해 취소되었습니다")
-                    self.store.save(job)
-                    if job.delete_requested:
-                        self.store.delete_dir(job)
-                    else:
+                    self.store.finish(job, "canceled", "사용자에 의해 취소되었습니다")
+                    if not job.delete_requested:
                         self.broker.publish(
                             job_id, "error", {"message": job.error, "canceled": True}
                         )
                     continue
                 try:
                     if not self.engine.loaded:
-                        def _on_wait(note: str, _jid: str = job_id) -> None:
+                        def _on_wait(note: str) -> None:
                             # 모델 로딩 대기를 진행 상태로 알린다 — 프론트가 "모델 로딩
                             # 대기 중…"을 표시하고, 잡이 조용히 멈춘 것처럼 보이지 않게 한다.
-                            self.broker.publish(_jid, "progress", {
-                                "phase": "loading", "status": "queued", "note": note,
-                                "current_page": 0, "total_pages": 0,
-                                "chunk": 0, "total_chunks": 0,
-                            })
+                            job.progress = {**_default_progress(), "phase": "loading", "note": note}
+                            self.broker.publish_progress(job)
 
                         _on_wait("모델 로딩 대기 중…")
                         self.engine.wait_until_ready(cancel, on_wait=_on_wait)
@@ -928,11 +1105,8 @@ class Worker(threading.Thread):
                             self.load_state["error"] = None  # 재시도 성공 — 옛 오류는 무효
                 except JobCanceled:
                     # 대기 중 사용자가 취소 — 오류가 아니라 취소로 마감
-                    job.mark_finished("canceled", "사용자에 의해 취소되었습니다")
-                    self.store.save(job)
-                    if job.delete_requested:
-                        self.store.delete_dir(job)
-                    else:
+                    self.store.finish(job, "canceled", "사용자에 의해 취소되었습니다")
+                    if not job.delete_requested:
                         self.broker.publish(
                             job_id, "error", {"message": job.error, "canceled": True}
                         )
@@ -941,8 +1115,7 @@ class Worker(threading.Thread):
                     logger.exception("엔진 로드 실패")
                     if self.load_state is not None:
                         self.load_state["error"] = str(e)[:500]
-                    job.mark_finished("error", f"모델 로드 실패: {e}"[:2000])
-                    self.store.save(job)
+                    self.store.finish(job, "error", f"모델 로드 실패: {e}"[:2000])
                     self.broker.publish(job_id, "error", {"message": job.error})
                     continue
                 with autorelease_pool(self._drains_objc_pool_per_job()):
@@ -955,10 +1128,11 @@ class Worker(threading.Thread):
                 # 사용자가 치울 수 없다 — 터미널(error)로 마감한다.
                 stuck = self.store.get(job_id)
                 if stuck is not None and stuck.status in ("queued", "running"):
-                    stuck.mark_finished("error", "잡 처리 중 내부 오류가 발생했습니다")
-                    self.store.save(stuck)
+                    self.store.finish(stuck, "error", "잡 처리 중 내부 오류가 발생했습니다")
                     self.broker.publish(job_id, "error", {"message": stuck.error})
             finally:
+                if job is not None and job.delete_requested:
+                    self.store.delete_dir(job)
                 self.cancel_events.pop(job_id, None)
                 if self.current_job_id is not None:
                     self.current_job_id = None

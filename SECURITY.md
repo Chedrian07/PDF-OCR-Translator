@@ -13,9 +13,10 @@ GitHub's private vulnerability reporting or another agreed private channel.
 
 ## Deployment boundaries
 
-- OCR runs locally with `baidu/Unlimited-OCR` — in-process with torch (CPU, CUDA or
-  Apple MPS) or MLX (Apple Silicon), or in the local GPU sidecars (OvisOCR2,
-  PaddleOCR-VL). PDF files, rendered pages, and figures are not sent to an OCR API.
+- OCR uses the pinned `baidu/Unlimited-OCR-2` model. CPU and Apple MPS use torch,
+  Apple Silicon also supports MLX, and CUDA uses the SGLang service.
+  The web backend sends page images to `OCR_SIDECAR_URL` on CUDA. Keep that
+  endpoint on a trusted internal network. Compose leaves its port unpublished.
 - Translation and Q&A may send extracted text to the explicitly configured LLM provider.
   Review the provider and model before enabling these opt-in features. Requests to the
   Responses API (translation and Q&A) carry `store: false`.
@@ -178,20 +179,19 @@ Uploaded PDFs, and the text an OCR model produces from them, are treated as host
   them again.
 - `backend/tests/test_dependency_floor.py` fails if PyMuPDF/MuPDF, Pillow, urllib3 or
   anyio drop below their security-fix versions.
-- Base images are pinned by digest and rebuilt with `apt-get upgrade`. The PaddleOCR-VL
-  sidecar installs a fully pinned, hash-checked lock; the OvisOCR2 sidecar overlays a
-  hash-checked web layer on its digest-pinned vLLM base. GitHub Actions are pinned to full
+- Base images are pinned by digest and rebuilt with `apt-get upgrade`. The SGLang
+  service installs a hash-checked lock and checks the installed packages for
+  compatibility. GitHub Actions are pinned to full
   commit SHAs. Dependabot proposes backend, action and base-image updates weekly.
 
 ## Container hardening
 
 Every service in `docker-compose.yml` runs as uid 1000 with `no-new-privileges` and
-`cap_drop: [ALL]`. All four backends have a process limit (1024). The CPU-image backends
-(`ocr-cpu`, `ocr-ovis`, `ocr-paddle`) also run with a read-only root filesystem — the
+`cap_drop: [ALL]`. Both web backends have a process limit of 1024.
+`ocr-cpu` also runs with a read-only root filesystem — the
 `/data` volume and a 2 GB `/tmp` tmpfs (raise it together with `MAX_UPLOAD_MB`) are the
 only writable paths — and the application code inside the image is root-owned and
-read-only. `ocr-cuda` and the GPU sidecars do not use a read-only root filesystem yet;
-that needs to be validated on a GPU host first.
+read-only. The root filesystems of `ocr-cuda` and `unlimited-ocr2` remain writable.
 
 ## Secret response
 

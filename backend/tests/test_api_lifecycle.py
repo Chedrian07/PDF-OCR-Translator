@@ -689,10 +689,13 @@ def test_duplicate_translate_post_while_running_is_200_running(client, sample_pd
 
     translate_env.setattr("app.api.run_translation", _slow_translation)
     try:
-        assert client.post(f"/api/jobs/{jid}/translate", json={"lang": "ko"}).status_code == 202
+        first = client.post(f"/api/jobs/{jid}/translate", json={"lang": "ko"})
+        assert first.status_code == 202
         again = client.post(f"/api/jobs/{jid}/translate", json={"lang": "ko"})
         assert again.status_code == 200
-        assert again.json() == {"job_id": jid, "lang": "ko", "status": "running"}
+        assert again.json() == {
+            "job_id": jid, "lang": "ko", "status": "running", "run_id": first.json()["run_id"],
+        }
     finally:
         gate.set()
         _wait_translate_idle(client, jid)

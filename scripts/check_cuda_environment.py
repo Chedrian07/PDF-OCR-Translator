@@ -11,7 +11,11 @@
 
 from __future__ import annotations
 
+import csv
 import json
+import os
+import re
+from pathlib import Path
 import shutil
 import subprocess
 import sys
@@ -19,6 +23,11 @@ import sys
 OK = "\033[32m✓\033[0m"
 WARN = "\033[33m⚠\033[0m"
 FAIL = "\033[31m✗\033[0m"
+GPU_QUERY = [
+    "nvidia-smi",
+    "--query-gpu=index,name,memory.total,memory.used,driver_version,compute_cap,pci.bus_id,uuid",
+    "--format=csv,noheader,nounits",
+]
 
 
 def _run(cmd: list[str], timeout: float = 15.0) -> str | None:
@@ -29,37 +38,83 @@ def _run(cmd: list[str], timeout: float = 15.0) -> str | None:
         return None
 
 
+def gpu_device(dotenv: Path | None = None) -> str:
+    """Read only GPU_DEVICE. The shell takes precedence, as in Compose."""
+    if "GPU_DEVICE" in os.environ:
+        return os.environ["GPU_DEVICE"].strip() or "0"
+    path = dotenv or Path(__file__).resolve().parents[1] / ".env"
+    if not path.is_file():
+        return "0"
+    value = "0"
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
+        match = re.match(r"\s*(?:export\s+)?GPU_DEVICE\s*=\s*([^#]*)", line)
+        if match:
+            value = match[1].strip().strip("'\"") or "0"
+    return value
+
+
+def gpu_inventory(raw: str) -> list[dict]:
+    """PCI ordinals are positions in bus order, independent of NVIDIA indices."""
+    gpus = []
+    for row in csv.reader(raw.splitlines(), skipinitialspace=True):
+        idx, name, total_mb, used_mb, driver, cc, bus, uuid = [p.strip() for p in row]
+        if (not re.fullmatch(r"[0-9]+", idx)
+                or not re.fullmatch(r"[0-9A-Fa-f]+:[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}\.[0-7]", bus)
+                or not uuid.startswith("GPU-") or len(uuid) <= 4):
+            raise ValueError("GPU 장치를 식별할 수 없습니다")
+        gpus.append({
+            "index": int(idx), "pci_bus_id": bus, "uuid": uuid, "gpu_name": name, "vram_total_mb": int(float(total_mb)),
+            "vram_used_mb": int(float(used_mb)), "driver": driver, "compute_cap": cc,
+        })
+    def pci_key(gpu):
+        return tuple(int(n, 16) for n in re.split("[:.]", gpu["pci_bus_id"]))
+
+    if (not gpus or len({pci_key(gpu) for gpu in gpus}) != len(gpus)
+            or any(len({gpu[key] for gpu in gpus}) != len(gpus) for key in ("index", "uuid"))):
+        raise ValueError("GPU 목록이 비었거나 장치 식별자가 중복됩니다")
+    return sorted(gpus, key=pci_key)
+
+
+def select_gpu(gpus: list[dict], device: str, *, nvidia_index: bool = False) -> dict:
+    """GPU_DEVICE uses PCI order. BENCH_GPU explicitly names a raw nvidia-smi device."""
+    if device.isascii() and device.isdecimal():
+        number = int(device)
+        if nvidia_index:
+            matches = [gpu for gpu in gpus if gpu["index"] == number]
+        else:
+            matches = gpus[number:number + 1]
+    elif device.startswith("GPU-") and len(device) > 4:
+        matches = [gpu for gpu in gpus if gpu["uuid"].startswith(device)]
+    else:
+        matches = []
+    if len(matches) != 1:
+        raise ValueError("유효한 GPU 번호 하나 또는 고유 GPU UUID를 지정하세요")
+    return matches[0]
+
+
 def check_nvidia_smi() -> dict | None:
     if not shutil.which("nvidia-smi"):
         print(f"{FAIL} nvidia-smi 없음 — NVIDIA 드라이버가 설치되지 않았습니다")
         return None
-    q = _run([
-        "nvidia-smi",
-        "--query-gpu=name,memory.total,memory.used,driver_version,compute_cap",
-        "--format=csv,noheader,nounits",
-    ])
-    if not q:
+    try:
+        gpus = gpu_inventory(_run(GPU_QUERY) or "")
+    except (ValueError, OverflowError, csv.Error):
         print(f"{FAIL} nvidia-smi 질의 실패 — 드라이버/GPU 상태를 확인하세요")
         return None
-    gpus = []
-    for idx, line in enumerate(q.splitlines()):
-        name, total_mb, used_mb, driver, cc = [p.strip() for p in line.split(",")]
-        gpus.append({
-            "index": idx, "gpu_name": name, "vram_total_mb": int(float(total_mb)),
-            "vram_used_mb": int(float(used_mb)), "driver": driver, "compute_cap": cc,
-        })
-        print(f"{OK} GPU {idx}: {name}")
-        print(f"   VRAM: {int(float(total_mb))}MB 총량 / {int(float(used_mb))}MB 사용 중")
-        print(f"   드라이버: {driver} · compute capability: {cc}")
-    if len(gpus) > 1:
-        print(f"{WARN} GPU가 {len(gpus)}개 감지됨 — compose는 CUDA_VISIBLE_DEVICES="
-              "${GPU_DEVICE:-0}로 서빙 카드를 선택합니다. compose가 "
-              "CUDA_DEVICE_ORDER=PCI_BUS_ID를 설정하므로 인덱스는 위(nvidia-smi) "
-              "순서와 일치합니다 — GPU_DEVICE가 의도한 카드인지 확인하세요")
-    # 서빙 대상 = sm_120(Blackwell) 행 우선, 없으면 GPU 0 (JSON 스키마 후방 호환)
-    target = next((g for g in gpus if g["compute_cap"].split(".")[0] == "12"), gpus[0])
+    for ordinal, gpu in enumerate(gpus):
+        print(f"{OK} GPU_DEVICE={ordinal} · {gpu['gpu_name']} · PCI {gpu['pci_bus_id']}")
+        print(f"   VRAM {gpu['vram_total_mb']} MiB / 사용 중 {gpu['vram_used_mb']} MiB")
+        print(f"   드라이버 {gpu['driver']} · compute capability {gpu['compute_cap']}")
+    try:
+        device = gpu_device()
+        target = select_gpu(gpus, device)
+    except (ValueError, OSError):
+        print(f"{FAIL} GPU_DEVICE에 유효한 PCI 순번 하나 또는 고유 GPU UUID를 지정하세요")
+        return None
+    print(f"{OK} 선택한 GPU · {target['gpu_name']} (nvidia-smi {target['index']})")
     info = {k: v for k, v in target.items() if k != "index"}
     info["gpu_index"] = target["index"]
+    info["gpu_device"] = device
     info["gpus"] = gpus
 
     smi = _run(["nvidia-smi"]) or ""
@@ -83,7 +138,7 @@ def check_torch() -> None:
         return
     print(f"{OK} torch {torch.__version__} (CUDA runtime {torch.version.cuda})")
     if not torch.cuda.is_available():
-        print(f"{FAIL} torch.cuda.is_available() == False — 컨테이너 밖이라면 정상일 수 있음")
+        print(f"{WARN} 이 Python 환경은 CUDA를 제공하지 않습니다. SGLang 환경에서 확인하세요.")
         return
     cap = torch.cuda.get_device_capability(0)
     print(f"   torch가 본 GPU: {torch.cuda.get_device_name(0)} (sm_{cap[0]}{cap[1]})")
@@ -123,15 +178,17 @@ def sidecar_compat_warnings(info: dict) -> None:
 def main() -> int:
     print("── GPU / 드라이버 ─────────────────────────────")
     info = check_nvidia_smi()
+    if info is None:
+        return 1
+    os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+    os.environ["CUDA_VISIBLE_DEVICES"] = info["uuid"]
     print("\n── torch ─────────────────────────────────────")
     check_torch()
     print("\n── docker ────────────────────────────────────")
     check_docker_gpu()
-    if info:
-        sidecar_compat_warnings(info)
-        print("\n" + json.dumps(info, ensure_ascii=False))
-        return 0
-    return 1
+    sidecar_compat_warnings(info)
+    print("\n" + json.dumps(info, ensure_ascii=False))
+    return 0
 
 
 if __name__ == "__main__":

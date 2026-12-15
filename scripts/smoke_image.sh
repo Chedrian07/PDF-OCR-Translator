@@ -55,7 +55,7 @@ import json, sys, urllib.request
 health_path, base, expect_version = sys.argv[1], sys.argv[2], sys.argv[3]
 health = json.load(open(health_path))
 assert health["engine"] == "fake" and health["worker_alive"], health
-assert health["native_ops"], "이미지에 네이티브 모듈(uocr_native)이 없다"
+assert health["native_ops"] is False, "기본 이미지에 선택 설치 모듈이 포함되었습니다"
 schema = json.load(urllib.request.urlopen(f"{base}/openapi.json"))
 if expect_version:
     assert schema["info"]["version"] == expect_version, (schema["info"]["version"], expect_version)

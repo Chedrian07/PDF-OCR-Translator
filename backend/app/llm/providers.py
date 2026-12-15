@@ -71,9 +71,56 @@ def _api_error(response: httpx.Response) -> str:
         error = response.json().get("error", {})
         if isinstance(error, dict) and error.get("message"):
             return str(error["message"])[:600]
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, AttributeError):
         pass
     return response.text[:600] or f"HTTP {response.status_code}"
+
+
+def _response_object(response: httpx.Response) -> dict:
+    try:
+        data = response.json()
+    except ValueError as exc:
+        raise LlmError("LLM returned invalid JSON") from exc
+    if (not isinstance(data, dict) or data.get("error")
+            or (data.get("usage") is not None and not isinstance(data["usage"], dict))):
+        raise LlmError("LLM returned an invalid response")
+    return data
+
+
+def _objects(value) -> list[dict]:
+    if not isinstance(value, list) or not all(isinstance(part, dict) for part in value):
+        raise LlmError("LLM returned an invalid response structure")
+    return value
+
+
+def _text(value) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise LlmError("LLM returned a non-text answer")
+    return value
+
+
+def _chat_text(data: dict, provider: str) -> str:
+    choices = _objects(data.get("choices"))
+    if not choices:
+        raise LlmError(f"{provider} returned an empty response")
+    choice = choices[0]
+    reason = choice.get("finish_reason")
+    if reason == "length":
+        raise LlmError(f"{provider} answer was cut off at max_tokens. Ask a narrower question.")
+    if reason not in (None, "stop"):
+        raise LlmError(f"{provider} did not complete the answer")
+    message = choice.get("message")
+    if not isinstance(message, dict):
+        raise LlmError(f"{provider} returned an invalid message")
+    raw = message.get("content")
+    if isinstance(raw, list):
+        raw = "".join(
+            _text(part.get("text")) for part in _objects(raw)
+            if part.get("type") in (None, "text", "output_text")
+        )
+    return _strip_think(_text(raw)).strip()
 
 
 class OpenAIClient:
@@ -138,30 +185,31 @@ class OpenAIClient:
             raise LlmError(f"OpenAI API rejected the request: {_api_error(exc.response)}") from exc
         except httpx.HTTPError as exc:
             raise LlmError(f"OpenAI API request failed: {exc}") from exc
-        return response.json()
+        return _response_object(response)
 
     @staticmethod
     def _responses_text(data: dict[str, Any]) -> str:
-        if isinstance(data.get("output_text"), str) and data["output_text"].strip():
-            return data["output_text"].strip()
+        direct = _text(data.get("output_text")).strip()
         parts: list[str] = []
-        for item in data.get("output", []):
+        for item in _objects(data.get("output", [])):
             if item.get("type") != "message":
                 continue
-            for content in item.get("content", []):
+            if item.get("status") not in (None, "completed"):
+                raise LlmError("OpenAI response was incomplete")
+            for content in _objects(item.get("content", [])):
                 if content.get("type") == "output_text" and content.get("text"):
-                    parts.append(str(content["text"]))
-        return "\n".join(parts).strip()
+                    parts.append(_text(content["text"]))
+        return direct or "\n".join(parts).strip()
 
     @staticmethod
     def _responses_summary(data: dict[str, Any]) -> str | None:
         summaries: list[str] = []
-        for item in data.get("output", []):
+        for item in _objects(data.get("output", [])):
             if item.get("type") != "reasoning":
                 continue
-            for summary in item.get("summary", []):
+            for summary in _objects(item.get("summary", [])):
                 if summary.get("type") == "summary_text" and summary.get("text"):
-                    summaries.append(str(summary["text"]))
+                    summaries.append(_text(summary["text"]))
         return "\n".join(summaries).strip() or None
 
     async def generate(
@@ -202,6 +250,8 @@ class OpenAIClient:
             if reasoning:
                 payload["reasoning"] = reasoning
             data = await self._post("/responses", payload)
+            if data.get("status") not in (None, "completed"):
+                raise LlmError("OpenAI response was incomplete")
             content = self._responses_text(data)
             summary = self._responses_summary(data)
         else:
@@ -217,17 +267,7 @@ class OpenAIClient:
             if thinking and reasoning_effort != "default":
                 payload["reasoning_effort"] = reasoning_effort
             data = await self._post("/chat/completions", payload)
-            message_content = data.get("choices", [{}])[0].get("message", {}).get(
-                "content", ""
-            )
-            if isinstance(message_content, list):
-                content = "\n".join(
-                    str(part.get("text", ""))
-                    for part in message_content
-                    if isinstance(part, dict) and part.get("text")
-                ).strip()
-            else:
-                content = str(message_content).strip()
+            content = _chat_text(data, provider)
             summary = None
 
         if not content:
@@ -332,8 +372,12 @@ class OllamaClient:
         except httpx.HTTPError as exc:
             raise LlmError(f"Local Ollama request failed: {exc}") from exc
 
-        data = response.json()
-        content = str(data.get("message", {}).get("content", "")).strip()
+        data = _response_object(response)
+        if data.get("done") is False or data.get("done_reason") not in (None, "stop"):
+            raise LlmError("Ollama returned an incomplete response")
+        if not isinstance(data.get("message"), dict):
+            raise LlmError("Ollama returned an invalid message")
+        content = _text(data["message"].get("content")).strip()
         if not content:
             raise LlmError("Ollama returned an empty response")
         usage = {
@@ -467,26 +511,8 @@ class LocalOpenAIClient:
         except httpx.HTTPError as exc:
             raise LlmError(f"Local OpenAI-compatible request failed: {exc}") from exc
 
-        data = response.json()
-        choice = (data.get("choices") or [{}])[0]
-        if choice.get("finish_reason") == "length":
-            # 생성이 max_tokens에서 잘렸다 — thinking이 예산과 함께 차감돼 답이 중간에 끊겼거나,
-            # reasoning을 분리하지 않는 서버(llama.cpp --reasoning-format none, LM Studio 분리
-            # 끔)면 content가 태그 없는 원시 사고일 수 있다. 어느 쪽이든 완전한 답처럼 보여
-            # 주지 않는다 — 원시 chain-of-thought 비노출 계약(translate-11).
-            raise LlmError(
-                f"local-openai answer was cut off at max_tokens ({LOCAL_MAX_TOKENS}); "
-                "turn thinking off or ask a narrower question."
-            )
-        message = choice.get("message") or {}
-        raw = message.get("content") or ""
-        if isinstance(raw, list):
-            raw = "".join(
-                str(part.get("text", "")) for part in raw
-                if isinstance(part, dict) and part.get("text")
-            )
-        # reasoning·reasoning_content 필드는 읽지 않는다 — 원시 chain-of-thought 비노출
-        content = _strip_think(str(raw)).strip()
+        data = _response_object(response)
+        content = _chat_text(data, "local-openai")
         if not content:
             raise LlmError("local-openai returned an empty response")
         return GenerationResult(

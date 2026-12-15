@@ -34,6 +34,9 @@ _TOKEN_RE = re.compile(
     r"|(?P<m4>\\\(.*?\\\))"                                 # 인라인 \(..\)
     r"|(?P<k2>`[^`\n]+`)"                                   # 4 인라인 코드
     r"|(?P<g1>!\[[^\]]*\]\([^)\s]*\))"                      # 5 이미지
+    # Markdown inline links and reference labels, including relative paths
+    # and a single level of parentheses in the destination. Keep prose translatable.
+    r"|(?P<u2>(?<=\])(?:\((?:[^()\n]|\([^()\n]*\))*\)|\[[^\]\n]*\]))"
     # 6 HTML 태그 — 속성은 `이름=값` 꼴만, 개행 없이. 종전 `</?[a-zA-Z][^>]*>`는
     #   'If x<y then … A ->'·'a<b holds … c>d'처럼 부등호 사이 산문을 통째로 태그로
     #   삼켜 번역에서 빼 버렸다(보고서에도 안 보임, translate-llm-14).

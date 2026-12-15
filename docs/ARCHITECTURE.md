@@ -1,11 +1,8 @@
-> OCR 구현·설정·복구 정책은 [Unlimited-OCR-2 전환 문서](UNLIMITED_OCR_2.md)가 우선합니다.
-> 아래 v1/sidecar/textlayer 관련 절은 과거 구조 기록이며, 현재는 unlimited2 단일 엔진입니다.
-> 업로드·작업·SSE·번역·내보내기 API 계약은 유지됩니다.
+# 이전 아키텍처와 API 상세 기록
 
-# Unlimited-OCR PDF → Markdown 변환 서비스 — 아키텍처 & API 계약
-
-> 이 문서는 본 프로젝트의 **단일 진실 공급원(SSOT)** 입니다.
-> 백엔드/프론트엔드/네이티브 모듈은 모두 이 문서의 계약을 따릅니다.
+> **현재 계약**은 [서비스 구조와 복구 절차](SERVICE_ARCHITECTURE.md), [Unlimited-OCR-2 운영 문서](UNLIMITED_OCR_2.md) 및 [검증 결과](DEVELOPMENT_REPORT.md)를 참조하세요.
+> 아래는 모델 단일화 전의 기록입니다. 이전 엔진 설치 명령, 서비스 목록, 파일명은 보관용입니다.
+> Apple Silicon 구현·기존 성능 비교와 버전 이력을 보존합니다.
 
 ## 1. 개요
 
@@ -1576,16 +1573,10 @@ auto·cpu·cuda·metal·mlx) 후 엔진 생성. CUDA/MPS/MLX 가용성 검증은
 
 ## 9. C++ 네이티브 모듈 (`native/`, 모듈명 `uocr_native`)
 
-목적: 토큰 생성 핫패스(no-repeat-ngram 배닝)의 C++ 가속.
-**없어도 앱은 동작해야 한다** — `app/native_ops.py`가 임포트 실패 시 순수 파이썬 폴백 사용.
-
-⚠ **앱이 실제로 쓰는 함수는 `banned_ngram_tokens` 하나뿐이다.** `crop_regions`는
-`native/tests/test_parity.py` 말고는 호출자가 없다 — 앱의 figure 크롭은 두 개의
-서로 다른 **파이썬** 경로로 일어난다: sidecar 스택은 `sidecar/materializer.py`의
-PIL `Image.crop`, Unlimited 엔진은 벤더 코드
-`vendor/unlimited_ocr/modeling_unlimitedocr.py`의 PIL `crop`. 두 경로 모두
-`uocr_native`를 import하지 않는다. 아래 9.2는 **모듈의 계약 명세**이지 앱 가속
-경로의 서술이 아니다(잘못 읽으면 "네이티브를 깔면 크롭이 빨라진다"는 오해가 된다).
+현재 기본 웹 이미지는 이 확장을 포함하지 않는다. 별도 실험과 패리티 검사는
+[`make setup-native`](../native/README.md)로 준비한다. `app/native_ops.py`는 확장이 없으면
+순수 파이썬으로 동작한다. v2와 SGLang은 자체 생성 루프를 사용하며, 그림은
+`app/engine/postprocess.py`에서 Pillow로 잘라낸다. 아래 두 함수는 선택 모듈의 계약이다.
 
 ### 9.1 `banned_ngram_tokens(sequence, ngram_size, window) -> ndarray[int64]`
 - 입력: `sequence` 1-D `int64` C-contiguous ndarray (지금까지 생성된 토큰열),
@@ -1620,8 +1611,8 @@ def banned_ngram_tokens_ref(sequence: list[int], ngram_size: int, window: int) -
 - scikit-build-core + pybind11 + CMake(C++17, `-O3`), Python 3.12
 - `native/tests/test_parity.py`: 랜덤 케이스에서 레퍼런스와 완전 일치 검증 (경계: 빈 시퀀스,
   window > len, ngram_size=1, 좌표 0/999, 퇴화 박스)
-- **빌드 의존성은 `==`로 정확 고정**한다(`native/pyproject.toml`). `backend/Dockerfile`이
-  이미지 빌드 시점에 `uv pip install /src/native`로 PEP 517 격리 빌드를 돌리므로,
+- **빌드 의존성은 `==`로 정확 고정**한다(`native/pyproject.toml`). 로컬 선택 설치와
+  CI 패리티 검사에서 PEP 517 격리 빌드를 실행하므로,
   상한 없는 `>=`면 같은 커밋이 날마다 다른 툴체인으로 컴파일된다. 실측(2026-08):
   기존 `scikit-build-core>=0.10`·`pybind11>=2.12`가 **1.0.3·3.1.0**으로 해석됐다
   (둘 다 메이저 2번 건너뜀). 올릴 때는 핀을 고치고 패리티 테스트를 통과시킨 뒤 커밋한다.
@@ -1858,7 +1849,7 @@ def banned_ngram_tokens_ref(sequence: list[int], ngram_size: int, window: int) -
 | 잡 | 내용 |
 |---|---|
 | `backend` | `uv sync --locked --extra cpu` → Noto CJK 설치 → `pytest --cov`(term+xml), coverage.xml 아티팩트 업로드. **네이티브 미설치 = 순수 파이썬 폴백 경로** |
-| `backend-native` | 같은 스위트를 `uv pip install ../native` 후 `.venv/bin/python -m pytest`로 다시 돌린다 — **프로덕션 컨테이너가 실제로 쓰는 조합**. `uocr-native`는 backend 의존성 그래프 밖이라 이 잡이 없으면 `HAVE_NATIVE=True` 경로가 CI에서 0회 실행된다(`test_native_ops.py`의 패리티 검사가 통째로 skip). 설치가 조용히 되돌려지는 것을 막으려고 pytest 앞에 `HAVE_NATIVE` 단언 스텝을 둔다 |
+| `backend-native` | 선택 모듈을 `uv pip install ../native`로 설치하고 `HAVE_NATIVE=True`를 확인한 뒤 `.venv/bin/python -m pytest`로 전체 스위트를 다시 실행한다. |
 | `lint` | `ruff check . ../services` — sidecar는 backend uv.lock에 고정된 ruff를 재사용 |
 | `dependency-audit` | backend `uv.lock`(배포 이미지와 같은 cpu extra)을 `uv export`로 풀어 `pip-audit==2.10.1 --strict`로 검사(torch `+cpu` 같은 로컬 버전 표기는 떼고 감사 — 안 떼면 조용히 빠진다). 수용 권고 9건(torch 2·transformers 7)은 이유 주석과 함께 `--ignore-vuln`, **2027-04-01**이 지나면 잡이 실패한다. 두 sidecar의 `requirements.lock`도 감사하고 `paddlepaddle==3.3.1`은 OSV로 본다. `make audit`(`scripts/dependency_audit.sh`)이 같은 검사를 로컬에서 돌린다(수용 목록·기한·pip-audit 버전이 같은지 계약 테스트가 본다) |
 | `frontend` | `node --test` 단위 테스트 |

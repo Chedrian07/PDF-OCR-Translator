@@ -490,6 +490,8 @@ def _uocr_page_count_guard(logits, gen_ids, expected_pages, page_id, eos_id, max
     if mc > expected_pages:
         keep = logits[eos_id].clone(); logits[:] = -float('inf'); logits[eos_id] = keep
     elif 0 < max_page_tokens <= st['page_len']:
+        # Local patch: record a forced boundary before EOS or PAGE hides it.
+        st.setdefault('capped_pages', []).append(max(1, mc))
         tid = page_id if mc < expected_pages else eos_id
         keep = logits[tid].clone(); logits[:] = -float('inf'); logits[tid] = keep
     elif mc < expected_pages:
@@ -1097,7 +1099,8 @@ class UnlimitedOCRForCausalLM(DeepseekV2ForCausalLM):
                 streamer.end()
         text = tokenizer.decode(gen, skip_special_tokens=False)
         return {'text': text, 'token_ids': gen, 'prompt_token_ids': prompt_ids,
-                'finish_reason': finish, 'num_pages_out': gen.count(page_id),
+                'finish_reason': 'page_limit' if guard_st.get('capped_pages') else finish,
+                'capped_pages': guard_st.get('capped_pages', []), 'num_pages_out': gen.count(page_id),
                 'expected_pages': expected_pages, 'time': time.time() - t0,
                 'prefill_time': (t_first - t0) if t_first else None}
 

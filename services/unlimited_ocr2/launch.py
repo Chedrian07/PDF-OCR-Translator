@@ -1,4 +1,4 @@
-"""Resolve a pinned snapshot and run the official Unlimited-OCR-2 SGLang wheel."""
+"""Resolve a pinned snapshot and start the OCR-only build of the pinned SGLang wheel."""
 
 import argparse
 import json
@@ -97,9 +97,9 @@ def command(argv=None):
 
 
 if __name__ in {"__main__", "__mp_main__"}:
-    # Outlines requires DiskCache to be installed, but OCR never needs it.
-    # Reject imports in this interpreter and in spawned Python workers.
+    # Keep optional modules from a user site out of the server and its workers.
     sys.modules["diskcache"] = None
+    sys.modules["orjson"] = None
 
 if __name__ == "__main__":
     sys.argv[1:] = command()

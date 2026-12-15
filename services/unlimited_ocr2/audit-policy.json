@@ -1,5 +1,5 @@
 {
-  "disabled_diskcache_version": "5.6.4",
+  "ocr_wheel_sha256": "fd3cb9b987d5cbeeab0d71ab9362f13731a7ecc0e002a9df8b7490b32dec09fa",
   "reviewed_wheel": {
     "version": "0.5.20.dev13+g75b9b06b02",
     "sha256": "576c71dab3cacad843f6870739494e13b2e8169a69cc038f84395d6503e801ea"

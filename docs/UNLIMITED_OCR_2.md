@@ -6,8 +6,9 @@
 
 - 모델: `baidu/Unlimited-OCR-2`
 - 코드·토크나이저·safetensors revision: `c14071b549f4fcab10909f3c4acc6a2edb366947`
-- CUDA: 공식 `sglang-0.5.20.dev13+g75b9b06b02` wheel
-- wheel SHA-256: `576c71dab3cacad843f6870739494e13b2e8169a69cc038f84395d6503e801ea`
+- CUDA는 공식 `sglang-0.5.20.dev13+g75b9b06b02` 휠에서 만든 OCR 전용 빌드 `1ocr`을 사용한다.
+- 원본 SHA-256은 `576c71dab3cacad843f6870739494e13b2e8169a69cc038f84395d6503e801ea`다.
+- 설치할 휠의 SHA-256은 [검토한 해시](../services/unlimited_ocr2/audit-policy.json)와 [서비스 잠금 파일](../services/unlimited_ocr2/requirements.lock)에 고정한다.
 - Python 3.12. nvcc wheel의 toolkit을 `CUDA_HOME`으로 지정하고 JIT 링크용 `lib64`/`libcudart.so` 경로를 이미지에서 구성한다.
 - 이미지 digest와 전체 Python 의존성 해시는
   `services/unlimited_ocr2/Dockerfile`, `requirements.lock`에 고정했다.
@@ -26,23 +27,29 @@ SGLang은 고정 wheel의 모델 구현을 사용한다.
 백엔드의 [Pillow 13.0.0 보안 수정](https://pillow.readthedocs.io/en/stable/releasenotes/13.0.0.html)에는
 native storage 재사용과 JPEG 디코더 오버플로 수정이 포함된다.
 
-`make audit`와 CI는 백엔드 및 SGLang 전이 의존성을 검사한다. 커스텀 SGLang 휠은
-공식 고정 URL·SHA-256·wheel METADATA의 이름/버전을 확인한 뒤 정확한 버전을
-OSV에 조회한다. 나머지 잠금 패키지는 기존 SHA-256과 함께 PyPI로 검사한다.
-두 검사 모두 `--strict`이며 URL 패키지를 조용히 건너뛰지 않는다.
+[CI #186](https://github.com/Chedrian07/PDF-OCR-Translator/actions/runs/49489428657/job/152352136214)에서
+공식 휠의 `orjson 3.13.0`에 수정 버전이 제시되지 않은 권고 4건이 보고됐다.
+[빌드 도구](../services/unlimited_ocr2/ocr_wheel.py)가 공식 휠의 URL·모델 리비전·SHA-256·
+패키지 이름과 버전을 확인한 후 SGLang의 JSON 호출 및 FastAPI 응답 클래스를
+[msgspec 어댑터](../services/unlimited_ocr2/ocr_json.py)로 전환한다. 모델 코드, 수치 커널,
+상위 패키지 버전과 라이선스는 유지한다. 변경한 파일에 표시를 남기고 휠의 `RECORD`를 다시 계산한다.
 
-CUDA 서비스의 DiskCache 5.6.3 감사 예외는 2026-11-30에 만료되어 제거했다.
-`services/unlimited_ocr2/audit-policy.json`은 검토한 휠의 버전·SHA-256과 비활성화한
-DiskCache의 버전을 확인한다. CUDA 감사에서는 예외 없이 모든 잠금 패키지를 검사한다.
+OCR에서 사용하지 않는 Outlines와 그 하위 DiskCache도 설치 대상에서 제외했다.
+2026년 11월 30일 만료된 DiskCache 감사 예외는 제거했다. 런처는 `--grammar-backend none`과
+`--disable-outlines-disk-cache`를 유지한다. 이 빌드는 고정된 OCR 서비스 전용이며
+Outlines 기반의 문법 제약 생성은 지원하지 않는다.
 
-SGLang이 요구하는 Outlines 0.1.11 때문에 DiskCache 5.6.4도 설치된다.
-[5.6.3과 5.6.4의 변경 내역](https://github.com/grantjenks/python-diskcache/compare/v5.6.3...v5.6.4)에
-캐시 처리 코드 수정은 없다. [기존 권고](https://github.com/advisories/GHSA-w8v5-vhqr-4h9v)에
-대한 보호는 OCR 전용 실행 경로에서 제공한다. 반드시 `services/unlimited_ocr2/launch.py`로
-기동한다. 런처와 Python spawn 워커는 `diskcache` 임포트를 차단한다. 런처는
-`--grammar-backend none`과 `--disable-outlines-disk-cache`를 강제하고 매번 소유자 전용
-0700 캐시 디렉터리를 만든다. 백엔드는 `/server_info`에서 두 설정을 확인한다.
-SGLang을 별도로 직접 실행한 프로세스에는 이 런처의 보호가 적용되지 않는다.
+`make audit`와 CI는 같은 원본으로 휠을 다시 빌드하고 설치용 해시와 대조한다.
+SGLang의 정확한 버전은 OSV에서 검사하고 나머지 200개 패키지는 해시가 포함된 잠금
+파일로 PyPI에서 검사한다. CUDA 감사는 두 단계 모두 `--strict`이며 예외가 없다.
+휠 원본이나 어댑터를 갱신할 때는 저장소 루트에서
+`python3 services/unlimited_ocr2/ocr_wheel.py --relock`으로 후보 잠금을 만든다.
+변경 내용과 실제 OCR 결과를 검토하고 `audit-policy.json`에 새 빌드 해시를 반영한다.
+
+**기존 CUDA 서비스는 이미지를 다시 빌드하고 재시작해야 이 변경이 적용된다.**
+`/server_info`의 버전은 원본과 같으므로 빌드 구분에는 설치 검사를 사용한다.
+Compose에서는 아래 기동 후 `docker compose --profile cuda exec -T unlimited-ocr2 python /srv/check_install.py`로
+확인한다. 로컬 환경에서는 같은 버전의 원본 휠이 남지 않도록 아래의 `--reinstall-package sglang`을 포함해 다시 설치한다.
 
 ## 실행
 
@@ -86,8 +93,12 @@ CUDA를 로컬에서 실행할 때는 웹과 모델 런타임을 분리한다. �
 
 ```bash
 uv venv .venv-sglang --python 3.12
-uv pip sync --python .venv-sglang/bin/python --require-hashes services/unlimited_ocr2/requirements.lock
+WHEEL_DIR="$(mktemp -d)"
+.venv-sglang/bin/python services/unlimited_ocr2/ocr_wheel.py --out "$WHEEL_DIR"
+uv pip sync --python .venv-sglang/bin/python --require-hashes --find-links "$WHEEL_DIR" \
+  --reinstall-package sglang services/unlimited_ocr2/requirements.lock
 uv pip check --python .venv-sglang/bin/python
+.venv-sglang/bin/python services/unlimited_ocr2/check_install.py
 export CUDA_HOME="$PWD/.venv-sglang/lib/python3.12/site-packages/nvidia/cu13"
 export PATH="$CUDA_HOME/bin:$PATH"
 export LD_LIBRARY_PATH="$CUDA_HOME/lib:${LD_LIBRARY_PATH:-}"

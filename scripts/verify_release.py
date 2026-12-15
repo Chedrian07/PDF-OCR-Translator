@@ -4,11 +4,13 @@ import ast
 import json
 import os
 import re
+import sys
 import tomllib
 from pathlib import Path
-from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "services/unlimited_ocr2"))
+import ocr_wheel  # noqa: E402
 
 
 def constant(path: Path, name: str) -> str:
@@ -38,13 +40,8 @@ def verify(tag: str, ref_type: str) -> None:
     if (model != "baidu/Unlimited-OCR-2" or not re.fullmatch("[0-9a-f]{40}", revision)
             or revision != constant(ROOT / "backend/app/config.py", "_DEFAULT_REVISION")):
         raise ValueError("OCR model or revision mismatch")
-    wheel = (service / "requirements.in").read_text().strip().split(" @ ")[-1]
-    prefix = f"https://huggingface.co/{model}/resolve/{revision}/wheel/sglang-"
-    match = re.fullmatch(re.escape(prefix) + r"([^/]+)-py3-none-any.whl#sha256=([a-f0-9]{64})", wheel)
-    lock = (service / "requirements.lock").read_text()
-    if not match or f"sglang @ {wheel}" not in lock or f"--hash=sha256:{match[2]}" not in lock:
-        raise ValueError("SGLang wheel or checksum mismatch")
-    runtime = unquote(match[1])
+    policy, (_, _, runtime) = ocr_wheel.read_pins()
+    ocr_wheel.validate_policy(policy, ocr_wheel.requirements((service / "requirements.lock").read_text()))
     adapter = (ROOT / "backend/app/engine/sglang.py").read_text()
     if f"sglang-{runtime}" not in adapter:
         raise ValueError("SGLang runtime mismatch")

@@ -169,11 +169,10 @@ Uploaded PDFs, and the text an OCR model produces from them, are treated as host
 
 - CI (`dependency-audit` job) runs `pip-audit` on the backend `uv.lock` (the same CPU set
   the image ships) and the SGLang service lock. `make audit` (`scripts/dependency_audit.sh`)
-  runs the same checks locally. The SGLang audit has no ignored advisories. The OCR
-  launcher blocks imports of the transitive DiskCache dependency in the server and
-  spawned Python workers. See the [runtime restrictions](docs/UNLIMITED_OCR_2.md#dependency-audit).
-  The release workflow refuses
-  to push an image while `trivy` reports a HIGH or CRITICAL vulnerability that has a fix.
+  runs the same checks locally. The SGLang audit verifies the upstream and OCR build
+  hashes and has no ignored advisories. The [OCR build](docs/UNLIMITED_OCR_2.md#dependency-audit)
+  uses msgspec for JSON and omits orjson, Outlines, and DiskCache. The release workflow
+  refuses to push an image while `trivy` reports a HIGH or CRITICAL vulnerability that has a fix.
 - Accepted advisories are listed with a reason and a review date: pip-audit IDs in
   `.github/workflows/ci.yml` (mirrored in `scripts/dependency_audit.sh`), image-scan IDs
   in `.github/trivyignore.yaml`. They all come from the model-card pins

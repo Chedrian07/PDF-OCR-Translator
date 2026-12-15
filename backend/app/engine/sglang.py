@@ -128,7 +128,8 @@ class SGLangEngine(OCREngine):
                     raise ValueError("SGLang identity metadata must be objects")
                 if runtime_info.get("version") != "0.5.20.dev13+g75b9b06b02":
                     raise EngineError(
-                        "SGLang runtime version mismatch; install the pinned official wheel"
+                        "SGLang runtime version mismatch. Rebuild and restart the pinned "
+                        "OCR service as described in docs/UNLIMITED_OCR_2.md."
                     )
             # The launcher passes the resolved immutable snapshot directory. Never
             # advertise the configured revision for an unrelated running server.

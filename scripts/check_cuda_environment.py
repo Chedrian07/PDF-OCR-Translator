@@ -166,7 +166,8 @@ def check_docker_gpu() -> None:
 
 def sidecar_compat_warnings(info: dict) -> None:
     print("\n── Unlimited-OCR-2 SGLang ─────────────────────")
-    print("   Official wheel: 0.5.20.dev13+g75b9b06b02; torch 2.13 / CUDA 13")
+    print("   SGLang 0.5.20.dev13+g75b9b06b02 (OCR build 1ocr), torch 2.13 / CUDA 13")
+    print("   Verify the service environment with services/unlimited_ocr2/check_install.py")
     print("   Default: SGLANG_CONCURRENCY=1, SGLANG_MEM_FRACTION=0.65")
     print("   GPU_DEVICE selects the serving GPU; run one OCR runtime per GPU.")
     if info.get("vram_total_mb", 0) < 15000:

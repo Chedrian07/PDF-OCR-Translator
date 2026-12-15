@@ -70,19 +70,21 @@ def test_launcher_allows_explicit_network_binding_without_arbitrary_forwarding(
     assert args[args.index("--port") + 1] == "11000"
 
 
-def test_ocr_process_and_spawned_workers_cannot_import_diskcache(launcher, tmp_path):
+def test_ocr_process_and_spawned_workers_cannot_import_excluded_packages(launcher, tmp_path):
     """Exercise the deployed entry point with a stub model and no external calls."""
     (tmp_path / "huggingface_hub.py").write_text(
         "def snapshot_download(*a, **kw): return '/pinned/snapshot'\n"
     )
     (tmp_path / "diskcache.py").write_text("installed = True\n")
+    (tmp_path / "orjson.py").write_text("installed = True\n")
     (tmp_path / "probe.py").write_text(
         "def check():\n"
-        "    try:\n"
-        "        import diskcache\n"
-        "    except ModuleNotFoundError:\n"
-        "        return\n"
-        "    raise AssertionError('DiskCache must be unavailable in the OCR service')\n"
+        "    for module in ('diskcache', 'orjson'):\n"
+        "        try:\n"
+        "            __import__(module)\n"
+        "        except ModuleNotFoundError:\n"
+        "            continue\n"
+        "        raise AssertionError(f'{module} must be unavailable in the OCR service')\n"
     )
     package = tmp_path / "sglang"
     package.mkdir()
@@ -99,7 +101,7 @@ def test_ocr_process_and_spawned_workers_cannot_import_diskcache(launcher, tmp_p
     )
     env = dict(os.environ, PYTHONPATH=str(tmp_path), TMPDIR=str(tmp_path))
     subprocess.run(
-        [sys.executable, "-c", "import diskcache; assert diskcache.installed"],
+        [sys.executable, "-c", "import diskcache, orjson; assert diskcache.installed and orjson.installed"],
         cwd=tmp_path, env=env, timeout=10, check=True,
     )
     result = subprocess.run(

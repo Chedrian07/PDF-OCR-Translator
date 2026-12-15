@@ -1,7 +1,7 @@
 # PDF OCR Translator — Unlimited-OCR-2
 
 PDF 업로드 → OCR 스트리밍 → 읽기 뷰·한국어 번역 → HTML/Markdown/ZIP/PDF 내보내기.
-모든 제품 OCR 경로는 **baidu/Unlimited-OCR-2**를 사용합니다. CUDA는 공식 전용 SGLang,
+모든 제품 OCR 경로는 **baidu/Unlimited-OCR-2**를 사용합니다. CUDA는 공식 SGLang 휠을 기반으로 만든 [OCR 전용 빌드](docs/UNLIMITED_OCR_2.md#dependency-audit),
 CPU·Metal은 torch, Apple Silicon 기본 경로는 MLX입니다.
 
 ## 빠른 시작 (Docker)

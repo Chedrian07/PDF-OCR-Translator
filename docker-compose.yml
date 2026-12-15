@@ -279,7 +279,7 @@ services:
     build:
       context: .
       dockerfile: services/unlimited_ocr2/Dockerfile
-    image: unlimited-ocr2-sglang:0.5.20.dev13-g75b9b06b02
+    image: unlimited-ocr2-sglang:0.5.20.dev13-g75b9b06b02-ocr1
     profiles: ["cuda"]
     gpus: all
     environment:

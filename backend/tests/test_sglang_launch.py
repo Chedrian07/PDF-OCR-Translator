@@ -3,6 +3,8 @@
 import importlib.util
 import os
 import stat
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -66,3 +68,42 @@ def test_launcher_allows_explicit_network_binding_without_arbitrary_forwarding(
     args = launcher.command(["--host", "0.0.0.0", "--port", "11000"])
     assert args[args.index("--host") + 1] == "0.0.0.0"
     assert args[args.index("--port") + 1] == "11000"
+
+
+def test_ocr_process_and_spawned_workers_cannot_import_diskcache(launcher, tmp_path):
+    """Exercise the deployed entry point with a stub model and no external calls."""
+    (tmp_path / "huggingface_hub.py").write_text(
+        "def snapshot_download(*a, **kw): return '/pinned/snapshot'\n"
+    )
+    (tmp_path / "diskcache.py").write_text("installed = True\n")
+    (tmp_path / "probe.py").write_text(
+        "def check():\n"
+        "    try:\n"
+        "        import diskcache\n"
+        "    except ModuleNotFoundError:\n"
+        "        return\n"
+        "    raise AssertionError('DiskCache must be unavailable in the OCR service')\n"
+    )
+    package = tmp_path / "sglang"
+    package.mkdir()
+    (package / "__init__.py").touch()
+    (package / "launch_server.py").write_text(
+        "import multiprocessing, sys\n"
+        "from probe import check\n"
+        "assert sys.argv[sys.argv.index('--port')+1] == '11000'\n"
+        "check()\n"
+        "child = multiprocessing.get_context('spawn').Process(target=check)\n"
+        "child.start()\n"
+        "child.join(10)\n"
+        "assert child.exitcode == 0\n"
+    )
+    env = dict(os.environ, PYTHONPATH=str(tmp_path), TMPDIR=str(tmp_path))
+    subprocess.run(
+        [sys.executable, "-c", "import diskcache; assert diskcache.installed"],
+        cwd=tmp_path, env=env, timeout=10, check=True,
+    )
+    result = subprocess.run(
+        [sys.executable, launcher.__file__, "--port", "11000"],
+        cwd=tmp_path, env=env, timeout=20, capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stderr

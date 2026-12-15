@@ -1,8 +1,9 @@
-"""Resolve a pinned snapshot, then exec the official Unlimited-OCR-2 SGLang wheel."""
+"""Resolve a pinned snapshot and run the official Unlimited-OCR-2 SGLang wheel."""
 
 import argparse
 import json
 import os
+import runpy
 import sys
 import tempfile
 
@@ -41,9 +42,6 @@ def command(argv=None):
     }.items():
         os.environ.setdefault(key, value)
     return [
-        sys.executable,
-        "-m",
-        "sglang.launch_server",
         "--model-path",
         snapshot,
         "--served-model-name",
@@ -98,6 +96,12 @@ def command(argv=None):
     ]
 
 
+if __name__ in {"__main__", "__mp_main__"}:
+    # Outlines requires DiskCache to be installed, but OCR never needs it.
+    # Reject imports in this interpreter and in spawned Python workers.
+    sys.modules["diskcache"] = None
+
 if __name__ == "__main__":
-    args = command()
-    os.execv(args[0], args)
+    sys.argv[1:] = command()
+    # Keep this file as the multiprocessing entry point so spawn runs the guard.
+    runpy.run_module("sglang.launch_server", run_name="__main__")

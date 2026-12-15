@@ -780,9 +780,9 @@ dill==0.4.1 \
     # via
     #   datasets
     #   multiprocess
-diskcache==5.6.3 \
-    --hash=sha256:2c3a3fa2743d8535d832ec61c2054a1641f41775aa7c556758a109941e33e4fc \
-    --hash=sha256:5e31b2d5fbad117cc363ebaf6b689474db18a1f6438bc82358b024abd4c2ca19
+diskcache==5.6.4 \
+    --hash=sha256:2aef168044f9ca1323b7771423b60f63af912430795f82e868891bf4f2f0a21c \
+    --hash=sha256:b7e1a5b62f7a3846abce2e809251c681af45e53f6b1f2ef30d354026cdafb622
     # via outlines
 distro==1.9.0 \
     --hash=sha256:2fa77c6fd8940f116ee1d6b94a2f90b13b5ea8d019b98bc8bafdcabcdd9bdbed \
@@ -829,9 +829,9 @@ fastokens==0.3.2 \
     --hash=sha256:dc3ed43110b916283b6108d5d55100b9481e0fcc414bb625ba24ca356c7f5283 \
     --hash=sha256:ec05db1572579da4033dc2b326abf9635d5897770fb835f40972f83e50e3fb29
     # via sglang
-filelock==4.2.4 \
-    --hash=sha256:301241438c57936ef93f4243a94f2559022268bfcf9b375a9a72eb0f8db8358e \
-    --hash=sha256:c6d8663535e1650ee430507b4ffbac7b464dd64b7647ea0112a9f406499d163d
+filelock==4.3.0 \
+    --hash=sha256:143407310acf479e82d88068e3b9a6486f45fb410c0ed8729fe7359eaabeb6f1 \
+    --hash=sha256:f933f39f7e01249a4a49b9abab30edc6d4b874624c3de5dd0b0d137aa8adb979
     # via
     #   blobfile
     #   datasets

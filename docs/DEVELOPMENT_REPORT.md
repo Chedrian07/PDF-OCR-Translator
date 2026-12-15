@@ -105,8 +105,10 @@ WSL2의 격리된 로컬 서버에서 각 문서의 준비 실행 1회와 측정
   취소 이벤트를 보내고 종료한다. 완료 응답에 `needs_repair`가 함께 오면 복구 표시가 우선한다.
 - [서비스 구조와 복구 절차](SERVICE_ARCHITECTURE.md)와 [GPU 측정 방법](UNLIMITED_OCR_2.md)을
   갱신했다. 기존 작업과 `.env`를 유지했다. 일괄 재번역·강제 이식·원격 push·운영 배포는 하지 않았다.
-  [DiskCache 감사 예외](../services/unlimited_ocr2/audit-policy.json)는 2026년 11월 30일 만료된
-  상태를 유지했다. 잠금·호환성 확인과 의존성 보안 감사는 별도 검증이다.
+  [당시의 DiskCache 감사 예외](https://github.com/Chedrian07/PDF-OCR-Translator/blob/eb55624ba129555a6a6be1ddb6c0b57ac76d10a2/services/unlimited_ocr2/audit-policy.json)는 2026년 11월 30일 만료된
+  상태를 유지했다. 이후 [CI #181](https://github.com/Chedrian07/PDF-OCR-Translator/actions/runs/49482627879) 대응으로
+  공용 잠금 파일의 filelock·opentelemetry-api를 갱신하고 CUDA의 만료된 예외를 제거했다.
+  위 30개 파일의 해시는 해당 변경 전 기준이다. [현재 감사 정책](UNLIMITED_OCR_2.md#dependency-audit)을 참조한다.
 
 ---
 
@@ -312,7 +314,7 @@ Playwright Chromium에서 별도 데이터 디렉터리와 동일한 공개 2쪽
 사용자 지정 구분자는 읽을 때 줄바꿈이 변환돼 체크섬과 어긋났다. 새 파일은 저장된
 문자열 그대로 검사하고 인덱스가 없는 이전 파일은 줄바꿈을 통일한 뒤 분리한다.
 
-**별도 릴리스 주의점** — [기존 감사 정책](../services/unlimited_ocr2/audit-policy.json)의
+**별도 릴리스 주의점** — [당시 감사 정책](https://github.com/Chedrian07/PDF-OCR-Translator/blob/eb55624ba129555a6a6be1ddb6c0b57ac76d10a2/services/unlimited_ocr2/audit-policy.json)의
 DiskCache 예외는 2026-11-30에 만료됐다. 감사 예외를 연장하지 않았다. 버전 검증은 통과했지만
 원격 CI 전체와 의존성 감사 통과 여부는 별도 확인이 필요하다.
 

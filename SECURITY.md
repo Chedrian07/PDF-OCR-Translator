@@ -168,8 +168,11 @@ Uploaded PDFs, and the text an OCR model produces from them, are treated as host
 ## Supply chain and image scanning
 
 - CI (`dependency-audit` job) runs `pip-audit` on the backend `uv.lock` (the same CPU set
-  the image ships) and on both sidecar locks. `make audit` (`scripts/dependency_audit.sh`)
-  runs the same audit locally with the same accepted list. The release workflow refuses
+  the image ships) and the SGLang service lock. `make audit` (`scripts/dependency_audit.sh`)
+  runs the same checks locally. The SGLang audit has no ignored advisories. The OCR
+  launcher blocks imports of the transitive DiskCache dependency in the server and
+  spawned Python workers. See the [runtime restrictions](docs/UNLIMITED_OCR_2.md#dependency-audit).
+  The release workflow refuses
   to push an image while `trivy` reports a HIGH or CRITICAL vulnerability that has a fix.
 - Accepted advisories are listed with a reason and a review date: pip-audit IDs in
   `.github/workflows/ci.yml` (mirrored in `scripts/dependency_audit.sh`), image-scan IDs
@@ -177,8 +180,8 @@ Uploaded PDFs, and the text an OCR model produces from them, are treated as host
   (`transformers==4.57.1`, `torch==2.10.0`) and cover code paths the application does not
   use. The lists expire on 2027-04-01; after that the gates fail until someone reviews
   them again.
-- `backend/tests/test_dependency_floor.py` fails if PyMuPDF/MuPDF, Pillow, urllib3 or
-  anyio drop below their security-fix versions.
+- `backend/tests/test_dependency_floor.py` checks the installed backend packages and
+  enforces the filelock and opentelemetry-api floors in both service locks.
 - Base images are pinned by digest and rebuilt with `apt-get upgrade`. The SGLang
   service installs a hash-checked lock and checks the installed packages for
   compatibility. GitHub Actions are pinned to full

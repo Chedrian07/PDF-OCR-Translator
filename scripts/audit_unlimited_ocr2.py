@@ -16,16 +16,12 @@ import tempfile
 import urllib.parse
 import urllib.request
 import zipfile
-from datetime import date, datetime, timezone
 from email.parser import BytesParser
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
 SERVICE = REPO / "services/unlimited_ocr2"
 PIP_AUDIT = "pip-audit==2.10.1"
-DISKCACHE_ADVISORIES = frozenset(
-    {"PYSEC-2026-2447", "CVE-2025-69872", "GHSA-w8v5-vhqr-4h9v"}
-)
 
 
 def requirements(text: str) -> list[str]:
@@ -43,30 +39,23 @@ def requirements(text: str) -> list[str]:
     return result
 
 
-def validate_policy(
-    policy: dict, locked: list[str], today: date | None = None
-) -> list[str]:
-    today = today or datetime.now(timezone.utc).date()
-    if today >= date.fromisoformat(policy["expires"]):
-        raise ValueError(
-            "DiskCache acceptance expired; review the upstream fix and OCR-only mitigation"
-        )
+def validate_policy(policy: dict, locked: list[str]) -> None:
+    """Check the disabled dependency's pin. It still goes through the full audit."""
+    if "advisories" in policy or "expires" in policy:
+        raise ValueError("The expired DiskCache exemption cannot be reused")
+    version = policy.get("disabled_diskcache_version")
     cache_requirements = [
         item
         for item in locked
         if re.match(r"diskcache(?:==|\s*@)", item, re.IGNORECASE)
     ]
     if (
-        policy.get("package") != "diskcache"
-        or policy.get("version") != "5.6.3"
-        or set(policy.get("advisories", [])) != DISKCACHE_ADVISORIES
+        not isinstance(version, str)
+        or not re.fullmatch(r"\d+\.\d+\.\d+", version)
         or len(cache_requirements) != 1
-        or not re.match(r"diskcache==5\.6\.3(?:\s|$)", cache_requirements[0])
+        or cache_requirements[0].split()[0] != f"diskcache=={version}"
     ):
-        raise ValueError(
-            "DiskCache acceptance applies only to the reviewed 5.6.3 advisory"
-        )
-    return sorted(DISKCACHE_ADVISORIES)
+        raise ValueError("Expected exactly the reviewed DiskCache pin")
 
 
 def wheel_reference(
@@ -118,7 +107,7 @@ def wheel_reference(
 def validate_reviewed_wheel(policy: dict, digest: str, version: str) -> None:
     if policy.get("reviewed_wheel") != {"version": version, "sha256": digest}:
         raise ValueError(
-            "Custom wheel changed; re-review the DiskCache reachability acceptance"
+            "Custom wheel changed; re-review the OCR runtime and its dependency pins"
         )
 
 
@@ -146,7 +135,7 @@ def verified_wheel_version(path: Path, digest: str, expected: str) -> str:
 def main() -> int:
     locked = requirements((SERVICE / "requirements.lock").read_text())
     policy = json.loads((SERVICE / "audit-policy.json").read_text())
-    accepted = validate_policy(policy, locked)
+    validate_policy(policy, locked)
     url, digest, expected = wheel_reference(
         locked,
         (SERVICE / "requirements.in").read_text(),
@@ -176,15 +165,8 @@ def main() -> int:
         custom_requirements = directory / "custom.txt"
         custom_requirements.write_text(f"sglang=={version}\n")
         base = ["uvx", PIP_AUDIT, "--disable-pip", "--no-deps", "--strict"]
-        exceptions = [
-            value for advisory in accepted for value in ("--ignore-vuln", advisory)
-        ]
-        print(
-            f"DiskCache 5.6.3 acceptance expires {policy['expires']}: {policy['reason']}",
-            flush=True,
-        )
         index_result = subprocess.run(
-            [*base, "-r", str(index_requirements), *exceptions], check=False
+            [*base, "-r", str(index_requirements)], check=False
         )
         print(
             f"Auditing hash-verified custom wheel: sglang=={version} (OSV)", flush=True

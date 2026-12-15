@@ -14,6 +14,8 @@ pip-audit 같은 패키지 단위 스캐너는 PyMuPDF 휠에 동봉된 MuPDF C 
 from __future__ import annotations
 
 import ast
+import re
+import tomllib
 from importlib.metadata import version as dist_version
 from pathlib import Path
 
@@ -21,6 +23,7 @@ import pytest
 from packaging.version import Version
 
 APP_DIR = Path(__file__).resolve().parents[1] / "app"
+SERVICE = APP_DIR.parents[1] / "services" / "unlimited_ocr2"
 
 # CVE-2026-3308 수정 커밋(a26f0142)이 처음 들어간 MuPDF 릴리스
 MUPDF_FIXED = "1.28.0"
@@ -30,7 +33,8 @@ SECURITY_FLOORS = [
     ("pymupdf", MUPDF_FIXED, "CVE-2026-3308 — MuPDF 1.28.0을 동봉한 첫 PyMuPDF"),
     ("pillow", "13.0.0", "GHSA-v9pv-5gc8-w2m6(native storage)·GHSA-5x8w-8jj5-q52h(JPEG OOB 쓰기)"),
     ("certifi", "2026.10.18", "PYSEC-2026-4320 — emSign 루트 인증서 제거"),
-    ("filelock", "4.2.1", "CVE-2026-112940·CVE-2026-112913 등 로컬 잠금 경로 보호"),
+    ("filelock", "4.3.0", "CI #181 — 파일 잠금 관련 권고 30건"),
+    ("opentelemetry-api", "1.45.2", "CI #181 — FastAPI 전이 의존성"),
     ("setuptools", "84.1.0", "GHSA-xmj3-9gf7-h52w — wheel namespace 경로 탈출"),
     ("urllib3", "2.8.0", "CVE-2026-97689(chunked 무제한 버퍼링)·CVE-2026-97688·CVE-2026-97687"),
     ("anyio", "4.14.2", "CVE-2026-63374·CVE-2026-64847·CVE-2026-63349"),
@@ -45,6 +49,19 @@ def test_installed_version_meets_security_floor(dist, floor, why):
     assert installed >= Version(floor), (
         f"{dist} {installed} < 보안 하한 {floor} ({why}) — uv.lock이 취약 버전으로 내려갔다"
     )
+
+
+@pytest.mark.parametrize("dist,floor", [
+    (dist, floor) for dist, floor, _ in SECURITY_FLOORS if dist in {"filelock", "opentelemetry-api"}
+])
+def test_web_and_cuda_locks_meet_the_same_dependency_floor(dist, floor):
+    web = tomllib.loads((APP_DIR.parent / "uv.lock").read_text())["package"]
+    cuda = (SERVICE / "requirements.lock").read_text()
+    for pins in (
+        [p["version"] for p in web if p["name"] == dist],
+        re.findall(rf"^{re.escape(dist)}==([^\s]+)", cuda, re.MULTILINE),
+    ):
+        assert pins and all(Version(v) >= Version(floor) for v in pins), (dist, pins)
 
 
 def test_bundled_mupdf_has_the_cve_2026_3308_fix():

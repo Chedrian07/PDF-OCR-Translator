@@ -1,11 +1,10 @@
-"""The custom wheel and narrowly accepted advisory must never become silent skips."""
+"""The pinned OCR wheel and every index dependency must be audited without exemptions."""
 
 import hashlib
 import importlib.util
 import io
 import json
 import zipfile
-from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -25,27 +24,26 @@ def policy():
     return json.loads((SERVICE / "audit-policy.json").read_text())
 
 
-def test_exception_expires_and_is_scoped_to_one_exact_sidecar_package(policy):
-    assert policy["expires"] == "2026-11-30"
-    assert policy["package"] == "diskcache" and policy["version"] == "5.6.3"
-    assert audit.validate_policy(policy, ["diskcache==5.6.3"], date(2026, 11, 29))
-    for expired in (date(2026, 11, 30), date(2026, 12, 1)):
-        with pytest.raises(ValueError, match="expired"):
-            audit.validate_policy(policy, ["diskcache==5.6.3"], expired)
+def test_diskcache_is_pinned_and_has_no_audit_exemption(policy):
+    assert "advisories" not in policy and "expires" not in policy
+    assert policy["disabled_diskcache_version"] == "5.6.4"
+    locked = audit.requirements((SERVICE / "requirements.lock").read_text())
+    assert audit.validate_policy(policy, locked) is None
 
 
 @pytest.mark.parametrize(
-    "locked", [[], ["diskcache==5.6.2"], ["diskcache==5.6.3", "diskcache==5.6.2"]]
+    "locked", [[], ["diskcache==5.6.3"], ["diskcache==5.6.4", "diskcache==5.6.3"]]
 )
-def test_exception_cannot_follow_a_different_or_duplicate_dependency(policy, locked):
-    with pytest.raises(ValueError, match="only to the reviewed"):
-        audit.validate_policy(policy, locked, date(2026, 10, 31))
+def test_audit_rejects_missing_changed_or_duplicate_diskcache(policy, locked):
+    with pytest.raises(ValueError, match="DiskCache"):
+        audit.validate_policy(policy, locked)
 
 
-def test_exception_cannot_ignore_unrelated_advisories(policy):
-    policy["advisories"].append("CVE-unrelated")
-    with pytest.raises(ValueError, match="only to the reviewed"):
-        audit.validate_policy(policy, ["diskcache==5.6.3"], date(2026, 10, 31))
+@pytest.mark.parametrize("field", ["advisories", "expires"])
+def test_cannot_reenable_the_retired_diskcache_exception(policy, field):
+    policy[field] = "unexpected"
+    with pytest.raises(ValueError, match="exemption"):
+        audit.validate_policy(policy, ["diskcache==5.6.4"])
 
 
 def test_custom_wheel_pin_matches_canonical_input_and_launcher_revision():
@@ -82,7 +80,7 @@ def test_custom_wheel_lock_cannot_substitute_another_url_or_hash():
 
 
 @pytest.mark.parametrize("change", ["digest", "version", "both"])
-def test_diskcache_acceptance_does_not_follow_a_consistently_relocked_custom_wheel(
+def test_review_does_not_follow_a_consistently_relocked_custom_wheel(
     policy, change
 ):
     locked_text = (SERVICE / "requirements.lock").read_text()
@@ -148,9 +146,6 @@ def test_custom_and_index_audits_are_strict_and_no_blanket_ignores_are_used(
     monkeypatch.setattr(
         audit, "verified_wheel_version", lambda path, digest, version: version
     )
-    monkeypatch.setattr(
-        audit, "validate_policy", lambda *a: sorted(audit.DISKCACHE_ADVISORIES)
-    )
 
     def run(command, **kwargs):
         requirements = Path(command[command.index("-r") + 1]).read_text()
@@ -171,10 +166,10 @@ def test_custom_and_index_audits_are_strict_and_no_blanket_ignores_are_used(
     assert " @ " not in index[1] and "--hash=sha256:" in index[1]
     assert custom[1] == "sglang==0.5.20.dev13+g75b9b06b02\n"
     assert custom[0][custom[0].index("--vulnerability-service") + 1] == "osv"
-    assert "--ignore-vuln" not in custom[0]
-    assert {
-        index[0][i + 1] for i, value in enumerate(index[0]) if value == "--ignore-vuln"
-    } == audit.DISKCACHE_ADVISORIES
+    assert all("--ignore-vuln" not in command for command, _ in calls)
+    expected = audit.requirements((SERVICE / "requirements.lock").read_text())
+    assert index[1].splitlines() == [req for req in expected if " @ " not in req]
+    assert "diskcache==5.6.4 --hash=sha256:" in index[1]
     backend_script = (REPO / "scripts/dependency_audit.sh").read_text()
     assert (
         "PYSEC-2026-2447" not in backend_script

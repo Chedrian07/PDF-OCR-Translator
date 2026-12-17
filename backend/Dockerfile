@@ -11,10 +11,10 @@ ARG TORCH_VARIANT=cpu
 # 갱신: `docker buildx imagetools inspect <이미지:태그>`의 Digest로 교체하고 릴리스
 # 노트에 남긴다. digest 고정만 하면 OS 보안 패치가 멈추므로 런타임 단계의
 # apt-get upgrade와 반드시 함께 간다(Dependabot docker 생태계가 갱신 PR을 연다).
-FROM ghcr.io/astral-sh/uv:0.12.23@sha256:61d393e44e249f2e4b526b6c7ddcecce245946826e608e11c93ad4f5bba55b21 AS uv
+FROM ghcr.io/astral-sh/uv:0.13.15@sha256:9e1afff0fa28872489c48436636abdb8b81f1a7cb4ad2052e73cb28b834f0027 AS uv
 
 # ── 1단계: 잠긴 웹 의존성 설치 ─────────────────────────
-FROM python:3.12-slim-bookworm@sha256:54c85f3c47607a77f32adec749d3c81d1348bf25833671f512b26a9b6d778cb3 AS builder
+FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64 AS builder
 COPY --from=uv /uv /uvx /bin/
 
 # UV_COMPILE_BYTECODE: /venv를 빌드 시점에 .pyc로 컴파일한다 — 런타임 사용자(app)는 root
@@ -34,7 +34,7 @@ COPY backend/pyproject.toml backend/uv.lock ./
 RUN uv sync --locked --no-dev --no-install-project --extra "${TORCH_VARIANT}"
 
 # ── 2단계: 런타임 ──────────────────────────────────────────────
-FROM python:3.12-slim-bookworm@sha256:54c85f3c47607a77f32adec749d3c81d1348bf25833671f512b26a9b6d778cb3
+FROM python:3.12-slim-bookworm@sha256:44cf1793efa7c7a476bb0f2cff81443f4a072c90c1cb127e2924933daa3e8c64
 
 # fonts-noto-cjk: 번역 PDF 내보내기(pdf_export._SYSTEM_FONT_CANDIDATES)의
 #   Noto Serif/Sans CJK — 없으면 PyMuPDF 내장 비임베드 Dotum 폴백으로

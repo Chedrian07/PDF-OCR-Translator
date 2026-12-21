@@ -11,7 +11,7 @@ ARG TORCH_VARIANT=cpu
 # 갱신: `docker buildx imagetools inspect <이미지:태그>`의 Digest로 교체하고 릴리스
 # 노트에 남긴다. digest 고정만 하면 OS 보안 패치가 멈추므로 런타임 단계의
 # apt-get upgrade와 반드시 함께 간다(Dependabot docker 생태계가 갱신 PR을 연다).
-FROM ghcr.io/astral-sh/uv:0.12.23@sha256:61d393e44e249f2e4b526b6c7ddcecce245946826e608e11c93ad4f5bba55b21 AS uv
+FROM ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f AS uv
 
 # ── 1단계: 잠긴 웹 의존성 설치 ─────────────────────────
 FROM python:3.12-slim-bookworm@sha256:54c85f3c47607a77f32adec749d3c81d1348bf25833671f512b26a9b6d778cb3 AS builder

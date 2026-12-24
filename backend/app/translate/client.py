@@ -28,13 +28,16 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
+import random
 import re
 import socket
 import ssl
 import threading
 import time
 from collections.abc import Callable
+from email.utils import parsedate_to_datetime
 from urllib.parse import unquote_plus, urlsplit, urlunsplit
 
 import requests
@@ -56,8 +59,6 @@ from .types import (
 
 logger = logging.getLogger(__name__)
 
-# 재시도 대상 상태코드 (일시적 오류)
-_RETRYABLE = frozenset({408, 429, 500, 502, 503, 504})
 # auto 모드에서 responses → chat 폴백을 유발하는 상태코드
 _FALLBACK = frozenset({404, 405, 501})
 # 유닛 하나가 결정적으로 거부되는 상태코드 (입력이 너무 길거나 서버가 처리 불가).
@@ -71,8 +72,14 @@ _UNIT_REJECTED = frozenset({400, 413, 422})
 # 그만큼 워커가 통째로 묶인다. read 타임아웃은 그대로라 정상 응답에는 영향이 없다.
 _CONNECT_TIMEOUT_S = 10.0
 
-# 재시도 대기 상한 — 지수 백오프와 Retry-After 헤더 양쪽에 같은 상한을 건다.
+# 지수 백오프의 상한. 서버가 Retry-After로 알려 준 시간은 _SERVER_WAIT_BUDGET_S까지 따른다.
 _MAX_BACKOFF_S = 30.0
+# 서버가 거절하는 동안 자동으로 기다리는 총시간. 분당 한도 창(60초)이 두 번 지나고도 남는다.
+_SERVER_WAIT_BUDGET_S = 180.0
+# 429에 쓸 만한 Retry-After가 없을 때의 첫 대기. 이후 3배씩 _MAX_BACKOFF_S까지 늘린다.
+_RATE_LIMIT_MIN_WAIT_S = 1.0
+# 429 대기가 끝난 뒤 요청을 하나씩 내보내는 최소 간격(실제 간격은 1–2배로 흩는다).
+_RESUME_SPACING_S = 0.5
 
 # 잘린 출력이 '쓸 수 없을 만큼 길다'고 보는 최소 길이(문자) — _hopeless_truncation 참조.
 _OVERLONG_MIN_CHARS = 2000
@@ -107,6 +114,15 @@ _RESPONSES_INPUT_LIST_WARNING = (
     "번역 API가 Responses input 목록을 요구합니다 — 이 클라이언트는 "
     "같은 원문을 user 메시지 목록 형식으로 전달합니다"
 )
+
+
+def _retryable(status: int) -> bool:
+    """같은 요청을 잠시 뒤 다시 보낼 만한 일시적 오류인가.
+
+    5xx는 501(미지원)·505(HTTP 버전)만 빼고 모두 일시 장애로 본다. CDN·공급자는 표준 밖의
+    코드(Cloudflare 520–524, 과부하 529)도 쓴다.
+    """
+    return status in (408, 429) or (status >= 500 and status not in (501, 505))
 
 
 def _temperature_rejection(body: dict | str) -> tuple[bool, bool]:
@@ -162,6 +178,143 @@ def _content_policy_rejection(body: dict | str) -> bool:
     text = text.lower()
     return any(marker in text for marker in _CONTENT_POLICY_MARKERS)
 
+
+def _quota_exhausted(body: dict | str) -> bool:
+    """기다려도 풀리지 않는 한도(크레딧·결제)인가 — 오류의 code/type으로만 판정한다.
+
+    문구로는 가를 수 없다. Gemini 호환 API는 분당 한도에도 'exceeded your current quota'라고
+    답한다.
+    """
+    error = body.get("error") if isinstance(body, dict) else None
+    if not isinstance(error, dict):
+        return False
+    return any(
+        kind == "insufficient_quota" or kind.startswith("billing")
+        for kind in (str(error.get(key) or "").lower() for key in ("code", "type"))
+    )
+
+
+_QUOTA_MESSAGE = (
+    "번역 API 계정의 사용 한도(크레딧)가 소진됐습니다 — 공급자의 요금제·결제 설정을 확인한 뒤 "
+    "다시 번역하세요. 이미 번역한 부분은 이어서 사용합니다"
+)
+
+
+def _retry_after(headers: dict) -> float | None:
+    """Retry-After(초 또는 HTTP 날짜)를 지금부터 기다릴 초로 바꾼다. 없거나 못 읽으면 None."""
+    raw = _header(headers, "Retry-After").strip()
+    if not raw:
+        return None
+    try:
+        seconds = float(raw)
+    except ValueError:
+        target = _http_date(raw)
+        if target is None:
+            return None
+        # 서버와 이 컴퓨터의 시계가 달라도 맞도록 같은 응답의 Date를 기준으로 한다.
+        now = _http_date(_header(headers, "Date"))
+        seconds = target - (time.time() if now is None else now)
+    return max(0.0, seconds) if math.isfinite(seconds) else None
+
+
+def _http_date(value: str) -> float | None:
+    try:
+        return parsedate_to_datetime(value).timestamp()
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _duration(seconds: float) -> str:
+    total = math.ceil(seconds)
+    if total < 60:
+        return f"{total}초"
+    minutes = math.ceil(total / 60)
+    if minutes < 60:
+        return f"{minutes}분"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}시간 {minutes}분" if minutes else f"{hours}시간"
+
+
+def _wait_too_long(status: int, asked: float) -> TranslateAPIError:
+    return TranslateAPIError(
+        f"번역 API가 {_duration(asked)} 뒤에 다시 요청하라고 응답했습니다 (HTTP {status}) — "
+        f"자동으로 기다리는 시간({_duration(_SERVER_WAIT_BUDGET_S)})을 넘으므로 중단했습니다. "
+        "그 시간이 지난 뒤 다시 번역하세요. 이미 번역한 부분은 이어서 사용합니다"
+    )
+
+
+class _RateGate:
+    """429를 받으면 이 클라이언트의 모든 worker가 함께 멈췄다가 차례로 재개하게 한다.
+
+    worker마다 따로 재시도하면 같은 한도 창 안에서 저마다 횟수를 다 쓰고 잡이 실패한다.
+    대기 구간(round)마다 번호를 붙여, 그 전에 떠난 요청들이 함께 받은 429는 한 번으로 센다.
+    예산은 기다린 시간의 합이고, 대기 뒤에 떠난 요청이 성공하면 처음부터 다시 센다.
+    """
+
+    def __init__(self, workers: int) -> None:
+        self._workers = max(1, workers)
+        self._lock = threading.Lock()
+        self._round = 0
+        self._until = 0.0        # 이 시각 전에는 새 요청을 보내지 않는다
+        self._next_start = 0.0   # 재개 중 다음 요청의 출발 시각
+        self._resuming = 0       # 간격을 두고 내보낼 남은 요청 수
+        self._waits = 0          # 성공 없이 이어진 대기 횟수
+        self._spent = 0.0
+
+    def reserve(self) -> tuple[int, float]:
+        """(현재 round, 출발까지 기다릴 초). 기다리는 동안 round가 바뀌면 다시 예약해야 한다."""
+        with self._lock:
+            now = time.monotonic()
+            if self._resuming <= 0:
+                return self._round, max(0.0, self._until - now)
+            self._resuming -= 1
+            start = max(now, self._next_start)
+            self._next_start = start + _RESUME_SPACING_S * (1 + random.random())
+            return self._round, start - now
+
+    def is_current(self, round_: int) -> bool:
+        with self._lock:
+            return round_ == self._round
+
+    def succeeded(self, round_: int) -> None:
+        with self._lock:
+            if round_ == self._round:
+                self._waits = 0
+                self._spent = 0.0
+
+    def limited(self, round_: int, asked: float | None, detail: str) -> float | None:
+        """round_에 떠난 요청이 429를 받았다. 새 대기를 시작했으면 그 초를, 아니면 None을 준다.
+
+        자동으로 기다릴 수 있는 시간을 넘으면 TranslateAPIError.
+        """
+        with self._lock:
+            now = time.monotonic()
+            pending = max(0.0, self._until - now)
+            if round_ != self._round and (asked is None or asked <= pending + 1.0):
+                return None  # 이미 시작한 대기가 이 거절도 덮는다
+            remaining = _SERVER_WAIT_BUDGET_S - self._spent
+            if asked is not None and asked > remaining + pending:
+                raise _wait_too_long(429, asked)
+            if remaining <= 0:
+                raise TranslateAPIError(
+                    f"번역 API의 요청 한도(HTTP 429)가 {_duration(_SERVER_WAIT_BUDGET_S)} 동안 "
+                    "풀리지 않았습니다 — 잠시 뒤 다시 번역하거나 TRANSLATE_CONCURRENCY를 "
+                    f"낮추세요. 이미 번역한 부분은 이어서 사용합니다. 서버 응답: {detail}"
+                )
+            if asked is None:
+                wait = min(_MAX_BACKOFF_S, _RATE_LIMIT_MIN_WAIT_S * 3 ** min(self._waits, 9))
+            else:
+                wait = max(_RATE_LIMIT_MIN_WAIT_S, asked)
+            wait = min(wait, remaining + pending)
+            self._spent += wait - pending
+            self._waits += 1
+            self._round += 1
+            # 같은 한도를 나눠 쓰는 다른 잡·프로세스와도 어긋나게 조금 늦춘다.
+            self._until = self._next_start = now + wait * (1 + 0.05 * random.random())
+            self._resuming = self._workers
+            return wait
+
+
 class _NeedsFallback(Exception):
     """내부용 — auto 모드에서 responses가 미지원일 때 chat 폴백을 신호."""
 
@@ -171,7 +324,11 @@ class _RequestCancelled(TranslateCancelled):
 
 
 class _StreamErrorEvent(requests.exceptions.RequestException):
-    """내부용 — 스트림 중간의 일시 장애 이벤트. 전송 오류와 같은 백오프로 재시도한다."""
+    """내부용 — 200 응답 안의 일시 장애. 전송 오류와 같은 백오프로 재시도한다."""
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status  # 오류 이벤트가 알린 상태코드 — 429는 한도 대기로 보낸다
 
 
 class _ResponseTooLarge(TranslateAPIError):
@@ -240,6 +397,7 @@ class OpenAICompatClient:
         # must not restore a parameter another request already proved unsupported.
         self._temperature_disabled = False
         self._responses_input_list = False
+        self._gate = _RateGate(cfg.concurrency)
 
     def set_cancel_check(self, check: Callable[[], bool] | None) -> None:
         """엔진의 cancel+abort predicate를 주입한다 (사용자 제공 client와 호환용 선택 API)."""
@@ -284,6 +442,27 @@ class OpenAICompatClient:
             if remaining <= 0:
                 return
             time.sleep(min(0.1, remaining))
+
+    def _enter_gate(self) -> int:
+        """요청 한도 대기가 끝나고 이 요청의 차례가 될 때까지 기다린다. 떠나는 round를 준다."""
+        while True:
+            round_, wait = self._gate.reserve()
+            if wait > 0:
+                self._wait_or_cancel(wait)
+            if self._gate.is_current(round_):
+                return round_
+
+    def _rate_limited(self, round_: int, headers: dict, body: dict | str) -> None:
+        """429 하나를 공동 대기에 알린다 — 기다릴 수 없는 한도면 TranslateAPIError."""
+        wait = self._gate.limited(
+            round_, _retry_after(headers), _body_preview(body, self._credentials),
+        )
+        if wait is not None:
+            asked = _header(headers, "Retry-After")
+            logger.warning(
+                "번역 API 요청 한도(HTTP 429) — 이 잡의 요청을 %.1fs 멈춘 뒤 차례로 재개%s",
+                wait, f" (Retry-After: {asked[:60]})" if asked else "",
+            )
 
     @staticmethod
     def _raise_flight_error(error: tuple[type[BaseException], tuple]) -> None:
@@ -667,8 +846,10 @@ class OpenAICompatClient:
         stream_probe = False  # auto 스트리밍이 거부돼 같은 요청을 비스트리밍으로 재시도 중
         store_probe = False   # store 파라미터가 거부돼 store 없이 재시도 중
         policy_retries = 0    # 콘텐츠 정책 거부 뒤 같은 요청을 다시 보낸 횟수
+        server_wait = 0.0     # 5xx·408의 Retry-After를 따라 기다린 시간의 합
         while True:
             self._raise_if_cancelled()
+            round_ = self._enter_gate()
             try:
                 status, body, headers = self._post(path, payload)
             except _RequestCancelled:
@@ -696,6 +877,9 @@ class OpenAICompatClient:
                 # 장애 이벤트(_StreamErrorEvent)도 같다. HTTP 상태코드 분기는 _post가 응답을
                 # 반환한 경우(아래)라 이 절과 무관하다.
                 stream_error = isinstance(e, _StreamErrorEvent)
+                if stream_error and e.status == 429:
+                    self._rate_limited(round_, {}, str(e))
+                    continue
                 if attempt < self.cfg.max_retries:
                     wait = self._backoff({}, attempt)
                     logger.warning(
@@ -723,6 +907,7 @@ class OpenAICompatClient:
                 ) from None
 
             if status == 200:
+                self._gate.succeeded(round_)
                 result = self._parse(mode, body)
                 if store_probe:
                     self._store_ok = False
@@ -741,6 +926,8 @@ class OpenAICompatClient:
                 elif payload.get("stream"):
                     self._stream_ok = True
                 return result
+            if _quota_exhausted(body):
+                raise TranslateAPIError(_QUOTA_MESSAGE)
             if _content_policy_rejection(body):
                 # 원문이 공급자 콘텐츠 정책 필터에 걸렸다 — 상태코드(LiteLLM은 500)와 무관하게
                 # 이 유닛의 거부다. 일시 장애로 재시도하면 같은 자리에서 잡 전체가 실패했다.
@@ -811,9 +998,17 @@ class OpenAICompatClient:
                 raise TranslateAPIError("번역 API 인증 실패 — OPENAI_API_KEY를 확인하세요")
             if status == 404 and mode == "chat":
                 raise TranslateAPIError(_not_found_message(self.cfg.model, body, self._credentials))
-            if status in _RETRYABLE and attempt < self.cfg.max_retries:
+            if status == 429:
+                # 횟수가 아니라 시간으로 센다 — 한도 창은 보통 1분이라 재시도 몇 번으로는 못 넘는다.
+                self._rate_limited(round_, headers, body)
+                continue
+            if _retryable(status) and attempt < self.cfg.max_retries:
                 wait = self._backoff(headers, attempt)
-                ra = _header(headers, "Retry-After") or None
+                if (asked := _retry_after(headers)) is not None:
+                    server_wait += asked
+                    if server_wait > _SERVER_WAIT_BUDGET_S:
+                        raise _wait_too_long(status, asked)
+                ra = _header(headers, "Retry-After")[:60] or None
                 logger.warning(
                     "번역 API HTTP %d — %.1fs 후 재시도 (%d/%d)%s",
                     status, wait, attempt + 1, self.cfg.max_retries,
@@ -833,14 +1028,9 @@ class OpenAICompatClient:
             )
 
     def _backoff(self, headers: dict, attempt: int) -> float:
-        ra = _header(headers, "Retry-After") or None
-        if ra is not None:
-            try:
-                # 상한 없이 따르면 "Retry-After: 3600" 한 줄이 워커를 한 시간 묶어
-                # 번역이 멈춘 것처럼 보인다. 지수 백오프와 같은 30초 상한을 적용한다.
-                return min(_MAX_BACKOFF_S, max(0.0, float(ra)))
-            except (TypeError, ValueError):
-                pass
+        asked = _retry_after(headers)
+        if asked is not None:
+            return asked  # 상한은 호출자가 _SERVER_WAIT_BUDGET_S로 건다
         return min(_MAX_BACKOFF_S, float(3 ** attempt))  # 1 → 3 → 9 → 27 → 30
 
     def _parse(self, mode: str, body: dict | str) -> tuple[str, bool]:
@@ -1099,9 +1289,13 @@ def _stream_error(err, credentials: tuple[str, ...] = ()) -> Exception:
       * 콘텐츠 정책 거부(코드와 무관) → 유닛 거부(TranslateContentRejected)
       * 400·413·422 또는 invalid_request·context_length 유형 → 유닛 거부
       * 401·403 → 인증 실패(전역), 그 밖의 재시도 불가 4xx → 전역 API 오류
-      * 5xx·408·429·코드 없음 → 일시 장애로 보고 백오프 재시도(_StreamErrorEvent)
+      * 소진된 크레딧·결제 한도 → 전역 API 오류
+      * 5xx·408·코드 없음 → 일시 장애로 보고 백오프 재시도, 429 → 요청 한도 대기
+        (둘 다 _StreamErrorEvent)
     """
     detail = _body_preview({"error": err}, credentials)
+    if _quota_exhausted({"error": err}):
+        return TranslateAPIError(_QUOTA_MESSAGE)
     if _content_policy_rejection({"error": err}):
         return TranslateContentRejected("번역 API가 이 원문을 콘텐츠 정책 위반 가능성으로 거부했습니다 (스트림 오류)")
     status = None
@@ -1115,9 +1309,9 @@ def _stream_error(err, credentials: tuple[str, ...] = ()) -> Exception:
         return TranslateUnitRejected(f"번역 API 스트림 오류: {detail}")
     if status in (401, 403):
         return TranslateAPIError("번역 API 인증 실패 — OPENAI_API_KEY를 확인하세요")
-    if status is not None and 400 <= status < 500 and status not in _RETRYABLE:
+    if status is not None and 400 <= status < 500 and not _retryable(status):
         return TranslateAPIError(f"번역 API 스트림 오류: {detail}")
-    return _StreamErrorEvent(f"번역 API 스트림 오류: {detail}")
+    return _StreamErrorEvent(f"번역 API 스트림 오류: {detail}", status)
 
 
 def _error_detail(body: dict | str, credentials: tuple[str, ...] = ()) -> str:

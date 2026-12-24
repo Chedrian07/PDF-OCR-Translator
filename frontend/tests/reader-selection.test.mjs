@@ -7,6 +7,8 @@
 // 메모로 남겨 다시 그린 레일에서 같은 조각을 찾게 한다(frontend-6, frontend-10).
 // 선택이 걸린 레일을 다시 그리면(언어 전환 등) 그 선택은 버리고, 메모 언어는 문장을 고른
 // 레일의 언어로 남긴다 — 예전에는 다른 언어 레일의 선택이 지금 언어로 저장됐다(frontend-7).
+// 본문 위의 mouseup·keyup이 오지 않는 선택(터치 핸들, 열 밖에서 놓은 드래그)은 selectionchange로
+// 잡는다. 도구를 눌러 선택이 접히면 마지막 선택을 남긴다.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -14,8 +16,8 @@ import assert from 'node:assert/strict';
 import { el, state } from '../js/state.js';
 import { readerNotesKey } from '../js/constants.js';
 import {
-  captureReaderSelection, highlightReaderSelection, rangeReadableText, renderRailPage,
-  renderReaderDocument, saveReaderCitation,
+  SELECTION_SETTLE_MS, captureReaderSelection, highlightReaderSelection, onSelectionChange,
+  onSelectionMouse, rangeReadableText, renderRailPage, renderReaderDocument, saveReaderCitation,
 } from '../js/reader.js';
 import { installFakeStorage, mount } from './helpers/fake-dom.mjs';
 import { alignment, setupReader } from './helpers/reader-setup.mjs';
@@ -226,4 +228,91 @@ test('저장해 둔 범위가 접혔으면(그 DOM이 바뀌었다) 칠한 것 �
   assert.deepEqual(stored(storage), [], '예전에는 칠한 조각 0개로 하이라이트를 저장하고 토스트를 띄웠다');
   assert.equal(el.readerContent.querySelectorAll('mark.reader-highlight').length, 0);
   assert.equal(state.readerSelection, '', '칠할 수 없는 선택은 도구에서 비운다');
+});
+
+/* ---------------- 본문에서 mouseup이 오지 않는 선택 ---------------- */
+
+// 브라우저의 선택을 흉내 낸다 — select(range)·collapse()가 selectionchange를 낸다.
+function liveSelection(t) {
+  const { doc, first, second } = build(t);
+  for (const key of ['readerExplain', 'readerHighlight', 'readerCite']) el[key].disabled = true;
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let range = null;
+  let reads = 0;
+  globalThis.getSelection = () => ({
+    isCollapsed: !range, rangeCount: range ? 1 : 0,
+    getRangeAt: () => { reads += 1; return range; },
+    toString: () => '', removeAllRanges() { range = null; onSelectionChange(); },
+  });
+  t.after(() => { t.mock.timers.reset(); delete globalThis.getSelection; });
+  const text = first.target.firstChild;
+  return {
+    doc, first, second,
+    reads: () => reads,
+    select(end, start = 0) { range = fakeRange(doc, text, start, text, end); onSelectionChange(); },
+    selectOutside() {
+      const other = mount(doc, 'p');
+      other.append('다른 곳의 글자');
+      range = fakeRange(doc, other.firstChild, 0, other.firstChild, 3);
+      onSelectionChange();
+    },
+    collapse() { range = null; onSelectionChange(); },
+    settle: () => t.mock.timers.tick(SELECTION_SETTLE_MS),
+  };
+}
+
+test('터치 핸들: 선택이 멈추면 도구가 켜지고, 움직이는 동안에는 읽지 않는다', (t) => {
+  const { select, settle, reads } = liveSelection(t);
+  for (let end = 1; end <= 5; end += 1) {
+    select(end);
+    t.mock.timers.tick(SELECTION_SETTLE_MS - 1);
+  }
+  assert.equal(reads(), 0, '끄는 동안 본문을 훑지 않는다');
+  assert.equal(state.readerSelection, '');
+  settle();
+  assert.equal(state.readerSelection, 'Alpha');
+  assert.equal(state.readerSelectionPage, 3);
+  assert.equal(el.readerCite.disabled, false);
+  assert.equal(el.readerExplain.disabled, false);
+});
+
+test('마우스: 누르고 있는 동안에는 멈춰도 잡지 않고, 열 밖에서 놓으면 잡는다', (t) => {
+  const { select, settle } = liveSelection(t);
+  onSelectionMouse({ type: 'mousedown', button: 0 });
+  select(5);
+  settle();
+  assert.equal(el.readerHighlight.disabled, true);
+  onSelectionMouse({ type: 'mouseup', button: 0 }); // #reader-content 밖 — 본문의 mouseup은 없다
+  settle();
+  assert.equal(state.readerSelection, 'Alpha');
+  assert.equal(el.readerHighlight.disabled, false);
+});
+
+test('도구를 눌러 선택이 접히거나 다른 곳을 선택해도 마지막 문장을 남긴다', (t) => {
+  const { select, selectOutside, collapse, settle } = liveSelection(t);
+  select(5);
+  settle();
+  collapse();
+  settle();
+  assert.equal(state.readerSelection, 'Alpha');
+  selectOutside();
+  settle();
+  assert.equal(state.readerSelection, 'Alpha');
+  highlightReaderSelection();
+  settle();
+  assert.deepEqual(state.readerNotes.map((n) => n.text), ['Alpha']);
+  assert.equal(state.readerSelection, '', '칠한 뒤의 selectionchange가 선택을 되살리지 않는다');
+  assert.equal(el.readerHighlight.disabled, true);
+});
+
+test('본문의 mouseup이 이미 잡은 선택은 다시 훑지 않고, 본문을 눌러 접으면 비운다', (t) => {
+  const { select, collapse, settle } = liveSelection(t);
+  select(5);
+  captureReaderSelection(); // 본문의 mouseup
+  const shown = el.readerSelection.childNodes[0];
+  settle();
+  assert.ok(el.readerSelection.childNodes[0] === shown, '같은 선택으로 도구를 다시 그리지 않는다');
+  collapse();
+  captureReaderSelection();
+  assert.equal(state.readerSelection, '');
 });

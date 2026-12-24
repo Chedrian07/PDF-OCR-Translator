@@ -151,7 +151,7 @@ def test_architecture_api_section_names_every_route():
     section = _section(_read("docs/ARCHITECTURE.md"), "## 5. REST / SSE API 계약 (v1)")
     named = {
         re.sub(r"\{[^}]*\}", "{}", route)
-        for route in re.findall(r"\b(?:GET|POST|PUT|PATCH|DELETE) /api/[\w./{}-]*", section)
+        for route in re.findall(r"\b(?:GET|POST|PUT|PATCH|DELETE) /api/[a-z./_{}-]*", section)
     }
     assert routes - named == set(), "§5에 없는 라우트"
     assert named - routes == set(), "§5에만 있는 라우트"

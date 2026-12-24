@@ -176,6 +176,8 @@ def test_exports_change_together_only_after_publication(translated, client, monk
         return data
 
     initial = export_set(first["run_id"])
+    replaced = publication.run_dir(job.dir, "ko", first["run_id"])
+    image = (replaced / "rendered/ko/page_0001.png").read_bytes()
     validate = publication.validate_run
     entered, resume = threading.Event(), threading.Event()
 
@@ -200,7 +202,9 @@ def test_exports_change_together_only_after_publication(translated, client, monk
     current = export_set(next_run)
     assert current["/alignment?page=1&lang=ko"] != initial["/alignment?page=1&lang=ko"]
     assert current["/markdown?lang=ko"] != initial["/markdown?lang=ko"]
-    assert initial["single"] == (publication.run_dir(job.dir, "ko", first["run_id"]) / "export.ko.pdf").read_bytes()
+    # Only the PDFs of the replaced run go away; its page images stay addressable.
+    assert not list(replaced.glob("*.pdf"))
+    assert (replaced / "rendered/ko/page_0001.png").read_bytes() == image
 
 
 def test_layout_images_require_a_published_run(translated, client, monkeypatch, tmp_path):

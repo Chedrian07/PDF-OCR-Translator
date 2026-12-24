@@ -20,6 +20,7 @@ from ..layout import estimate_font_size_cqw
 from ..pdf import quiet_fitz
 from .active_content import strip_active_content
 from .constants import (
+    _BLOCK_GAP_PT,
     _BODY_LINEHEIGHTS,
     _CAPTION_LINEHEIGHTS,
     _MAX_FONT_PT,
@@ -54,7 +55,7 @@ from .fonts import (
     _resolve_font,
     _unique_font_resource_name,
 )
-from .geometry import _ink_collides, _rect_overlap_area
+from .geometry import _ink_collides, _page_bounds, _rect_overlap_area
 from .models import (
     _FlowCandidate,
     _Replacement,
@@ -1089,7 +1090,8 @@ class _Backdrop:
     def has_ink(self, region) -> bool:
         """`region`에 바탕(가장 흔한 색)과 뚜렷이 구별되는 것이 그려져 있는가. 렌더하지 못했으면 거짓."""
         edge = 72.0 / _RASTER_SAMPLE_DPI        # _sample_clip이 더하는 1px — 밖의 이웃 글자·괘선
-        colors = self._colors(region + (edge, edge, -edge, -edge))
+        inner = region + (edge, edge, -edge, -edge)
+        colors = [] if inner.is_empty else self._colors(inner)
         if not colors:
             return False
         ground = max(colors, key=lambda item: item[1])[0]
@@ -1834,8 +1836,19 @@ def _plan_text_block(
             return None
         ctx.fields_over.setdefault(block_index, set()).update(covering)
     room = _beside_fields(ctx, block_index, rect)
+    old_lines, new_lines = old, new
+    split = _fields_split_text(ctx, block_index, rect)
+    right_limit = rect.x1
+    if split and not ctx.page.rotation:
+        # 상자마다 제 라벨이 있다 — 글자로 읽은 상자에서도 줄을 나눠 라벨을 원문 자리에 하나씩 놓는다.
+        old_lines, new_lines = (_CHECK_MARK_BREAK_RE.sub("\n", text).strip() for text in (old, new))
+        # 줄 끝의 라벨은 'No'보다 '아니오'가 길어도 된다 — 옆의 글자·필드·도형은 장애물이 막는다.
+        box = ctx.box_of(block_index)
+        right_limit = max(
+            right_limit, _page_bounds(ctx.page).x1 - _BLOCK_GAP_PT if box is None else box.x1,
+        )
     if room != rect and any(box.intersects(rect) for box in ctx.check_boxes):
-        new = new.lstrip(_CHECK_MARKS) or new
+        new = new.strip(_CHECK_MARKS) or new
     if room.x1 < rect.x1 and block_index in ctx.raster_blocks:
         new = _FILL_IN_RE.sub("", new) or new    # 필드 밑의 밑줄은 덮지 않아 스캔에 남아 있다
     if block_type != "title":
@@ -1898,11 +1911,11 @@ def _plan_text_block(
     # 리스팅·표는 줄 구조와 열 위치 자체가 의미다. 원문 좌표에 줄별로
     # 그대로 조판할 수 있으면 흘려 넣기(리플로우)보다 항상 낫다.
     listing_segments = (
-        _listing_segments(old, new, line_records, base_pt, rect.x1)
-        if reflow_text is not None
+        _listing_segments(old_lines, new_lines, line_records, base_pt, right_limit)
+        if reflow_text is not None or split
         else ()
     )
-    listing_dropped = _listing_dropped_lines(old, new, listing_segments)
+    listing_dropped = _listing_dropped_lines(old_lines, new_lines, listing_segments)
     if listing_segments:
         listing_avoid = [span.rect for span in ctx.unowned_source]
         listing_avoid.extend(
@@ -1934,7 +1947,10 @@ def _plan_text_block(
         # 모든 줄을 제자리에 넣을 수 있을 때만 여기서 확정한다. 일부만
         # 되면 흘려 넣기가 더 많이 회수할 수 있으므로 flow에 맡기고,
         # 그마저 실패하면 아래 개별 배치에서 줄 단위로 부분 회수한다.
-        if listing_changed and len(listing_targets) == listing_changed:
+        if (
+            listing_changed and len(listing_targets) == listing_changed
+            and not (split and listing_dropped)
+        ):
             targets.extend(listing_targets)
             _keep_dropped_listing_lines(ctx, block_index, listing_dropped, result)
             # 바뀌지 않은 줄·정렬 실패 줄은 지워지지 않는다 — 같은 패스의 flow가
@@ -1943,6 +1959,9 @@ def _plan_text_block(
                 ctx, block_index, listing_targets,
             )
             return None
+    if split:
+        result.keep("form_field")        # 한 덩어리로 흘리면 라벨이 제 필드를 떠난다
+        return None
     return _FlowCandidate(
         block_index,
         block_type,
@@ -1970,8 +1989,67 @@ _FIELD_GAP_PT = 1.0
 _FIELD_RASTER_GAP_PT = 3.0
 # 라벨 앞의 체크 상자를 글자로 읽은 것 — 상자가 그대로 남으므로 번역문에는 찍지 않는다.
 _CHECK_MARKS = "☐☑☒□■✓✔✗✘ "
+_CHECK_MARK_BREAK_RE = re.compile(rf"[{_CHECK_MARKS}\s]*[{_CHECK_MARKS.strip()}\n][{_CHECK_MARKS}\s]*")
+# 상자·동그라미가 글자 코드로 들어 있는 글꼴(ZapfDingbats·Wingdings) — 'o'가 네모로 찍힌다.
+_SYMBOL_FONT_RE = re.compile(r"ding|symbol", re.IGNORECASE)
 # 필드가 놓일 자리를 그린 줄 끝의 글자('성명: ______').
 _FILL_IN_RE = re.compile(r"\s*(?:_{3,}|[.…·]{3,})\s*$")
+
+
+def _is_printed_box(span: _SourceSpan, check_boxes) -> bool:
+    """체크 상자·라디오 단추 밑에 글자로 찍힌 상자인가 — 필드의 테두리이므로 라벨과 함께 지우지 않는다."""
+    text = span.text.strip()
+    return (
+        len(text) == 1
+        and (not text.isalnum() or _SYMBOL_FONT_RE.search(span.font) is not None)
+        and any(box.contains((span.rect.tl + span.rect.br) / 2) for box in check_boxes)
+    )
+
+
+def _fields_split_text(ctx: _PageContext, block_index: int, rect) -> bool:
+    """블록의 글이 양식 필드에서 앞뒤로 나뉘는가 — 'Married: [ ] Yes [ ] No', 문장 속 빈칸.
+
+    라벨 하나의 옆이나 끝에 놓인 필드는 글을 나누지 않는다.
+    """
+    fields = [
+        field_rect for field_rect in ctx.field_obstacles(block_index)
+        if rect.contains((field_rect.tl + field_rect.br) / 2)
+    ]
+    if not fields:
+        return False
+    matrix = ctx.page.rotation_matrix if ctx.page.rotation else None
+    block = _shown_rect(rect, matrix)
+    words = [_shown_rect(span.rect, matrix) for span in ctx.source_ownership.get(block_index, [])]
+    alone = len(fields) == 1
+    if words and alone:
+        middle = _shown_rect(fields[0], matrix)
+        alone = not _union_rect(words).contains((middle.tl + middle.br) / 2)
+
+    def has_text(x0, y0, x1, y1) -> bool:
+        """화면의 이 자리에 글자가 있는가 — 글자가 픽셀이면 그려진 것으로 본다."""
+        area = ctx.fitz.Rect(x0, y0, x1, y1)
+        if area.is_empty:
+            return False
+        if words:
+            return any(area.contains((word.tl + word.br) / 2) for word in words)
+        if matrix is not None:
+            area = _shown_rect(area, ctx.page.derotation_matrix)
+        return ctx.analysis["backdrop"].has_ink(area)
+
+    gap = 0.0 if words else _FIELD_RASTER_GAP_PT       # 스캔에 인쇄된 상자의 테두리는 글자가 아니다
+    for field_rect in fields:
+        shown = _shown_rect(field_rect, matrix)
+        left = has_text(block.x0, shown.y0, shown.x0 - gap, shown.y1)
+        right = has_text(shown.x1 + gap, shown.y0, block.x1, shown.y1)
+        if left and right:
+            return True
+        if alone:
+            continue
+        if (left or has_text(block.x0, block.y0, block.x1, shown.y0 - gap)) and (
+            right or has_text(block.x0, shown.y1 + gap, block.x1, block.y1)
+        ):
+            return True
+    return False
 
 
 def _beside_fields(ctx: _PageContext, block_index: int, rect):
@@ -3408,6 +3486,14 @@ def _process_page(
     source_records = _hide_occluded_spans(
         fitz, page, _source_span_records(fitz, page), image_infos,
     )
+    page_fields = _page_fields(fitz, page)
+    fields = [rect for rect, _is_mark in page_fields]
+    check_boxes = [rect for rect, is_mark in page_fields if is_mark]
+    printed_boxes = [span for span in source_records if _is_printed_box(span, check_boxes)]
+    if printed_boxes:
+        source_records = [
+            span for span in source_records if not any(span is box for box in printed_boxes)
+        ]
     source_ownership, unowned_source, ambiguous_blocks = _assign_source_spans(
         page, block_rects, oblocks, source_records,
     )
@@ -3418,8 +3504,7 @@ def _process_page(
     raster_blocks = _raster_backed_blocks(block_rects, oblocks, source_records, visuals)
     backdrop = _Backdrop(page)
     field_blocks = _settle_field_spans(source_ownership, unowned_source, oblocks)
-    page_fields = _page_fields(fitz, page)
-    fields = [rect for rect, _is_mark in page_fields]
+    unowned_source.extend(printed_boxes)
     base_ctx = _PageContext(
         fitz, page, pno, aspect, oblocks, tblocks, block_rects,
         source_records, source_ownership, unowned_source, ambiguous_blocks,
@@ -3439,7 +3524,7 @@ def _process_page(
         ),
         fields=fields,
         fields_over=_fields_over_blocks(oblocks, source_ownership, fields),
-        check_boxes=[rect for rect, is_mark in page_fields if is_mark],
+        check_boxes=check_boxes,
     )
     try:
         targets, repeated_scheme_link_rects = _plan_until_consistent(base_ctx, result)

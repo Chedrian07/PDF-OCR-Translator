@@ -219,7 +219,7 @@ def test_tokens_inside_a_split_tail_are_still_masked():
 
     line = "> But note that the results in Table 3 came from https://example.org/x."
     masked, mapping = mask(line)
-    assert set(mapping.values()) >= {">", "Table 3", "https://example.org/x."}
+    assert set(mapping.values()) >= {">", "Table 3", "https://example.org/x"}
     assert unmask(masked, mapping)[0] == line
 
 

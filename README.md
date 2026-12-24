@@ -104,12 +104,16 @@ OCR 모델, CUDA 실행 방식, 서비스 구성이 바뀌었습니다(전체 �
    make backup BACKUP_DIR="$HOME/ocr-backup"
    ```
 
-4. **`.env`를 확인합니다.** Docker에서 시작을 막는 예전 설정은 아래 세 키뿐입니다. 나오는 줄은
-   지우거나 주석 처리하세요.
+4. **`.env`를 확인합니다.** 예전 모델 설정 가운데 Docker에서 시작을 막는 것은 아래 세 키뿐입니다.
+   나오는 줄은 지우거나 주석 처리하세요.
 
    ```bash
    grep -nE '^[[:space:]]*(export[[:space:]]+)?(OCR_ENGINE|MODEL_ID|MODEL_REVISION)[[:space:]]*=' .env
    ```
+
+   0.1.0이 받아 주던 허용 범위 밖 숫자(예: `JOB_TTL_DAYS=-1`, `MAX_PAGES=0`, `RENDER_DPI=600`)도
+   이제 시작을 막습니다. 컨테이너가 계속 재시작하면 `docker compose logs ocr-cpu`(CUDA는
+   `docker compose --profile cuda logs ocr-cuda`)의 오류에 키 이름과 허용 범위가 나옵니다.
 
    네이티브 실행은 `OCR_FAST_DECODE`·`OVIS_*`·`PADDLEOCR_*` 같은 다른 은퇴 설정도 기동을
    막습니다(CHANGELOG의 목록). 리버스 프록시를 쓰면 [Host 전달](#리버스-프록시-뒤에-둘-때)도

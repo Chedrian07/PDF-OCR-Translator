@@ -2369,22 +2369,55 @@ def cancel_job(request: Request, job_id: str) -> dict:
 class TranslateRequest(BaseModel):
     lang: StrictStr = "ko"
     force: StrictBool = False
+    retry_failed: StrictBool = False
 
 
 @router.post("/jobs/{job_id}/translate")
 async def translate_start(request: Request, job_id: str) -> JSONResponse:
-    """번역 시작. body JSON {"lang":"ko","force":false} (기본 lang="ko").
+    """번역 시작. body JSON {"lang":"ko","force":false,"retry_failed":false} (기본 lang="ko").
 
-    반환: 이미 실행 중이면 200 {"status":"running"}, state가 done이고 force가
-    아니면 200 {"status":"done"}, 그 외에는 데몬 스레드를 띄우고 202 {"status":"running"}.
+    반환: 이미 실행 중이면 200 {"status":"running"}, 쓸 수 있는 번역이 있으면 200
+    {"status":"done"}, 그 외에는 데몬 스레드를 띄우고 202 {"status":"running"}.
+    retry_failed는 번역이 끝났어도 원문으로 남은 문단이 있으면 다시 실행한다 — 유닛 캐시를
+    그대로 써서 그 문단만 보낸다. force는 캐시까지 무시하고 전부 다시 보낸다(함께 주면 force).
     """
     job = _get_job(request, job_id)
     raw = await request.body()
     try:
         body = TranslateRequest.model_validate_json(raw) if raw else TranslateRequest()
     except ValidationError as exc:
-        raise HTTPException(422, "JSON 객체에 언어 문자열과 force 불리언을 지정하세요") from exc
+        raise HTTPException(422, "JSON 객체에 언어 문자열과 force·retry_failed 불리언을 지정하세요") from exc
     return await anyio.to_thread.run_sync(_start_translation, request, job, body)
+
+
+def _published_counts(job, lang: str, state: dict, report: dict | None) -> dict | None:
+    """지금 읽을 수 있는 번역본의 집계 — SSE done의 counts와 같은 모양. 모르면 None."""
+    if not isinstance(report, dict) or not isinstance(report.get("kept_original"), list):
+        return None
+    # 옛 리포트에는 total이 없다
+    total = report.get("total", (publication.last_success(job.dir, lang, state) or {}).get("total"))
+    return {
+        "total": total or 0,
+        **{key: report.get(key) or 0 for key in ("translated", "cached", "skipped")},
+        "kept_original": len(report["kept_original"]),
+    }
+
+
+def _require_same_cache_settings(report: dict, cfg: TranslateConfig) -> None:
+    """실패한 문단만 다시 보낼 수 있는가 — 유닛 캐시는 모델·프롬프트·샘플링마다 따로다.
+
+    설정이 바뀐 뒤에는 캐시가 하나도 맞지 않아 '실패한 문단만'이 문서 전체를 다시 과금한다.
+    기록이 없는 옛 번역본은 막지 않는다."""
+    used = report.get("cache_config")
+    current = {"prompt_v": PROMPT_V}
+    if isinstance(used, dict) and any(
+        value != current.get(key, getattr(cfg, key, value)) for key, value in used.items()
+    ):
+        raise HTTPException(
+            409,
+            "번역 설정(모델 등)이 이 번역을 만들 때와 달라 실패한 문단만 다시 보낼 수 없습니다 — "
+            "전체를 다시 번역하거나 설정을 되돌리세요",
+        )
 
 
 def _start_translation(request: Request, job, body: TranslateRequest) -> JSONResponse:
@@ -2416,7 +2449,17 @@ def _start_translation(request: Request, job, body: TranslateRequest) -> JSONRes
         previous = publication.last_success(job.dir, lang, state)
         if not force and state != observed:
             reusable = publication.reusable(job.dir, lang, state, separator)
-        if previous and reusable:
+        retried = None
+        if previous and reusable and body.retry_failed:
+            try:
+                published = publication.pin(job, lang, state=state)
+            except ValueError:
+                reusable = False  # 판정 직후 손상됐다 — 캐시로 다시 만든다
+            else:
+                report = _read_translate_report(published, lang)
+                counts = _published_counts(job, lang, state, report)
+                retried = report if counts and counts["kept_original"] else None
+        if previous and reusable and retried is None:
             return JSONResponse({
                 "job_id": job_id, "lang": lang, "status": "done",
                 "run_id": previous.get("run_id"), "last_success": previous,
@@ -2435,6 +2478,8 @@ def _start_translation(request: Request, job, body: TranslateRequest) -> JSONRes
             cfg = TranslateConfig.from_env()
         except TranslateError as e:
             raise HTTPException(503, str(e)) from e
+        if retried is not None:
+            _require_same_cache_settings(retried, cfg)
 
         run_id = uuid.uuid4().hex
         cancel = threading.Event()
@@ -2487,7 +2532,9 @@ def translate_state(request: Request, job_id: str, lang: str = "ko") -> dict:
 
     report.json(마지막으로 완료된 번역의 리포트)이 있으면 사유별 집계(skip_reasons·
     kept_reasons·reference_rule)를 덧붙인다 — 원문이 그대로 남은 이유를 상태 폴링 한
-    번으로 알 수 있게 한다. 리포트 경고(용어집 LLM 판정 실패·참고문헌 규칙 불일치·캐시
+    번으로 알 수 있게 한다. counts는 지금 읽을 수 있는 번역본의 집계다(다시 번역이 실패·취소로
+    끝난 뒤에는 그대로 남은 이전 번역본의 것) — kept_original이 0보다 크면 retry_failed로 다시
+    보낼 문단이 있다. 리포트 경고(용어집 LLM 판정 실패·참고문헌 규칙 불일치·캐시
     전량 무효 등)도 "warnings"(문자열 목록)로 덧붙인다 — 예전에는 /translate/report를
     따로 열어야만 보였다. 경고가 없으면 키 자체가 없다.
     """
@@ -2521,13 +2568,16 @@ def _verified_translate_state(request: Request, job, lang: str) -> dict:
         if status == "done":
             state.update(status="error", error="번역 결과가 손상되어 다시 생성해야 합니다.")
         return state
-    if status != "done":
-        return state
     try:
         published = publication.pin(job, lang, state=state)
     except ValueError:
         return {**state, "status": "error", "needs_repair": True, "error": "번역 결과가 손상되어 다시 생성해야 합니다."}
     report = _read_translate_report(published, lang)
+    counts = _published_counts(job, lang, state, report)
+    if counts is not None:
+        state["counts"] = counts
+    if status != "done":
+        return state
     if report is not None and report.get("run_id") == state.get("run_id"):
         for key in ("translated", "cached", "skipped", "no_targets", "no_target_reason"):
             if key in report:

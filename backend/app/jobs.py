@@ -535,17 +535,28 @@ class JobStore:
 
         디렉터리 자체는 옮기지 않는다. 늦게 끝나는 워커가 아직 그 경로에 쓴다. 항목이 많은
         jobs/에 새 이름을 넣으면 디렉터리 블록이 더 필요할 수도 있다."""
-        meta, marker = path / _META_NAME, path / _DELETED_IN_PLACE
-        meta.rename(marker)
-        try:
+        meta, marker, guard = (path / name for name in (_META_NAME, _DELETED_IN_PLACE, _UNCERTAIN_DELETE))
+        # 확정 전까지 원본을 보호하는 표식 — 하드 링크라 역시 공간이 필요 없다. 하드 링크가 없는
+        # 파일시스템에서는 보호 없이 진행한다(아예 지울 수 없는 것보다 낫다).
+        with contextlib.suppress(OSError):
+            os.link(meta, guard)
             storage.sync_directory(path)
+        try:
+            meta.rename(marker)
+            storage.sync_directory(path)
+            guard.unlink(missing_ok=True)
         except OSError:
             try:
-                marker.rename(meta)
+                if marker.exists():
+                    marker.rename(meta)
+                    storage.sync_directory(path)
+                guard.unlink(missing_ok=True)
                 storage.sync_directory(path)
             except OSError as exc:
                 raise DeleteUncertainError(path.name) from exc
             raise
+        with contextlib.suppress(OSError):
+            storage.sync_directory(path)
 
     @staticmethod
     def _deleted_in_place(path: Path) -> bool:

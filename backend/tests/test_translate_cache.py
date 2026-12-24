@@ -93,8 +93,10 @@ def test_a_document_of_names_is_cached(tmp_path, cfg):  # noqa: F811
 def test_an_early_stop_leaves_no_echo_in_the_cache(tmp_path, cfg):  # noqa: F811
     text = "\n\n".join(f"## {n} Part\n\nParagraph {n} explains one more part of the harbor." for n in range(40))
     (tmp_path / "result.md").write_text(text, encoding="utf-8")
+    client = SourceEcho()
     with pytest.raises(TranslateError, match="한국어"):
-        run_translation(tmp_path, "ko", cfg, client=SourceEcho())
+        run_translation(tmp_path, "ko", replace(cfg, concurrency=1), client=client)
+    assert client.unit_calls < 80  # 끝까지 보내지 않고 멈췄다
     assert _cache(tmp_path) == {}
 
 

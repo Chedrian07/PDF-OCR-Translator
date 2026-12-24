@@ -524,3 +524,70 @@ def test_finish_reason_spellings_match_the_translation_client():
 
     assert providers._FINISH_STOP == client._FINISH_STOP
     assert providers._FINISH_LENGTH == client._FINISH_LENGTH
+
+
+_SECRET = "sk-local-0123456789abcdef"
+
+
+def _keyed_client(provider: str, handler, api_key: str = _SECRET):
+    if provider == "local-openai":
+        return local_client(handler, api_key=api_key)
+    client = openai_client(handler)
+    client.api_key = api_key
+    return client
+
+
+def _failure(provider: str, handler, api_key: str = _SECRET) -> str:
+    extra = {} if provider == "local-openai" else {"provider": provider}
+    with pytest.raises(LlmError) as exc:
+        _ask(_keyed_client(provider, handler, api_key), **extra)
+    return str(exc.value)
+
+
+@pytest.mark.parametrize("provider", ["local-openai", "openai-chat", "openai-responses"])
+@pytest.mark.parametrize("answer", [
+    lambda auth: httpx.Response(401, json={"error": {"message": f"Incorrect API key: {auth}"}}),
+    lambda auth: httpx.Response(401, json={"error": f"bad token {auth.removeprefix('Bearer ')}"}),
+    lambda auth: httpx.Response(502, text=f"upstream refused\nAuthorization: {auth}"),
+    # 600자에서 자른 뒤에 가리면 경계에 걸친 키의 앞부분이 남는다
+    lambda auth: httpx.Response(400, json={"error": {"message": "x" * 580 + auth}}),
+], ids=["message", "bare-token", "text", "cut"])
+def test_error_text_never_repeats_the_configured_key(provider, answer) -> None:
+    """오류 문구는 인증 없는 /qa 응답으로 나간다 — 키를 되울리는 서버의 본문을 그대로 싣지 않는다."""
+    message = _failure(provider, lambda request: answer(request.headers["authorization"]))
+    assert "rejected the request" in message
+    assert _SECRET[:8] not in message
+
+
+@pytest.mark.parametrize("provider", ["local-openai", "openai-chat"])
+def test_other_failures_do_not_repeat_the_key(provider) -> None:
+    def broken(request: httpx.Request) -> httpx.Response:
+        raise httpx.RemoteProtocolError(f"bad reply to {request.headers['authorization']}")
+
+    assert _failure(provider, broken).endswith("bad reply to Bearer <redacted>")
+
+    def finish(request: httpx.Request) -> httpx.Response:
+        reason = f"denied for {request.headers['authorization']}"
+        return httpx.Response(200, json={"choices": [
+            {"finish_reason": reason, "message": {"content": "부분"}}]})
+
+    assert "denied for Bearer <redacted>" in _failure(provider, finish)
+
+
+def test_a_key_the_http_library_refuses_is_not_quoted(loopback_llm) -> None:
+    """줄바꿈이 든 키는 httpx가 헤더 값을 이스케이프해 인용하며 거절한다."""
+    url, _seen = loopback_llm
+    client = LocalOpenAIClient(
+        f"{url}/v1", default_model="qwen-local",
+        api_key="sk-first-part\nsecond-part",
+    )
+    with pytest.raises(LlmError, match="request failed") as exc:
+        _ask(client)
+    assert "first-part" not in str(exc.value) and "second-part" not in str(exc.value)
+
+
+def test_short_placeholder_keys_do_not_blank_the_error() -> None:
+    message = _failure("local-openai", lambda request: httpx.Response(
+        400, json={"error": {"message": "x-model needs a max token value"}},
+    ), api_key="x")
+    assert message.endswith("x-model needs a max token value")

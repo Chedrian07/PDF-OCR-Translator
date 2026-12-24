@@ -24,6 +24,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from .base import RepetitiveOutputError
 from .figure_geometry import refine_figure_box
 from .math_delimiters import MathDelimiterStream, recover_math_delimiters
 
@@ -62,8 +63,16 @@ def normalize_blocks(text: str, *, keep_level: bool = False) -> str:
     return _BLOCK.sub(convert, text)
 
 
+# 닫히지 않은 채 숫자만 이어지는 머리 — 모델이 좌표 안에서 반복에 빠졌다
+_RUNAWAY_HEADER = re.compile(r"<BLOCK>\s*[\w-]+(?:<LEVEL[1-6]>)?\s*\[[\d\s,.\[\]-]*")
+_MAX_PENDING_HEADER = 1024
+
+
 class BlockStream:
-    """Normalize v2 headers, then recover algebra with bounded line lookahead."""
+    """Normalize v2 headers, then recover algebra with bounded line lookahead.
+
+    끝나지 않는 `<BLOCK>`은 본문에 인쇄된 글자로 보고 그대로 흘린다. 좌표가 끝없이 이어지는
+    머리만 RepetitiveOutputError다 — runner가 그 페이지를 나눠 다시 읽는다."""
 
     def __init__(self, sink):
         self.sink = MathDelimiterStream(sink)
@@ -73,7 +82,9 @@ class BlockStream:
         self.pending += text
         text = normalize_blocks(self.pending)
         marker = text.rfind("<BLOCK>")
-        if marker >= 0 and "<FORK>" not in text[marker:]:
+        waiting = marker >= 0 and "<FORK>" not in text[marker:]
+        overlong = waiting and len(text) - marker > _MAX_PENDING_HEADER
+        if waiting and not overlong:
             cut = marker
         else:
             cut = len(text)
@@ -83,8 +94,8 @@ class BlockStream:
         self.pending = text[cut:]
         if cut:
             self.sink.on_text(text[:cut])
-        if len(self.pending) > 1024:
-            raise ValueError("Malformed Unlimited-OCR-2 block header")
+        if overlong and _RUNAWAY_HEADER.fullmatch(text, marker):
+            raise RepetitiveOutputError("블록 머리의 좌표가 끝나지 않고 반복되어 생성을 중단했습니다")
 
     def end(self):
         if self.pending:

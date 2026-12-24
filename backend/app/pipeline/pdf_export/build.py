@@ -26,6 +26,7 @@ from .constants import (
     _CAPTION_LINEHEIGHTS,
     _MAX_FONT_PT,
     _MAX_TABLE_CELLS,
+    _MIN_BODY_FONT_PT,
     _MIN_FONT_PT,
     _MIN_TABLE_FONT_PT,
     _LASTRESORT_MIN_FONT_PT,
@@ -33,6 +34,7 @@ from .constants import (
     _PRESERVE_TYPES,
     _REDACT_CHUNK,
     _REPLACEABLE_TYPES,
+    _SHRINK_STEPS,
     _SPECIALIST_TYPES,
     _TITLE_LINEHEIGHTS,
     _VERTICAL_SKIP,
@@ -2115,7 +2117,19 @@ def _plan_text_block(
     if room != rect and boxes:
         new = new.strip(_CHECK_MARKS) or new
     turn = ctx.page.rotation_matrix if ctx.page.rotation else None
-    if block_index in ctx.raster_blocks and _shown_rect(room, turn).x1 < _shown_rect(rect, turn).x1:
+    before_field = beside_input = False      # 스캔의 라벨이 필드 앞에 있는가, 입력란의 옆인가
+    if block_index in ctx.raster_blocks:
+        shown, shown_room = _shown_rect(rect, turn), _shown_rect(room, turn)
+        before_field = shown_room.x1 < shown.x1
+        beside_input = (before_field or shown_room.x0 > shown.x0) and any(
+            field_rect.intersects(rect) and field_rect not in ctx.check_boxes
+            and any(_pixel_text_beside(ctx, shown, _shown_rect(field_rect, turn), turn))
+            for field_rect in beside[1]
+        )
+    if before_field:
+        if beside_input and any(_goes_past_blank(text) for text in (old, new)):
+            result.keep("form_field")
+            return None
         new = _FILL_IN_RE.sub("", new) or new    # 필드 밑의 밑줄은 덮지 않아 스캔에 남아 있다
     if block_type != "title":
         new = _protect_trailing_words(new)
@@ -2230,6 +2244,22 @@ def _plan_text_block(
     if split:
         result.keep("form_field")        # 한 덩어리로 흘리면 라벨이 제 필드를 떠난다
         return None
+    if beside_input:
+        # 라벨 칸을 넘치는 글은 아래로 자라 다음 줄들을 제 필드에서 밀어낸다 — 줄여서라도 칸에 든다.
+        font = (new, base_pt, block_fontname, block_fontfile)
+        style = {"max_rect": room, "align": align, "bold": bold}
+        if _plan_single_line(ctx.page, room, *font, **style) is None:
+            fitted = _plan_shrink_to_fit(
+                ctx.page, room, *font, **style, lineheights=lineheights,
+                scales=(*_SHRINK_STEPS, *(
+                    scale for scale in _LASTRESORT_SHRINK_STEPS
+                    if base_pt * scale >= _MIN_BODY_FONT_PT
+                )),
+            )
+            if fitted is None:
+                result.keep("form_field")
+                return None
+            base_pt = fitted.fontsize
     return _FlowCandidate(
         block_index,
         block_type,
@@ -2265,6 +2295,8 @@ _EDGE_MARK_RE = re.compile(
 _SYMBOL_FONT_RE = re.compile(r"ding|symbol", re.IGNORECASE)
 # 필드가 놓일 자리를 그린 줄 끝의 글자('성명: ______').
 _FILL_IN_RE = re.compile(r"\s*(?:_{3,}|[.…·]{3,})\s*$")
+# 줄 끝이 아닌 빈칸('______에서 서명함')이나, 빈칸을 빼고 읽은 줄의 떨어진 마침표·붙임표('name is .').
+_PAST_BLANK_RE = re.compile(r"_{3,}|[.…·]{4,}|\s[.\-–—]$")
 
 
 def _is_printed_box(span: _SourceSpan, check_boxes) -> bool:
@@ -2275,6 +2307,11 @@ def _is_printed_box(span: _SourceSpan, check_boxes) -> bool:
         and (not text.isalnum() or _SYMBOL_FONT_RE.search(span.font) is not None)
         and any(box.contains((span.rect.tl + span.rect.br) / 2) for box in check_boxes)
     )
+
+
+def _goes_past_blank(text: str) -> bool:
+    """글이 빈칸에서 끝나지 않고 그 뒤로 이어지는가."""
+    return _PAST_BLANK_RE.search(_FILL_IN_RE.sub("", text)) is not None
 
 
 def _marks_are_boxes(text: str, spans, boxes) -> bool:
@@ -2353,6 +2390,20 @@ def _fields_split_text(ctx: _PageContext, rect, spans, fields) -> bool:
     return False
 
 
+def _pixel_text_beside(ctx: _PageContext, block, field_rect, matrix) -> tuple[bool, bool]:
+    """스캔 블록에서 필드와 같은 높이의 (왼쪽, 오른쪽)에 글자가 있는가 — 두 사각형은 화면 좌표다."""
+    def has_text(x0, x1) -> bool:
+        area = ctx.fitz.Rect(x0, field_rect.y0, max(x0, x1), field_rect.y1)
+        if matrix is not None:
+            area = _shown_rect(area, ctx.page.derotation_matrix)
+        return ctx.analysis["backdrop"].has_text(area)
+
+    return (
+        has_text(block.x0, field_rect.x0 - _FIELD_RASTER_GAP_PT),
+        has_text(field_rect.x1 + _FIELD_RASTER_GAP_PT, block.x1),
+    )
+
+
 def _beside_fields(ctx: _PageContext, rect, spans, fields):
     """블록·표 칸에서 원문 글자의 옆·위아래에 걸친 양식 필드(라벨 앞의 체크 상자)를 뺀 자리."""
     matrix = None
@@ -2367,13 +2418,8 @@ def _beside_fields(ctx: _PageContext, rect, spans, fields):
         middle = (block.tl + block.br) / 2
         ink = ctx.fitz.Rect(middle, middle)
 
-    def has_text(x0, field_rect, x1) -> bool:
-        area = ctx.fitz.Rect(x0, field_rect.y0, max(x0, x1), field_rect.y1)
-        if matrix is not None:
-            area = _shown_rect(area, ctx.page.derotation_matrix)
-        return ctx.analysis["backdrop"].has_text(area)
-
     room = +block
+    boxes = [_shown_rect(box, matrix) for box in ctx.check_boxes]
     for field_rect in fields:
         if not field_rect.intersects(rect):
             continue
@@ -2382,10 +2428,9 @@ def _beside_fields(ctx: _PageContext, rect, spans, fields):
             continue
         center = (field_rect.tl + field_rect.br) / 2
         before, after = center.x <= ink.x0, center.x >= ink.x1
-        if not spans:
-            # 밑줄이 필드보다 길면 블록 가운데는 라벨이 아니다 — 한쪽에만 글자가 있으면 그쪽이 라벨이다.
-            left = has_text(block.x0, field_rect, field_rect.x0 - gap)
-            right = has_text(field_rect.x1 + gap, field_rect, block.x1)
+        if not spans and field_rect not in boxes:
+            # 밑줄이 입력란보다 길면 블록 가운데는 라벨이 아니다 — 한쪽에만 글자가 있으면 그쪽이 라벨이다.
+            left, right = _pixel_text_beside(ctx, block, field_rect, matrix)
             if left != right:
                 before, after = right, left
         # 글자가 span이면 원문이 시작하던 자리에 맞춘다.

@@ -3,7 +3,7 @@
 # 풀려 릴리스가 실패하므로 그 전에 다시 판단한다. purls로 지금 고정한 버전에만 건다:
 # 버전을 올리면 이 무시는 자동으로 무효가 된다.
 #
-# transformers 4.57.1: 벤더 모델 코드(backend/app/vendor/unlimited_ocr)가 4.57.1 API에
+# transformers 4.57.1: 벤더 모델 코드(backend/app/vendor/unlimited_ocr2)가 4.57.1 API에
 # 묶여 고정한다(모델 카드 고정 — backend/pyproject.toml 주석). 아래 권고는 모두 5.x에서만
 # 고쳐졌고, 전부 원격 저장소의 config·코드·채팅 템플릿을 믿는 경로다. 이 앱은 리비전을
 # SHA로 고정(MODEL_REVISION)하고 trust_remote_code·custom_generate·Trainer·save_pretrained를
@@ -38,4 +38,11 @@ vulnerabilities:
       load_custom_generate()가 신뢰 확인 전에 원격 파일을 받는다. custom_generate를
       쓰지 않는다. 지금은 수정판이 없어 --ignore-unfixed로도 빠지지만, 5.x에만 수정판이
       나오면 여기서 같은 이유로 수용한다.
+    expired_at: 2027-04-01
+  - id: CVE-2026-145808
+    purls:
+      - pkg:pypi/transformers@4.57.1
+    statement: >-
+      `transformers serve` HTTP 서버에서 허용하지 않은 모델을 로드할 수 있는 문제(5.25.0에서
+      수정). 이미지는 uvicorn으로 app.main만 실행하고 이 명령을 쓰지 않는다.
     expired_at: 2027-04-01

@@ -86,7 +86,7 @@ test('readerNotesMarkdown: 인용·하이라이트를 페이지 순으로 묶고
     note({ id: 'c', kind: 'highlight', page: 1, lang: 'orig', text: '- 목록처럼', at: 1 }),
   ]);
   assert.equal(md, [
-    '# paper.pdf — 인용·하이라이트',
+    '# paper.pdf — 메모',
     '',
     '## 인용 (1)',
     '',
@@ -105,7 +105,7 @@ test('readerNotesMarkdown: 인용·하이라이트를 페이지 순으로 묶고
     '— 5페이지 · 원문',
     '',
   ].join('\n'));
-  assert.match(readerNotesMarkdown('', []), /저장한 인용·하이라이트가 없습니다/);
+  assert.match(readerNotesMarkdown('', []), /저장한 메모가 없습니다/);
 });
 
 /* ---------------- 저장소 ---------------- */
@@ -259,7 +259,7 @@ test('Markdown 복사: 클립보드에 내보내기 문서를 넣는다', async 
   });
   await copyReaderNotes();
   assert.equal(copied.length, 1);
-  assert.match(copied[0], /^# paper\.pdf — 인용·하이라이트/);
+  assert.match(copied[0], /^# paper\.pdf — 메모/);
   assert.match(copied[0], /> 복사할 문장/);
   assert.match(el.toast.textContent, /Markdown으로 복사했습니다/);
 });

@@ -1137,8 +1137,10 @@ def verify_translation_faults(pdf: Path, data_dir: Path) -> None:
                       len(single) <= max(2, 0.02 * n_units),
                       f"플레이스홀더 1개인데 원문 유지 {len(single)}개 (예: {single[:3]})")
 
-            check(f"A-1[{label}]: kept_original에 기록되어 관측 가능", len(kept) > 0,
-                  f"kept={len(kept)} units_cached={n_units}")
+            # 한국어 번역이 하나도 없으면 원문뿐인 문서를 '완료'로 내지 않고 번역이 실패한다
+            check(f"A-1[{label}]: kept_original 기록 또는 번역 실패로 관측 가능",
+                  len(kept) > 0 or st.get("status") == "error",
+                  f"kept={len(kept)} units_cached={n_units} state={st.get('status')}")
 
     # 결정적 4xx / 재시도성 429 — 잡 전체가 죽지 않고 상태로 마감되는지.
     # 429는 Retry-After: 86400 을 함께 보낸다. 클라이언트가 헤더를 그대로 따르면 워커가

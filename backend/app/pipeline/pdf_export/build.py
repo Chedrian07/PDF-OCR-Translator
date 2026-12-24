@@ -425,9 +425,49 @@ _SCAN_FILL_RATIO = 0.9
 # 규칙에 걸리지 않는다. 페이지의 이만큼 이상을 채운 덩어리가 레이아웃 그림 블록이 아니고
 # 그 안에 보이는 텍스트가 하나도 없으면 스캔 배경이다.
 _SCAN_MARGIN_FRACTION = 0.5
-# 묶기는 래스터 쌍을 모두 비교한다 — 이보다 많은 이미지 인스턴스(글자마다 이미지를 쓰는
-# 생성기 등)가 있는 쪽은 묶지 않고 예전 규칙(한 장이 85% 이상)만 쓴다.
-_SCAN_CLUSTER_MAX = 400
+
+
+def _touching_groups(rects, gap: float) -> list[list[int]]:
+    """`gap`pt 안에서 맞닿거나 겹치는 사각형끼리 묶은 인덱스 목록들(작은 인덱스 순).
+
+    한 쪽이 수백 장의 띠인 스캔도, 글자마다 이미지를 쓰는 생성기의 수만 장도 온다 — 쌍을
+    모두 비교하지 않는다. y로 정렬해 두고, 묶음에 든 사각형마다 세로로 닿을 수 있는 구간의
+    아직 묶이지 않은 것만 본다. 큰 사각형부터 시작하므로 전면 배경 위의 조각들은 배경 하나가
+    한 번에 거둔다.
+    """
+    import numpy as np
+
+    boxes = np.array([(r.x0, r.y0, r.x1, r.y1) for r in rects], dtype=float).reshape(-1, 4)
+    boxes = boxes[order := np.argsort(boxes[:, 1], kind="stable")]
+    x0, y0, x1, y1 = boxes.T
+    solid = (x1 > x0) & (y1 > y0)
+    free = np.ones(len(boxes), dtype=bool)
+    remaining = len(boxes)
+    heights = y1 - y0
+    seeds = np.argsort(-heights, kind="stable")
+    groups = []
+    for seed in seeds.tolist():
+        if not free[seed]:
+            continue
+        free[seed] = False
+        remaining -= 1
+        # 남은 사각형은 모두 seed보다 낮다 — y0가 이보다 위면 아래로 닿지 못한다.
+        reach = float(heights[seed]) + gap
+        members, queue = [seed], [seed] if solid[seed] else []
+        while queue and remaining:
+            at = queue.pop()
+            low = int(np.searchsorted(y0, y0[at] - reach, side="left"))
+            high = int(np.searchsorted(y0, y1[at] + gap, side="left"))
+            near = low + np.flatnonzero(
+                free[low:high] & solid[low:high] & (y1[low:high] > y0[at] - gap)
+                & (x0[low:high] < x1[at] + gap) & (x1[low:high] > x0[at] - gap)
+            )
+            free[near] = False
+            remaining -= len(near)
+            members.extend(near.tolist())
+            queue.extend(near.tolist())
+        groups.append(sorted(order[members].tolist()))
+    return sorted(groups)
 
 
 def _scan_backgrounds(fitz, page, raster_rects, block_rects, oblocks, source_records) -> list:
@@ -439,32 +479,9 @@ def _scan_backgrounds(fitz, page, raster_rects, block_rects, oblocks, source_rec
     맞닿은 래스터를 한 덩어리로 묶어 (a) 덩어리가 페이지의 85% 이상을 채우거나 (b) 50%
     이상을 채우면서 레이아웃 그림이 아니고 안에 보이는 글자가 없으면 스캔 배경이다.
     """
-    count = len(raster_rects)
-    if not count:
+    if not raster_rects:
         return []
     page_area = page.rect.width * page.rect.height or 1.0
-    if count > _SCAN_CLUSTER_MAX:
-        return [
-            (+rect, [index]) for index, rect in enumerate(raster_rects)
-            if rect.width * rect.height >= page_area * _SCAN_RASTER_FRACTION
-        ]
-    parent = list(range(count))
-
-    def find(index: int) -> int:
-        while parent[index] != index:
-            parent[index] = parent[parent[index]]
-            index = parent[index]
-        return index
-
-    for first in range(count):
-        grown = +raster_rects[first]
-        grown += (-_SCAN_TILE_GAP_PT, -_SCAN_TILE_GAP_PT, _SCAN_TILE_GAP_PT, _SCAN_TILE_GAP_PT)
-        for second in range(first + 1, count):
-            if grown.intersects(raster_rects[second]):
-                parent[find(first)] = find(second)
-    clusters: dict[int, list[int]] = {}
-    for index in range(count):
-        clusters.setdefault(find(index), []).append(index)
     figures = [
         rect for rect, block in zip(block_rects, oblocks)
         if rect is not None
@@ -472,7 +489,7 @@ def _scan_backgrounds(fitz, page, raster_rects, block_rects, oblocks, source_rec
         and (str(block.get("type") or "") == "image" or block.get("image"))
     ]
     out = []
-    for members in clusters.values():
+    for members in _touching_groups(raster_rects, _SCAN_TILE_GAP_PT):
         bounds = +raster_rects[members[0]]
         for index in members[1:]:
             bounds.include_rect(raster_rects[index])
@@ -1457,6 +1474,21 @@ def _align_to_baseline(page, plan: _TextFitPlan, baseline, cell_rect, avoid) -> 
     return replace(plan, origin=origin, first_origin=origin, ink_rect=moved)
 
 
+def _table_is_unerasable_image(ctx: _PageContext, table_rect) -> bool:
+    """보이는 원문 글자가 하나도 없고 이미지와 겹친 표인가(래스터 원문 블록이 아닌 표에서 묻는다).
+
+    원문이 이미지 속 글자인데 덮을 수 있는 이미지(스캔 배경·표 한 장짜리 이미지)로 확인되지
+    않았다. 그 위에 셀 번역을 찍으면 원문과 겹쳐 둘 다 읽을 수 없다.
+    """
+    return not any(
+        span.visible and table_rect.contains((span.rect.tl + span.rect.br) / 2)
+        for span in ctx.source_records
+    ) and any(
+        _rect_overlap_area(table_rect, raster) > 1.0
+        for raster in ctx.analysis.get("raster_rects") or ()
+    )
+
+
 def _plan_table_block(
     ctx: _PageContext, block_index: int, ob: dict, tb: dict,
     result: PdfExportResult,
@@ -1515,6 +1547,14 @@ def _plan_table_block(
             )
             return []
         cell_rects = list(raster_grid.cell_rects)
+    elif changed and _table_is_unerasable_image(ctx, table_rect):
+        result.keep("figure_text", len(changed))
+        result.specialist_kept["table"] = result.specialist_kept.get("table", 0) + 1
+        result.warnings.append(
+            f"p{ctx.pno}: 블록 {block_index + 1}의 원문이 이미지 픽셀이라 지우지 못함 — "
+            "원문 표 보존"
+        )
+        return []
     else:
         cell_rects, grid_trusted = _table_cell_rects(
             ctx.page, table_rect, old_cells, row_count, col_count, cache=ctx.analysis,
@@ -3381,7 +3421,11 @@ def _process_page(
         drawing_visuals=visuals.drawing_rects,
         backgrounds=_block_backgrounds(page, source_ownership, raster_blocks, visuals, backdrop),
         raster_blocks=raster_blocks,
-        analysis={"horizontal_segments": visuals.horizontal_segments, "backdrop": backdrop},
+        analysis={
+            "horizontal_segments": visuals.horizontal_segments,
+            "raster_rects": visuals.raster_rects,
+            "backdrop": backdrop,
+        },
         owned_rules=visuals.inline_rules,
         unerasable=_unerasable_blocks(
             block_rects, oblocks, source_records, source_ownership, raster_blocks, fields,

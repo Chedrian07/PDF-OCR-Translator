@@ -326,7 +326,7 @@ def _client_key(request: Request) -> str:
 def _abuse_guard(st, name: str) -> _AbuseGuard:
     """앱 상태에 가드를 지연 생성한다 — 라우트 계층이 소유하므로 앱 팩토리는 불변.
     상한은 Settings(QA_RATE_LIMIT_PER_MIN·QA_MAX_CONCURRENT·
-    TRANSLATE_RATE_LIMIT_PER_MIN·TRANSLATE_MAX_ACTIVE, 0 이하면 해당 상한 비활성).
+    TRANSLATE_RATE_LIMIT_PER_MIN·TRANSLATE_MAX_ACTIVE·UPLOAD_RATE_LIMIT_PER_MIN, 0 이하면 해당 상한 비활성).
     미리보기(preview)는 운영 노브가 아니라 모듈 상수다(크기 비례 단위 — 위 설명)."""
     guards = getattr(st, "abuse_guards", None)
     if guards is None:
@@ -340,6 +340,7 @@ def _abuse_guard(st, name: str) -> _AbuseGuard:
                         cfg.translate_rate_limit_per_min, cfg.translate_max_active
                     ),
                     "preview": _AbuseGuard(_PREVIEW_UNITS_PER_MIN, _PREVIEW_MAX_CONCURRENT),
+                    "upload": _AbuseGuard(cfg.upload_rate_limit_per_min, 0),
                 }
                 st.abuse_guards = guards
     return guards[name]
@@ -717,6 +718,72 @@ def health(request: Request) -> dict:
     }
 
 
+# ── 새 작업 접수 ────────────────────────────────────────────────────────
+# 업로드에는 크기 상한만 있었다. 한 클라이언트가 분당 수백 건을 올려 모든 사용자의 대기열을
+# 몇 시간씩 채우고, 저장 공간이 바닥날 때까지 원본·페이지 이미지를 쌓을 수 있었다.
+_QUEUE_FULL_RETRY_AFTER_S = 30
+
+
+def _storage_status(st) -> dict | None:
+    """잡 디렉터리가 있는 디스크의 상태. 읽을 수 없으면 None — 모른다고 접수를 막지는 않는다."""
+    try:
+        usage = shutil.disk_usage(st.store.jobs_dir)
+    except OSError:
+        return None
+    floor = max(0, st.settings.min_free_disk_mb) * 1024 * 1024
+    return {
+        "free_bytes": usage.free,
+        "total_bytes": usage.total,
+        "min_free_bytes": floor,
+        "low": usage.free < floor,
+    }
+
+
+class _JobAdmission:
+    """새 작업 하나의 접수 — 저장 공간, 대기열, 클라이언트별 횟수 순으로 본다.
+
+    거절된 요청은 횟수에 넣지 않는다: 안내대로 기다렸다 다시 보낸 클라이언트가 그 재시도 때문에
+    막히면 안 된다. 접수된 요청은 대기열에 나타날 때까지 자리를 쥔다 — 동시에 올린 여러 건이
+    모두 '아직 자리 있음'을 보고 상한을 넘지 않는다. release()는 언제 몇 번 불러도 된다.
+    """
+
+    _lock = threading.Lock()
+
+    def __init__(self, st) -> None:
+        self.st = st
+        self.held = False
+
+    def acquire(self, client: str) -> None:
+        settings = self.st.settings
+        storage = _storage_status(self.st)
+        if storage is not None and storage["low"]:
+            raise HTTPException(
+                507,
+                f"저장 공간이 부족해 새 작업을 받을 수 없습니다(남은 공간 "
+                f"{storage['free_bytes'] // (1024 * 1024)}MB). 오래된 작업을 삭제하거나 "
+                "서버의 JOB_TTL_DAYS로 자동 정리를 켠 뒤 다시 시도하세요",
+            )
+        with self._lock:
+            arriving = getattr(self.st, "arriving_jobs", 0)
+            limit = settings.max_queued_jobs
+            if limit > 0 and len(self.st.store.queue_positions()) + arriving >= limit:
+                raise HTTPException(
+                    503,
+                    f"대기 중인 작업이 많습니다(최대 {limit}개) — 앞선 작업이 시작된 뒤 다시 "
+                    "시도하세요",
+                    headers={"Retry-After": str(_QUEUE_FULL_RETRY_AFTER_S)},
+                )
+            _abuse_guard(self.st, "upload").check_rate((f"upload:ip:{client}",))
+            self.st.arriving_jobs = arriving + 1
+            self.held = True
+
+    def release(self) -> None:
+        with self._lock:
+            if self.held:
+                self.held = False
+                self.st.arriving_jobs -= 1
+
+
 @router.post("/jobs", status_code=202)
 async def create_job(
     request: Request,
@@ -739,6 +806,21 @@ async def create_job(
     if not filename.lower().endswith(".pdf"):
         raise HTTPException(400, "PDF 파일만 업로드할 수 있습니다")
 
+    admission = _JobAdmission(st)
+    try:
+        # 디스크·저장소 락을 만지므로 이벤트 루프 밖에서 — 취소돼도 finally가 자리를 돌려준다
+        await anyio.to_thread.run_sync(admission.acquire, _client_key(request))
+        return await _receive_upload(request, file, filename, mode, dpi, workflow)
+    finally:
+        admission.release()
+
+
+async def _receive_upload(
+    request: Request, file: UploadFile, filename: str, mode: str, dpi: int, workflow: str,
+) -> dict:
+    """접수한 업로드를 저장·검증하고 대기열에 넣는다."""
+    st = _state(request)
+    settings = st.settings
     caps = st.engine.capabilities()
     if _sse_should_stop(request):
         raise HTTPException(503, "서버가 종료 중입니다")

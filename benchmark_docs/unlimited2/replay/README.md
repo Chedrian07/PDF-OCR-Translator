@@ -20,7 +20,7 @@ The check exits 1 when
   and fonts are not compared.
 - the replayed Markdown scores below a minimum of `baseline.json` against the truth files
   and annotations: character error rate, table cells, numeric cells, tables, equations,
-  formulas, figure overlap, figures, headings and reading order.
+  formulas, figure overlap, figure links in the text, headings and reading order.
 
 ## When the baseline may be rewritten
 

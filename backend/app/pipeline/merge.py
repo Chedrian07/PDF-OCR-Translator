@@ -480,11 +480,13 @@ class _Placement:
 
 
 class IncrementalMerger:
-    def __init__(self, job_dir: Path, page_separator: str) -> None:
+    def __init__(self, job_dir: Path, page_separator: str, out_dir: Path | None = None) -> None:
         self.job_dir = job_dir
+        # 결과를 쓰는 곳 — 입력(pages/·source.pdf)은 언제나 job_dir에서 읽는다
+        self.out_dir = out_dir or job_dir
         self.page_separator = page_separator
-        self.images_dir = job_dir / "images"
-        self.layout_dir = job_dir / "layout"
+        self.images_dir = self.out_dir / "images"
+        self.layout_dir = self.out_dir / "layout"
         self.images_dir.mkdir(parents=True, exist_ok=True)
         self.layout_dir.mkdir(parents=True, exist_ok=True)
         self.pages_md: list[str] = []
@@ -501,6 +503,8 @@ class IncrementalMerger:
         # 텍스트 블록 좌표를 실제로 받은 페이지가 하나라도 있었는가
         # (없으면 layout.json 미생성 — image 블록만으로는 세우지 않는다)
         self.has_layout_data = False
+        # 끝내 읽지 못해 자리표시자로 남긴 페이지(1부터)
+        self.failed_pages: set[int] = set()
 
     # ── 파일 이동 ──────────────────────────────────────────────
 
@@ -842,7 +846,7 @@ class IncrementalMerger:
             # 내보내기가 텍스트 없는 캔버스를 제안하지 않는다.
             # 원자적 교체 — 크래시/재시작 타이밍에 layout.json이 파손된 채 남아
             # /layout이 500을 내는 일이 없게 (result.md의 _write_partial과 동일 패턴)
-            _atomic_write_json(self.job_dir / "layout.json", self.layout_pages)
+            _atomic_write_json(self.out_dir / "layout.json", self.layout_pages)
 
     def _page_blocks(self, raw, page_number: int) -> list[dict]:
         """한 페이지 원출력 → layout 블록. 파싱 실패는 그 페이지 좌표만 비운다.
@@ -884,7 +888,8 @@ class IncrementalMerger:
             for f in list(self.images_dir.iterdir()):
                 if f.name.startswith(prefix):
                     f.unlink(missing_ok=True)
-                    self.figure_boxes.pop(f.name, None)
+        for name in [name for name in self.figure_boxes if name.startswith(prefix)]:
+            del self.figure_boxes[name]
 
     def replace_page(self, page_number: int, chunk: ChunkResult) -> bool:
         """이미 병합된 페이지 하나를 단독 재실행 결과로 교체한다.
@@ -952,7 +957,7 @@ class IncrementalMerger:
             self.layout_pages.insert(at, page)
         self._note_layout_data([page])
         if self.has_layout_data and self.layout_pages:
-            _atomic_write_json(self.job_dir / "layout.json", self.layout_pages)
+            _atomic_write_json(self.out_dir / "layout.json", self.layout_pages)
 
     # ── 마크다운 재작성 ────────────────────────────────────────
 
@@ -987,11 +992,11 @@ class IncrementalMerger:
 
         return _GLOBAL_IMAGE.sub(available, markdown)
 
-    def _warn_empty_pages(self) -> None:
+    def _warn_empty_pages(self, only: set[int] | None = None) -> None:
         from PIL import Image
 
         for number, text in enumerate(self.pages_md, 1):
-            if text.strip():
+            if text.strip() or (only is not None and number not in only):
                 continue
             source = self.job_dir / "pages" / f"page_{number:04d}.png"
             if not source.is_file():
@@ -1110,6 +1115,11 @@ class IncrementalMerger:
         if warn:
             self.warnings.extend(notes)
 
+    def add_failed_page(self, chunk: ChunkResult) -> None:
+        """읽지 못한 페이지의 자리표시자를 병합하고 그 번호를 남긴다."""
+        self.add_chunk(chunk)
+        self.failed_pages.update(range(chunk.start_page, chunk.start_page + chunk.num_pages))
+
     @property
     def markdown(self) -> str:
         # 전체 strip() 금지: 선두/말미 페이지가 비면(스캔 문서의 빈 표지 등)
@@ -1119,8 +1129,8 @@ class IncrementalMerger:
         return self.page_separator.join(self.pages_md) + "\n"
 
     def _write_partial(self, *, final: bool = False) -> None:
-        tmp = self.job_dir / ".result.md.tmp"
-        markdown = self.job_dir / "result.md"
+        tmp = self.out_dir / ".result.md.tmp"
+        markdown = self.out_dir / "result.md"
         with tmp.open("w", encoding="utf-8", newline="") as handle:
             handle.write(self.markdown)
             if final:

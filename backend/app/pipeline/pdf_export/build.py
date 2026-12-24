@@ -1073,6 +1073,10 @@ _SHAPE_MAX_AREA = 4_500_000
 # 번짐까지 더한 선의 굵기와 티끌의 크기(pt) — 6pt 글자의 소문자도 티끌보다 높다.
 _RULE_INK_PT = 2.0
 _SPECK_PT = 2.5
+# 가로로 이보다 길거나 아래쪽 1/4에 놓인 선이 밑줄이고('-'가 아니다), 세로로 이보다 길면 칸의
+# 테두리다('I'가 아니다).
+_RULE_MIN_WIDTH_PT = 12.0
+_BORDER_MIN_HEIGHT_PT = 16.0
 
 
 class _Backdrop:
@@ -1083,6 +1087,7 @@ class _Backdrop:
         self._pixmap = None
         self._rendered = False
         self._shapes = None                  # (상자, 줄 간격, 밝기) — _SHAPE_ZOOM배 회색 렌더
+        self._shapes_rendered = False
         self._texts: dict[tuple, bool] = {}
 
     def unreadable_share(
@@ -1123,17 +1128,21 @@ class _Backdrop:
         ink = sum(count for color, count in colors if _contrast(color, ground) >= _MIN_CONTRAST)
         return ink > min(_INK_PIXELS, sum(count for _color, count in colors) * _INK_SHARE)
 
-    def has_text(self, region) -> bool:
-        """`region`에 그려진 것이 글자인가 — 밑줄·칸의 테두리 같은 선과 티끌은 글자가 아니다."""
-        key = tuple(region)
+    def has_text(self, region, *, dots: bool = False) -> bool:
+        """`region`에 그려진 것이 글자인가 — 밑줄·칸의 테두리 같은 선과 티끌은 글자가 아니다.
+
+        `dots`면 점도 글자다('__ . __'처럼 필드 사이에 찍힌 구분점).
+        """
+        key = (*region, dots)
         if key not in self._texts:
-            self._texts[key] = self.has_ink(region) and self._looks_like_text(region)
+            self._texts[key] = self.has_ink(region) and self._looks_like_text(region, dots)
         return self._texts[key]
 
-    def _looks_like_text(self, region) -> bool:
+    def _looks_like_text(self, region, dots: bool) -> bool:
         fitz, edge = quiet_fitz(), 72.0 / _RASTER_SAMPLE_DPI
         bounds = self._page.rect
-        if self._shapes is None and bounds.width * bounds.height <= _SHAPE_MAX_AREA:
+        if not self._shapes_rendered and bounds.width * bounds.height <= _SHAPE_MAX_AREA:
+            self._shapes_rendered = True
             try:
                 pixmap = self._page.get_pixmap(
                     matrix=fitz.Matrix(_SHAPE_ZOOM, _SHAPE_ZOOM), colorspace=fitz.csGRAY, alpha=False,
@@ -1175,13 +1184,27 @@ class _Backdrop:
                 stack.extend(near)
             wide = (max(xs) - min(xs) + 1) / _SHAPE_ZOOM
             tall = (max(ys) - min(ys) + 1) / _SHAPE_ZOOM
-            if not (
-                max(wide, tall) <= _SPECK_PT
-                or tall <= _RULE_INK_PT and wide > tall
-                or tall <= 2 * _RULE_INK_PT and wide >= 12 * tall        # 조금 기운 스캔의 밑줄
-                or wide <= _RULE_INK_PT and tall >= 0.9 * height / _SHAPE_ZOOM
-            ):
+            underline = wide >= _RULE_MIN_WIDTH_PT or min(ys) >= height * 3 / 4
+            if max(wide, tall) <= _SPECK_PT:
+                if dots:
+                    return True
+            elif tall <= _RULE_INK_PT and wide > tall:
+                if not underline:
+                    return True
+            elif tall <= 2 * _RULE_INK_PT and wide >= 12 * tall:
+                pass                         # 조금 기운 스캔의 밑줄
+            elif wide > _RULE_INK_PT or tall < 0.9 * height / _SHAPE_ZOOM:
                 return True
+            else:                            # 자리의 위아래로 얼마나 이어지는지 쪽 전체에서 잰다
+                at = clip.x0 + (min(xs) + max(xs)) // 2 - page_box.x0
+                line = samples[at::stride]
+                top = bottom = clip.y0 + (min(ys) + max(ys)) // 2 - page_box.y0
+                while top > 0 and line[top - 1] in inks:
+                    top -= 1
+                while bottom + 1 < len(line) and line[bottom + 1] in inks:
+                    bottom += 1
+                if (bottom - top + 1) / _SHAPE_ZOOM < _BORDER_MIN_HEIGHT_PT:
+                    return True
         return False
 
     def _colors(self, region) -> list[tuple[list[float], int]]:
@@ -2311,8 +2334,9 @@ def _fields_split_text(ctx: _PageContext, rect, spans, fields) -> bool:
             return any(area.contains((word.tl + word.br) / 2) for word in words)
         if matrix is not None:
             area = _shown_rect(area, ctx.page.derotation_matrix)
-        return ctx.analysis["backdrop"].has_text(area)
+        return ctx.analysis["backdrop"].has_text(area, dots=several)
 
+    several = sum(field_rect.intersects(rect) for field_rect in fields) > 1
     gap = 0.0 if words else _FIELD_RASTER_GAP_PT       # 스캔에 인쇄된 상자의 테두리는 글자가 아니다
     for field_rect in fields:
         shown = _shown_rect(field_rect, matrix)

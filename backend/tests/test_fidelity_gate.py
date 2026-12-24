@@ -1402,12 +1402,13 @@ def test_short_pages_inside_a_shift_move_along(tmp_path, short):
     assert len(client_view(events).split(PAGE_MARKER)) == 9
 
 
-def test_a_scan_inside_a_shift_is_not_glued_to_a_neighbour(tmp_path):
+@pytest.mark.parametrize("short", [set(), {1}])
+def test_a_scan_inside_a_shift_is_not_glued_to_a_neighbour(tmp_path, short):
     """글자 레이어가 없는 쪽의 본문은 어디 것인지 알 수 없다 — 옆 쪽에 덧붙이느니 옮기지 않는다."""
-    engine = ShiftingEngine()
+    engine = ShiftingEngine(short=short)
     job, _events, held = _shifted(tmp_path, engine, 8, scanned=[3])
 
-    assert held[0] == _distinct_text(1).replace(" ", "")
+    assert held[0] == _page_text(1, short).replace(" ", "")
     assert not any("제자리로 옮겼습니다" in n for n in job.notices), job.notices
 
 
@@ -1473,6 +1474,17 @@ def test_pages_that_lost_text_in_place_are_not_moved(tmp_path):
 
     assert engine.single_calls == [3, 6]  # 예산 2쪽은 통째로 잃은 쪽에 쓴다
     assert not any("제자리로 옮겼습니다" in n for n in job.notices), job.notices
+
+
+def test_lost_pages_of_a_repeating_form_are_not_filled_from_their_neighbours(tmp_path):
+    """쪽마다 거의 같은 글이면 어느 자리에도 맞는다 — 옮겨도 나아지지 않으면 옮기지 않는다."""
+    engine = PageDroppingEngine(drop_pages={1, 2})
+    job, _events = run_job(tmp_path, engine, pages=5, pages_per_chunk=5)
+
+    assert engine.single_calls == [1, 2]
+    assert not any("제자리로 옮겼습니다" in n for n in job.notices), job.notices
+    result = (job.dir / "result.md").read_text(encoding="utf-8")
+    assert all(page_truth(n) in result for n in range(1, 6))
 
 
 def test_unreadable_coordinates_do_not_stop_the_rereads(tmp_path, monkeypatch):

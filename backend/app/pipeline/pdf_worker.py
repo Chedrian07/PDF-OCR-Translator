@@ -161,6 +161,33 @@ _QUARANTINE_MAX_DOCS = 256
 # ── 예외 ─────────────────────────────────────────────────────────────────
 
 
+OUT_OF_MEMORY_ADVICE = (
+    "잠시 후 다시 시도하세요. 되풀이되면 서버 메모리와 PDF_WORKER_MEM_LIMIT_MB 상한을 확인하세요"
+)
+# MuPDF·동적 링커·C++ 런타임은 할당 실패를 MemoryError가 아니라 자기 오류의 문구로 알린다
+_OUT_OF_MEMORY_TEXT = re.compile(
+    r"\b(?:m|c|re)alloc\b.* failed|MemoryError|bad_alloc|failed to map segment"
+    r"|cannot allocate memory", re.IGNORECASE,
+)
+
+
+def out_of_memory(error: BaseException | None) -> bool:
+    """메모리를 얻지 못한 실패인가 — 다른 예외로 감싸였으면 그 원인까지 본다."""
+    pending, seen = [error], set()
+    while pending:
+        error = pending.pop()
+        if error is None or id(error) in seen:
+            continue
+        seen.add(id(error))
+        if (
+            isinstance(error, MemoryError) or getattr(error, "out_of_memory", False)
+            or _OUT_OF_MEMORY_TEXT.search(str(error))
+        ):
+            return True
+        pending += [error.__cause__, error.__context__]
+    return False
+
+
 class PdfWorkerError(RuntimeError):
     """격리 실행 자체의 실패(작업이 낸 예외가 아니다) — 상한 초과·워커 비정상 종료 등."""
 
@@ -198,10 +225,14 @@ class PdfWorkerCrashed(PdfWorkerError):
 
     def __init__(self, exitcode: int | None) -> None:
         self.exitcode = exitcode
-        super().__init__(
-            f"PDF 처리 프로세스가 비정상 종료했습니다 (exit {exitcode}) — "
-            "손상됐거나 처리할 수 없는 PDF일 수 있습니다"
+        # SIGKILL은 커널의 OOM-kill이다(부모는 SIGTERM으로 끝낸다). 상한을 건 워커의 exit 1은
+        # 메모리를 못 얻은 OpenBLAS가 스스로 끝낸 것이다 — 파서 크래시는 시그널로 죽는다.
+        self.out_of_memory = exitcode == -9 or (exitcode == 1 and worker_mem_limit_mb() > 0)
+        reason = (
+            f"메모리가 부족했던 것 같습니다. {OUT_OF_MEMORY_ADVICE}" if self.out_of_memory
+            else "손상됐거나 처리할 수 없는 PDF일 수 있습니다"
         )
+        super().__init__(f"PDF 처리 프로세스가 비정상 종료했습니다 (exit {exitcode}) — {reason}")
 
     def __reduce__(self):
         return (type(self), (self.exitcode,))
@@ -827,7 +858,7 @@ class _WorkerProcess:
         try:
             self.conn.send((task_id, target, args, kwargs, alarm))
         except (OSError, EOFError, ValueError) as error:
-            self.kill()
+            self._reap()
             raise PdfWorkerCrashed(self.exitcode()) from error
         self.tasks += 1
         deadline = None if timeout is None else time.monotonic() + timeout
@@ -859,7 +890,7 @@ class _WorkerProcess:
         try:
             reply = self.conn.recv()
         except (EOFError, OSError) as error:
-            self.kill()
+            self._reap()
             raise PdfWorkerCrashed(self.exitcode()) from error
         except Exception as error:  # noqa: BLE001 — 결과를 부모에서 풀 수 없다
             self.kill()  # 프로토콜 상태를 믿을 수 없다
@@ -883,6 +914,13 @@ class _WorkerProcess:
             return self.process.exitcode
         except ValueError:  # close()된 Process — 닫기 직전에 남긴 값
             return self.last_exitcode
+
+    def _reap(self) -> None:
+        """파이프를 닫은 워커가 스스로 끝나기를 잠깐 기다린 뒤 정리한다 — 바로 종료하면 원인을
+        알려 주는 종료 코드가 부모가 보낸 SIGTERM(-15)으로 바뀐다."""
+        with contextlib.suppress(ValueError):  # 이미 close()된 Process
+            self.process.join(_KILL_GRACE_S)
+        self.kill()
 
     def kill(self) -> None:
         """terminate → 유예 → kill. C 코드 안에서도 커널이 끝낸다(파이썬 처리기 없음).

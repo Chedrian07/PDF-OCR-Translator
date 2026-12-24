@@ -32,7 +32,7 @@ import {
   onPageImgError, onPageImgLoad, onPreviewScroll, onStreamScroll, pageNav, updateLeftPane,
 } from './js/live.js';
 import {
-  armDelete, deleteJob, loadMoreJobs, openJob, pollJobs, refreshJobs, requestCancel,
+  armDelete, deleteJob, loadMoreJobs, openJob, pollJobs, refreshJobs, requestCancel, retryJob,
   showEmptyState, toggleJobWarnings,
 } from './js/jobs.js';
 import { downloadArtifact } from './js/downloads.js';
@@ -94,6 +94,8 @@ function init() {
   el.streamPane.addEventListener('scroll', onStreamScroll, { passive: true });
   el.livePreview.addEventListener('scroll', onPreviewScroll, { passive: true });
   el.jobStop.addEventListener('click', requestCancel);
+  el.jobRetry.addEventListener('click', retryJob);
+  el.jobRetryPages.addEventListener('click', retryJob);
   el.jobWarningsChip.addEventListener('click', toggleJobWarnings); // 품질 경고 목록 펼침/접기
   el.jobDelete.addEventListener('click', () => {
     const id = state.currentJobId;

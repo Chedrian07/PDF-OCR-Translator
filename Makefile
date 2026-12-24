@@ -7,7 +7,8 @@
 
 .PHONY: setup setup-mlx setup-metal setup-native dev dev-metal test test-mps \
 	test-mlx-real coverage audit e2e e2e-mock verify-e2e \
-	docker-up docker-down docker-up-ollama docker-pull-model docker-down-ollama
+	docker-up docker-down docker-up-ollama docker-pull-model docker-down-ollama \
+	backup restore
 
 setup:            ## backend 의존성 설치 (torch CPU)
 	cd backend && uv sync --extra cpu
@@ -93,3 +94,12 @@ docker-pull-model: ## Ollama 모델 다운로드 — 기본 qwen3:8b, `MODEL=…
 
 docker-down-ollama: ## overlay 스택(ocr-cpu + ollama) 정리
 	docker compose -f docker-compose.yml -f compose.ollama.yaml down
+
+# 프로젝트 이름이 폴더 이름과 다르면 COMPOSE_PROJECT_NAME=…을 덧붙인다(.env의 값도 읽는다).
+# 웹 서비스(ocr-cpu·ocr-cuda)를 멈춘 뒤 실행한다 — 떠 있으면 아무것도 하지 않고 멈춘다.
+backup:           ## 작업 볼륨 백업 — make backup BACKUP_DIR=/백업/폴더
+	@./scripts/job_volume.sh backup "$(BACKUP_DIR)"
+
+# 비어 있지 않은 볼륨에는 REPLACE=1이 있어야 복원한다. 기존 작업은 볼륨 안에 옮겨 둔다.
+restore:          ## 작업 볼륨 복원 — make restore ARCHIVE=/백업/폴더/파일.tar.gz [REPLACE=1]
+	@./scripts/job_volume.sh restore "$(ARCHIVE)" $(if $(filter 1,$(REPLACE)),--replace)

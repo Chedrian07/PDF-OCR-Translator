@@ -997,7 +997,8 @@ export function normalizeReaderNotes(raw) {
   return out.slice(-READER_NOTES_MAX);
 }
 
-// 같은 종류·페이지·언어·문장이면 새로 쌓지 않는다. 상한을 넘으면 가장 오래된 것부터 버린다.
+// 같은 종류·페이지·언어·문장이면 새로 쌓지 않는다. 상한을 넘으면 가장 오래된 것부터 버리고,
+// 버린 수를 dropped로 돌려준다(호출부가 알린다).
 export function addReaderNote(items, note, max = READER_NOTES_MAX) {
   const list = Array.isArray(items) ? items : [];
   const [clean] = normalizeReaderNotes([note]);
@@ -1006,7 +1007,8 @@ export function addReaderNote(items, note, max = READER_NOTES_MAX) {
     && n.lang === clean.lang && n.text === clean.text);
   if (dup) return { items: list, note: dup, added: false };
   const next = [...list, clean];
-  return { items: next.slice(Math.max(0, next.length - Math.max(1, max))), note: clean, added: true };
+  const dropped = Math.max(0, next.length - Math.max(1, max));
+  return { items: next.slice(dropped), note: clean, added: true, dropped };
 }
 
 export function removeReaderNote(items, id) {
@@ -1036,16 +1038,6 @@ export function readerNotesMarkdown(title, items) {
     }
   }
   return `${lines.join('\n').trimEnd()}\n`;
-}
-
-// 보관 잡 수 상한 — entries [{key, updated}] 중 지울 키(가장 오래 손대지 않은 것부터).
-// 지금 쓰는 잡의 키(keepKey)는 지우지 않는다.
-export function readerNotesPruneKeys(entries, keepKey, maxJobs) {
-  const cap = Math.max(1, Math.floor(Number(maxJobs)) || 1);
-  const others = (Array.isArray(entries) ? entries : [])
-    .filter((e) => e && e.key !== keepKey)
-    .sort((a, b) => (Number(b.updated) || 0) - (Number(a.updated) || 0));
-  return others.slice(Math.max(0, cap - 1)).map((e) => e.key);
 }
 
 // 서버가 렌더한 문서 조각 속 이미지 주소를 그대로 불러도 되는가 (순수 — tests/에서 검증).

@@ -26,7 +26,7 @@ import {
   clampQaPage, clampReaderPage, jobIdFromHash, parseViewerSearch, readableTranslation,
 } from './js/core.js';
 import { el, grabEls, state } from './js/state.js';
-import { localGet, localSet, setupTheme, showToast } from './js/ui.js';
+import { localGet, localSet, setupHeldEnterGuard, setupTheme, showToast } from './js/ui.js';
 import { loadHealth, setupHealthPolling } from './js/health.js';
 import {
   onPageImgError, onPageImgLoad, onPreviewScroll, onStreamScroll, pageNav, updateLeftPane,
@@ -87,6 +87,7 @@ export { applyRetryLock } from './js/ui.js';
 function init() {
   grabEls();
   setupTheme();
+  setupHeldEnterGuard();
   setupDropzone();
   setupWorkflowChoice();
   setupTabs();

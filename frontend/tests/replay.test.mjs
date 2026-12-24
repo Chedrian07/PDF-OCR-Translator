@@ -341,7 +341,8 @@ test('incompleteTailIndex holdback boundaries', () => {
   const closedRef = 'a<|ref|>image<|/ref|><|det|>[[1,2,3,4]]<|/det|> tail';
   assert.equal(incompleteTailIndex(closedRef, 1200), closedRef.length, 'complete block not held');
   assert.equal(incompleteTailIndex('x<|foo|>y', 1200), 9, 'complete stray special not held');
-  assert.equal(incompleteTailIndex('x<|untermina', 1200), 1, 'unterminated <| held');
+  assert.equal(incompleteTailIndex('x<|groundin', 1200), 1, 'partial <|grounding prefix held');
+  assert.equal(incompleteTailIndex('x<|im_sta', 1200), 9, 'document text that cannot become a control tag not held');
   const stale = '<|ref|>' + 'x'.repeat(1500);
   assert.equal(incompleteTailIndex(stale, 1200), stale.length, 'cap gives up on stale opener');
   assert.equal(incompleteTailIndex('abc<|det|>text [1,2', 1200), 3, 'open det held');

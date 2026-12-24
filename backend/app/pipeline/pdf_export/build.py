@@ -84,9 +84,15 @@ from .spans import (
 from .subset import drawable_charset, subset_font_files
 from .tables import (
     _drawing_horizontal_segments,
+    _drawing_rules,
+    _narrow_to_source,
+    _ruled_cell_rects,
+    _spans_in,
     _table_cell_rects,
     _table_cell_source_style,
     _table_cells,
+    _table_rules,
+    _TableRules,
 )
 from .text import (
     match_paragraph_shape,
@@ -406,6 +412,8 @@ class _PageVisuals:
     inline_rules: dict = field(default_factory=dict)
     # 글자를 담을 수 있는 상자 모양 도형 — 블록마다 배경인지 정한다(_block_backgrounds).
     panels: list = field(default_factory=list)
+    # 표가 있는 쪽의 가로·세로 선분(_drawing_rules) — 표마다 셀을 나누는 괘선을 고른다.
+    rule_segments: list = field(default_factory=list)
 
 
 def _page_image_infos(page) -> list:
@@ -543,12 +551,16 @@ def _page_visual_obstacles(
     # 선 모양(가로·두께·길이)은 화면에서 본다 — 회전 쪽만 좌표를 옮긴다(_is_inline_rule_shape)
     display = page.rotation_matrix if page.rotation else None
     drawings: list = []
+    has_table = any(isinstance(b, dict) and str(b.get("type") or "") == "table" for b in oblocks)
+    rule_segments: list = []
     try:
         drawings = page.get_drawings()
         for drawing in drawings:
             # 표 rule 보정용 가로 선분도 같은 순회에서 뽑는다 — 표 블록 × 계획 패스마다
             # 페이지 벡터 목록 전체를 다시 파싱하지 않게.
             horizontal_segments.extend(_drawing_horizontal_segments(drawing))
+            if has_table:
+                rule_segments.extend(_drawing_rules(drawing))
             bbox = drawing.get("rect")
             if bbox is None:
                 continue
@@ -584,6 +596,7 @@ def _page_visual_obstacles(
         panels = []
         horizontal_segments = None
         rule_candidates = []
+        rule_segments = []
     # 그림 위 텍스트 방어용 영역: layout image 블록 ∪ 래스터 인스턴스.
     # 스캔 배경(페이지의 85% 이상을 덮는 래스터 — 띠로 나뉜 스캔이면 그 덩어리, 여백 있는
     # 스캔도 포함: _scan_backgrounds)은 제외한다 — 스캔 문서에서 모든 블록 교체가 생략되는
@@ -621,7 +634,7 @@ def _page_visual_obstacles(
     scan_rasters = [bounds for bounds, _members in backgrounds]
     return _PageVisuals(
         raster_rects, image_regions, drawing_rects, horizontal_segments,
-        scan_rasters, image_infos, inline_rules, panels,
+        scan_rasters, image_infos, inline_rules, panels, rule_segments,
     )
 
 
@@ -1584,6 +1597,144 @@ def _plan_table_block(
             result.keep("outlined_text", len(changed))
             result.specialist_kept["table"] = result.specialist_kept.get("table", 0) + 1
             return []
+    table = (ctx, block_index, old_cells, new_cells, changed)
+    plan = _plan_table_cells(*table, cell_rects, raster_grid)
+    rules, ruled_rects = (None, None) if raster_grid is not None or not changed else (
+        _ruled_table(ctx, block_index, old_cells, row_count, col_count)
+    )
+    if rules is not None and not (
+        _stays_in_rules(plan, changed, rules, ruled_rects)
+        and _holds_same_places(ctx, changed, cell_rects, ruled_rects)
+    ):
+        # 글자 중심으로 짐작한 격자가 괘선과 어긋났다 — 괘선에서, 안 되면 픽셀에서 다시 잡는다.
+        in_rules = _plan_in_rules(*table, rules, ruled_rects, row_count, col_count)
+        if in_rules is None and plan.failed_cell is None:
+            result.keep("table_grid_untrusted")
+            result.specialist_kept["table"] = result.specialist_kept.get("table", 0) + 1
+            result.warnings.append(
+                f"p{ctx.pno}: 표 셀 격자가 괘선과 맞지 않음 — 원문 표 보존"
+            )
+            return []
+        plan = in_rules or plan
+    if plan.in_field:
+        result.keep("form_field", len(plan.in_field))
+    if plan.failed_cell is not None:
+        result.keep("table_cell_no_fit", len(changed) - len(plan.in_field))
+        result.specialist_kept["table"] = result.specialist_kept.get("table", 0) + 1
+        result.warnings.append(
+            f"p{ctx.pno}: 표 {plan.failed_cell.row + 1}행 {plan.failed_cell.col + 1}열 "
+            "번역 생략(공간/가독성 부족) — 표 전체 원문 보존"
+        )
+        return []
+    return plan.targets
+
+
+@dataclass(frozen=True)
+class _TablePlan:
+    """표 하나의 셀별 교체 계획."""
+
+    targets: list[_Replacement]
+    # 양식 필드의 값이거나 필드와 겹쳐 남기는 셀 — `targets`에는 이것을 뺀 셀이 차례로 있다.
+    in_field: frozenset = frozenset()
+    # 번역을 넣지 못한 첫 셀 — 있으면 `targets`는 비어 있다.
+    failed_cell: _TableCell | None = None
+
+
+def _ruled_table(
+    ctx: _PageContext, block_index: int, cells, rows: int, cols: int,
+) -> tuple[_TableRules | None, list | None]:
+    """표의 (괘선, 괘선이 정한 셀 사각형). 세로 괘선이 없는 표(여백으로 나눈 열)는 (None, None)."""
+    key = ("ruled_table", block_index)
+    if key not in ctx.analysis:
+        table_rect = ctx.block_rects[block_index]
+        rules = _table_rules(ctx.analysis["rule_segments"], table_rect, rows, cols)
+        shown = rules.rows if ctx.page.rotation in (90, 270) else rules.columns
+        ctx.analysis[key] = (None, None) if not shown else (rules, _ruled_cell_rects(
+            ctx.page, table_rect, cells, rows, cols, rules, ctx.source_records,
+            cache=ctx.analysis,
+        ))
+    return ctx.analysis[key]
+
+
+def _stays_in_rules(plan: _TablePlan, changed: list[int], rules: _TableRules, ruled_rects) -> bool:
+    """계획한 번역이 모두 제 셀의 괘선 안에 있는가."""
+    inks = [target.plan.ink_rect or target.plan.rect for target in plan.targets]
+    placed = [index for index in changed if index not in plan.in_field]
+    return (
+        plan.failed_cell is None
+        and not any(rules.crossed_by(ink) for ink in inks)
+        and (ruled_rects is None or all(
+            ruled_rects[index].contains((ink.tl + ink.br) / 2) for index, ink in zip(placed, inks)
+        ))
+    )
+
+
+def _holds_same_places(ctx: _PageContext, changed: list[int], cell_rects, ruled_rects) -> bool:
+    """짐작한 셀이 괘선이 정한 셀과 같은 글자·필드를 품는가.
+
+    다르면 이웃 칸의 글자를 지우거나, 셀 밖으로 나간 제 글자의 첫·끝 글자를 지우지 못한다.
+    """
+    if ruled_rects is None:
+        return not ctx.page.rotation         # 짐작한 격자의 행·열은 회전하지 않은 쪽의 가로·세로다
+
+    def holds(guessed, ruled) -> bool:
+        for rect, span in places:
+            center = (rect.tl + rect.br) / 2
+            inside = ruled.contains(center)
+            if guessed.contains(center) != inside:
+                return False
+            if not inside or span is None:
+                continue
+            text = span.text.strip()
+            # 리댁션은 사각형에 닿은 글자를 통째로 지운다 — 거의 한 글자가 밖이어야 남는다.
+            first, last = (
+                ctx.fitz.get_text_length(char, fontsize=span.size) * 0.8
+                for char in (text[0], text[-1])
+            )
+            if (
+                guessed.x0 - max(rect.x0, ruled.x0) >= first
+                or min(rect.x1, ruled.x1) - guessed.x1 >= last
+            ):
+                return False
+        return True
+
+    places = [(span.rect, span) for span in ctx.source_records if span.text.strip()]
+    places += [(field_rect, None) for field_rect in ctx.fields]
+    return all(holds(cell_rects[index], ruled_rects[index]) for index in changed)
+
+
+def _plan_in_rules(
+    ctx: _PageContext, block_index: int, old_cells, new_cells, changed: list[int],
+    rules: _TableRules, ruled_rects, rows: int, cols: int,
+) -> _TablePlan | None:
+    """괘선에 맞춘 격자로 다시 세운 계획. 믿을 격자가 없으면 None이다."""
+    table = (ctx, block_index, old_cells, new_cells, changed)
+    failed = None
+    if ruled_rects is not None:
+        plan = _plan_table_cells(*table, ruled_rects, in_rules=True)
+        if _stays_in_rules(plan, changed, rules, ruled_rects):
+            return plan
+        failed = plan if plan.failed_cell is not None else None
+    pixels = raster_table_grid(
+        ctx.page, ctx.block_rects[block_index], old_cells, rows, cols,
+        cache=ctx.analysis, key=block_index,
+    )
+    if pixels is None or pixels.tilt is not None:
+        return failed
+    plan = _plan_table_cells(*table, pixels.cell_rects, in_rules=True, aligns=pixels.aligns)
+    return plan if _stays_in_rules(plan, changed, rules, ruled_rects) else failed
+
+
+def _plan_table_cells(
+    ctx: _PageContext, block_index: int, old_cells, new_cells, changed: list[int], cell_rects,
+    raster_grid=None, *, in_rules: bool = False, aligns=(),
+) -> _TablePlan:
+    """바뀐 셀마다 `cell_rects`의 제 사각형에 번역을 앉힌다.
+
+    `in_rules`는 괘선에 맞춘 격자다 — 번역을 원문이 놓였던 자리에 맞춘다. 원문 자리에 이미
+    맞춘 사각형이면 `aligns`에 그 정렬이 있다.
+    """
+    table_rect = ctx.block_rects[block_index]
     tilted = raster_grid is not None and raster_grid.tilt is not None
     in_field = set()
     beside_boxes: dict[int, tuple] = {}     # 체크 상자가 있는 셀 — (상자를 뺀 자리, 원문 span들)
@@ -1603,14 +1754,11 @@ def _plan_table_block(
             in_field.add(index)
         elif boxes and not tilted:
             beside_boxes[index] = _beside_fields(ctx, cell_rect, in_cell, boxes), in_cell
-    if in_field:
-        result.keep("form_field", len(in_field))
-        changed = [index for index in changed if index not in in_field]
+    changed = [index for index in changed if index not in in_field]
     table_targets: list[_Replacement] = []
     changed_cell_specs = [
         (index, old_cells[index], new_cells[index], cell_rects[index]) for index in changed
     ]
-    changed_cells = len(changed_cell_specs)
     # 이 표에서 **지워지지 않는** 원문 span은 셀 조판의 장애물이다. 격자 추정은
     # 셀 경계를 대략만 맞추므로, 장애물 없이 조판하면 번역 셀이 옆 칸에 남은
     # 원문 글리프에 닿는다(실측 p3: 번역 "실세계"가 앞 칸 끝의 ")"와 겹침).
@@ -1639,7 +1787,6 @@ def _plan_table_block(
             if ink is not None and index not in changed_set
         )
     table_avoid.extend(ctx.field_obstacles(block_index))
-    failed_cell: _TableCell | None = None
     for cell_index, old_cell, new_cell, cell_rect in changed_cell_specs:
         new_text = _portable_text_for_font(
             _plain_text(new_cell.text), ctx.fonts.table_ff,
@@ -1660,10 +1807,16 @@ def _plan_table_block(
                 ctx.page, raster_grid, cell_index, new_text, base_pt,
                 ctx.fonts.table_name, ctx.fonts.table_ff, align=cell_align, bold=cell_bold,
             )
-        room, box_label = beside_boxes.get(cell_index, (cell_rect, ()))
+        room, source_line = beside_boxes.get(cell_index, (cell_rect, ()))
         if cell_index in beside_boxes:
             new_text = new_text.strip(_CHECK_MARKS) or new_text
             cell_align = 0
+        elif in_rules:
+            source_line = _spans_in(cell_rect, ctx.source_records)
+            if aligns:
+                cell_align = aligns[cell_index]
+            else:
+                room = _narrow_to_source(cell_rect, source_line, cell_align)
         plan = tilted_plan or _plan_single_line(
             ctx.page,
             room,
@@ -1696,14 +1849,13 @@ def _plan_table_block(
             min(source_size, source_size * 0.80),
         )
         if plan is None or plan.fontsize + 0.01 < readable_floor:
-            failed_cell = old_cell
-            break
+            return _TablePlan([], frozenset(in_field), old_cell)
         if raster_grid is not None and raster_grid.baselines and not tilted:
             plan = _align_to_baseline(
                 ctx.page, plan, raster_grid.baselines[cell_index], cell_rect, table_avoid,
             )
-        elif box_label:
-            shown = ctx.fitz.Point(box_label[0].origin) * ctx.page.rotation_matrix
+        elif source_line:
+            shown = ctx.fitz.Point(source_line[0].origin) * ctx.page.rotation_matrix
             plan = _align_to_baseline(ctx.page, plan, shown.y, cell_rect, table_avoid)
         table_targets.append(_Replacement(
             plan,
@@ -1720,15 +1872,7 @@ def _plan_table_block(
             ]),
             redact_rects=raster_grid.cover_rects[cell_index] if tilted else (),
         ))
-    if failed_cell is not None:
-        result.keep("table_cell_no_fit", changed_cells)
-        result.specialist_kept["table"] = result.specialist_kept.get("table", 0) + 1
-        result.warnings.append(
-            f"p{ctx.pno}: 표 {failed_cell.row + 1}행 {failed_cell.col + 1}열 "
-            "번역 생략(공간/가독성 부족) — 표 전체 원문 보존"
-        )
-        return []
-    return table_targets
+    return _TablePlan(table_targets, frozenset(in_field))
 
 
 def _estimated_fs_cqw(ctx: _PageContext, block_type: str, ob: dict) -> float | None:
@@ -3526,6 +3670,7 @@ def _process_page(
         raster_blocks=raster_blocks,
         analysis={
             "horizontal_segments": visuals.horizontal_segments,
+            "rule_segments": visuals.rule_segments,
             "raster_rects": visuals.raster_rects,
             "backdrop": backdrop,
         },

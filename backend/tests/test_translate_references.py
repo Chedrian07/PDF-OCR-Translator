@@ -97,8 +97,123 @@ def test_a_real_bibliography_keeps_the_source_everywhere(tmp_path, cfg, entries,
     assert client.unit_calls == (5 if layout else 4)            # layout은 References 제목도 옮긴다
 
 
-def test_prose_after_the_last_entry_is_translated(tmp_path, cfg):  # noqa: F811
-    closing = "The authors declare that they have no competing interests."
+LISTS = {
+    "abbreviated-names": [
+        "Halpern SD, Ubel PA, Caplan AL. Organ transplantation in infected patients. N Engl J Med. 2002;347(4):284-7.",
+        "Rose ME, Huerbin MB. Regulation of brain amino acids: what is known. Brain Res. 2002;935(1-2):40-6.",
+        "Capocasale E, Berardinelli L. Are two kidneys better than one? Transplant Proc. 2003;35(3):991-3.",
+        "Jun Y, Park S. Why it matters how we load a crane. J Harbor Med. 2011;12(1):1-9.",
+        "Allen G. Is early surgery safe in the elderly? Lancet. 2015;386(2):100-8.",
+        "Barton CA, McMillian WD. Management of bleeding: it is time to act. Pharmacotherapy. 2014;34(9):958-73.",
+        "Kim JH, Lee SY. Can patients be treated at home? BMJ. 2016;352:157.",
+        "Norris J, Smith T. Outcomes that are important to patients. JAMA. 2010;303(1):47-53.",
+        "Ortega R, Diaz P. How we have changed the ward. Ann Surg. 2009;250(2):187-96.",
+        "World Health Organization. Hand hygiene in health care. https://www.who.int/hand-hygiene",
+    ],
+    "full-names": [
+        "Ashish Vaswani, Noam Shazeer, and Niki Parmar. Attention is all you need. In NeurIPS, 2017.",
+        "Tom Brown, Benjamin Mann, and Nick Ryder. Language models are few-shot learners. In NeurIPS, 2020.",
+        "Jason Wei, Xuezhi Wang, and Dale Schuurmans. What it means to reason. In ICLR, 2022.",
+        "Diederik P. Kingma and Jimmy Ba. Adam: A method for stochastic optimization. In ICLR, 2015.",
+        "Long Ouyang, Jeff Wu, and Xu Jiang. Models that can follow instructions. arXiv:2203.02155, 2022.",
+        "Percy Liang, Rishi Bommasani, and Tony Lee. How should we evaluate models? TMLR, 2023.",
+        "Dan Hendrycks and Collin Burns. Are we measuring understanding? In ICLR, 2021.",
+        "Mark Chen, Jerry Tworek, and Heewoo Jun. Why code is hard. arXiv:2107.03374, 2021.",
+    ],
+    "may-issues": [
+        f'J. {name} et al., "{title}," IEEE Access, vol. 4, pp. {n}1-{n}9, May 2015.'
+        for n, (name, title) in enumerate([
+            ("Smith", "Harbor maps"), ("Lee", "Rope wear"), ("Doe", "Yard planning"),
+            ("Roe", "Crane control"), ("Poe", "Wind loads"),
+        ], 1)
+    ],
+    "titles-first": [
+        "Harbor crane safety: what is known. J. Smith. Journal of Cranes, 12(3), 2019.",
+        "Loads that are heavy. A. Doe. Journal of Cranes, 13(1), 2020.",
+        "Crane control in strong wind. K. Lee. Journal of Cranes, 13(2), 2020.",
+        "Rope wear. M. Poe. Journal of Cranes, 14(2), 2021.",
+        "Crane use in small ports. R. Roe. Journal of Cranes, 15(2), 2022.",
+    ],
+}
+MARKS = {"numbered": "{n}. {entry}", "bracketed": "- [{n}] {entry}", "one paragraph": "{entry}"}
+
+
+def _write_list(job, heading, lines, *, layout) -> None:
+    """OCR 후처리처럼 이어진 항목 블록을 빈 줄 없이 잇는다 — Markdown에서는 유닛 하나다."""
+    _write(job, [[("#", "Harbor Logistics"), ("", INTRO), ("##", heading), *(("", line) for line in lines)]],
+           layout=layout)
+    path = job / "result.md"
+    path.write_text(
+        path.read_text(encoding="utf-8").replace("\n\n".join(lines), "\n".join(lines)), encoding="utf-8",
+    )
+
+
+@pytest.mark.parametrize("mark", MARKS.values(), ids=MARKS)
+@pytest.mark.parametrize("entries", LISTS.values(), ids=LISTS)
+@pytest.mark.parametrize("layout", [True, False])
+def test_a_bibliography_in_one_list_keeps_the_source(tmp_path, cfg, entries, mark, layout):  # noqa: F811
+    lines = [mark.format(n=n, entry=entry) for n, entry in enumerate(entries, 1)]
+    _write_list(tmp_path, "References", lines, layout=layout)
+    markdown, blocks, report, client = _run(tmp_path, cfg)
+    assert "\n".join(lines) in markdown
+    assert blocks[3:] == (lines if layout else [])
+    assert report["reference_rule"]["md_only"] == report["reference_rule"]["layout_only"] == 0
+    assert client.unit_calls == (3 if layout else 2)            # 문서 제목·본문, layout은 References 제목도
+
+
+@pytest.mark.parametrize("lines", [
+    [f"{n}. Version {n} was released in March {2010 + n}, and it can lift {n}0 tons in weak wind."
+     for n in range(1, 10)],
+    [f"{n + 1}. Version 1.{n}. Released {2019 + n}." for n in range(4)],
+    [f"{n + 1}. Version 1.{n}, March {2019 + n}." for n in range(4)],
+    [f"{n + 1}. {name} crane. Released {2019 + n}." for n, name in enumerate(["Small", "Tall", "Fast", "Wide"])],
+    ["J. Smith and A. Doe contributed equally to this work, 2021."],
+], ids=["dated prose", "release words", "release dates", "product releases", "author sentence"])
+@pytest.mark.parametrize("separate", [True, False])
+@pytest.mark.parametrize("layout", [True, False])
+def test_dated_body_text_is_translated_everywhere(tmp_path, cfg, lines, separate, layout):  # noqa: F811
+    if separate:
+        lines = [line.split(". ", 1)[1] if line[0].isdigit() else line for line in lines]
+        _write(tmp_path, [[("##", "Reference"), *(("", line) for line in lines)]], layout=layout)
+    else:
+        _write_list(tmp_path, "Reference", lines, layout=layout)
+    markdown, blocks, report, _client = _run(tmp_path, cfg)
+    assert [line for line in lines if line in markdown or line in blocks] == []
+    assert "references" not in report["skip_reasons"]
+
+
+def test_undated_entries_between_others_keep_the_source(tmp_path, cfg):  # noqa: F811
+    undated = ["ISO 4301-1:2016. Cranes: Classification. International Organization for Standardization.",
+               "OpenAI. ChatGPT. https://chat.openai.com."]
+    note = "Introduces the harbor model and compares ropes in detail."
+    first, second, _, last = BIBLIOGRAPHIES["author-year"]
+    entries = (first, second, *undated, note, last)
+    _write(tmp_path, [[("", INTRO), ("##", "References"), *(("", e) for e in entries)]])
+    markdown, blocks, _report, _client = _run(tmp_path, cfg)
+    assert all(entry in markdown and entry in blocks for entry in undated)
+    assert koreanize(note) in markdown and koreanize(note) in blocks
+
+
+def test_short_lists_and_wrapped_entries_keep_the_source(tmp_path, cfg):  # noqa: F811
+    entries = [
+        "1. Kim JH, Lee SY. Is it safe? BMJ. 2016;352:157.\n2. Zhou L, Wu Q. What it was. Lancet. 2018;101:12-20.",
+        "OpenAI. A technical\nreport about large\nmodels. arXiv preprint, 2023.",
+        "Rope wear in small\nand large ports. M. Poe. Journal\nof Cranes, 14(2), 2021.",
+        "Yard planning for small\nand large ports. R. Roe. Journal\nof Cranes, 15(2), 2022.",
+    ]
+    for n, listed in enumerate([entries[:1], entries[1:2], entries[1:]]):
+        job = tmp_path / str(n)
+        job.mkdir()
+        _write(job, [[("", INTRO), ("##", "References"), *(("", e) for e in listed)]])
+        markdown, blocks, _report, _client = _run(job, cfg)
+        assert [e for e in listed if e not in markdown or e not in blocks] == []
+
+
+@pytest.mark.parametrize("closing", [
+    "The authors declare that they have no competing interests.",
+    "Data Availability. Contact the harbor office for the full set of measured values.",
+])
+def test_prose_after_the_last_entry_is_translated(tmp_path, cfg, closing):  # noqa: F811
     entries = BIBLIOGRAPHIES["author-year"]
     _write(tmp_path, [[("", INTRO), ("##", "References"), *(("", e) for e in entries), ("", closing)]])
     markdown, _blocks, _report, _client = _run(tmp_path, cfg)
@@ -133,6 +248,16 @@ def test_units_translated_before_are_not_sent_again(tmp_path, cfg):  # noqa: F81
 
 
 @pytest.mark.parametrize("text", [
+    "World Health Organization. Hand hygiene in health care. May 2009.",
+    "Müller K. Robust control of the moving load. Springer 2011.",
+    "John Smith and Jane Doe. Harbor cranes under load. 2020.",
+    "John Smith and Jan Peter van der Berg. Harbor cranes under load. 2020.",
+])
+def test_entries_are_citations(text):
+    assert is_citation(text)
+
+
+@pytest.mark.parametrize("text", [
     "In 2019 we installed the new crane at the harbor.",
     "1. In 2019, the harbor installed the new crane.",
     "We thank John Smith, Jane Doe, and the Harbor Authority for their support in 2020.",
@@ -140,6 +265,7 @@ def test_units_translated_before_are_not_sent_again(tmp_path, cfg):  # noqa: F81
     "Release Notes. The 2021 version adds a new mode.",
     "--port N. Sets the port. Default 2020.",
     "Command Line Options",
+    "J. Smith, A. Doe, and K. Lee designed the study, 2021.",
 ])
 def test_sentences_with_names_or_years_are_not_citations(text):
     assert not is_citation(text)

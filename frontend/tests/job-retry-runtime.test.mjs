@@ -1,0 +1,233 @@
+// 실패·취소한 작업을 이어서, 끝난 작업은 읽지 못한 쪽만 다시 — 실제 js/jobs.js·js/sse.js를
+// 가짜 DOM으로 돌린다.
+//
+//   node --test frontend/tests/job-retry-runtime.test.mjs
+//
+// 지키는 계약:
+//  · 버튼은 서버가 retryable이라고 할 때만 보인다(필드가 없는 서버 = 다시 올리기 안내).
+//  · 202면 방금 접수한 작업처럼 처음부터 보인다 — 진행 화면·새 구독·목록 줄. 이전 화면은 남지 않는다.
+//  · 거절(409·429·503·507)은 서버의 문장을 보이고 화면을 그대로 둔다. 두 번 눌러도 한 번만 보낸다.
+//  · 종료 이벤트에는 retryable이 없다 — 상세를 받아 버튼을 붙인다.
+
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+
+import { failedPages, failedPagesText, jobRetryLabel } from '../js/core.js';
+import { refreshJobs, renderJob, retryJob } from '../js/jobs.js';
+import { onJobError, teardownConnections } from '../js/sse.js';
+import { EL_IDS, el, state } from '../js/state.js';
+import { installFakeDom, installFakeStorage, mount } from './helpers/fake-dom.mjs';
+
+const flush = async () => { for (let i = 0; i < 4; i += 1) await new Promise(setImmediate); };
+const reply = (status, body, headers = {}) => new Response(JSON.stringify(body), { status, headers });
+
+function result(id) {
+  const base = `/api/jobs/${id}/`;
+  return { markdown_url: `${base}markdown`, archive_url: `${base}archive`, has_layout: true, pages: [], layouts: [] };
+}
+
+const job = (status, extra = {}) => ({
+  job_id: 'job-a', filename: 'paper.pdf', status, workflow: 'reader', created_at: '2026-01-02T03:04:05Z',
+  progress: { phase: 'ocr', current_page: 5, total_pages: 10 }, error: status === 'error' ? '엔진 오류' : null,
+  result: status === 'done' ? result('job-a') : null, ...extra,
+});
+
+function setup(t, current, handlers = {}) {
+  const doc = installFakeDom(t);
+  installFakeStorage(t);
+  const savedState = { ...state };
+  const savedEls = { ...el };
+  const buttons = new Set(['jobRetry', 'jobRetryPages', 'jobStop']);
+  for (const key of Object.keys(EL_IDS)) el[key] = mount(doc, buttons.has(key) ? 'button' : 'div', EL_IDS[key]);
+  Object.assign(el, { tabs: [], panels: [], modeRadios: [], workflowRadios: [], qaSuggestions: [] });
+  Object.assign(state, {
+    currentJobId: 'job-a', opening: null, displayedStatus: null, jobs: [current], jobListLimit: 50,
+    jobsHasMore: false, jobsTotal: 1, es: null, fallbackActive: false, fallbackTimer: 0, toastTimer: 0,
+    retryPending: false, viewerOpen: false, rawText: '',
+  });
+  const streams = [];
+  const savedES = globalThis.EventSource;
+  globalThis.EventSource = class {
+    constructor(url) { this.url = url; streams.push(this); }
+    addEventListener() {}
+    close() { this.closed = true; }
+  };
+  const posts = [];
+  t.mock.method(globalThis, 'fetch', async (url, init = {}) => {
+    const path = String(url);
+    if (init.method === 'POST') { posts.push(path); return handlers.retry(); }
+    if (/^\/api\/jobs(\?|$)/.test(path)) return reply(200, { jobs: handlers.list ? handlers.list() : state.jobs, has_more: false, total: 1 });
+    if (path === '/api/jobs/job-a') return handlers.detail ? handlers.detail() : reply(200, current);
+    return reply(404, { detail: '없음' });
+  });
+  t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] });
+  t.after(() => {
+    teardownConnections();
+    t.mock.timers.reset();
+    globalThis.EventSource = savedES;
+    Object.assign(state, savedState);
+    Object.assign(el, savedEls);
+  });
+  return { doc, posts, streams };
+}
+
+test('failed_pages는 1 이상의 정수만 순서대로 센다', () => {
+  assert.deepEqual(failedPages({ failed_pages: [7, 3, 3, 0, -1, 2.5, '4', null] }), [3, 7]);
+  assert.deepEqual(failedPages({}), []);
+  assert.equal(jobRetryLabel(job('error', { retryable: true })), '이어서 다시 시도');
+  assert.equal(jobRetryLabel(job('canceled', { retryable: true })), '이어서 다시 시도');
+  assert.equal(jobRetryLabel(job('done', { retryable: true, failed_pages: [3, 7] })), '실패한 2쪽 다시 읽기');
+  for (const none of [
+    job('error'), job('error', { retryable: 'yes' }), job('done', { retryable: true }),
+    job('done', { failed_pages: [3] }), job('running', { retryable: true, failed_pages: [3] }), null,
+  ]) assert.equal(jobRetryLabel(none), '');
+  assert.equal(failedPagesText([3, 7]), '3, 7쪽을 읽지 못했습니다.');
+  assert.equal(failedPagesText(Array.from({ length: 14 }, (_, i) => i + 1)),
+    '1, 2, 3, 4, 5, 6, 7, 8, 9, 10쪽 외 4쪽을 읽지 못했습니다.');
+});
+
+test('버튼은 retryable일 때만 보이고, 그때는 다시 올리라고 하지 않는다', async (t) => {
+  setup(t, job('error'));
+  renderJob(job('error', { retryable: true }));
+  assert.equal(el.jobRetry.hidden, false);
+  assert.equal(el.jobRetry.textContent, '이어서 다시 시도');
+  assert.doesNotMatch(el.errorHint.textContent, /업로드/);
+  renderJob(job('error'));
+  assert.equal(el.jobRetry.hidden, true);
+  assert.match(el.errorHint.textContent, /다시 업로드/);
+  renderJob(job('canceled', { retryable: true }));
+  assert.equal(el.jobRetry.hidden, false);
+  assert.match(el.errorHint.textContent, /부분 결과/);
+  renderJob(job('done', { retryable: true, failed_pages: [3, 7] }));
+  assert.equal(el.jobFailedPages.hidden, false);
+  assert.match(el.jobFailedPagesText.textContent, /3, 7쪽/);
+  assert.equal(el.jobRetryPages.textContent, '실패한 2쪽 다시 읽기');
+  renderJob(job('done', { failed_pages: [3, 7] }));
+  assert.equal(el.jobFailedPages.hidden, true);
+  await flush();
+});
+
+for (const [name, before, button] of [
+  ['실패한 작업', job('error', { retryable: true }), 'jobRetry'],
+  ['끝난 작업의 실패한 쪽', job('done', { retryable: true, failed_pages: [3] }), 'jobRetryPages'],
+]) {
+  test(`${name}: 202 뒤에는 방금 접수한 작업처럼 보이고 한 번만 보낸다`, async (t) => {
+    const queued = job('queued', { queue_position: 2, progress: {}, retryable: false });
+    let answer;
+    const { doc, posts, streams } = setup(t, before, {
+      retry: () => new Promise((resolve) => { answer = () => resolve(reply(202, queued)); }),
+      detail: () => reply(200, queued),
+      list: () => [queued],
+    });
+    renderJob(before);
+    state.rawText = '이전 출력';
+    state.previewLoaded = true;
+    const gen = state.openGen;
+    el[button].focus();
+    const pending = retryJob();
+    retryJob();
+    await flush();
+    assert.deepEqual(posts, ['/api/jobs/job-a/retry']);
+    assert.equal(el[button].getAttribute('aria-busy'), 'true');
+    answer();
+    await pending;
+    assert.equal(state.displayedStatus, 'queued');
+    assert.equal(el.progressSection.hidden, false);
+    assert.equal(el.resultSection.hidden, true);
+    assert.equal(el.errorSection.hidden, true);
+    assert.match(el.jobChip.textContent, /대기중 · 2번째/);
+    assert.equal(state.rawText, '');
+    assert.equal(state.previewLoaded, false);
+    assert.notEqual(state.openGen, gen, '이전 화면이 보낸 요청의 늦은 응답은 버린다');
+    assert.equal(streams.length, 1);
+    assert.equal(streams[0].url, '/api/jobs/job-a/events');
+    assert.equal(state.jobs[0].status, 'queued');
+    assert.equal(el[button].hasAttribute('aria-busy'), false);
+    assert.ok(doc.activeElement === el.jobStop, '사라진 버튼의 포커스를 이어받는다');
+    await flush();
+  });
+}
+
+for (const [status, detail, headers, expected] of [
+  [409, '번역이 진행 중이라 다시 시도할 수 없습니다', {}, /번역이 진행 중이라 다시 시도할 수 없습니다/],
+  [429, '업로드 요청이 너무 많습니다', { 'Retry-After': '20' }, /업로드 요청이 너무 많습니다 — 20초 후/],
+  [503, '대기 중인 작업이 많습니다', { 'Retry-After': '15' }, /대기 중인 작업이 많습니다 — 15초 후/],
+  [507, '저장 공간이 부족합니다. 오래된 작업을 삭제하세요.', {}, /저장 공간이 부족합니다\. 오래된 작업을 삭제하세요\./],
+]) {
+  test(`거절(${status})은 서버의 문장을 보이고 이전 결과를 그대로 둔다`, async (t) => {
+    const before = job('done', { retryable: true, failed_pages: [3] });
+    const { streams } = setup(t, before, { retry: () => reply(status, { detail }, headers) });
+    renderJob(before);
+    await retryJob();
+    await flush();
+    assert.match(el.toast.textContent, expected);
+    assert.equal(state.displayedStatus, 'done');
+    assert.equal(el.resultSection.hidden, false);
+    assert.equal(el.jobRetryPages.hidden, false);
+    assert.equal(el.jobRetryPages.hasAttribute('aria-busy'), false);
+    assert.equal(streams.length, 0);
+  });
+}
+
+test('응답을 못 받았어도 서버가 접수했으면 진행 화면으로 넘어간다', async (t) => {
+  const before = job('error', { retryable: true });
+  const { streams } = setup(t, before, {
+    retry: () => { throw new TypeError('Failed to fetch'); },
+    detail: () => reply(200, job('running')),
+  });
+  renderJob(before);
+  await retryJob();
+  await flush();
+  assert.equal(state.displayedStatus, 'running');
+  assert.equal(streams.length, 1);
+});
+
+test('종료 이벤트 뒤 상세를 받아 이어서 다시 시도를 권한다', async (t) => {
+  setup(t, job('running'), { detail: () => reply(200, job('error', { retryable: true })) });
+  renderJob(job('running'));
+  onJobError('job-a', { message: '엔진 오류' });
+  assert.equal(el.jobRetry.hidden, true, '아직 모른다');
+  assert.equal(el.errorMessage.textContent, '엔진 오류');
+  await flush();
+  assert.equal(el.jobRetry.hidden, false);
+  assert.doesNotMatch(el.errorHint.textContent, /업로드/);
+});
+
+test('실패한 쪽만 다시 읽다가 취소·실패해 이전 결과로 돌아가면 완료 화면을 그린다', async (t) => {
+  setup(t, job('running'), { detail: () => reply(200, job('done', { retryable: true, failed_pages: [7] })) });
+  renderJob(job('running'));
+  onJobError('job-a', { canceled: true });
+  await flush();
+  assert.equal(state.displayedStatus, 'done');
+  assert.equal(el.errorSection.hidden, true);
+  assert.equal(el.jobRetryPages.textContent, '실패한 1쪽 다시 읽기');
+});
+
+test('다른 탭에서 다시 시도한 작업도 목록 폴링으로 진행 화면이 된다', async (t) => {
+  const { streams } = setup(t, job('error', { retryable: true }), {
+    list: () => [job('running')], detail: () => reply(200, job('running')),
+  });
+  renderJob(job('error', { retryable: true }));
+  await refreshJobs();
+  await flush();
+  assert.equal(state.displayedStatus, 'running');
+  assert.equal(streams.length, 1);
+});
+
+test('완료 직전에 떠난 목록 응답이 늦게 와도 끝난 화면을 진행 중으로 되돌리지 않는다', async (t) => {
+  const { streams } = setup(t, job('done'), { list: () => [job('running')], detail: () => reply(200, job('done')) });
+  renderJob(job('done'));
+  await refreshJobs();
+  await flush();
+  assert.equal(state.displayedStatus, 'done');
+  assert.equal(streams.length, 0);
+});
+
+test('번역이 끝나 다시 시도할 수 있게 되면 목록 폴링이 버튼을 붙인다', async (t) => {
+  const pages = { failed_pages: [3] };
+  setup(t, job('done', { retryable: false, ...pages }), { list: () => [job('done', { retryable: true, ...pages })] });
+  renderJob(job('done', { retryable: false, ...pages }));
+  assert.equal(el.jobFailedPages.hidden, true);
+  await refreshJobs();
+  assert.equal(el.jobFailedPages.hidden, false);
+});

@@ -186,6 +186,29 @@ def test_running_job_stores_the_restart_reason_and_tells_its_subscribers(setting
     assert last == ("error", {"message": INTERRUPTED, "canceled": False})
 
 
+def test_failure_caused_by_the_shutdown_is_not_blamed_on_the_document(settings, monkeypatch):
+    """Ctrl+C나 systemd는 PDF 워커 프로세스에도 신호를 보낸다. 앱이 취소를 전하기 전에 워커가
+    먼저 죽으면 작업이 '손상된 PDF' 오류로 남았다."""
+    import app.pipeline.runner as runner
+
+    entered, release = threading.Event(), threading.Event()
+
+    def _killed(*_args, **_kwargs):
+        entered.set()
+        assert release.wait(_TIMEOUT_S)
+        raise RuntimeError("PDF를 열 수 없습니다")
+
+    monkeypatch.setattr(runner, "render_pdf_pages", _killed)
+    app = create_app(settings)
+    with TestClient(app) as client:
+        jid = _upload(client)
+        assert entered.wait(_TIMEOUT_S)
+        app.state.shutdown.requested = True  # 신호 처리기가 세운다 — lifespan 종료는 아직이다
+        release.set()
+        body = _finished(client, jid)
+    assert (body["status"], body["error"]) == ("error", INTERRUPTED)
+
+
 def _hold_model_wait(app, monkeypatch, finish):
     """모델 대기를 붙잡아 두고, 취소 신호 뒤 finish()의 결과로 끝낸다."""
     entered, release = threading.Event(), threading.Event()

@@ -283,6 +283,8 @@ class _PageContext:
     # 양식 필드의 사각형과, 그 필드가 덮은 글자의 주인 — {블록 인덱스: {필드 인덱스}}.
     fields: list = field(default_factory=list)
     fields_over: dict = field(default_factory=dict)
+    # 필드 중 체크 상자·라디오 단추의 사각형.
+    check_boxes: list = field(default_factory=list)
 
     def field_obstacles(self, block: int) -> list:
         """이 블록이 비켜 갈 양식 필드 — 그 글자를 처음부터 덮고 있던 필드(투명한 버튼)는 뺀다."""
@@ -1345,7 +1347,7 @@ def _raster_backed_blocks(block_rects, oblocks, source_records, visuals) -> froz
 
 # 원문을 지울 수 없어 남기는 블록·표 칸의 보존 사유 → 리포트 문구(쪽마다 한 줄로 모은다).
 _UNERASABLE_WARNINGS = {
-    "form_field": "양식 필드의 값이거나 필드와 겹친 글자 {}개는 번역하지 않음 — 원문 보존",
+    "form_field": "양식 필드의 값이거나 필드와 겹친 블록·표 칸 {}개는 번역하지 않음 — 원문 보존",
     "outlined_text": "글자가 윤곽선(도형)이나 그림으로 그려져 지울 수 없는 블록·표 칸 {}개 — 원문 보존",
 }
 
@@ -1774,7 +1776,7 @@ def _plan_text_block(
             return None
         ctx.fields_over.setdefault(block_index, set()).update(covering)
     room = _beside_fields(ctx, block_index, rect)
-    if room.x0 > rect.x0 or room.y0 > rect.y0 or room.y1 < rect.y1:
+    if room != rect and any(box.intersects(rect) for box in ctx.check_boxes):
         new = new.lstrip(_CHECK_MARKS) or new
     if room.x1 < rect.x1 and block_index in ctx.raster_blocks:
         new = _FILL_IN_RE.sub("", new) or new    # 필드 밑의 밑줄은 덮지 않아 스캔에 남아 있다
@@ -3349,7 +3351,8 @@ def _process_page(
     raster_blocks = _raster_backed_blocks(block_rects, oblocks, source_records, visuals)
     backdrop = _Backdrop(page)
     field_blocks = _settle_field_spans(source_ownership, unowned_source, oblocks)
-    fields = [rect for rect, _is_mark in _page_fields(fitz, page)]
+    page_fields = _page_fields(fitz, page)
+    fields = [rect for rect, _is_mark in page_fields]
     base_ctx = _PageContext(
         fitz, page, pno, aspect, oblocks, tblocks, block_rects,
         source_records, source_ownership, unowned_source, ambiguous_blocks,
@@ -3365,6 +3368,7 @@ def _process_page(
         ),
         fields=fields,
         fields_over=_fields_over_blocks(oblocks, source_ownership, fields),
+        check_boxes=[rect for rect, is_mark in page_fields if is_mark],
     )
     try:
         targets, repeated_scheme_link_rects = _plan_until_consistent(base_ctx, result)

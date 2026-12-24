@@ -383,7 +383,9 @@ def test_헤더를_보내지_않는_번역_서버가_있어도_SIGTERM에_바로
                 proc.kill()
                 proc.wait(30)
     state = json.loads((data_dir / "jobs" / job / "translations/ko/state.json").read_text("utf-8"))
-    assert state["status"] == "canceled"
+    # 사용자의 취소가 아니라 서버 종료로 끊긴 번역이다
+    assert (state["status"], state["error"]) == (
+        "error", "서버가 재시작되어 번역이 중단되었습니다 — 다시 실행하세요")
 
 
 def _until(ready, proc, timeout: float = 90.0) -> None:

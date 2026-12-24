@@ -619,6 +619,21 @@ def test_check_box_label_in_a_table_cell_is_translated_beside_the_box(tmp_path, 
     assert _pixels(out, CELL_BOX) == before
 
 
+def test_check_mark_between_the_lines_of_a_cell_is_not_printed(tmp_path):
+    doc, page = _form_table([])
+    page.insert_text((66, 110), "Email", fontsize=8)
+    page.insert_text((66, 120), "Every week", fontsize=8)
+    _field(page, "email", (140, 102, 150, 112), fitz.PDF_WIDGET_TYPE_CHECKBOX, **BOX)
+    result, exported = _build(tmp_path, _reopened(doc), [
+        _table_block("Email ☐<br>Every week", "메일 ☐<br>매주"),
+    ])
+
+    # 글꼴에 없는 표시는 네모로 찍히고 경고로 남는다
+    assert (result.table_cells_replaced, result.kept, result.warnings) == (4, 0, [])
+    text = exported[0].get_text()
+    assert "메일" in text and "매주" in text and "☐" not in text
+
+
 def test_check_box_label_that_fills_its_cell_starts_at_the_box(tmp_path):
     """라벨이 셀 폭을 거의 채우면 가운데 정렬처럼 보이지만, 번역도 상자 바로 옆에서 시작한다."""
     doc, page = _form_table([(84, "I agree to the terms of service")])
@@ -723,3 +738,94 @@ def test_field_rects_share_the_coordinates_of_the_text(rotation):
     assert rect == fitz.Rect(140, 138, 300, 154) and not is_mark
     assert rect.contains((value.rect.tl + value.rect.br) / 2)
     assert label.origin == pytest.approx((100, 150), abs=0.01)
+
+
+def _labels_and_fields(rows, kind=fitz.PDF_WIDGET_TYPE_CHECKBOX):
+    """한 줄에 글과 필드가 번갈아 놓인 양식 — rows: 줄마다 (기준선 y, [(x, 글)], [필드 (x0, x1)])."""
+    doc = fitz.open()
+    page = doc.new_page()
+    for y, texts, fields in rows:
+        for x, text in texts:
+            page.insert_text((x, y), text, fontsize=11)
+        for x0, x1 in fields:
+            _field(page, f"f{y}-{x0}", (x0, y - 10, x1, y + 3), kind, **BOX)
+    return _reopened(doc)
+
+
+@pytest.mark.parametrize("kind, rows, bbox, source, translated", [
+    (fitz.PDF_WIDGET_TYPE_CHECKBOX, [
+        (150, [(60, "Sex:"), (136, "M"), (186, "F")], [(120, 132), (170, 182)]),
+        (172, [(60, "Age:"), (136, "A"), (186, "B")], [(120, 132), (170, 182)]),
+    ], (59, 139, 200, 175), "Sex: M F\nAge: A B", "성별: 남 여\n나이: 가 나"),
+    (fitz.PDF_WIDGET_TYPE_TEXT, [
+        (150, [(60, "First name"), (300, "Last name")], [(120, 280), (360, 520)]),
+        (180, [(60, "City"), (300, "Country")], [(120, 280), (360, 520)]),
+    ], (59, 139, 522, 184), "First name Last name\nCity Country", "이름 성\n도시 국가"),
+])
+def test_rows_of_fields_read_as_one_line_each_are_kept(
+    tmp_path, kind, rows, bbox, source, translated,
+):
+    """한 줄로 이어 찍으면 둘째 필드부터 라벨이 사라진다."""
+    doc = _labels_and_fields(rows, kind)
+    before = _pixels(doc[0], None)
+    result, exported = _build(tmp_path, doc, [("text", bbox, source, translated)])
+
+    assert (result.replaced, result.kept_reasons) == (0, {"form_field": 1}), result.report()
+    assert len(result.warnings) == len(_warnings(result)) == 1
+    assert _pixels(exported[0], None) == before
+
+
+@pytest.mark.parametrize("text, fields, source, translated", [
+    ("First name ____________ Last name ____________", [(118, 192), (249, 322)],
+     "First name Last name", "이름 성"),
+    ("Total amount ____________ USD", [(130, 203)], "Total amount USD", "합계 달러"),
+])
+def test_label_printed_after_a_field_on_the_same_line_is_not_moved_before_it(
+    tmp_path, text, fields, source, translated,
+):
+    """글 전체가 span 하나면 필드 사이의 라벨도 그 안에 있다."""
+    doc = _labels_and_fields([(150, [(60, text)], fields)], fitz.PDF_WIDGET_TYPE_TEXT)
+    result, exported = _build(tmp_path, doc, [("text", (59, 139, 325, 154), source, translated)])
+
+    assert (result.replaced, result.kept_reasons) == (0, {"form_field": 1}), result.report()
+    assert not _korean_spans(exported[0])
+
+
+NEWSLETTER = {"소식지": "Newsletter", "월간 요약": "Monthly digest"}
+
+
+@pytest.mark.parametrize("mark", ["☐", "☑"])
+@pytest.mark.parametrize("box, first, second, pattern", [
+    ((60, 150), (78, 150), (190, 150), "{mark} {first}\n{second}"),      # 원문은 한 줄이다
+    ((60, 150), (78, 150), (78, 166), "{mark} {first}\n{second}"),
+    ((60, 166), (78, 150), (78, 166), "{first}\n{mark} {second}"),
+    ((118, 150), (60, 150), (60, 166), "{first} {mark}\n{second}"),      # 라벨 뒤의 상자
+    ((262, 150), (60, 150), (180, 150), "{first}\n{second} {mark}"),
+])
+def test_check_mark_read_from_the_box_is_not_printed_when_lines_are_set_one_by_one(
+    tmp_path, mark, box, first, second, pattern,
+):
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text(first, "Newsletter", fontsize=11)
+    page.insert_text(second, "Monthly digest", fontsize=11)
+    rect = (box[0], box[1] - 10, box[0] + 12, box[1] + 2)
+    _field(page, "news", rect, fitz.PDF_WIDGET_TYPE_CHECKBOX, field_value=mark == "☑", **BOX)
+    doc = _reopened(doc)
+    before = _pixels(doc[0], rect)
+    result, exported = _build(tmp_path, doc, [(
+        "text", (59, 139, max(first[0] + 60, second[0] + 74, box[0] + 13), second[1] + 4),
+        pattern.format(mark=mark, first="Newsletter", second="Monthly digest"),
+        pattern.format(mark=mark, first="소식지", second="월간 요약"),
+    )])
+
+    assert result.kept == 0 and "Newsletter" not in exported[0].get_text(), result.report()
+    texts = [
+        span["text"].replace("\xa0", " ").strip()
+        for block in exported[0].get_text("dict")["blocks"] for line in block["lines"]
+        for span in line["spans"]
+        if span["text"].strip() and not fitz.Rect(rect).contains(span["origin"])
+    ]
+    assert sorted(texts) == sorted(NEWSLETTER)
+    assert _pixels(exported[0], rect) == before
+

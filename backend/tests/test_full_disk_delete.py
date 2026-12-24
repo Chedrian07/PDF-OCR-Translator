@@ -275,7 +275,10 @@ def free():
     return stat.f_bavail * stat.f_frsize
 
 
-app = create_app(Settings(engine="fake", device="cpu", data_dir=root, preload_model=False, fake_delay=0.0))
+app = create_app(Settings(
+    engine="fake", device="cpu", data_dir=root, preload_model=False, fake_delay=0.0,
+    min_free_disk_mb=0,  # 8MB 디스크라 업로드의 빈 공간 하한을 끈다
+))
 with TestClient(app) as client:
     jobs = []
     for _ in range(4):

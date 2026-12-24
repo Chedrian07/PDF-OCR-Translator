@@ -7,6 +7,7 @@
 //    카드·KaTeX 노드·하이라이트 <mark>가 그대로 남는다.
 //  · 아직 빈 섹션(새로 도착한 캐시)만 채운다.
 //  · 레일을 새로 만들 때(잡·언어·총 페이지 변경)는 캐시된 페이지를 전부 그린다.
+//  · 원문 면이 그대로면(연동) 새 레일을 보던 자리에 맞춘다 — 쪽 맨 위로 튀지 않는다.
 //  · 활성 블록 표시는 새 카드에 직접 붙는다 — 페이지 하나를 그릴 때 레일 전체를 훑지 않는다.
 
 import { test } from 'node:test';
@@ -122,6 +123,47 @@ test('레일을 새로 만들면(언어·총 페이지 변경) 캐시된 페이�
   const rebuilt = el.readerContent.querySelector('[data-block-id="p1-b1"]');
   assert.ok(rebuilt);
   assertNotSameNode(assert, rebuilt, card, '새 레일은 카드를 새로 만든다');
+});
+
+// 1쪽 높이 200, 2쪽 높이 400인 원문 면에서 2쪽 중간(260)까지 읽어 내려온 상태.
+function readingMidPage(t) {
+  const doc = setupReader(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const pane = el.readerPagePane;
+  pane.clientHeight = pane.clientWidth = 100;
+  pane.getClientRects = () => [{}];
+  renderReaderDocument();
+  for (const [page, top, height] of [[1, 0, 200], [2, 200, 400]]) {
+    state.readerPageEls.get(page).getBoundingClientRect = () => ({ top: top - pane.scrollTop, height });
+  }
+  doc.runFrames();
+  t.mock.timers.tick(2000); // 첫 착지가 끝난다
+  pane.scrollTop = 260;
+  state.readerPage = 2;
+  state.readerPages.ko = state.readerPages.orig;
+  return { doc, pane };
+}
+
+test('연동: 본문만 바뀌면(언어 전환·새로 고침) 원문 면은 보던 자리에 그대로 있다', (t) => {
+  const { doc, pane } = readingMidPage(t);
+  for (const change of [() => { state.currentLang = 'ko'; }, () => { state.readerRailKey = ''; }]) {
+    change();
+    renderReaderDocument();
+    doc.runFrames();
+    t.mock.timers.tick(2000);
+    assert.equal(pane.scrollTop, 260, '쪽 맨 위로 되돌아가지 않는다');
+    assert.equal(state.readerPage, 2);
+  }
+});
+
+test('연동: 본문이 바뀌면서 다른 쪽을 열라고 했으면 그 쪽으로 간다', (t) => {
+  const { doc, pane } = readingMidPage(t);
+  state.currentLang = 'ko';
+  state.readerPage = 1;
+  renderReaderDocument();
+  doc.runFrames();
+  assert.equal(pane.scrollTop, 0);
+  assert.equal(state.readerPage, 1);
 });
 
 test('활성 블록: 새 카드에 바로 붙고, 다른 페이지를 그릴 때 레일 전체를 훑지 않는다', (t) => {

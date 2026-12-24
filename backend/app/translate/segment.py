@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import copy
 import re
+from collections import ChainMap
 from dataclasses import dataclass
 
 from markdown_it import MarkdownIt
@@ -44,6 +45,9 @@ _OPENERS = {
 _LONE_CR_RE = re.compile(r"\r(?!\n)")
 
 _TITLE_MARK_RE = re.compile(r"^ {0,3}#{1,6}[ \t]+")
+# 제목 끝의 `#`은 닫는 표시로 읽혀 사라진다 — OCR 후처리가 `\#`로 적는다("Programming in C \#")
+_CLOSING_MARK_RE = re.compile(r"(?<=[ \t])#+(?=[ \t]*\Z)")
+_BLANK_LINE_RE = re.compile(r"\n[ \t]*\n\s*")
 
 _REF_HEADING_RE = re.compile(r"(?i)^(references?|bibliography|acknowledg\w*)$")
 
@@ -306,6 +310,8 @@ def restore_structure(source: str, translated: str, kind: str) -> str | None:
         marker = re.match(r"^ {0,3}#{1,6}[ \t]+", source)
         if marker:
             text = marker[0] + re.sub(r"^ {0,3}#{1,6}[ \t]+", "", text)
+            if not _CLOSING_MARK_RE.search(source):
+                text = _CLOSING_MARK_RE.sub(r"\\\g<0>", text)
     elif kind in ("list", "blockquote"):
         restored = _restore_items(source, text, kind)
         if restored is None:
@@ -510,14 +516,11 @@ def apply_layout(
     return out
 
 
-def _layout_line_candidates(
-    source_pages: list, *, multiline: bool = False,
-) -> list[tuple[int, int, str]]:
+def _layout_line_candidates(source_pages: list) -> list[tuple[int, int, str]]:
     """reconcile이 매핑 후보로 삼는 layout 블록들 → [(페이지 idx, 블록 idx, 원문)].
 
-    필터: ref_text 제외, 비어있지 않은 content만. multiline=False면 단일 줄 블록만
-    (줄 매핑용), True면 여러 줄 블록도(유닛 전체 매핑용). 번역문 쪽 조건은 여기서
-    알 수 없으므로 뺀다.
+    필터: ref_text 제외, 비어있지 않은 content만. 여러 줄 블록은 유닛 전체·연속 줄 묶음 매핑에 쓴다.
+    번역문 쪽 조건은 여기서 알 수 없으므로 뺀다.
     """
     out: list[tuple[int, int, str]] = []
     if not isinstance(source_pages, list):
@@ -530,34 +533,51 @@ def _layout_line_candidates(
             if str(source_block.get("type") or "") == "ref_text":
                 continue
             source = _LONE_CR_RE.sub("\n", str(source_block.get("content") or "")).strip()
-            if not source or ("\n" in source and not multiline):
-                continue
-            out.append((page_idx, block_idx, source))
+            if source:
+                out.append((page_idx, block_idx, source))
     return out
 
 
-def layout_line_sources(source_pages: list, *, multiline: bool = False) -> set[str]:
-    """layout 번역으로 md를 덮을 수 있는 원문 집합 (엔진의 md 유닛 지연 판단용).
+def _title_lines(source: str, translated: str) -> list[tuple[str, str]]:
+    """여러 줄 제목 블록 → Markdown에 적히는 꼴의 (원문, 번역) 쌍.
 
-    기본은 단일 줄 블록 원문(줄 매핑). multiline=True면 여러 줄 블록의 원문 전체도
-    넣는다 — md 유닛 하나가 layout 블록 하나와 통째로 같은 경우(이전 작업의 저자
-    블록·여러 줄 문단, 실측 456개 중 241개)도 그 번역을 그대로 쓴다.
-    같은 원문이 여러 블록에 등장하면 번역이 상충할 수 있어(layout_line_map도 그때
-    매핑하지 않는다) 보수적으로 제외한다.
-    """
-    seen: dict[str, int] = {}
-    for _page_idx, _block_idx, source in _layout_line_candidates(
-        source_pages, multiline=multiline,
-    ):
-        seen[source] = seen.get(source, 0) + 1
-    return {source for source, n in seen.items() if n == 1}
+    OCR 후처리는 줄바꿈된 제목을 한 줄로 잇고 빈 줄 뒤(부제)는 문단으로 둔다. 번역이 빈 줄을
+    잃었으면 가를 수 없다. 제목 줄은 본문 줄과 섞이지 않게 `# `을 붙인 키로 둔다."""
+    originals, targets = _BLANK_LINE_RE.split(source), _BLANK_LINE_RE.split(translated)
+    if "\n" not in source or len(originals) != len(targets):
+        return []
+    title = (f"# {' '.join(originals[0].split())}", " ".join(targets[0].split()))
+    return [title, *zip(originals[1:], targets[1:])]
+
+
+class LineMap(dict):
+    """layout 원문(블록·줄) → 번역. 쪽마다 번역이 다른 원문은 그 쪽의 유닛에만 쓴다.
+
+    머리글처럼 여러 쪽에 있는 글은 문맥이 달라 번역이 서로 다를 수 있다 — 전에는 매핑에서 빼
+    Markdown 문단마다 요청을 하나씩 더 보냈다."""
+
+    def __init__(self, shared: dict[str, str], pages: dict[int, dict[str, str]]) -> None:
+        super().__init__(shared)
+        self._pages = pages
+        self._runs = line_runs(self)
+
+    def on_page(self, number: int):
+        """그 쪽(1부터)의 유닛에 쓸 (매핑, 여러 줄 묶음) — map_unit_lines에 그대로 넘긴다."""
+        own = self._pages.get(number)
+        if not own:
+            return self, self._runs
+        runs = {
+            first: sorted([*found, *self._runs.get(first, ())], key=lambda run: len(run[0]), reverse=True)
+            for first, found in line_runs(own).items()
+        }
+        return ChainMap(own, self), ChainMap(runs, self._runs)
 
 
 def layout_line_map(
     source_pages: list,
     translated_pages: list,
     final_ids: set[str] | None = None,
-) -> dict[str, str]:
+) -> LineMap:
     """md 원문 한 줄 → layout 번역 한 줄 매핑 (layout을 단일 기준으로 쓰기 위한 재료).
 
     OCR merge 결과는 보통 각 layout 블록을 result.md의 한 줄로도 기록한다. md 유닛과
@@ -566,18 +586,19 @@ def layout_line_map(
 
     final_ids가 주어지면 그 lay 유닛(번역 성공 또는 의도적 보존)의 블록만 쓴다 —
     번역에 실패해 원문이 남은 블록이 md 줄을 영어 그대로 '매핑'하지 않게 한다.
-    복수 줄 블록·같은 원문의 상충 번역·ref_text는 매핑하지 않는다.
+    ref_text는 매핑하지 않는다. 같은 원문의 번역이 쪽마다 다르면 그 쪽의 첫 번역을 on_page로만 준다.
+    원문을 그대로 넘기면(translated_pages=source_pages) 덮일 수 있는 줄 — md 유닛 지연 판단용이다.
     """
     if not isinstance(source_pages, list) or not isinstance(translated_pages, list):
-        return {}
-    candidates: dict[str, set[str]] = {}
-    for page_idx, block_idx, source in _layout_line_candidates(source_pages, multiline=True):
+        return LineMap({}, {})
+    candidates: dict[str, dict[int, str]] = {}  # 원문 → {쪽: 그 쪽의 첫 번역}
+    conflicts: set[str] = set()
+    for page_idx, block_idx, source in _layout_line_candidates(source_pages):
         if page_idx >= len(translated_pages):
             continue
-        if final_ids is not None:
-            pno = source_pages[page_idx].get("page")
-            if f"lay:{pno}:{block_idx}" not in final_ids:
-                continue
+        pno = source_pages[page_idx].get("page")
+        if final_ids is not None and f"lay:{pno}:{block_idx}" not in final_ids:
+            continue
         translated_page = translated_pages[page_idx]
         translated_blocks = (
             translated_page.get("blocks", []) if isinstance(translated_page, dict) else []
@@ -587,13 +608,29 @@ def layout_line_map(
         translated_block = translated_blocks[block_idx]
         if not isinstance(translated_block, dict):
             continue
-        translated = str(translated_block.get("content") or "").strip()
-        # 한 줄 원문은 한 줄 번역만(줄 단위 치환이 줄 구조를 바꾸지 않게). 여러 줄 블록은
-        # 유닛 전체 매핑에만 쓰이므로 번역의 줄 수가 달라도 된다.
-        if not translated or ("\n" in translated and "\n" not in source):
-            continue
-        candidates.setdefault(source, set()).add(translated)
-    return {source: next(iter(values)) for source, values in candidates.items() if len(values) == 1}
+        translated = _LONE_CR_RE.sub("\n", str(translated_block.get("content") or "")).strip()
+        pairs = [(source, translated)]
+        if "title" in str(source_pages[page_idx]["blocks"][block_idx].get("type") or "").lower():
+            pairs += _title_lines(source, translated)
+        number = pno if isinstance(pno, int) else page_idx + 1
+        for original, text in pairs:
+            # 한 줄 원문은 한 줄 번역만(줄 단위 치환이 줄 구조를 바꾸지 않게). 여러 줄 블록은
+            # 유닛 전체 매핑에만 쓰이므로 번역의 줄 수가 달라도 된다.
+            if not text or ("\n" in text and "\n" not in original):
+                continue
+            known = candidates.setdefault(original, {})
+            if any(text != other for other in known.values()):
+                conflicts.add(original)
+            known.setdefault(number, text)
+    pages: dict[int, dict[str, str]] = {}
+    for original in conflicts:
+        for number, text in candidates[original].items():
+            pages.setdefault(number, {})[original] = text
+    return LineMap(
+        {original: next(iter(known.values())) for original, known in candidates.items()
+         if original not in conflicts},
+        pages,
+    )
 
 
 def line_runs(sources) -> dict[str, list[tuple[tuple[str, ...], str]]]:
@@ -616,6 +653,11 @@ def line_runs(sources) -> dict[str, list[tuple[tuple[str, ...], str]]]:
     return runs
 
 
+def _title_text(line: str) -> str:
+    """Markdown 제목 줄 → layout 제목 블록의 본문 (`## C \\#` → `C #`)."""
+    return re.sub(r"(?<=[ \t])\\(?=#+\Z)", "", _TITLE_MARK_RE.sub("", line))
+
+
 def _line_segments(lines: list[str], keys, runs) -> list[tuple[int, int, str | None]]:
     """md 유닛 줄을 layout 원문으로 덮은 구간 [(시작, 끝, 원문 키)] — 빈 줄은 '', 못 덮은 줄은 None.
 
@@ -635,9 +677,12 @@ def _line_segments(lines: list[str], keys, runs) -> list[tuple[int, int, str | N
                 index = end
                 break
         else:
-            # 제목 한 줄의 `#`은 Markdown에만 있다 — 표시는 restore_structure가 되살린다
-            title = _TITLE_MARK_RE.sub("", stripped) if len(lines) == 1 else stripped
-            key = next((text for text in (stripped, title) if text in keys), None)
+            texts = [stripped]
+            if len(lines) == 1 and _TITLE_MARK_RE.match(stripped):
+                # 제목 한 줄의 `#`은 Markdown에만 있다 — 표시는 restore_structure가 되살린다
+                title = _title_text(stripped)
+                texts += [title, f"# {title}"]
+            key = next((text for text in texts if text in keys), None)
             segments.append((index, index + 1, key))
             index += 1
     return segments
@@ -670,7 +715,7 @@ def settle_references(md_units: list[Unit], lay_units: list[Unit]) -> None:
     def in_layout_body(unit: Unit) -> bool:
         lines = _nonempty_lines(unit.src)
         return bool(lines) and all(
-            line in body or _TITLE_MARK_RE.sub("", line) in body for line in lines
+            line in body or _title_text(line) in body for line in lines
         )
 
     swept = [unit for unit in md_units if unit.skip_reason == "references"]

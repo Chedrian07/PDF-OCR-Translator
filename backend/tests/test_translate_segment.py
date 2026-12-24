@@ -520,9 +520,18 @@ def _assemble_one(source: str, translated: str) -> tuple[str, set[str]]:
     ("> A quoted sentence that\n> wraps twice\n> in the source.\n", "> 인용문 한 줄.", "> 인용문 한 줄.\n"),
     ("> A quoted sentence that\n> wraps.\n", "인용문 한 줄.", "> 인용문 한 줄.\n"),
     ("- One item that\n  wraps\n", "항목 하나", "- 항목 하나\n"),
-    # 합친 줄의 `>`는 문장에 남기지 않는다
-    ("> A quoted sentence that\n> wraps.\n", "> 인용문은 > 한 줄이다.", "> 인용문은 한 줄이다.\n"),
+    # 본문의 부등호 — 띄어쓰기가 달라지거나 모델이 새로 써도 지우지 않는다
     ("> The value x > y\n> holds.\n", "> 값은\n> x > y 이다.", "> 값은\n> x > y 이다.\n"),
+    ("> Only n>100 pages.\n", "> n > 100인 쪽만.", "> n > 100인 쪽만.\n"),
+    ("> Only n>100 pages\n> were used.\n", "> n > 100인 쪽만\n> 썼다.", "> n > 100인 쪽만\n> 썼다.\n"),
+    ("> Only n>100 pages\n> were used.\n", "> n > 100인 쪽만 썼다.", "> n > 100인 쪽만 썼다.\n"),
+    ("> Only p &gt; 0.05\n> was used.\n", "> p > 0.05만 썼다.", "> p > 0.05만 썼다.\n"),
+    ("> More than 100 pages\n> were used.\n", "> 쪽수 > 100만\n> 썼다.", "> 쪽수 > 100만\n> 썼다.\n"),
+    # 문장 첫머리로 온 부등호는 인용 기호가 아니다
+    ("> Pages with >100 words\n> were used.\n", "> >100단어인 쪽을 썼다.", "> \\>100단어인 쪽을 썼다.\n"),
+    ("- Pages with > 100 words\n- Two\n", "- > 100단어인 쪽\n- 둘", "- \\> 100단어인 쪽\n- 둘\n"),
+    ("-\n  The value x > y\n", "-\n  값은 x보다 작다", "-\n  값은 x보다 작다\n"),
+    ("> One sentence.\n", "> > 한 문장.", "> 한 문장.\n"),
     # 문단 사이의 `>`를 빈 줄로 쓴 번역
     ("> First one.\n>\n> Second one.\n", "> 첫 문단.\n\n> 둘째 문단.", "> 첫 문단.\n>\n> 둘째 문단.\n"),
     ("> First one.\n>\n> Second one.\n", "첫 문단.\n\n둘째 문단.", "> 첫 문단.\n>\n> 둘째 문단.\n"),
@@ -538,9 +547,12 @@ def test_이어지는_줄을_합쳐도_항목이_맞으면_번역을_쓴다(sour
     ("- One\n- Two\n", "- 하나\n- 둘\n- 셋"),
     ("1. One\n\n   More text.\n2. Two\n", "1. 하나 더 많은 글.\n2. 둘"),
     ("> First paragraph.\n>\n> Second paragraph.\n", "> 한 문단."),
-    # 원문 줄이 통째로 문장 뒤에 붙었거나, 본문의 부등호와 구별할 수 없는 `>`
+    # 줄을 합쳐 문장 가운데에 남은 인용 기호 — 본문의 부등호와 구별할 수 없어 고쳐 쓰지 않는다
+    ("> A quoted sentence that\n> wraps.\n", "> 인용문은 > 한 줄이다."),
     ("> The first line and\n> a second line.\n", "> 첫 줄과 > a second line."),
     ("> The value x > y\n> holds.\n", "> 값은 x > y > 이다."),
+    ("> Only n>100 pages\n> were used.\n", "> n > 100인 쪽만 > 썼다."),
+    ("- One item\n  > with a quote\n  > of two lines\n", "- 항목 하나\n  > 두 줄짜리 > 인용문"),
 ])
 def test_항목이나_문단이_달라진_번역은_원문을_둔다(source, translated):
     assert _assemble_one(source, translated) == (source, {"md:0:0"})

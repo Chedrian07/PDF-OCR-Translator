@@ -135,7 +135,8 @@ jobs:
       - name: pip-audit — backend (uv.lock · torch CPU extra = 배포 이미지와 같은 집합)
         working-directory: backend
         run: |
-          # 수용한 권고 — 모델 카드 고정(torch·transformers)으로 남는 것만 이유와 함께 둔다.
+          # 수용한 권고 — 모델 카드 고정(torch·transformers)이나 수정판이 없어서 남는 것만
+          # 이유와 함께 둔다. SGLang 서비스의 목록은 services/unlimited_ocr2/audit-policy.json이다.
           # 재검토 기한이 지나면 이 잡이 실패한다: 다시 판단하고 날짜를 옮긴다
           # (같은 기한·이유의 trivy 쪽 목록: .github/trivyignore.yaml).
           [[ "$(date -u +%F)" < "2027-04-01" ]] \
@@ -152,6 +153,9 @@ jobs:
             PYSEC-2026-2290  # CVE-2026-5241 LightGlue trust_remote_code 우회: LightGlue를 로드하지 않는다
             PYSEC-2026-3929  # CVE-2026-9856 save_pretrained chat_template 경로 탈출: 저장하지 않는다
             CVE-2026-80047   # load_custom_generate 신뢰 확인 전 원격 파일 기록: custom_generate 미사용
+            CVE-2026-145808  # `transformers serve` 서버의 모델 고정 우회: 이 명령을 실행하지 않는다
+            # pillow 13.0.0 — 수정판이 아직 없다. 나오면 올리고 이 줄을 지운다
+            CVE-2026-137940  # ImageMath의 INT32_MIN / -1 크래시: 앱도 의존 패키지도 ImageMath를 쓰지 않는다
           )
           args=()
           for id in "${ignores[@]}"; do args+=(--ignore-vuln "$id"); done
@@ -161,6 +165,8 @@ jobs:
           sed -E -i 's/^([A-Za-z0-9._-]+==[^ ;+]+)\+[A-Za-z0-9._]+/\1/' "$RUNNER_TEMP/req.txt"
           uvx pip-audit==2.10.1 -r "$RUNNER_TEMP/req.txt" --disable-pip --no-deps --strict "${args[@]}"
       - name: pip-audit — SGLang lock
+        # 위 감사가 실패해도 돌린다 — 새 권고 하나가 다른 쪽 결과를 가리지 않게 한다.
+        if: ${{ !cancelled() }}
         run: python3 scripts/audit_unlimited_ocr2.py
 
   frontend:

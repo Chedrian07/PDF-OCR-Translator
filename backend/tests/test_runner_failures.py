@@ -1097,14 +1097,17 @@ def test_unreadable_lines_without_source_text_are_a_quality_warning(tmp_path):
     )
 
 
-def test_without_a_text_layer_only_a_small_unreadable_share_is_accepted(tmp_path):
-    small = RescueEngine(loop_single_pages={2}, rescue=lambda page: ("scan text", 1, 0.05))
-    job = _run_text_job(tmp_path / "small", small, text_layer=False)
-    assert FAILED_MARK not in (job.dir / "result.md").read_text(encoding="utf-8")
+def test_without_a_text_layer_a_page_is_dropped_only_when_most_of_it_is_unreadable(tmp_path):
+    part = RescueEngine(loop_single_pages={2}, rescue=lambda page: ("scan text", 6, 0.45))
+    job = _run_text_job(tmp_path / "part", part, text_layer=False)
+    md = (job.dir / "result.md").read_text(encoding="utf-8")
+    assert "scan text" in md and FAILED_MARK not in md
+    assert any("2페이지" in w and "일부만 복구했습니다" in w for w in job.warnings)
 
-    large = RescueEngine(loop_single_pages={2}, rescue=lambda page: ("scan text", 6, 0.3))
-    job = _run_text_job(tmp_path / "large", large, text_layer=False)
-    assert FAILED_MARK in (job.dir / "result.md").read_text(encoding="utf-8")
+    most = RescueEngine(loop_single_pages={2}, rescue=lambda page: ("scan text", 9, 0.55))
+    job = _run_text_job(tmp_path / "most", most, text_layer=False)
+    md = (job.dir / "result.md").read_text(encoding="utf-8")
+    assert FAILED_MARK in md and "scan text" not in md
     assert any("인식하지 못한 줄이 많음" in w for w in job.warnings)
 
 

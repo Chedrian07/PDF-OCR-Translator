@@ -255,7 +255,13 @@ function answerActions(item) {
   return h('div', { class: 'qa-actions' }, copy, keep);
 }
 
+let sentFrom = null; // 질문을 보낼 때 포커스가 있던 입력창·버튼
+
 export function setQaBusyUI(on) {
+  // 비활성·숨김이 되는 자리에 있던 키보드 포커스는 [질문 취소]가 맡았다가 끝나면 돌려준다
+  const focused = document.activeElement;
+  if (on && [el.qaInput, el.qaSend].includes(focused)) sentFrom = focused;
+  const back = !on && focused === el.qaCancel ? sentFrom : null;
   el.qaInput.disabled = on;
   el.qaSend.disabled = on;
   if (el.qaCancel) {
@@ -266,6 +272,8 @@ export function setQaBusyUI(on) {
   for (const b of el.qaSuggestions) b.disabled = on;
   // 전송 종료로 폼을 되살릴 때도 직전 429 잠금이 남아 있으면 비활성을 유지한다.
   if (!on) applyRetryLock(retryLockRemaining('qaRetryAt'), [el.qaSend, ...el.qaSuggestions]);
+  if (on && focused === sentFrom) el.qaCancel?.focus({ preventScroll: true });
+  if (back) (back.disabled ? el.qaInput : back).focus({ preventScroll: true });
 }
 
 // 서버가 LLM에 주는 600초에 여유를 더한다 — 추론 모델은 몇 분씩 걸리고, 먼저 끊으면 서버도 그
@@ -353,6 +361,7 @@ export async function submitQaQuestion() {
       const notice = rateLimitNotice(res.headers.get('Retry-After'), detail);
       setQaMessageError(loading, notice.message);
       showToast(notice.message, 'warn');
+      if (document.activeElement === el.qaSend) el.qaInput.focus({ preventScroll: true }); // 곧 잠긴다
       lockRetry('qaRetryAt', 'qaRetryTimer', notice.seconds,
         [el.qaSend, ...el.qaSuggestions], () => setQaBusyUI(state.qaBusy));
       return;

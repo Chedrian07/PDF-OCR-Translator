@@ -4,8 +4,8 @@ from_pretrained·snapshot_download는 캐시가 완전해도 로드마다 Hub에
 선택 파일(generation_config.json·custom_generate/generate.py 등)을 HEAD로 확인하고
 (.no_exist 표식을 매번 새로 쓴다), snapshot_download는 리비전 정보를 API로 조회한다. 그래서
 자체 호스팅 서버가 모델을 올릴 때마다 huggingface.co에 접속했고, 오프라인·에어갭 호스트는
-기동마다 네트워크 시도(프로브당 최대 10초)를 기다렸다(P4 Docker 재현 — compose는
-HF_HUB_OFFLINE을 넘기지도 않는다).
+기동마다 네트워크 시도(프로브당 최대 10초)를 기다렸다(P4 Docker 재현). HF_HUB_OFFLINE=1을
+주지 않아도 받아 둔 모델로 기동해야 한다.
 
 커밋 해시(40자 hex)로 고정한 리비전은 내용이 바뀌지 않으므로 캐시에 완전히 있으면 네트워크 없이
 쓴다. 없거나 불완전하면 예전처럼 Hub에서 받는다(첫 기동·부분 다운로드 복구). 브랜치·태그

@@ -566,12 +566,14 @@ def test_letter_stems_stacked_in_dense_rows_are_not_a_rule(
         (-2.0, 300, 15, 0.3, 0.5, True),
         (-2.8, 300, 14, 0.4, 0.5, False),
         (1.3, 200, 15, 0.4, 0.0, False),
+        (-1.3, 200, 13, 0.3, 0.0, False),          # 디센더 끝이 괘선에 닿는다
     ],
 )
 def test_faint_hairlines_survive_under_words_with_descenders(
     tmp_path, degrees, dpi, pitch, rule_pt, rule_gray, noisy,
 ):
-    """흐린 가는 괘선은 디센더 아래에서 괘선으로 보이지 않아 단어 폭만큼 지워졌다."""
+    """흐린 가는 괘선은 디센더 아래에서 괘선으로 보이지 않아 단어 폭만큼 지워졌다. 디센더의
+    끝은 괘선 바로 앞까지 지워져야 한다."""
     result, rules, lost, left = _export_dense(
         tmp_path, degrees, dpi, pitch, rule_pt, rule_gray=rule_gray, noisy=noisy,
     )

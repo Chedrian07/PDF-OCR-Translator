@@ -425,8 +425,8 @@ def test_ref_block_does_not_swallow_next_block_on_missing_close():
 
 
 def test_facsimile_falls_back_when_page_images_too_large(tmp_path, monkeypatch):
-    """페이지 PNG 총량이 상한을 넘으면 base64 인라인을 포기하고 좌표 렌더로 폴백한다
-    (전 페이지를 메모리에 쌓다 워커가 OOM 나는 것을 막는다)."""
+    """페이지 PNG 총량이 상한을 넘고 줄일 수도 없으면(여기서는 깨진 PNG) 그 쪽은 좌표 렌더로
+    폴백한다(전 페이지를 메모리에 쌓다 워커가 OOM 나는 것을 막는다)."""
     from app.pipeline import layout as layout_mod
 
     (tmp_path / "images").mkdir()

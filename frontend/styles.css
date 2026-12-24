@@ -474,7 +474,7 @@ input[type="number"]:focus-visible { border-color: var(--accent); outline: 2px s
 }
 .ji-main { min-width: 0; flex: 1 1 auto; display: flex; flex-direction: column; gap: 3px; }
 .ji-name { font-size: 13px; font-weight: 550; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.ji-sub { display: flex; align-items: center; gap: 7px; }
+.ji-sub { display: flex; align-items: center; flex-wrap: wrap; gap: 3px 7px; }
 .ji-time { font-size: 11px; }
 /* 목록 줄의 품질 경고 표시 — 결과를 열기 전에도 저품질 변환을 알아보게 */
 .ji-warn {
@@ -1082,6 +1082,20 @@ button.chip { appearance: none; font-family: inherit; cursor: pointer; }
   font-size: 12.5px;
 }
 .failed-pages .btn { margin-left: auto; }
+
+/* 읽지 못한 쪽을 다시 읽는 중 — 결과 위의 두 번째 진행 줄. 결과는 그대로 쓸 수 있다 */
+.job-reread {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 13px;
+  border: 1px solid color-mix(in srgb, var(--info) 35%, var(--border));
+  border-radius: var(--radius);
+  background: var(--info-weak);
+}
+.job-reread .progress-track { height: 5px; }
+.job-reread-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; color: var(--text-muted); font-size: 12.5px; }
+.job-reread-foot .btn { margin-left: auto; }
 
 /* 전체 다시 번역 확인 — 비용이 드는 동작이라 툴바 바로 아래에서 한 번 더 묻는다 */
 .translate-confirm {

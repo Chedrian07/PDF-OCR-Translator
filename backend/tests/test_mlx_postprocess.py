@@ -164,7 +164,7 @@ def test_raw_pages_and_result_md_layout(tmp_path):
     md = pp.save_results_multi("<PAGE>" + PAGE_B + "<PAGE>extra page\n", [img], str(out))
     raw = json.loads((out / "raw_pages.json").read_text(encoding="utf-8"))
     assert raw == {"pages": [PAGE_B.strip(), "extra page"]}
-    # 이미지가 없는 초과 페이지는 원문 그대로 붙는다 (torch와 동일)
+    # 태그가 없는 초과 페이지는 원문 그대로 붙는다
     assert md.endswith("\n<PAGE>\nextra page")
     assert (out / "result.md").read_text(encoding="utf-8") == md
     assert (out / "images").is_dir()

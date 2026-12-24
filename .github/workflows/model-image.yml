@@ -1,0 +1,46 @@
+# CUDA 모델 서비스 이미지(services/unlimited_ocr2/Dockerfile) 빌드·취약점 스캔 — push 없음.
+# ci.yml과 release.yml은 CPU 웹 이미지만 빌드한다. 이 이미지는 수 GB라 오래 걸리고 외부 휠
+# 다운로드에 기대므로 push·PR·릴리스를 막지 않게 따로, 주 1회와 수동으로만 돌린다. 베이스
+# 이미지·uv·requirements.lock을 바꾸는 PR은 병합 전에 그 브랜치에서 수동 실행한다.
+# GPU는 필요 없다: check_install.py가 설치된 휠만 확인한다. 실제 추론은 ci.yml의 verify-e2e가 본다.
+name: Model service image
+
+on:
+  schedule:
+    - cron: "0 20 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # 호스티드 러너의 남는 디스크로는 CUDA 휠과 스캔용 이미지 사본을 함께 담기 어렵다.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/share/swift \
+            /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+      # buildx 컨테이너 드라이버는 결과를 데몬으로 옮길 때 사본을 하나 더 만든다 — 바로 빌드한다.
+      # GHA 캐시도 쓰지 않는다: 이 크기는 ci.yml·release.yml이 나눠 쓰는 캐시를 밀어낸다.
+      - name: Build the SGLang image (runs check_install.py)
+        run: |
+          docker build --file services/unlimited_ocr2/Dockerfile --tag unlimited-ocr2-sglang:ci .
+          docker builder prune --all --force
+          docker image inspect --format '{{.Size}}' unlimited-ocr2-sglang:ci
+          df -h /
+      # release.yml의 게이트와 같은 스캐너·기준·수용 목록이다. 큰 이미지라 기본 5분 상한만 늘린다.
+      - name: Scan the image (trivy, HIGH/CRITICAL with a fix)
+        run: |
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -v "$PWD/.github/trivyignore.yaml:/trivyignore.yaml:ro" \
+            aquasec/trivy:0.75.0@sha256:af6acf9a6b85dfe389a1941505c0ce9efef52a4719635e1a962f022a3d855daa \
+            image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --timeout 60m \
+            --ignorefile /trivyignore.yaml --exit-code 1 --no-progress unlimited-ocr2-sglang:ci

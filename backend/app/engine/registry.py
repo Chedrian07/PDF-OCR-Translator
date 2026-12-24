@@ -13,7 +13,7 @@ from .base import OCREngine
 
 logger = logging.getLogger(__name__)
 
-# auto = unlimited 엔진이 쓸 수 있는 가장 빠른 디바이스(resolve_auto_device). mps는 config가
+# auto = unlimited2 엔진이 쓸 수 있는 가장 빠른 디바이스(resolve_auto_device). mps는 config가
 # metal로 바꾼다. mlx = Apple Silicon in-process MLX 엔진(unlimited_mlx.py) — metal(torch MPS)은 폴백.
 VALID_DEVICES = ("auto", "cpu", "cuda", "metal", "mlx")
 VALID_ENGINES = ("unlimited2", "fake")
@@ -37,7 +37,7 @@ def _torch_accelerators() -> tuple[bool, bool, str]:
 
 
 def resolve_auto_device() -> str:
-    """OCR_DEVICE=auto(unlimited 엔진) → mlx → cuda → metal → cpu 중 처음 쓸 수 있는 것.
+    """OCR_DEVICE=auto(unlimited2 엔진) → mlx → cuda → metal → cpu 중 처음 쓸 수 있는 것.
 
     Apple Silicon의 기본은 MLX다(감사 MLX-01: 8쪽 청크 MPS 34 s/쪽 → MLX 3.9 s/쪽, 재현율
     동일). mlx 판정은 플랫폼을 먼저 봐서 Linux·Docker에서는 mlx를 임포트하지 않고, 그다음

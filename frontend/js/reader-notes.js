@@ -46,12 +46,18 @@ export function dropReaderSelectionIn(root, page) {
   if (inside) clearReaderSelection();
 }
 
+// 브라우저의 선택이 모두 본문 안에 있으면 그 범위, 아니면 null.
+function selectedReaderRange() {
+  const selection = window.getSelection && window.getSelection();
+  if (!selection || selection.isCollapsed || !selection.rangeCount) return null;
+  const range = selection.getRangeAt(0);
+  return el.readerContent.contains(range.commonAncestorContainer) ? range : null;
+}
+
 function liveReaderRange() {
   const selection = window.getSelection && window.getSelection();
-  if (selection && !selection.isCollapsed && selection.rangeCount) {
-    const range = selection.getRangeAt(0);
-    if (el.readerContent.contains(range.commonAncestorContainer)) return { range, selection };
-  }
+  const range = selectedReaderRange();
+  if (range) return { range, selection };
   // 저장해 둔 범위는 그 DOM이 바뀌면 접힌다(live range) — 접힌 범위로는 칠할 것이 없다.
   const saved = readerRange;
   if (saved && !saved.collapsed && saved.startContainer.isConnected && saved.endContainer.isConnected
@@ -62,29 +68,54 @@ function liveReaderRange() {
 }
 
 export function captureReaderSelection() {
-  const selection = window.getSelection && window.getSelection();
+  const range = selectedReaderRange();
   let text = '';
   let page = state.readerPage;
   readerRange = null;
-  if (selection && !selection.isCollapsed && selection.rangeCount) {
-    const range = selection.getRangeAt(0);
-    if (el.readerContent.contains(range.commonAncestorContainer)) {
-      readerRange = typeof range.cloneRange === 'function' ? range.cloneRange() : range;
-      // selection.toString()은 카드 머리말('02 본문 원문 보기')과 KaTeX 내부 글자(MathML+HTML
-      // 두 벌)까지 섞는다 — 설명·인용에 쓸 문장은 본문만, 수식은 원래 TeX로 만든다.
-      text = (rangeReadableText(range) || selection.toString()).replace(/\s+/g, ' ').trim()
-        .slice(0, 2000);
-      const start = range.startContainer.nodeType === 1
-        ? range.startContainer
-        : range.startContainer.parentElement;
-      const section = start && start.closest && start.closest('.reader-rail-page[data-page]');
-      if (section) page = Number(section.dataset.page) || page;
-    }
+  if (range) {
+    readerRange = typeof range.cloneRange === 'function' ? range.cloneRange() : range;
+    // selection.toString()은 카드 머리말('02 본문 원문 보기')과 KaTeX 내부 글자(MathML+HTML
+    // 두 벌)까지 섞는다 — 설명·인용에 쓸 문장은 본문만, 수식은 원래 TeX로 만든다.
+    text = (rangeReadableText(range) || window.getSelection().toString()).replace(/\s+/g, ' ').trim()
+      .slice(0, 2000);
+    const start = range.startContainer.nodeType === 1
+      ? range.startContainer
+      : range.startContainer.parentElement;
+    const section = start && start.closest && start.closest('.reader-rail-page[data-page]');
+    if (section) page = Number(section.dataset.page) || page;
   }
   state.readerSelection = text;
   state.readerSelectionPage = page;
   state.readerSelectionLang = readerLangKey(); // 선택한 레일의 언어 — 저장 시점의 언어가 아니다
   updateReaderResearchTools();
+}
+
+// 터치 핸들로 잡은 선택과 본문 밖에서 마우스를 놓은 선택은 본문에 mouseup·keyup이 오지 않는다.
+// 선택이 이만큼 멈춰 있으면 잡는다.
+export const SELECTION_SETTLE_MS = 150;
+let selectionTimer = 0;
+let mouseHeld = false;
+
+export function onSelectionChange() {
+  clearTimeout(selectionTimer);
+  if (!mouseHeld) selectionTimer = setTimeout(captureSettledSelection, SELECTION_SETTLE_MS);
+}
+
+// 마우스를 누르고 있는 동안에는 잡지 않는다 — 도구에 문장이 채워지면 끌고 있는 본문의 높이가 바뀐다.
+export function onSelectionMouse(ev) {
+  if (ev.button) return; // 주 버튼만 — 오른쪽 버튼의 mouseup은 메뉴가 가져갈 수 있다
+  mouseHeld = ev.type === 'mousedown';
+  onSelectionChange();
+}
+
+// 접힌 선택은 무시한다 — 도구를 누르면 브라우저가 선택을 지우지만 잡아 둔 문장은 쓸 수 있어야 한다.
+function captureSettledSelection() {
+  const range = selectedReaderRange();
+  if (!range) return;
+  const seen = readerRange;
+  if (seen && ['startContainer', 'startOffset', 'endContainer', 'endOffset']
+    .every((key) => seen[key] === range[key])) return;
+  captureReaderSelection();
 }
 
 export function openReaderQa(prompt, page = state.readerPage) {

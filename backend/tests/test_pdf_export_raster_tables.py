@@ -137,11 +137,13 @@ NEIGHBOURS = (
 
 def _draw_tilt_table(
     rule_pt: float, *, cells=None, rules=True, neighbours=False, grid=False, rows=TILT_ROWS,
-    xs=TILT_XS, ys=TILT_YS,
+    xs=TILT_XS, ys=TILT_YS, header_fill=None,
 ):
     """`cells`에 든 셀(없으면 전부)과 괘선을 벡터로 그린 쪽."""
     doc = fitz.open()
     page = doc.new_page(width=PAGE_W, height=PAGE_H)
+    if header_fill is not None:
+        page.draw_rect(fitz.Rect(xs[0], ys[0], xs[-1], ys[1]), color=None, fill=header_fill)
     for row, values in enumerate(rows):
         for col, text in enumerate(values):
             if cells is None or (row, col) in cells:
@@ -251,6 +253,20 @@ def test_tilted_ruled_table_is_resolved_and_mapped_back_to_the_page(cut, degrees
                 )
                 assert rect.y0 >= above + rule_pt / 2 - 0.1, (text, rect)
                 assert rect.y1 <= below - rule_pt / 2 + 0.1, (text, rect)
+
+
+@pytest.mark.parametrize("level", [0.85, 0.72])
+@pytest.mark.parametrize("degrees", [0.3, 1.3, -1.3])
+def test_hairline_rule_under_a_shaded_header_is_found(degrees, level):
+    """머리글 음영의 가장자리에 놓인 0.3pt 괘선 — 한쪽만 옅게 칠해져 있어도 선이다."""
+    doc = _scan_of(_draw_tilt_table(0.3, header_fill=(level,) * 3), degrees, 150)
+    grid = _tilt_grid(doc, degrees)
+    doc.close()
+
+    assert grid is not None and grid.tilt is not None
+    for x in (100, 300, 480):
+        rule = _tilted(x, TILT_YS[1], degrees)
+        assert not any(strip.contains(rule) for strips in grid.cover_rects for strip in strips)
 
 
 @pytest.mark.parametrize("degrees", [3.0, -3.0])

@@ -94,10 +94,9 @@ LEGACY_NOTICE_MARKERS = (
     "개선되어 단독 재처리 결과를 채택",
     "측정 한계로 판단",
     "페이지별 재처리",  # 청크 복구 경위(MAX_LENGTH 도달·반복 감지·청크 변환 실패)
-    # 0.1.0(a9a4400) sidecar 엔진이 복구에 성공한 재시작·모델 로딩 대기를 warnings로 남긴 문구 —
-    # 지금은 같은 경위를 notices로 남긴다(sidecar._RECOVERED_NOTICE·_RESUMED_NOTICE). 빠져
-    # 있어 정상 복구된 옛 잡이 '주의 N건'·degraded로 보였다(감사 migration-3). 복귀에 실패하면
-    # 텍스트 레이어 복구·플레이스홀더 경고가 따로 남으므로 실제 손실은 가려지지 않는다.
+    # 0.1.0의 sidecar 엔진이 복구에 성공한 재시작·모델 로딩 대기를 warnings로 남긴 문구. 엔진은
+    # 삭제됐지만 그때 변환한 잡에는 남아 있다. 복귀에 실패한 쪽은 다른 경고가 따로 남아 있으므로
+    # 실제 손실은 가려지지 않는다.
     "sidecar 재시작/모델 재로드 대기 중",
     "모델 로딩 대기 중… (최초 기동은",
 )
@@ -126,7 +125,7 @@ class Job:
     created_at: str = field(default_factory=_now_iso)
     progress: dict = field(default_factory=_default_progress)
     error: str | None = None
-    # 실제 품질 저하(플레이스홀더·텍스트 레이어 복구·충실도 미달 잔존·페이지 경계 불일치 …)
+    # 실제 품질 저하(플레이스홀더·원본 줄 이미지·충실도 미달 잔존·페이지 경계 불일치 …)
     # — quality.state는 이것만으로 정한다. 처리 경위·안내는 notices(정보성)로 따로 둔다.
     warnings: list[str] = field(default_factory=list)
     notices: list[str] = field(default_factory=list)

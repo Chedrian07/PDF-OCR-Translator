@@ -59,7 +59,11 @@ def builds(monkeypatch):
 # ── 앱 전체 경로 ─────────────────────────────────────────────────────────────
 @pytest.fixture
 def translate(client, sample_pdf, builds, monkeypatch):
-    """새 문서를 번역한다(또는 준 문서를 전부 다시) — 번역 실행이 끝나면 (잡 ID, 실행 번호)."""
+    """새 문서를 번역한다(또는 준 문서를 전부 다시) — 번역 실행이 끝나면 (잡 ID, 실행 번호).
+
+    예열은 번역과 다른 스레드라 번역이 끝난 뒤에야 돌기 시작할 수 있다. 자리를 정할 때까지 기다린다:
+    붙잡을 잡(hold)은 빌드에 들어갈 때까지, 나머지는 줄을 서거나 끝날 때까지.
+    """
     for name in ("OPENAI_MODEL", "OPENAI_API_KEY"):
         monkeypatch.setenv(name, "mock")
     monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:9/v1")
@@ -81,6 +85,10 @@ def translate(client, sample_pdf, builds, monkeypatch):
         started = client.post(f"/api/jobs/{jid}/translate", json={"force": force})
         assert started.status_code == 202, started.text
         _wait(lambda: (jid, "ko") not in client.app.state.translate_tasks, "번역이 끝나지 않음")
+        if hold:
+            _wait(lambda: jid in [name for name, _folder in builds.calls], "예열이 시작되지 않음")
+        else:
+            _wait(lambda: (jid, "ko") not in derived._WARM_INFLIGHT, "예열이 자리를 정하지 않음")
         return jid, started.json()["run_id"]
 
     return _run
@@ -93,7 +101,6 @@ def _built(client, jid: str, run_id: str) -> bool:
 
 def test_second_translation_gets_its_pdf_after_the_first_build(client, translate, builds):
     first, first_run = translate(hold=True)
-    _wait(lambda: builds.calls, "첫 예열이 시작되지 않음")
     others = [translate() for _ in range(2)]
     assert builds.calls == [(first, first_run)]
     builds.hold[first].set()
@@ -108,7 +115,6 @@ def test_second_translation_gets_its_pdf_after_the_first_build(client, translate
 
 def test_waiting_prebuild_follows_the_newest_translation(client, translate, builds):
     first, first_run = translate(hold=True)
-    _wait(lambda: builds.calls, "첫 예열이 시작되지 않음")
     second, old_run = translate()
     _same, new_run = translate(second)
     builds.hold[first].set()
@@ -119,7 +125,6 @@ def test_waiting_prebuild_follows_the_newest_translation(client, translate, buil
 
 def test_deleted_job_leaves_the_queue(client, translate, builds):
     first, first_run = translate(hold=True)
-    _wait(lambda: builds.calls, "첫 예열이 시작되지 않음")
     deleted, _run = translate()
     expired, _run = translate()
     last, last_run = translate()
@@ -135,7 +140,6 @@ def test_deleted_job_leaves_the_queue(client, translate, builds):
 
 def test_shutdown_does_not_start_waiting_prebuilds(client, translate, builds):
     first, first_run = translate(hold=True)
-    _wait(lambda: builds.calls, "첫 예열이 시작되지 않음")
     translate()
     client.app.state.shutdown.requested = True
     builds.hold[first].set()

@@ -246,15 +246,6 @@ DEFAULT_PAGE_SEPARATOR = "\n\n---\n\n"
 _SECOND_PASS_LOG_RE = re.compile(r"layout으로 덮이지 않는 지연 md 유닛 (\d+)개 2차 번역")
 
 
-def _fully_covered(src: str, covered: set[str]) -> bool:
-    """md 유닛이 layout 번역으로 완전히 덮이는가 — 유닛 전체가 블록 하나와 같거나(여러 줄
-    블록 포함) 비어 있지 않은 모든 줄이 단일 줄 블록과 같다(엔진의 지연 규칙)."""
-    if src.strip() in covered:
-        return True
-    lines = [ln.strip() for ln in src.split("\n") if ln.strip()]
-    return bool(lines) and all(ln in covered for ln in lines)
-
-
 def d1_unit_plan(
     md_text: str,
     source_pages: list | None,
@@ -265,7 +256,7 @@ def d1_unit_plan(
     """번역 엔진이 마스킹 원문별로 보낼 수 있는 LLM 호출 수를 산출물에서 **독립적으로** 센다.
 
     엔진(app/translate/engine.py)의 내부 상태를 읽지 않고 같은 재료(app.translate.segment의
-    split_markdown·layout_units·layout_line_sources(multiline=True)와 should_skip)로 계획을
+    split_markdown·layout_units·layout_line_map과 should_skip)로 계획을
     다시 세운다 — 엔진의 유닛 선별이 틀리면 여기서 드러난다.
       * 1차 대상: md·layout 유닛 중 건너뛰지 않는 것. 단 layout 번역으로 **완전히 덮이는**
         md 유닛은 지연된다(그 layout 블록의 번역을 쓴다).
@@ -278,17 +269,17 @@ def d1_unit_plan(
     """
     from app.translate.masking import mask, should_skip
     from app.translate.segment import (
-        follow_layout_references,
+        layout_covers_unit,
         layout_line_map,
-        layout_line_sources,
         layout_units,
         map_unit_lines,
+        settle_references,
         split_markdown,
     )
 
     md_units = split_markdown(md_text, page_separator)
     lay_units = layout_units(source_pages) if source_pages else []
-    follow_layout_references(md_units, lay_units)
+    settle_references(md_units, lay_units)
     targets = []
     preserved: set[str] = set()   # 번역하지 않기로 한 layout 블록 — 원문 그대로가 정답이다
     for u in (*md_units, *lay_units):
@@ -299,12 +290,9 @@ def d1_unit_plan(
             targets.append(u)
     deferred = []
     if source_pages is not None and lay_units:
-        target_ids = {u.id for u in targets}
-        final_srcs = {u.src.strip() for u in lay_units
-                      if u.id in preserved or u.id in target_ids}
-        covered = layout_line_sources(source_pages, multiline=True) & final_srcs
-        deferred = [u for u in targets
-                    if u.id.startswith("md:") and _fully_covered(u.src, covered)]
+        covered = layout_line_map(source_pages, source_pages, {u.id for u in lay_units})
+        deferred = [u for u in targets if u.id.startswith("md:")
+                    and layout_covers_unit(u.src, *covered.on_page(u.page + 1))]
     deferred_ids = {u.id for u in deferred}
     first = [u for u in targets if u.id not in deferred_ids]
     pending = []
@@ -312,7 +300,10 @@ def d1_unit_plan(
         lay_targets = {u.id for u in targets if u.id.startswith("lay:")}
         final_ids = (lay_targets - set(kept_original)) | preserved
         mapping = layout_line_map(source_pages, translated_pages, final_ids)
-        pending = [u for u in deferred if map_unit_lines(u.src, mapping) is None]
+        for u in deferred:
+            lines, runs = mapping.on_page(u.page + 1)
+            if map_unit_lines(u.src, lines, runs=runs) is None:
+                pending.append(u)
     allowed: dict[str, int] = {}
     for u in (*first, *pending):
         text = mask(u.src)[0]

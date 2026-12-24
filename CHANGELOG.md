@@ -17,7 +17,7 @@ Upgrading from 0.1.0? Follow [0.1.0에서 업그레이드](README.md#010에서-�
 - Uploads with pages over the complexity limits are rejected with 400, and more than 4 uploads being checked at once get 503 with `Retry-After`.
 - Local runs default to `OCR_DEVICE=auto`: MLX on Apple Silicon, otherwise CUDA if torch sees a GPU, torch MPS or CPU. Set `OCR_DEVICE=cpu` for the old behaviour. Compose services keep their pinned devices.
 - Local runs read `.env` only from the working directory or the repository root; a `.env` in the directory above the repository is no longer read. Values are parsed like Compose (an unquoted value ends at ` #`, which starts a comment).
-- Out-of-range numeric settings fail at startup instead of being clamped.
+- Out-of-range numeric settings fail at startup instead of being clamped. Translation settings are the exception: `TRANSLATE_CONCURRENCY` and `TRANSLATE_GLOBAL_CONCURRENCY` are still clamped to 1–8, `TRANSLATE_TIMEOUT_S` to at least 5 seconds and `TRANSLATE_MAX_RETRIES` to at least 0, and a `TRANSLATE_MAX_RESPONSE_MB` outside 1–1024 only makes translation unavailable (503). `OCR_SIDECAR_MAX_RESPONSE_MB` and `OCR_SIDECAR_MODEL_WAIT_S` are raised to their minimum.
 - Rename `REASONING_EFFORT` in `.env` to `TRANSLATE_REASONING` (translation) or `LLM_REASONING_EFFORT` (Q&A); the old key was never read.
 - Translation streams by default in chat mode; set `TRANSLATE_STREAM=0` for gateways that cannot stream.
 - With `TRANSLATE_API_MODE=auto`, local servers are asked for streaming chat completions first; remote servers keep the previous order. Cached translations stay valid.

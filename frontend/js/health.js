@@ -1,6 +1,6 @@
 import { ICON } from './constants.js';
 import {
-  HEALTH_POLL_FAST_MS, healthCapabilities, healthPollDelay, healthStatus, providerIssue,
+  HEALTH_POLL_FAST_MS, fmtBytes, healthCapabilities, healthPollDelay, healthStatus, providerIssue,
 } from './core.js';
 import { el, state } from './state.js';
 import { h } from './ui.js';
@@ -152,7 +152,37 @@ function healthBadgeSpecs(d, status) {
       title: '변환 작업자가 멈췄습니다 — 대기 중인 작업이 처리되지 않습니다. 서버를 재시작해 주세요.',
     });
   }
+
+  // 여유 공간이 하한 아래면 새 업로드와 다시 시도가 거절된다(507) — 막히기 전에 알린다.
+  const storage = d.storage;
+  if (storage && storage.low === true) {
+    const free = storage.free_bytes;
+    const known = Number.isFinite(free) && free >= 0;
+    specs.push({
+      key: 'storage', cls: 'badge badge-warn', lead: '',
+      text: `저장 공간 부족${known ? ` · ${roughFreeSpace(free)} 남음` : ''}`,
+      title: `${known ? `서버의 남은 저장 공간이 ${fmtBytes(free)}입니다. ` : ''}`
+        + '더 줄면 새 작업을 받을 수 없습니다. 오래된 작업을 삭제해 공간을 비워 주세요.',
+    });
+  }
+
+  if (Number.isInteger(d.quarantined_jobs) && d.quarantined_jobs > 0) {
+    specs.push({
+      key: 'quarantine', cls: 'badge badge-warn', lead: '',
+      text: `읽을 수 없는 작업 ${d.quarantined_jobs}개`,
+      title: '작업 정보를 읽을 수 없어 따로 보관한 작업입니다. 작업 목록에 보이지 않으며, 원본 파일은 서버의 데이터 폴더에 남아 있습니다. 자세한 내용은 서버 로그를 확인해 주세요.',
+    });
+  }
   return specs;
+}
+
+// 배지에 적는 남은 용량은 성기게 내림한다 — 배지 영역은 aria-live라, 조금 줄 때마다 글자가
+// 바뀌면 매 폴링마다 다시 읽힌다. 정확한 값은 툴팁에 있다.
+function roughFreeSpace(bytes) {
+  const step = 100 * 1024 ** 2;
+  if (bytes < step) return `${fmtBytes(step)} 미만`;
+  if (bytes < 1024 ** 3) return fmtBytes(Math.floor(bytes / step) * step);
+  return fmtBytes(Math.floor(bytes / 1024 ** 3 * 10) / 10 * 1024 ** 3);
 }
 
 function healthBadgeNode(spec) {

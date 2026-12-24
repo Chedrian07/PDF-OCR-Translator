@@ -93,6 +93,20 @@ def test_registered_keys_still_have_a_source():
     assert not stale_harness, f"하네스·테스트가 더는 읽지 않는 키: {stale_harness}"
 
 
+def test_no_registered_key_is_rejected_as_retired(monkeypatch):
+    """알려진 키로 등록해 두고 기동은 거부하면, .env 점검은 통과한 설정이 서버를 못 띄운다."""
+    rejected = []
+    for key in sorted(config._APP_ENV_KEYS):
+        with monkeypatch.context() as env:
+            env.setenv(key, "1")
+            try:
+                config.Settings.from_env()
+            except ValueError as exc:
+                if "Retired" in str(exc):
+                    rejected.append(key)
+    assert not rejected, f"폐기된 키가 앱 키로 등록돼 있다: {rejected}"
+
+
 def test_keys_read_by_tools_sharing_the_process_are_not_flagged():
     """api-4: Apple Silicon 기본 OCR 엔진(MLX)·Metal 디버그·ObjC fork 안전성 키는 같은
     프로세스에서 읽는다. 오버레이
@@ -126,9 +140,8 @@ _TOOL_OWNED_KEYS = frozenset({"PYTORCH_ENABLE_MPS_FALLBACK"})
 
 
 def test_keys_read_directly_anywhere_in_the_app_are_documented_in_env_example():
-    """CI 스캐너(ENV_SOURCE_FILES)는 다섯 파일만 본다 — 그 밖(vendor·native_ops·engine)에서
-    os.environ으로 읽는 노브도 .env.example에 있어야 운영자가 존재를 안다. OCR_SDPA·
-    OCR_NGRAM_HOST가 코드·compose·ARCHITECTURE에는 있는데 .env.example에만 빠져 있었다."""
+    """CI 스캐너(ENV_SOURCE_FILES)는 다섯 파일만 본다 — 그 밖(vendor·engine)에서
+    os.environ으로 읽는 노브도 .env.example에 있어야 운영자가 존재를 안다."""
     text = (REPO / ".env.example").read_text(encoding="utf-8")
     direct = _direct_env_reads()
     assert {"OCR_TEST_MODE", "PYTORCH_ENABLE_MPS_FALLBACK"} <= direct

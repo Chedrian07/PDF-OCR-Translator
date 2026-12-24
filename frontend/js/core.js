@@ -1498,13 +1498,25 @@ export function warningSegments(text) {
 export const JOB_LIST_PAGE = 50;        // 기본 창이자 '더 보기' 한 번에 더하는 줄 수
 export const JOB_LIST_LIMIT_MAX = 500;  // 서버 limit 상한 — 넘는 창은 before 커서로 잇는다
 
-export function jobListUrl(limit = JOB_LIST_PAGE, before = null) {
+export function jobListUrl(limit = JOB_LIST_PAGE, before = null, q = '') {
   const n = Math.min(JOB_LIST_LIMIT_MAX, Math.max(1, Math.floor(Number(limit)) || JOB_LIST_PAGE));
   // 기본 창은 예전 URL 그대로 — 구버전 서버·프록시 캐시 규칙과도 같다.
-  if (n === JOB_LIST_PAGE && !before) return '/api/jobs';
+  if (n === JOB_LIST_PAGE && !before && !q) return '/api/jobs';
   const query = new URLSearchParams({ limit: String(n) });
   if (before) query.set('before', String(before));
+  if (q) query.set('q', q);
   return `/api/jobs?${query}`;
+}
+
+// 파일명 검색어 — 서버와 같은 규칙(NFC, 대소문자 무시, 부분 일치)으로 맞춘다. macOS에서 온
+// 파일명은 한글 자모가 분해돼 있어(NFD) 그대로 비교하면 같은 글자를 못 찾는다.
+export function jobQueryText(value) {
+  return String(value ?? '').normalize('NFC').trim();
+}
+
+export function jobMatchesQuery(job, q) {
+  const fold = (text) => jobQueryText(text).toLowerCase();
+  return fold(job && job.filename).includes(fold(q));
 }
 
 // 목록 응답 정규화. has_more·total이 없는 구버전 서버는 '뒤에 더 없음'으로 본다

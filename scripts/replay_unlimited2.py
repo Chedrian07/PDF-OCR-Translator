@@ -17,7 +17,6 @@ import logging
 import os
 import re
 import resource
-import shutil
 import sys
 import tempfile
 import time
@@ -28,7 +27,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from mock_llm import _source_only, _translate
-from score_unlimited2 import annotated_quality, figure_iou, text_scores
+from score_unlimited2 import annotated_quality, figure_overlap, relative_box, text_scores
 
 DOCUMENTS = ("en-mixed", "scan", "ko-report", "columns", "long-32")
 BASELINE = "benchmark_docs/unlimited2/replay/baseline.json"
@@ -87,9 +86,9 @@ def describe(error: Exception) -> str:
     return f"{type(error).__name__}: {str(error)[:300]}{where}"
 
 
-def replay(root: Path, output: Path | None, data: Path, boxes: Path | None = None):
-    """Rows per document. With ``boxes`` (check mode) failures are recorded instead of raised
-    and the replayed Markdown is scored: returns (rows, quality, failure lines, skipped names)."""
+def replay(root: Path, output: Path | None, data: Path, check: bool = False):
+    """Rows per document. With ``check`` failures are recorded instead of raised and the
+    replayed result is scored: returns (rows, quality, failure lines, skipped names)."""
     font = os.environ.get("PDF_EXPORT_FONT", "").strip()
     # Settings left in the shell must not change the output.
     for key in [k for k in os.environ
@@ -104,14 +103,14 @@ def replay(root: Path, output: Path | None, data: Path, boxes: Path | None = Non
     sys.path.insert(0, str(root / "backend"))
     import pymupdf
     from fastapi.testclient import TestClient
-    from PIL import Image
+    from PIL import Image, ImageChops, ImageStat
 
     from app.config import Settings
     from app.engine.postprocess import save_results_multi
     from app.main import create_app
     from app.translate.client import OpenAICompatClient
 
-    if boxes is not None:
+    if check:
         require_korean_font(font)
     samples = root / "benchmark_docs/unlimited2"
     app = create_app(Settings(
@@ -137,13 +136,7 @@ def replay(root: Path, output: Path | None, data: Path, boxes: Path | None = Non
         sink.on_text(text)
         with ExitStack() as stack:
             images = [stack.enter_context(Image.open(p)) for p in paths]
-            markdown = save_results_multi(text, images, out)
-        # The job deletes its work folder, and figure overlap needs the boxes.
-        if boxes is not None and (Path(out) / "boxes.json").is_file():
-            kept = boxes / candidate.parent.name / (f"chunk-{start // 8}" if count > 8 else ".")
-            kept.mkdir(parents=True, exist_ok=True)
-            shutil.copy(Path(out) / "boxes.json", kept)
-        return markdown
+            return save_results_multi(text, images, out)
 
     def fetch(route, expected=200):
         response = client.get(base + route)
@@ -163,8 +156,20 @@ def replay(root: Path, output: Path | None, data: Path, boxes: Path | None = Non
     def holds(name, field, expected, got, why):
         """An invariant of the replay. A check goes on, so that the other values are compared."""
         if got != expected:
-            assert boxes is not None, (name, field, expected, got)
+            assert check, (name, field, expected, got)
             broken.append(f"{name} · {field}({why}): 기대 {expected}, 실제 {got}")
+
+    def shows_its_page(z, file, box):
+        """Whether a published crop holds the pixels of its box on the page in its name."""
+        page = f"pages/page_{file[1:5]}.png"
+        if f"images/{file}" not in z.namelist() or page not in z.namelist():
+            return False
+        with Image.open(z.open(page)) as whole, Image.open(z.open(f"images/{file}")) as crop:
+            region = whole.convert("RGB").crop([box[key] for key in ("x1", "y1", "x2", "y2")])
+            if region.size != crop.size:
+                return False
+            # JPEG loss stays below 3 of 255 per channel on these figures.
+            return max(ImageStat.Stat(ImageChops.difference(region, crop.convert("RGB"))).mean) < 10
 
     def document(name):
         nonlocal calls, base, candidate, count
@@ -180,7 +185,7 @@ def replay(root: Path, output: Path | None, data: Path, boxes: Path | None = Non
         base = "/api/jobs/" + created.json()["job_id"]
         job = wait("", {"queued", "running"})
         finish = time.perf_counter()
-        if boxes is not None and job["warnings"]:
+        if check and job["warnings"]:
             print(name, "warnings:", job["warnings"], flush=True)
         row = {"pages": count, "replay_s": round(finish - t, 3), "warnings": len(job["warnings"])}
         row["pages"] = fetch("/viewer-manifest").json()["document"]["ready_page_count"]
@@ -212,9 +217,14 @@ def replay(root: Path, output: Path | None, data: Path, boxes: Path | None = Non
                 assert z.testzip() is None and "result.md" in z.namelist()
                 if scope == "all":
                     assert "result.ko.md" in z.namelist()
+                    published = (json.loads(z.read("images/boxes.json"))
+                                 if "images/boxes.json" in z.namelist() else {})
                 else:
                     assert len([p for p in z.namelist() if p.startswith("pages/")]) == count
                     row["figures"] = sum(f.startswith("images/") for f in z.namelist())
+                    holds(name, "figures", row["figures"],
+                          sum(shows_its_page(z, file, box) for file, box in published.items()),
+                          "원본 쪽의 상자 위치와 다른 그림")
                 for file in [p for p in z.namelist() if p.endswith(".md")]:
                     assert all(p in z.namelist() for p in re.findall(
                         r"!\[[^\]]*\]\((images/[^)]+)\)", z.read(file).decode(),
@@ -227,12 +237,15 @@ def replay(root: Path, output: Path | None, data: Path, boxes: Path | None = Non
         fetch("/pdf/report?lang=ko")
         row["exports_s"] = round(time.perf_counter() - translated, 3)
         row["peak_parent_kib"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        if boxes is not None:
+        if check:
+            figures = {}
+            for file, box in published.items():
+                figures.setdefault(int(file[1:5]) - 1, []).append(relative_box(box))
             truth = json.loads((samples / f"{name}.truth.json").read_text())
             annotated = annotated_quality(source, json.loads((samples / f"{name}.eval-v1.json").read_text()))
             quality[name] = {
                 **text_scores(source, truth),
-                "figure_mean_iou": figure_iou(boxes / name, truth, 8),
+                "figure_mean_iou": figure_overlap(figures, truth),
                 **{key: annotated[key] for key in (
                     "correct_cells", "exact_numeric_cells", "exact_tables", "matched_equations")},
                 # A crop can exist while its link is gone from the text.
@@ -246,13 +259,13 @@ def replay(root: Path, output: Path | None, data: Path, boxes: Path | None = Non
             try:
                 results[name] = document(name)
             except Exception as error:
-                if boxes is None:
+                if not check:
                     raise
                 errors[name] = describe(error)
                 continue
             if output is not None:
                 output.write_text(json.dumps(results, indent=2) + "\n")
-            shown = results[name] if boxes is None else {
+            shown = results[name] if not check else {
                 key: value for key, value in quality[name].items() if key != "table_shapes"}
             print(name, shown, flush=True)
     broken += [f"{name} · 재생 실패: {message}" for name, message in errors.items()]
@@ -280,8 +293,7 @@ def main(argv: list[str] | None = None) -> None:
             parser.error(f"기준 파일이 없습니다: {path}")
         baseline = json.loads(path.read_text(encoding="utf-8"))
         logging.disable(logging.INFO)  # keep the differences readable
-        rows, quality, failed, stopped = replay(
-            root, args.out, Path(tmp) / "data", Path(tmp) / "boxes")
+        rows, quality, failed, stopped = replay(root, args.out, Path(tmp) / "data", check=True)
 
     changed = differences(
         {name: row for name, row in baseline["expected"].items() if name not in stopped}, rows)

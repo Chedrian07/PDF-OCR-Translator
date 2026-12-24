@@ -32,8 +32,8 @@ import {
   onPageImgError, onPageImgLoad, onPreviewScroll, onStreamScroll, pageNav, updateLeftPane,
 } from './js/live.js';
 import {
-  armDelete, clearJobSearch, deleteJob, loadMoreJobs, onJobSearchInput, onJobSearchKey, openJob, pollJobs, refreshJobs, requestCancel, retryJob,
-  showEmptyState, toggleJobWarnings,
+  armDelete, clearJobSearch, deleteJob, loadMoreJobs, onJobSearchInput, onJobSearchKey, openJob,
+  pollJobs, refreshJobs, requestCancel, retryJob, showEmptyState, toggleJobWarnings,
 } from './js/jobs.js';
 import { downloadArtifact } from './js/downloads.js';
 import { teardownConnections } from './js/sse.js';

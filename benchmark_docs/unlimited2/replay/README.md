@@ -18,9 +18,13 @@ The check exits 1 when
   SHA-256 of the source and translated Markdown, headings, figures, translated, cached,
   skipped and kept units, mock calls, pages of both PDFs and job warnings. Times, memory
   and fonts are not compared.
+- a value contradicts the document itself: fewer pages than the source has, headings that
+  the outline does not list, or a published figure that does not show the pixels of its box
+  in `images/boxes.json` on the page it is named after.
 - the replayed Markdown scores below a minimum of `baseline.json` against the truth files
   and annotations: character error rate, table cells, numeric cells, tables, equations,
-  formulas, figure overlap, figure links in the text, headings and reading order.
+  formulas, figure overlap (the boxes published after merging), figure links in the text,
+  headings and reading order.
 
 ## When the baseline may be rewritten
 
@@ -37,7 +41,7 @@ must be explained by the change. Do not rewrite it to make a failing run pass wh
 not expect the output to change.
 
 `--update` writes only the expected values. It refuses to write while a score is below its
-minimum or a document cannot be replayed. A minimum is lowered by editing `baseline.json`
+minimum, a document contradicts itself or cannot be replayed. A minimum is lowered by editing `baseline.json`
 by hand, with the reason in the commit message; see `minimums_note` there for the margins.
 
 A library upgrade that changes the Markdown is an output change too.

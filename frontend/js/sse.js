@@ -10,7 +10,7 @@ import {
   applyProgress, closeDeletedJob, hasLiveContent, refreshJobs, renderJob,
   setStopButton, updateHeaderChip,
 } from './jobs.js';
-import { renderError, renderPartialResult, renderRetry } from './results.js';
+import { renderError, renderPartialResult, renderRetry, showKeptResult } from './results.js';
 import { teardownTranslate } from './translate.js';
 import { teardownQa } from './qa.js';
 import { teardownReader } from './reader.js';
@@ -280,18 +280,23 @@ export async function onJobDone(id, data) {
 
 // 종료 이벤트에는 다시 시도할 수 있는지가 없다 — 상세로 확인해 버튼을 붙인다. 읽지 못한 쪽만
 // 다시 읽던 작업은 취소·실패해도 이전 완료 상태로 돌아가므로 그때는 완료 화면을 그린다.
-async function syncEndedJob(id) {
+// 실패한 작업에 남은 페이지도 상태를 확인한 뒤에 찾는다 — 완료 화면 앞에 부분 결과가 스치지 않게.
+async function syncEndedJob(ended) {
+  const id = ended.job_id;
   const gen = state.openGen;
   const shown = state.displayedStatus;
-  let job;
+  let job = null;
   try {
     job = await fetchJob(id);
-  } catch (_) {
-    return; // 확인하지 못했다 — 다음 목록 폴링이 버튼을 붙인다
+  } catch (_) { /* 확인하지 못했다 — 다음 목록 폴링이 버튼을 붙인다 */ }
+  if (state.currentJobId !== id || state.openGen !== gen || state.displayedStatus !== shown) return;
+  if (job && job.status === 'done') {
+    if (!state.opening) renderJob(job);
+    return;
   }
-  if (state.currentJobId !== id || state.openGen !== gen || state.opening || state.displayedStatus !== shown) return;
-  if (job.status === shown) renderRetry(job);
-  else if (job.status === 'done') renderJob(job);
+  if (job && job.status !== shown) return;
+  if (job) renderRetry(job);
+  if (shown === 'error') showKeptResult(job || ended);
 }
 
 export function onJobError(id, d) {
@@ -307,6 +312,7 @@ export function onJobError(id, d) {
   teardownConnections();
   const canceled = !!(d && d.canceled);
   state.displayedStatus = canceled ? 'canceled' : 'error';
+  state.keptResult = null;
   state.cancelRequestedFor = null;
   updateHeaderChip(state.displayedStatus);
   el.progressSection.hidden = true;
@@ -316,13 +322,14 @@ export function onJobError(id, d) {
   setStopButton(state.displayedStatus);
   renderError(d && d.message, canceled);
   renderRetry(null);
+  const ended = { job_id: id, workflow: state.currentWorkflow, filename: el.jobFilename.textContent || '' };
   if (canceled) {
     // partial markdown stays available → offer the Markdown/미리보기 tabs
     el.resultSection.hidden = false;
-    renderPartialResult({ job_id: id, workflow: state.currentWorkflow, filename: el.jobFilename.textContent || '' });
+    renderPartialResult(ended);
   } else {
     el.resultSection.hidden = true;
   }
-  syncEndedJob(id);
+  syncEndedJob(ended);
   refreshJobs();
 }

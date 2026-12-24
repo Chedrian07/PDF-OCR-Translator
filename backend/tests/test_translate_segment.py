@@ -529,6 +529,10 @@ def _assemble_one(source: str, translated: str) -> tuple[str, set[str]]:
     ("> More than 100 pages\n> were used.\n", "> 쪽수 > 100만\n> 썼다.", "> 쪽수 > 100만\n> 썼다.\n"),
     # 문장 첫머리로 온 부등호는 인용 기호가 아니다
     ("> Pages with >100 words\n> were used.\n", "> >100단어인 쪽을 썼다.", "> \\>100단어인 쪽을 썼다.\n"),
+    ("> Pages with p > 0.05 for\nBERT\n", "> p > 0.05인 BERT 쪽.", "> p > 0.05인 BERT 쪽.\n"),
+    ("> Scores >= 90 are\n> fine.\n", "> >= 90점은 좋다.", "> \\>= 90점은 좋다.\n"),
+    ("> Scores >= 90 are\n> fine.\n", "> 점수 ≥ 90이면 좋다.", "> 점수 ≥ 90이면 좋다.\n"),
+    ("> Scores ≥ 90 are\n> fine.\n", "> 점수 >= 90이면 좋다.", "> 점수 >= 90이면 좋다.\n"),
     ("- Pages with > 100 words\n- Two\n", "- > 100단어인 쪽\n- 둘", "- \\> 100단어인 쪽\n- 둘\n"),
     ("-\n  The value x > y\n", "-\n  값은 x보다 작다", "-\n  값은 x보다 작다\n"),
     ("> One sentence.\n", "> > 한 문장.", "> 한 문장.\n"),
@@ -550,6 +554,8 @@ def test_이어지는_줄을_합쳐도_항목이_맞으면_번역을_쓴다(sour
     # 줄을 합쳐 문장 가운데에 남은 인용 기호 — 본문의 부등호와 구별할 수 없어 고쳐 쓰지 않는다
     ("> A quoted sentence that\n> wraps.\n", "> 인용문은 > 한 줄이다."),
     ("> The first line and\n> a second line.\n", "> 첫 줄과 > a second line."),
+    ("> The map x -> y and\n> a second line.\n", "> 사상 x → y와 > a second line."),
+    ("> The map x -> y\n> is used.\n", "> 사상 x → y를 > 쓴다."),
     ("> The value x > y\n> holds.\n", "> 값은 x > y > 이다."),
     ("> Only n>100 pages\n> were used.\n", "> n > 100인 쪽만 > 썼다."),
     ("- One item\n  > with a quote\n  > of two lines\n", "- 항목 하나\n  > 두 줄짜리 > 인용문"),

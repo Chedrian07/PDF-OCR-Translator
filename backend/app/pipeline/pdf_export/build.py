@@ -641,88 +641,39 @@ class _BlockBackground:
 def _drawing_panels(fitz, drawing: dict, obstacles: tuple[int, ...]) -> list[_Panel]:
     """도형에서 글자를 담을 수 있는 상자들 — 사각형 여러 개를 한 path로 그렸으면 각각."""
     seqno, bbox = drawing.get("seqno"), fitz.Rect(drawing["rect"])
-    if seqno is None or min(bbox.width, bbox.height) < _PANEL_MIN_SIDE_PT:
+    items = drawing.get("items") or ()
+    if seqno is None or not items or min(bbox.width, bbox.height) < _PANEL_MIN_SIDE_PT:
         return []
     fill = drawing.get("fill")
-    items = drawing.get("items") or ()
-    shapes = _box_rects(fitz, items, bbox, closed=fill is not None or drawing.get("closePath"))
-    if not shapes:
-        if fill is None:
-            return []             # 곡선·대각선·격자 선 — bbox 안이 비었다는 보장이 없다
-        shapes = [(bbox, False)]
+    if all(item[0] in ("re", "qu") for item in items):
+        shapes = [
+            (fitz.Rect(item[1] if item[0] == "re" else item[1].rect), (item,)) for item in items
+        ]
+    else:
+        shapes = [(bbox, tuple(items))]
     stroke = float(drawing.get("width") or 0.0) if "s" in str(drawing.get("type") or "") else 0.0
     visible = stroke > 0 or (fill is not None and min(fill) < _INVISIBLE_FILL_LEVEL)
     opacity = drawing.get("fill_opacity")
     opacity = 1.0 if opacity is None else float(opacity)
     panels = []
-    for rect, boxy in shapes:
+    for rect, path in shapes:
         side = min(rect.width, rect.height)
-        if side >= _PANEL_MIN_SIDE_PT:
-            inset = min(stroke / 2 + _PANEL_INSET_PT, side / 4)
-            inner = rect + (inset, inset, -inset, -inset)
-            panels.append(_Panel(
-                rect, inner, fill, visible, seqno, obstacles, opacity,
-                () if boxy else tuple(items),
-            ))
+        if side < _PANEL_MIN_SIDE_PT:
+            continue
+        kind = path[0][0]
+        boxy = kind == "re" and len(path) == 1 or _follows_box_outline(path, rect)
+        if not boxy and fill is None and kind != "qu":
+            continue              # 곡선·대각선·격자 선 — bbox 안이 비었다는 보장이 없다
+        inset = min(stroke / 2 + _PANEL_INSET_PT, side / 4)
+        inner = rect + (inset, inset, -inset, -inset)
+        panels.append(_Panel(
+            rect, inner, fill, visible, seqno, obstacles, opacity, () if boxy else path,
+        ))
     return panels
 
 
 # path의 점이 상자의 변 위에 있다고 볼 거리(pt).
 _OUTLINE_TOLERANCE_PT = 1.0
-
-
-def _box_rects(fitz, items, bbox, *, closed) -> list[tuple]:
-    """path를 이루는 상자들 — `(사각형, 네 변이 반듯한가)` 목록. 상자가 아닌 조각이 있으면 빈 목록.
-
-    변을 따로 그은 상자는 path 전체로 한 상자이고, 고리(바깥·안쪽 윤곽)나 여러 상자를 한
-    path로 그린 것은 이어진 조각마다 상자다.
-    """
-    if any(item[0] not in ("re", "qu") for item in items) and _follows_box_outline(items, bbox):
-        return [(bbox, True)]
-    out = []
-    for piece in _connected_pieces(items, closed):
-        kind = piece[0][0]
-        if kind == "re":
-            out.append((fitz.Rect(piece[0][1]), True))
-            continue
-        if kind == "qu":                       # 사다리꼴·마름모도 qu다
-            quad = piece[0][1]
-            corners = (quad.ul, quad.ur, quad.lr, quad.ll, quad.ul)
-            lines = [("l", start, end) for start, end in zip(corners, corners[1:])]
-            out.append((fitz.Rect(quad.rect), _follows_box_outline(lines, quad.rect)))
-            continue
-        points = [point for item in piece for point in (item[1], item[-1])]
-        rect = fitz.Rect(
-            min(p.x for p in points), min(p.y for p in points),
-            max(p.x for p in points), max(p.y for p in points),
-        )
-        if not _follows_box_outline(piece, rect):
-            return []
-        out.append((rect, True))
-    return out
-
-
-def _connected_pieces(items, closed):
-    """path 항목을 끊김 없이 이어지는 조각으로 나눈다 — 닫힌 path면 빠진 마지막 변을 채운다."""
-    def finish(piece):
-        if closed and abs(piece[-1][-1] - piece[0][1]) > 0.01:
-            piece.append(("l", piece[-1][-1], piece[0][1]))
-        return piece
-
-    piece: list = []
-    for item in items:
-        if item[0] in ("re", "qu"):
-            if piece:
-                yield finish(piece)
-                piece = []
-            yield [item]
-            continue
-        if piece and abs(item[1] - piece[-1][-1]) > 0.01:
-            yield finish(piece)
-            piece = []
-        piece.append(item)
-    if piece:
-        yield finish(piece)
 
 
 def _follows_box_outline(items, bbox) -> bool:
@@ -747,13 +698,15 @@ def _follows_box_outline(items, bbox) -> bool:
         if item[0] == "c":
             curves.append(item[1:5])
             continue
-        shared = sides(item[1]) & sides(item[2]) if item[0] == "l" else None
-        if not shared:
-            return False
-        for side in shared:
-            straight.setdefault(side, []).extend(
-                (point.x if side in ("top", "bottom") else point.y) for point in item[1:3]
-            )
+        points = _outline_points(item)       # 사다리꼴·마름모도 qu다
+        for start, end in zip(points, points[1:]):
+            shared = sides(start) & sides(end)
+            if not shared:
+                return False
+            for side in shared:
+                straight.setdefault(side, []).extend(
+                    point.x if side in ("top", "bottom") else point.y for point in (start, end)
+                )
     if not ({"top", "bottom"} <= straight.keys() or {"left", "right"} <= straight.keys()):
         return False
 
@@ -791,8 +744,7 @@ def _room_along_outline(panel: _Panel, spans, sideways: bool):
     low, high = room[across], room[across + 2]
     start, end = panel.inner[along], panel.inner[along + 2]
     middle = (room[along] + room[along + 2]) / 2
-    for item in panel.outline:
-        points = _outline_points(item)
+    for points in _closed_outline(panel.outline):
         for first, second in zip(points, points[1:]):
             first, second = sorted((first, second), key=lambda point: point[across])
             if second[across] < low or first[across] > high:
@@ -811,6 +763,21 @@ def _room_along_outline(panel: _Panel, spans, sideways: bool):
     room[along] = min(room[along], start)
     room[along + 2] = max(room[along + 2], end)
     return room
+
+
+def _closed_outline(items):
+    """path 항목마다 잇는 점들. 채움은 닫지 않은 조각도 닫아 칠하므로 빠진 마지막 변을 더한다."""
+    start = last = None
+    for item in items:
+        points = _outline_points(item)
+        if last is None or abs(points[0] - last) > 0.01:
+            if last is not None:
+                yield [last, start]
+            start = points[0]
+        yield points
+        last = points[-1]
+    if last is not None:
+        yield [last, start]
 
 
 def _outline_points(item) -> list:

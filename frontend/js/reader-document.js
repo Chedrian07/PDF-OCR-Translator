@@ -11,6 +11,7 @@ import { revertToOriginal, setLang } from './translate.js';
 import { applyViewerPanelState, loadViewerManifest, navigateViewer, narrowViewer } from './viewer.js';
 import { updateReaderResearchTools, clearReaderSelection, renderReaderNotes } from './reader-notes.js';
 import { renderReaderDocument, updateReaderProgress } from './reader-render.js';
+import { clearReaderFind, syncReaderFind } from './reader-find.js';
 
 /* ============================ 읽기 (리더) 탭 ============================
  * 완료된 잡의 기본 뷰 — 원문 PDF 페이지를 세로로 이어 붙인 하나의 연속 스크롤
@@ -104,6 +105,7 @@ export function resetReaderForJob() {
   state.readerAlignmentPending = new Set();
   state.readerActiveBlock = '';
   clearReaderSelection();
+  clearReaderFind();
   state.readerSelectionPage = 1;
   state.readerNotes = loadReaderNotes(state.currentJobId); // 잡별로 영속 — 다시 열면 그대로
   state.viewerManifest = null;
@@ -203,6 +205,7 @@ function clearReaderRail() {
   state.readerCardEls = new Map();
   state.readerRailTabPage = 0;
   state.readerRailIndexDirty = true;
+  syncReaderFind();
 }
 
 function showReaderLoading(text) {

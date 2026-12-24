@@ -86,7 +86,9 @@ test('새로고침 뒤에도 남는다 — 저장한 값은 글자로만 그린�
   await ask('q', 2, '<img src=x onerror=alert(1)>', { answer_html: '<p>안전</p>' });
   assert.doesNotMatch(storage.getItem(QA_LOG_KEY), /안전/, '렌더된 HTML은 저장하지 않는다');
   resetQaLogCache(); // 새로고침
+  state.qaCatalog = null;
   open('a');
+  assert.match(el.qaLog.children[1].querySelector('.qa-meta').textContent, /^공급자 · /);
   assert.equal(el.qaLog.children.length, 2);
   assert.ok(el.qaLog.children[1].textContent.startsWith('<img src=x onerror=alert(1)>'));
   assert.equal(el.qaLog.children[1].querySelector('.qa-answer'), null);

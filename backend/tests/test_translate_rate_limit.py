@@ -1,6 +1,7 @@
 """요청 한도(429)·일시 서버 오류 — 번역 잡이 한도 창이 풀릴 때까지 함께 기다리는가."""
 
 import heapq
+import itertools
 import logging
 import random
 import re
@@ -307,10 +308,11 @@ def test_동시에_받은_429는_대기를_한_번만_시작한다(clock, caplog
 
 
 class _SlowServer:
-    """응답 생성에 latency초, 429를 주는 데 refusal초가 걸리는 공급자."""
+    """응답 생성에 latency초가 걸리고, 429는 refusals초를 차례로 되풀이하며 늦게 주는 공급자."""
 
-    def __init__(self, clock, latency: float, admit, refusal: float = 0.0) -> None:
-        self.clock, self.latency, self.admit, self.refusal = clock, latency, admit, refusal
+    def __init__(self, clock, latency: float, admit, refusals=(0,)) -> None:
+        self.clock, self.latency, self.admit = clock, latency, admit
+        self.refusals = itertools.cycle(refusals)
         self.active = 0
         self.sent: dict[str, int] = {}
 
@@ -319,8 +321,8 @@ class _SlowServer:
         self.sent[user] = self.sent.get(user, 0) + 1
         ok, headers = self.admit(self, user)
         if not ok:
-            if self.refusal:
-                self.clock.sleep(self.refusal)
+            if delay := next(self.refusals):
+                self.clock.sleep(delay)
             return 429, {"error": {"message": f"Limit reached for {user}"}}, headers
         self.active += 1
         self.clock.sleep(self.latency)
@@ -362,7 +364,7 @@ def _window(limit: int, seconds: float):
     return admit
 
 
-@pytest.mark.parametrize("refusal", [0, 2])
+@pytest.mark.parametrize("refusals", [(0,), (2,)], ids=["instant-429", "slow-429"])
 @pytest.mark.parametrize(("workers", "latency", "admit", "units"), [
     pytest.param(8, 4, lambda: _in_flight(2), 90, id="two-in-flight"),
     pytest.param(8, 100, lambda: _in_flight(1), 60, id="one-long-request-in-flight"),
@@ -376,23 +378,24 @@ def _window(limit: int, seconds: float):
     pytest.param(2, 4, lambda: _bucket(0.5, 1), 60, id="30-per-minute-two-workers"),
 ])
 def test_응답이_느려도_요청을_계속_받아_주는_한_끝까지_번역한다(
-    event_clock, workers, latency, admit, units, refusal,
+    event_clock, workers, latency, admit, units, refusals,
 ):
     """429보다 늦게 도착한 성공도 한도가 풀렸다는 증거다."""
     client = OpenAICompatClient(_cfg(concurrency=workers))
-    client._post = _SlowServer(event_clock, latency, admit(), refusal)
+    client._post = _SlowServer(event_clock, latency, admit(), refusals)
     results = event_clock.translate(client, units, workers)
     assert results == {i: f"u{i}" for i in range(units)}
     assert event_clock.now - 1_000 > 180  # 대기 예산 하나로는 끝나지 않는 길이다
 
 
 @pytest.mark.parametrize("accepted", [0, 10])
-@pytest.mark.parametrize(("workers", "refusal", "headers"), [
-    (2, 2, {}), (8, 2, {}), (8, 1, {}), (8, 20, {}), (8, 2, {"Retry-After": "20"}),
-    (1, 10, {"Retry-After": "1"}), (8, 10, {"Retry-After": "1"}),
+@pytest.mark.parametrize(("workers", "refusals", "headers"), [
+    (2, (2,), {}), (8, (2,), {}), (8, (1,), {}), (8, (20,), {}), (8, (2,), {"Retry-After": "20"}),
+    (1, (10,), {"Retry-After": "1"}), (8, (10,), {"Retry-After": "1"}),
+    (8, (30, 30, 30, 0), {"Retry-After": "1"}), (2, (20, 0, 0), {"Retry-After": "3"}),
 ])
 def test_429가_늦게_와도_풀리지_않는_한도는_약_3분_뒤에_포기한다(
-    event_clock, workers, refusal, headers, accepted,
+    event_clock, workers, refusals, headers, accepted,
 ):
     """상류에 재시도하는 게이트웨이는 429를 몇 초 뒤에 준다 — 답이 없는 요청이 받아들여진 것은 아니다."""
     sent = []
@@ -403,7 +406,7 @@ def test_429가_늦게_와도_풀리지_않는_한도는_약_3분_뒤에_포기�
         return len(sent) <= accepted or event_clock.now > 1_000 + 1_500, headers
 
     client = OpenAICompatClient(_cfg(concurrency=workers))
-    client._post = _SlowServer(event_clock, 2, admit, refusal)
+    client._post = _SlowServer(event_clock, 2, admit, refusals)
     results = event_clock.translate(client, 60, workers)
     failed = [r for r in results.values() if isinstance(r, Exception)]
     assert failed and not any(isinstance(r, TranslateUnitRejected) for r in failed)
@@ -447,21 +450,26 @@ def test_예산이_다할_때_기다리던_요청이_시간_초과로_끝나도_
 def test_예산이_다할_때_기다리던_요청이_시간_초과로_끝나고_한도도_풀리지_않으면_포기한다(event_clock):
     client = OpenAICompatClient(_cfg(concurrency=4))
     client._post = _StallsFirst(
-        _SlowServer(event_clock, 2, lambda server, user: (event_clock.now > 2_500, {}), refusal=2),
+        _SlowServer(event_clock, 2, lambda server, user: (event_clock.now > 2_500, {}), (2,)),
     )
     event_clock.translate(client, 8, 4)
     assert 250 <= event_clock.failed_at - 1_000 <= 330
 
 
-def test_오래_생성하다가_받은_첫_429도_기다렸다가_다시_보낸다(event_clock):
-    """거절당한 줄 알기 전에 흐른 시간은 한도를 기다린 시간이 아니다."""
-    replies = iter([(200, client_mod._stream_error({"code": 429, "message": "limit"})), (2, None)])
+@pytest.mark.parametrize("script", [
+    pytest.param([(200, 429), (2, 200)], id="cut-off-by-429"),
+    pytest.param([(0, 429), (250, "stalled"), (0, 429), (2, 200)], id="stalled-between-two-429"),
+])
+def test_한도가_아닌_일로_흐른_시간은_대기_예산에서_빼지_않는다(event_clock, script):
+    steps = iter(script)
 
     def post(path, payload):
-        seconds, error = next(replies)
+        seconds, outcome = next(steps)
         event_clock.sleep(seconds)
-        if error is not None:
-            raise error
+        if outcome == "stalled":
+            raise requests.exceptions.ReadTimeout("stalled")
+        if outcome == 429:
+            raise client_mod._stream_error({"code": 429, "message": "limit"})
         return _ok("u0")
 
     client = OpenAICompatClient(_cfg())
@@ -674,3 +682,16 @@ def test_스트림_중간의_429도_같은_대기를_쓴다(clock):
     client = OpenAICompatClient(_cfg())
     client._post = post
     assert client.complete("s", "u", max_tokens=10) == "번역"
+
+
+def test_스트림_중간에_늦게_온_429도_풀리지_않으면_약_3분_뒤에_포기한다(event_clock):
+    def post(path, payload):
+        event_clock.sleep(20)
+        if event_clock.now > 2_500:
+            return _ok()
+        raise client_mod._stream_error({"code": 429, "message": "rate limited"})
+
+    client = OpenAICompatClient(_cfg(concurrency=2))
+    client._post = post
+    event_clock.translate(client, 4, 2)
+    assert 150 <= event_clock.failed_at - 1_000 <= 270

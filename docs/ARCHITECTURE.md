@@ -519,7 +519,7 @@ born-digital PDF에서는 PyMuPDF가 뽑는 텍스트가 **공짜 정답**이다
   풀로 감싼다(디코드 스텝·생성 구간·재시도 전 캐시 반환도 각각 풀 안). 끝나지 않는 워커
   스레드에는 런루프 풀이 없어, 풀이 없으면 autorelease된 MPS 임시 객체가 프로세스 수명 내내
   쌓였다(실측: 웜 384토큰 실행당 RSS 개선 전 +9.5–12.9 MB → +1.5–4.5 MB, OCR_BENCHMARK). MLX는
-  감싸지 않는다 — 실측(M4 Max, 조용한 머신, 8쪽 실가중치 잡 5회 연속, OCR_BENCHMARK): RSS 로드 후
+  감싸지 않는다 — 실측(예전 모델, M4 Max, 조용한 머신, 8쪽 실가중치 잡 5회 연속, OCR_BENCHMARK): RSS 로드 후
   2,289 MB → 첫 잡 뒤 2,609 MB(+320 MB), 이후 4잡 합계 +5 MB(2,613 MB), MLX 활성 메모리 6.67 GB
   고정으로 잡별 누적이 없었다 — 첫 잡의 +320 MB는 누수가 아니다.
 - **잡 저장소 단일 소유자 락** (`owner_lock.py`): 위 정리는 "이 프로세스가 유일한
@@ -574,10 +574,10 @@ layout/page_0001.jpg ...    # 레이아웃 박스 오버레이
 
 | 라우트 | 설명 |
 |---|---|
-| `POST /api/jobs/{id}/translate` | 번역 시작 — §13.4 |
-| `GET /api/jobs/{id}/translate/state` · `GET /api/jobs/{id}/translate/report` | 번역 상태·수치 / 유닛별 리포트 — §13.4 |
-| `POST /api/jobs/{id}/translate/cancel` | 번역 취소 — §13.4 |
-| `GET /api/jobs/{id}/translate/events` | 번역 SSE — §13.4 |
+| `POST /api/jobs/{id}/translate` | 번역 시작 — §13.3 |
+| `GET /api/jobs/{id}/translate/state` · `GET /api/jobs/{id}/translate/report` | 번역 상태·수치 / 유닛별 리포트 — §13.3 |
+| `POST /api/jobs/{id}/translate/cancel` | 번역 취소 — §13.3 |
+| `GET /api/jobs/{id}/translate/events` | 번역 SSE — §13.3 |
 | `POST /api/jobs/{id}/qa` · `GET /api/providers` | 페이지 Q&A와 공급자 목록 — §17 |
 
 - **HEAD**: GET 라우트는 같은 상태·헤더(Content-Type·Content-Length)의 HEAD를 받는다(본문 없음,
@@ -1479,7 +1479,8 @@ auto·cpu·cuda·metal·mlx)과 엔진 이름(`unlimited2`, 테스트 전용 `fa
 - **폐기된 설정**: 예전 엔진의 키 `OCR_FAST_DECODE`·`OCR_DECODE_BLOCK`·`OCR_CUDA_GRAPHS`·
   `OCR_MOE_FUSED`·`OCR_MOE_FAST`·`OCR_SDPA`·`OCR_NGRAM_HOST`·`OCR_LANGUAGES`·`NATIVE_TEXT_THRESHOLD`·
   `OCR_REMOTE_PAGE_CONCURRENCY`·`OCR_SIDECAR_RETRIES`와 값이 있는 `OVIS_*`·`PADDLEOCR_*`가 남아 있으면
-  `Retired OCR settings: …` 오류로 기동을 멈춘다. `.env`에서 지운다.
+  `Retired OCR settings: …` 오류로 기동을 멈춘다. `.env`에서 지운다. compose는 이 키들을 컨테이너에
+  넘기지 않으므로 Docker에서는 `.env`에 남아 있어도 무시된다.
 - **기동 시 검증**: 숫자 노브는 `Settings.from_env()`에서 검증한다. 정수·숫자가 아니거나
   위 표의 범위 밖이면(NaN·무한대 포함) 변수명과 값을 담은 `ValueError`로 **기동 시**
   실패한다 — 예전에는 기동은 되고 나중에 모든 업로드·페이지가 실패해 요청 쪽 문제로
@@ -2137,8 +2138,9 @@ translations/{lang}/runs/{run_id}/ 실행 하나의 산출물 — 게시된 뒤�
     `429` 잡·IP 레이트리밋 또는 동시 실행 상한 초과(`Retry-After` 동반 — §5) /
     `503` 프로바이더 미설정(detail=사유, `Retry-After` 없음 — 기다려도 안 된다) /
     `503 + Retry-After: 5` 디스크·스레드 자원 부족으로 시작 실패(재시도 대상 — 실패는 state에도 남긴다)
-  - 검사 순서: lang → 잡 상태(409) → 레이트리밋(429) → 프로바이더 구성(503) →
-    동시 실행 상한(429, `translate_lock` 안)
+  - 검사 순서: lang(400) → 잡 상태(409) → 레이트리밋(429) → 이미 실행 중(200) → 다시 쓸 번역본(200) →
+    동시 실행 상한(429, `Retry-After: 30`) → 프로바이더 구성(503) → `retry_failed`의 번역 설정 일치(409).
+    레이트리밋 뒤의 판정은 모두 `translate_lock` 안에서 한다. 200으로 답한 요청도 레이트리밋에는 센다
   - 이미 실행 중 → `200 {"status":"running","run_id"}`; 쓸 수 있는 번역본이 있고 다시 보낼 문단이 없음 →
     `200 {"status":"done","run_id","last_success",…}`
   - 그 외 → 데몬 스레드 시작 후 `202 {"job_id","lang","status":"running","run_id","last_success"}`
@@ -2541,9 +2543,11 @@ translations/{lang}/runs/{run_id}/ 실행 하나의 산출물 — 게시된 뒤�
   새 캐시 볼륨 `hf-cache-v2`를 쓴다(옛 `hf-cache`와 sidecar 캐시 볼륨은 쓰지 않으며 자동으로 지워지지
   않는다). CUDA는 웹 서비스와 모델 서비스 두 컨테이너로 돈다(§8). 이미 변환한 문서는 다시 변환하지
   않는다.
-- **옛 설정이 있으면 시작하지 않는다**: 없어진 엔진의 `OCR_ENGINE` 값, `OVIS_*`·`PADDLEOCR_*`,
-  `OCR_FAST_DECODE`·`OCR_LANGUAGES`·`NATIVE_TEXT_THRESHOLD`·`OCR_SIDECAR_RETRIES` 등을 지워야 한다.
-  오류가 남은 설정 이름을 알린다(§7).
+- **옛 엔진 설정이 있으면 시작하지 않는다**: `OCR_ENGINE`에 `unlimited2`가 아닌 값(0.1.0의 기본값
+  `unlimited` 포함)이나 옛 `MODEL_ID`·`MODEL_REVISION`이 `.env`에 남아 있으면 Docker와 로컬 실행 모두
+  기동을 멈추고 써야 할 값을 알린다. 그 줄을 지우면 기본값을 쓴다. 로컬(uv) 실행은 `OVIS_*`·
+  `PADDLEOCR_*`·`OCR_FAST_DECODE`처럼 폐기된 설정이 있어도 멈추고 이름을 알린다. Docker에서는 compose가
+  그 키들을 컨테이너에 넘기지 않아 무시된다(§7).
 - **롤백은 백업으로 한다**: 0.1.0은 새 번역의 실행 디렉터리와 `last_success`(§13.2)를 모르므로, 올린 뒤
   만든 번역은 0.1.0에서 보이지 않는다. 0.1.0은 잡 디렉터리 락(§4)도 확인하지 않으므로 두 버전을 같은
   데이터로 동시에 띄우지 않는다. 되돌리려면 멈춘 뒤 올리기 전 백업을
@@ -2709,7 +2713,7 @@ MuPDF C 호출은 GIL을 쥔 채 돌고 중간에 멈출 지점이 없다. 서�
 - 평면 path 10^7개 문서의 분석(`get_drawings`)이 컨테이너 메모리 상한을 넘겨 서버째 OOM-kill되고,
   대기 중이던 다른 사용자의 잡까지 error가 됐다.
 - 번역 PDF 빌드 동안 같은 프로세스의 OCR 디코드가 굶었다 — MLX·torch 디코드 루프도 토큰마다
-  GIL이 필요하다. 실측(M4 Max, MLX bf16, 16쪽): 서버 안 빌드와 겹치면 디코드 70 tok/s·OCR
+  GIL이 필요하다. 실측(예전 모델, M4 Max, MLX bf16, 16쪽): 서버 안 빌드와 겹치면 디코드 70 tok/s·OCR
   275.6초, 워커 프로세스로 옮긴 뒤 빌드가 OCR 내내 돌아도 291 tok/s·64.7초(빌드 없음 289 tok/s·
   65.8초). 서버 프로세스의 순수 파이썬 루프는 빌드 스레드가 있으면 0.53–0.57배로 느려졌다(워커
   빌드면 0.99배).
@@ -2740,8 +2744,7 @@ spawn 방식 상주 워커 프로세스가 이름 붙은 작업(`'모듈:함수'
   영향이 없다. 오류 타입: `PdfWorkerTimeout`, `PdfPageQuarantined`(`PdfWorkerTimeout` 하위),
   `PdfWorkerCrashed`, `PdfWorkerCanceled`, `PdfWorkerBusy`, `PdfWorkerRemoteError`.
 - **페이지 단위 작업**: 페이지마다 따로 작업이라 페이지마다 자기 시간 상한(`PDF_PAGE_TIMEOUT_S`,
-  기본 60초)을 갖는다(25쪽 잡이면 작업 약 81개 — 작업당 수 ms의 프로세스 통신이 더해질 뿐
-  verify_e2e 시간은 그대로다). 워커는 마지막으로 연 문서를 (경로, inode, 크기, mtime) 키로 캐시하고
+  기본 60초)을 갖는다. 워커는 마지막으로 연 문서를 (경로, inode, 크기, mtime) 키로 캐시하고
   30초 쉬거나 작업 오류가 나면 닫는다.
 - **격리(quarantine)**: 상한을 넘기거나 워커를 죽인 (파일, 페이지)는 서버 프로세스가 기억해 같은
   잡의 다음 단계가 상한을 또 기다리지 않고 곧바로 건너뛴다 — 충실도는 그 페이지를 `timed_out`

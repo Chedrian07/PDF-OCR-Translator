@@ -754,7 +754,7 @@ main[lang="ko"] { word-break: keep-all; }
 _DOC_IMG_SRC = re.compile(r'src="[^"]*/images/([^"/]+)"')
 
 # document.html에 인라인하는 그림 원본 바이트 총량 상한 — facsimile과 같은 64MB. 그림 참조는
-# 마크다운 본문(OCR 모델·텍스트 레이어가 옮겨 적은 비신뢰 입력 — render._SAFE_IMAGE_SRC)에서
+# 마크다운 본문(OCR 모델이 옮겨 적은 비신뢰 입력 — render._SAFE_IMAGE_SRC)에서
 # 오므로 같은 크롭을 수천 번 가리킬 수 있다. 참조마다 base64 사본을 붙이면 1MB 크롭 100번이
 # 140MB 문서·서버 피크 약 500MB였고(실측), 페이지당 출력 상한 안에서도 수만 번이 가능해 서버
 # 프로세스를 OOM으로 죽일 수 있었다. 상한을 넘는 참조부터는 결측 크롭과 같은 빈 이미지로 둔다.

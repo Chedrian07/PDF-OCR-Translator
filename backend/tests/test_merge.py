@@ -686,10 +686,10 @@ def test_one_page_with_unparseable_grounding_does_not_break_the_chunk(tmp_path, 
 
     real = layout_mod.parse_page_blocks
 
-    def flaky(raw):
+    def flaky(raw, *args):
         if "BROKEN" in raw:
             raise ValueError("기형 grounding")
-        return real(raw)
+        return real(raw, *args)
 
     monkeypatch.setattr(layout_mod, "parse_page_blocks", flaky)
     m = IncrementalMerger(tmp_path, SEP)

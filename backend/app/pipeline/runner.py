@@ -905,8 +905,8 @@ def execute_job(
         # 기다리지 않게 한다 — 예전에는 적대적 페이지 하나가 렌더 콜백에 영영 닿지 않아 취소·
         # 삭제가 무시됐다(감사 security-2).
         if rereads:
-            moved = rerun.roll_forward(job.dir)
-            if moved:  # 앞선 시도가 확정하고 다 옮기지 못한 결과
+            # 앞선 시도가 확정하고 다 옮기지 못한 결과만 — 다 옮긴 기록을 되풀이하면 그 뒤의 번역을 거둔다
+            if rerun.unfinished(job.dir) and (moved := rerun.roll_forward(job.dir)):
                 job.apply_reread(moved)
                 store.save(job)
             job.result_whole = True

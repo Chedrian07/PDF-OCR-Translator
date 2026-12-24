@@ -181,6 +181,20 @@ def _unique_font_resource_name(base: str, used: set[str]) -> str:
     return candidate
 
 
+def _is_invisible(char: str) -> bool:
+    """그려지지 않는 글자 — 서식 문자(결합자·연결 금지)와 이모지 변형 선택자."""
+    return unicodedata.category(char) == "Cf" or "\ufe00" <= char <= "\ufe0f"
+
+
+def _missing_glyphs(text: str, fontname: str, fontfile: str | None) -> list[str]:
+    """이 글꼴로 찍으면 빈칸이나 네모가 되는 글자(나온 순서, 중복 없이)."""
+    font = _metrics_font(fontfile, fontname)
+    return [
+        char for char in dict.fromkeys(text)
+        if not (char.isspace() or _is_invisible(char) or font.has_glyph(ord(char)))
+    ]
+
+
 def _portable_text_for_font(text: str, fontfile: str | None) -> str:
     """선택 폰트가 빠뜨린 글리프만 검색 가능한 ASCII로 안전하게 낮춘다."""
     if not fontfile or not text:
@@ -205,8 +219,9 @@ def _portable_text_for_font(text: str, fontfile: str | None) -> str:
             output.append(fallback)
             continue
         # 결합 악센트(`\hat{y}` → y + U+0302 등)가 폰트에 없으면 빈 네모 대신 뺀다.
-        # 기본 글자는 앞에서 이미 그려지므로 'haty' 같은 깨짐 없이 'y'로 읽힌다.
-        if unicodedata.combining(char):
+        # 기본 글자는 앞에서 이미 그려지므로 'haty' 같은 깨짐 없이 'y'로 읽힌다. 보이지 않는
+        # 글자도 글리프가 없으면 네모로 찍힌다('⚠\ufe0f').
+        if unicodedata.combining(char) or _is_invisible(char):
             continue
         # macOS 명조처럼 Hangul은 있지만 precomposed Latin만 빠진 폰트에서도
         # tofu 대신 검색 가능한 기본 문자를 남긴다. 컨테이너 Noto는 ö/ü를 직접

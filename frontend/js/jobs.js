@@ -546,12 +546,12 @@ export async function deleteJob(id) {
 // 구독(SSE·폴링·번역·질문)을 닫는다. 예전에는 다른 곳의 삭제가 '취소됨' 화면으로 그려져
 // 이미 없는 부분 결과를 계속 요청했다. remote면(SSE로 안 경우) 이유를 한 줄 알린다.
 // (404처럼 서버 쪽 사정으로 안 보이는 경우는 일시적일 수 있어 이 경로를 쓰지 않는다 —
-// 인용·하이라이트는 남겨 두고 보관 잡 수 상한이 결국 정리한다.)
+// 메모는 남겨 둔다.)
 export function closeDeletedJob(id, options = {}) {
   const wasOpen = state.currentJobId === id;
   removeJobFromList(id);
   localRemove(readerPosKey(id)); // 이어읽기 위치도 함께 정리 (localStorage 누수 방지)
-  forgetReaderNotes(id);         // 지운 잡의 인용·하이라이트도 함께 지운다
+  const notes = forgetReaderNotes(id); // 지운 잡의 메모도 함께 지운다
   if (wasOpen) {
     teardownConnections();
     state.currentJobId = null;
@@ -563,9 +563,11 @@ export function closeDeletedJob(id, options = {}) {
   }
   forgetQaDraft(id);
   cancelJobDownloads(id);
-  if (options.remote && wasOpen && !deletingJobs.has(id)) {
-    showToast('열려 있던 작업이 삭제되었습니다.', 'warn');
-  }
+  const messages = [
+    options.remote && wasOpen && !deletingJobs.has(id) && '열려 있던 작업이 삭제되었습니다.',
+    notes && `이 브라우저에 저장한 메모 ${notes}개를 함께 지웠습니다.`,
+  ].filter(Boolean);
+  if (messages.length) showToast(messages.join(' '), 'warn');
 }
 
 /* ============================ View switching ============================ */

@@ -29,9 +29,22 @@ def exit_now(code: int) -> None:
     os._exit(code)
 
 
+def close_pipe_then_exit(code: int) -> None:
+    """부모와의 파이프가 먼저 닫히고 프로세스는 조금 뒤에 끝난다(처리하지 못한 예외의 종료 순서)."""
+    os.closerange(3, 256)
+    time.sleep(0.3)
+    os._exit(code)
+
+
 def segfault() -> None:
     """MuPDF 크래시(SIGSEGV)와 같은 종료 — 파이썬 예외가 아니라 프로세스가 죽는다."""
     os.kill(os.getpid(), signal.SIGSEGV)
+    time.sleep(5)
+
+
+def kill_hard() -> None:
+    """커널의 OOM-kill과 같은 종료(SIGKILL)."""
+    os.kill(os.getpid(), signal.SIGKILL)
     time.sleep(5)
 
 

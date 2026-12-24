@@ -53,8 +53,7 @@ def test_unreadable_metadata_is_left_for_the_next_start(settings, monkeypatch, r
     app = create_app(settings)
     with TestClient(app) as client:
         assert client.get("/api/jobs").json()["total"] == 0
-        assert app.state.store.skipped_jobs == 3
-        assert app.state.store.quarantined_jobs == 0
+    unread = app.state.store
     monkeypatch.undo()
     assert _files(store.jobs_dir).items() >= before.items()
 
@@ -63,6 +62,7 @@ def test_unreadable_metadata_is_left_for_the_next_start(settings, monkeypatch, r
         listed = {job["job_id"] for job in client.get("/api/jobs").json()["jobs"]}
         assert listed == {job.id for job in jobs}
         assert app.state.store.skipped_jobs == 0
+    assert (unread.skipped_jobs, unread.quarantined_jobs) == (3, 0)
 
 
 @pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="root는 권한을 무시한다")
@@ -77,9 +77,11 @@ def test_job_restored_with_wrong_permissions_comes_back_once_they_are_fixed(tmp_
         store = JobStore(tmp_path)
         store.load_existing()
         assert [j.id for j in store.list()] == [healthy.id]
+        assert job.dir.is_dir()
         assert (store.skipped_jobs, store.quarantined_jobs) == (1, 0)
     finally:
-        path.chmod(mode)
+        if job.dir.is_dir():
+            path.chmod(mode)
     store = JobStore(tmp_path)
     store.load_existing()
     assert {j.id for j in store.list()} == {job.id, healthy.id}

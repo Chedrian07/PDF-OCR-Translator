@@ -149,6 +149,7 @@ def _span_records(fitz, blocks) -> list[_SourceSpan]:
                         _char_origin_stack(chars, direction, size, origin),
                         paint=_span_paint(span),
                         anchor=_first_glyph_origin(chars),
+                        font=str(span.get("font") or ""),
                     ))
     return out
 

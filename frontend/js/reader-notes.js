@@ -8,6 +8,7 @@ import { closeViewer } from './viewer.js';
 import { activateTab } from './tabs.js';
 import { readerLangKey } from './reader-document.js';
 import { setReaderPage } from './reader-scroll.js';
+import { repaintReaderFind } from './reader-find.js';
 
 export function updateReaderResearchTools() {
   const selected = (state.readerSelection || '').trim();
@@ -198,6 +199,7 @@ function syncReaderNotes(items, skipId = '') {
     // 아직 안 그린 섹션은 그릴 때(renderRailPage) 저장된 하이라이트를 되살린다.
     if (section && section.dataset.mode) applyStoredHighlights(page, section.lastElementChild);
   }
+  repaintReaderFind(); // 하이라이트를 걷거나 칠하면 글자 노드가 바뀐다
   renderReaderNotes();
 }
 
@@ -386,6 +388,7 @@ export function highlightReaderSelection() {
     if (!saved) delete mark.dataset.noteId;           // 저장 실패 — 이번 화면에만 표시
     else mark.dataset.noteId = saved.note.id;         // 이미 있던 같은 메모면 그 id에 묶는다
   }
+  repaintReaderFind(); // 글자 노드가 나뉘었다
   if (selection && typeof selection.removeAllRanges === 'function') selection.removeAllRanges();
   readerRange = null;
   state.readerSelection = '';

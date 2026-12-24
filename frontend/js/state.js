@@ -265,6 +265,7 @@ export const EL_IDS = {
   jobRereadCount: 'job-reread-count',
   jobRereadTrack: 'job-reread-track',
   jobRereadFill: 'job-reread-fill',
+  jobRereadTranslate: 'job-reread-translate',
   jobRereadStop: 'job-reread-stop',
   resultSection: 'result-section',
   dlMd: 'dl-md',

@@ -573,7 +573,8 @@ def _filled(text: str) -> str:
 def fill_unreadable(blocks: list[Block], line_text: LineText) -> tuple[list[Block], int]:
     """인식 불가 줄마다 line_text가 찾은 원본 텍스트를 싣는다. (블록, 채운 줄 수).
 
-    그보다 큰 영역(UNREADABLE_REGION_TEXT)은 채우지 않는다 — 한 줄로 접은 문단은 원본 이미지보다 나을 것이 없다."""
+    두 줄을 넘거나 높은 영역(UNREADABLE_REGION_TEXT)은 채우지 않는다 — 한 줄로 접은 문단은 원본
+    이미지보다 나을 것이 없다."""
     targets = [
         i for i, b in enumerate(blocks)
         if b.label == UNREADABLE_LABEL and b.box and b.text == UNREADABLE_TEXT

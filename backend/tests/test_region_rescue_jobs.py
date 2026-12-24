@@ -1,6 +1,7 @@
 """영역 재처리를 잡 전체 경로로 확인한다 — 실제 엔진 + 가짜 모델 응답 + 텍스트 레이어 없는 스캔 PDF.
 
-쪽마다 위 여섯 줄은 검정, 아래 여섯 줄은 파랑이라 가짜 모델이 받은 크롭의 색으로 위치를 안다.
+첫 쪽의 위 여섯 줄은 검정, 아래 여섯 줄은 파랑이라 가짜 모델이 받은 크롭의 색으로 위치를 안다.
+둘째 쪽은 모두 파랑이다.
 """
 
 import base64
@@ -38,25 +39,25 @@ def _colors(image):
     return {"lower" if blue else "upper" for blue in ink[:, 2] - ink[:, 0] > 40}
 
 
-def _scan_pdf(pages):
+def _scan_pdf(pages, fontsize):
     out = fitz.open()
-    for _ in range(pages):
+    for number in range(pages):
         source = fitz.open()
         page = source.new_page(width=595, height=842)
         for i in range(12):
             page.insert_text(
-                (70, 90 + i * 56), f"Line {i} of the scanned page keeps its own words", fontsize=12,
-                color=(0, 0, 0) if i < 6 else (0, 0, 0.9),
+                (70, 90 + i * 56), f"Line {i} of the scanned page keeps its own words",
+                fontsize=fontsize, color=(0, 0, 0) if i < 6 and number == 0 else (0, 0, 0.9),
             )
         scan = page.get_pixmap(dpi=150).tobytes("png")
         out.new_page(width=595, height=842).insert_image(fitz.Rect(0, 0, 595, 842), stream=scan)
     return out.tobytes()
 
 
-def _run_scan_job(tmp_path, engine, settings, pages=1):
+def _run_scan_job(tmp_path, engine, settings, pages=1, fontsize=12):
     store = JobStore(tmp_path / "jobs")
     job = store.create("scan.pdf", "multi", dpi=100)
-    (job.dir / "source.pdf").write_bytes(_scan_pdf(pages))
+    (job.dir / "source.pdf").write_bytes(_scan_pdf(pages, fontsize))
     execute_job(job, store, EventBroker(), engine, settings, threading.Event())
     return job, (job.dir / "result.md").read_text(encoding="utf-8")
 
@@ -118,6 +119,20 @@ def test_an_upper_half_that_stays_empty_is_a_warning_with_its_original_image(tmp
     assert markdown.index("![](") < markdown.index("LOWER HALF")
     assert any("1페이지" in w and "읽지 못한 6줄" in w for w in job.warnings)
     assert not any(RECOVERED in n for n in job.notices)
+
+
+def test_a_page_that_lost_too_much_text_is_reported_as_failed(tmp_path, monkeypatch):
+    """못 읽은 줄의 높이가 페이지의 10%를 넘으면 자리표시자다 — 조용히 줄지도, 복구됐다고 하지도 않는다."""
+    def answer(colors, _number):
+        if len(colors) == 2:
+            return LOOP
+        return EMPTY if colors == {"upper"} else _block("BLUE TEXT")
+
+    engine, settings, _ = _sglang(tmp_path, monkeypatch, answer)
+    job, markdown = _run_scan_job(tmp_path, engine, settings, pages=2, fontsize=16)
+    assert job.status == "done" and markdown.count(FAILED) == 1 and "BLUE TEXT" in markdown
+    assert any("인식하지 못한 줄이 많음 (6줄)" in w for w in job.warnings)
+    assert not any(RECOVERED in text for text in [*job.notices, *job.warnings])
 
 
 def test_an_upper_half_that_is_read_on_the_second_cut_is_complete(tmp_path, monkeypatch):

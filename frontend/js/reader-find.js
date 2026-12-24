@@ -1,5 +1,5 @@
 import {
-  SEARCH_BREAK, closestSearchMatch, foldSearchMap, foldSearchText, htmlSearchText, searchMatches,
+  SEARCH_BREAK, foldSearchMap, foldSearchText, htmlSearchText, pairSearchMatches, searchMatches,
 } from './core.js';
 import { el, state } from './state.js';
 import { readerLangKey } from './reader-document.js';
@@ -21,8 +21,9 @@ let texts = new Map();    // 페이지 → 찾을 글자
 let needle = '';
 let hits = [];            // [{ page, at, ordinal }] — ordinal은 그 페이지에서 몇 번째 결과인가
 let current = -1;
-let painted = new Map();  // 그린 페이지 → { text, at, ranges }
+let painted = new Map();  // 그린 페이지 → { text, at, ranges, pairs } — pairs[ordinal]은 ranges의 자리
 let following = false;    // 옮겨 온 뒤 사용자가 직접 움직이기 전까지, 레이아웃이 바뀌어도 결과를 따라간다
+let showing = false;      // 옮겨 온 뒤 사용자가 화면을 만지기 전까지, 결과를 창 안에 둔다
 let markedBlock = null;
 
 const currentScope = () => `${state.currentJobId}|${readerLangKey()}`;
@@ -128,13 +129,16 @@ function goTo(index) {
   // 'auto': 부드러운 이동은 끝날 때 연동이 레일을 페이지 맨 위로 되돌린다.
   if (hits[index].page !== state.readerPage) setReaderPage(hits[index].page, 'auto');
   following = true;
+  showing = true;
   repaintReaderFind();
-  followReaderFind();
-  showRail(liveRange());
+  if (!followReaderFind()) showRail(null);
   renderStatus();
 }
 
 export function stopFollowingReaderFind() { following = false; }
+
+// 사용자가 어디든 만지면 — 레일 밖의 작업 화면은 더 옮기지 않는다.
+export function releaseReaderFindWindow() { showing = false; }
 
 function liveRange() {
   const range = currentRange();
@@ -151,6 +155,7 @@ export function followReaderFind() {
   const range = following && liveRange();
   if (!range) return false;
   scrollRailToRange(range, hits[current].page);
+  if (showing) showRail(range);
   return true;
 }
 
@@ -221,8 +226,11 @@ function currentRange() {
   const hit = hits[current];
   const page = hit && painted.get(hit.page);
   if (!page) return null;
-  const index = closestSearchMatch(page.text, page.at, texts.get(hit.page), hit.at, hit.ordinal, needle.length);
-  return index < 0 ? null : page.ranges[index];
+  if (!page.pairs) {
+    const at = hits.filter((other) => other.page === hit.page).map((other) => other.at);
+    page.pairs = pairSearchMatches(page.text, page.at, texts.get(hit.page), at, needle.length);
+  }
+  return page.ranges[page.pairs[hit.ordinal]] || null;
 }
 
 function measurePage(page) {

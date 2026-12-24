@@ -292,7 +292,7 @@ test('저장 공간이 부족하면 남은 용량과 할 일을 알린다', (t) 
   renderHealth(lowDisk(812 * MB));
   assert.equal(badge('storage').textContent, '저장 공간 부족 · 800 MB 남음');
   assert.ok(badge('storage').classList.contains('badge-warn'));
-  assert.match(badge('storage').getAttribute('title'), /812 MB.*오래된 작업을 삭제/s);
+  assert.match(badge('storage').getAttribute('title'), /812 MB.*지금은 새 작업과 다시 시도를 받지 않습니다.*오래된 작업을 삭제/s);
   const node = badge('storage');
   renderHealth(lowDisk(805 * MB)); // 조금씩 줄 때마다 다시 읽히지 않는다 — 정확한 값은 툴팁에만
   assert.ok(badge('storage') === node);

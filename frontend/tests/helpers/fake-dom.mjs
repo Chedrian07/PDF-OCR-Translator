@@ -312,6 +312,12 @@ class FakeElement extends FakeNode {
   get className() { return [...this._classes].join(' '); }
   set className(value) { this._classes = new Set(String(value || '').split(/\s+/).filter(Boolean)); }
   get id() { return this.getAttribute('id') || ''; }
+  // 브라우저는 비활성이 된 버튼에서 포커스를 거두고(body), 비활성 버튼에는 포커스를 주지 않는다.
+  get disabled() { return !!this._disabled; }
+  set disabled(value) {
+    this._disabled = !!value;
+    if (value) this.blur();
+  }
   set id(value) { this.setAttribute('id', value); }
   get innerHTML() { return this._html !== undefined ? this._html : ''; }
   set innerHTML(value) {
@@ -368,7 +374,7 @@ class FakeElement extends FakeNode {
     return ev;
   }
   click() { if (!this.disabled) this.dispatch('click'); }
-  focus() { this.ownerDocument.activeElement = this; }
+  focus() { if (!this.disabled) this.ownerDocument.activeElement = this; }
   blur() { if (this.ownerDocument.activeElement === this) this.ownerDocument.activeElement = this.ownerDocument.body; }
   matches(selector) { return matchesSelector(this, selector); }
   closest(selector) {

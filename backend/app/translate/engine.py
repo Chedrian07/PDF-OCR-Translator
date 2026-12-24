@@ -598,8 +598,29 @@ class _TranslationRun:
         """래더까지 게이트에 걸린 서로 다른 원문이 임계에 닿도록 한국어 번역이 없으면 멈춘다."""
         with self.gate_lock:
             count = len(self.rejected_sources)
-        if count >= _ALL_REJECTED_LIMIT and not self.korean_seen.is_set():
+        if (
+            count >= _ALL_REJECTED_LIMIT and not self.korean_seen.is_set()
+            and not self._has_cached_korean()
+        ):
             raise TranslateError(self._no_korean_message(count))
+
+    def _has_cached_korean(self) -> bool:
+        """아직 차례가 오지 않은 유닛에 다시 쓸 수 있는 이전 한국어 번역이 있는가.
+
+        앞쪽 유닛만 원문으로 남았던 작업을 다시 돌리면 캐시된 유닛을 읽기 전에 거부가 임계에
+        닿는다. 같은 모델이 만든 번역이므로 멈출 이유가 아니다. 재사용 계측은 건드리지 않는다."""
+        if self.force or not self.flights.prior_keys:
+            return False
+        cache = self.flights.snapshot()
+        for u in (*self.targets, *self.deferred):
+            masked, mapping, *_, key = self._unit_key(u)
+            if key not in self.flights.prior_keys or key not in cache:
+                continue
+            text, reason = self._recheck(u, cache[key], mapping, masked)
+            if not reason and _shows_korean(u.src, text):
+                self.korean_seen.set()
+                return True
+        return False
 
     def _no_korean_message(self, count: int) -> str:
         return (
@@ -694,6 +715,14 @@ class _TranslationRun:
         )
         return masked, mapping, pairs, first, keep, key
 
+    @staticmethod
+    def _recheck(u, text: str, mapping: dict, masked: str | None) -> tuple[str, str]:
+        """이전 run의 번역을 정리하고 현재 게이트로 다시 본다 — (번역문, 거부 사유)."""
+        # 원출력 단계 정리('$…$' 감싸기·한쪽 달러·지어낸 '$'·다시 친 수식)가 생기기 전에 캐시된
+        # 번역에는 그 흔적이 남아 있다 — 재번역해도 캐시 적중으로 그대로 쓰였다(delta-pdf-translate-5)
+        text = tidy_cached_translation(text, mapping, u.src, masked)
+        return text, _gate_reason(u.src, text, mapping, _md_kind(u)) if text.strip() else "empty"
+
     def _read_cache(self, u, key: str, mapping: dict, masked: str | None = None) -> tuple[bool, str]:
         """캐시 조회 — 이전 run이 남긴 항목은 현재 출력 게이트로 다시 검증한다.
 
@@ -704,10 +733,7 @@ class _TranslationRun:
         hit, text = self.flights.read(key)
         if not hit or key not in self.flights.prior_keys:
             return hit, text  # 이번 run의 결과 — korean_seen은 채택할 때 이미 반영됐다
-        # 원출력 단계 정리('$…$' 감싸기·한쪽 달러·지어낸 '$'·다시 친 수식)가 생기기 전에 캐시된
-        # 번역에는 그 흔적이 남아 있다 — 재번역해도 캐시 적중으로 그대로 쓰였다(delta-pdf-translate-5)
-        text = tidy_cached_translation(text, mapping, u.src, masked)
-        reason = _gate_reason(u.src, text, mapping, _md_kind(u)) if text.strip() else "empty"
+        text, reason = self._recheck(u, text, mapping, masked)
         if not reason:
             if _shows_korean(u.src, text):
                 self.korean_seen.set()
@@ -833,11 +859,12 @@ class _TranslationRun:
         if self._halted():
             return u, u.src, "canceled", key, stats
 
-        # 2a) HTML 표는 </tr> 행 경계에서, 목록은 최상위 항목 경계에서 나눈다(깊이 2 = 최대
+        # 2a) HTML 표는 </tr> 행 경계에서, 목록·인용문은 항목·문단 경계에서 나눈다(깊이 2 = 최대
         #     4분할). 초대형 표·긴 목록은 반쪽도 실패할 수 있어 재귀 한 단계를 더 허용한다.
         listed = not _is_table_unit(u.src) and split_list(u.src) is not None
         if listed or _is_table_unit(u.src):
             split, join = (split_list, join_list) if listed else (_split_table, _join_table)
+            shape_kind = "blockquote" if u.src.lstrip().startswith(">") else "list"
 
             def _part(src: str, depth: int) -> str | None:
                 got = self._translate_fragment(
@@ -846,7 +873,7 @@ class _TranslationRun:
                 if got is None:
                     return _halves(src, depth - 1) if depth > 0 else None
                 # 항목 표시를 잃은 조각은 이어 붙이기 전에 되살려야 항목 수가 맞는다
-                return (restore_structure(src.rstrip("\n"), got, "list") or got) if listed else got
+                return (restore_structure(src.rstrip("\n"), got, shape_kind) or got) if listed else got
 
             def _halves(src: str, depth: int) -> str | None:
                 parts = split(src)

@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import storage
-from .pipeline import artifacts
+from .pipeline import artifacts, rerun
 from .storage import atomic_json
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -51,6 +51,8 @@ INTERRUPTED_MESSAGE = "서버 재시작으로 중단되었습니다"
 # Job.stop_reason 값
 _STOP_USER = "user"
 _STOP_SHUTDOWN = "shutdown"
+# 실패한 페이지만 다시 읽던 잡이 끝까지 못 가고 완료로 돌아왔을 때 참고로 남기는 문구의 머리
+_REREAD_STOPPED = "실패한 페이지를 다시 읽다가 멈췄습니다"
 # JobStore.create가 만드는 잡 디렉터리 이름 — 재시작 정리가 이 형식만 건드린다.
 _JOB_DIR_NAME = re.compile(r"^j_[0-9a-f]{12}$")
 # SSE 구독자 상한. 브라우저 탭 하나는 채널당 스트림 1개(잡 이벤트·번역 이벤트)라
@@ -174,11 +176,67 @@ class Job:
     # 지금의 LEGACY_NOTICE_MARKERS로 다시 가른다. 예전에는 page_separator를 고정하며 meta를
     # 다시 쓸 때 분리 결과를 영구 기록해, 표식을 고친 뒤에도 이식된 잡은 다시 가르지 못했다.
     legacy_warnings: list[str] | None = None
+    # 끝내 읽지 못해 자리표시자로 남은 페이지(1부터). 이 기록이 없는 옛 meta는 빈 목록이다.
+    failed_pages: list[int] = field(default_factory=list)
+    # 마지막으로 다시 시도한 시각 — 목록은 새 접수처럼 맨 앞에 놓는다(created_at은 그대로)
+    resubmitted_at: str | None = None
+    # 다시 시도로 대기·실행 중인 잡이 돌아갈 자리(meta에 남는다): failed_pages_only와 접수 전의
+    # progress·started_at·finished_at. failed_pages_only면 완료된 결과의 실패한 페이지만 다시
+    # 읽으며, 어떻게 끝나도 완료로 돌아간다. 아니면 None.
+    retry: dict | None = None
+
+    @property
+    def rereads(self) -> bool:
+        """완료된 결과에서 실패한 페이지만 다시 읽는 중(대기 포함)인가."""
+        return bool(self.retry and self.retry.get("failed_pages_only"))
+
+    def retryable(self) -> bool:
+        """다시 시도할 수 있는 상태인가(번역이 도는지는 호출자가 따로 본다)."""
+        if self.delete_requested:
+            return False
+        if self.status == "done":
+            return bool(self.failed_pages)
+        return self.status in ("error", "canceled") and artifacts.source_pdf(self.dir).is_file()
+
+    def requeue(self) -> None:
+        """다시 시도 — 새로 접수한 잡처럼 되돌린다(저장은 호출자 몫)."""
+        if not self.rereads:  # 결과를 다 옮기지 못하고 멈춘 잡은 처음 돌아갈 자리를 지킨다
+            self.retry = {
+                "failed_pages_only": self.status == "done", "progress": self.progress,
+                "started_at": self.started_at, "finished_at": self.finished_at,
+            }
+        self.status, self.error = "queued", None
+        self.progress = _default_progress()
+        self.started_at = self.finished_at = None
+        self.claimed, self.stop_reason = False, None
+        self.submitted = True
+        self.resubmitted_at = _now_iso()
+
+    def apply_reread(self, fields: dict) -> None:
+        """다시 읽은 페이지를 옮긴 뒤의 기록(rerun)을 잡에 반영한다."""
+        self.failed_pages = _page_list(fields["failed_pages"])
+        self.warnings, self.notices = list(fields["warnings"]), list(fields["notices"])
+
+    def return_to_done(self, status: str, reason: str | None) -> None:
+        """실패한 페이지만 읽던 잡을 완료로 되돌린다. status·reason은 이번 실행이 끝난 사정이다."""
+        before = self.retry or {}
+        self.progress = before.get("progress") or self.progress
+        if self.status == "queued":  # 시작하지 못했다
+            self.started_at, self.finished_at = before.get("started_at"), before.get("finished_at")
+        else:
+            self.finished_at = _now_iso()
+        self.status, self.error, self.retry = "done", None, None
+        # 앞선 다시 시도의 사정은 지금 상태를 설명하지 않는다
+        self.notices = [n for n in self.notices if not n.startswith(_REREAD_STOPPED)]
+        if status == "error":
+            self.notices.append(f"{_REREAD_STOPPED} — {reason}")
 
     def mark_running(self) -> None:
         """실행 시작 — 상태와 시작 시각을 함께 바꾼다(저장은 호출자 몫)."""
         self.status = "running"
         self.started_at = _now_iso()
+        if not self.rereads:
+            self.retry = None
         # 다시 실행되는 잡의 메시지는 새로 쌓인다 — 옛 meta 모양을 더는 지키지 않는다
         self.legacy_warnings = None
 
@@ -227,7 +285,8 @@ class Job:
         }
 
     def to_dict(
-        self, queue_position: int | None = None, *, include_files: bool = True
+        self, queue_position: int | None = None, *, include_files: bool = True,
+        translating: bool = False,
     ) -> dict:
         d = {
             "job_id": self.id,
@@ -250,6 +309,8 @@ class Job:
             "runtime": self.runtime,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
+            "failed_pages": list(self.failed_pages),
+            "retryable": not translating and self.retryable(),
         }
         # 선택 필드 — queued 잡에만 존재(계약). running/터미널 잡은 필드 자체가 없다.
         if queue_position is not None:
@@ -279,7 +340,12 @@ class Job:
             "page_separator": self.page_separator,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
+            "failed_pages": self.failed_pages,
         }
+        if self.resubmitted_at is not None:
+            meta["resubmitted_at"] = self.resubmitted_at
+        if self.retry is not None:
+            meta["retry"] = self.retry
         if self.legacy_warnings is not None:
             # 옛 meta는 분리 전 모양 그대로 — 분류는 기동마다 지금 표식으로 다시 한다
             meta["warnings"] = list(self.legacy_warnings)
@@ -348,8 +414,14 @@ class JobStore:
 
     def list(self, limit: int = 50) -> list[Job]:
         with self._lock:
-            jobs = sorted(self._jobs.values(), key=lambda j: j.created_at, reverse=True)
+            jobs = self._newest_first()
         return jobs[:limit]
+
+    def _newest_first(self) -> list[Job]:
+        """목록 순서 — 다시 시도한 잡은 새로 접수한 것처럼 그 시각으로 줄 세운다(락 안에서 부른다)."""
+        return sorted(
+            self._jobs.values(), key=lambda j: j.resubmitted_at or j.created_at, reverse=True,
+        )
 
     def page(
         self, limit: int = 50, before: str | None = None, q: str = "",
@@ -363,7 +435,7 @@ class JobStore:
         q를 주면 파일 이름에 그 글자가 든 잡만 돌려주고, 전체 수도 그 잡만 센다. 커서는 검색과
         무관한 목록의 위치다."""
         with self._lock:
-            jobs = sorted(self._jobs.values(), key=lambda j: j.created_at, reverse=True)
+            jobs = self._newest_first()
         start = 0
         if before is not None:
             try:
@@ -398,7 +470,7 @@ class JobStore:
             if (job.delete_requested or job.status != "queued" or job.claimed
                     or (not staged and self._jobs.get(job.id) is not job)):
                 raise ValueError("더 이상 제출할 수 없는 작업입니다")
-            order = max(time.time_ns(), self._last_submit_order + 1)
+            order = self._next_submit_order()
             pending = dataclasses.replace(job, submitted=True, submit_order=order)
             self.save(pending)
             if staged:
@@ -406,12 +478,40 @@ class JobStore:
                 job.dir.rename(target)
                 job.dir = target
                 storage.sync_directory(self.jobs_dir)
-            self._submit_seq += 1
-            self._last_submit_order = order
-            job.submit_seq = self._submit_seq
-            job.submit_order = order
+            self._count_submission(job, order)
             job.submitted = True
             self._jobs[job.id] = job
+
+    def _next_submit_order(self) -> int:
+        return max(time.time_ns(), self._last_submit_order + 1)
+
+    def _count_submission(self, job: Job, order: int) -> None:
+        self._submit_seq += 1
+        self._last_submit_order = order
+        job.submit_seq = self._submit_seq
+        job.submit_order = order
+
+    def mark_resubmitted(self, job: Job) -> None:
+        """끝난 잡을 대기열 맨 뒤로 되돌린다 — 상태 판정과 기록이 한 락 안이라 한 번만 접수된다.
+
+        삭제된 잡이면 KeyError, 다시 시도할 수 없는 상태면 ValueError, 기록하지 못하면 OSError."""
+        with self._lock:
+            if job.delete_requested or self._jobs.get(job.id) is not job:
+                raise KeyError(job.id)
+            if not job.retryable():
+                raise ValueError("다시 시도할 수 없는 작업입니다")
+            order = self._next_submit_order()
+            pending = dataclasses.replace(job, submit_order=order)
+            pending.requeue()
+            try:
+                self.save(pending)
+            except OSError:
+                # 교체까지 되고 동기화만 실패했을 수 있다 — 접수하지 않은 잡이 다음 기동에 돌지 않게
+                with contextlib.suppress(OSError):
+                    self.save(job)
+                raise
+            job.requeue()
+            self._count_submission(job, order)
 
     def claim(self, job: Job) -> bool:
         """워커가 대기 잡의 실행을 맡는다 — 이미 취소됐거나(맡을 것 없음) 맡았으면 False.
@@ -483,13 +583,16 @@ class JobStore:
             except OSError as exc:
                 raise OSError("작업 실행 상태를 저장하지 못했습니다") from exc
             job.started_at, job.legacy_warnings = pending.started_at, None
+            job.retry = pending.retry
             job.status = pending.status
 
-    def finish(self, job: Job, status: str, error: str | None = None) -> None:
+    def finish(self, job: Job, status: str, error: str | None = None) -> tuple[str, str | None]:
         """GET·SSE가 디스크보다 먼저 성공을 관측하지 않도록 한다.
 
         서버 종료로 멈춘 잡은 재시작 중단으로 기록한다. 종료 중에 난 오류도 같다 — PDF 워커가
-        같은 신호로 먼저 죽으면 멀쩡한 문서가 손상된 PDF로 남는다."""
+        같은 신호로 먼저 죽으면 멀쩡한 문서가 손상된 PDF로 남는다. 이번 실행이 끝난 (상태, 사유)를
+        돌려준다 — 실패한 페이지만 다시 읽던 잡은 그것과 무관하게 완료로 돌아가므로 잡의 상태와
+        다를 수 있다."""
         with self._lock:
             stopped = job.stop_reason == _STOP_SHUTDOWN
             if status == "error" and job.status == "running" and job.stop_reason is None:
@@ -497,16 +600,32 @@ class JobStore:
             if stopped and status != "done":
                 status, error = "error", INTERRUPTED_MESSAGE
             pending = dataclasses.replace(job)
-            pending.mark_finished(status, error)
+            # 확정한 새 결과를 다 옮기지 못했으면 완료로 돌아갈 수 없다 — 옛 결과와 섞여 있다
+            returns = job.rereads and not rerun.unfinished(job.dir)
+            if returns:
+                pending.return_to_done(status, error)
+            else:
+                if job.status == "queued" and job.retry:
+                    pending.progress = job.retry.get("progress") or job.progress
+                if not job.rereads:
+                    pending.retry = None
+                pending.mark_finished(status, error)
             try:
                 self.save(pending)
             except OSError as exc:
                 if status != "error":
                     raise OSError("작업 종료 상태를 저장하지 못했습니다") from exc
                 logger.exception("오류 상태 저장 실패: %s", job.id)
-                pending.error = f"작업 상태를 저장하지 못했습니다. {error or ''}"[:2000]
-            job.error, job.finished_at = pending.error, pending.finished_at
+                if not returns:
+                    pending.error = f"작업 상태를 저장하지 못했습니다. {error or ''}"[:2000]
+            else:
+                if returns:
+                    rerun.discard(job.dir)
+            job.error, job.progress, job.notices = pending.error, pending.progress, pending.notices
+            job.started_at, job.finished_at = pending.started_at, pending.finished_at
+            job.retry = pending.retry
             job.status = pending.status
+            return status, error if returns else pending.error
 
     def _save_preserving_mtime(self, job: Job, meta_path: Path) -> None:
         """meta를 다시 쓰되 mtime은 되돌린다 — 터미널 잡의 meta.json mtime은 TTL GC의
@@ -765,6 +884,10 @@ class JobStore:
             logger.info("잡 GC: %s 삭제 (status=%s, %.1f일 경과 > TTL %d일)",
                         job.id, job.status, (now - mtime) / 86400, ttl_days)
             try:
+                with self._lock:
+                    if job.status in ("queued", "running"):
+                        continue  # 그 사이 다시 시도했다
+                    self.request_delete(job)
                 self.delete_dir(job)
             except OSError:
                 logger.exception("만료 작업 삭제 실패: %s", job.id)
@@ -780,6 +903,8 @@ class JobStore:
         돌려준다 — 호출자(앱 조립)가 워커에 다시 제출한다. 예전에는 이런 잡까지 '서버 재시작으로 중단' 오류로 확정해, 긴 잡 뒤에
         줄 세워 둔 PDF를 재시작(이미지 갱신·make dev 리로드)마다 다시 올려야 했다.
         제출 표식이 없는(업로드 도중 죽은) 잡은 원본이 부분일 수 있어 예전처럼 오류다.
+        완료된 결과의 실패한 페이지만 다시 읽던 잡은 완료로 돌려놓는다 — 새 결과를 옮기다 죽었으면
+        마저 옮긴다.
 
         default_page_separator: 페이지 구분자를 기록하기 전에 만든 잡에 고정할 값(보통
         현재 설정 — 그 잡이 만들어진 값의 가장 그럴듯한 추정). 한 번 meta에 남겨, 이후
@@ -848,6 +973,11 @@ class JobStore:
                     page_separator=m.get("page_separator"),
                     started_at=m.get("started_at"), finished_at=m.get("finished_at"),
                     legacy_warnings=legacy_warnings,
+                    failed_pages=_page_list(m.get("failed_pages")),
+                    resubmitted_at=(
+                        m["resubmitted_at"] if isinstance(m.get("resubmitted_at"), str) else None
+                    ),
+                    retry=m["retry"] if isinstance(m.get("retry"), dict) else None,
                 )
                 resumable = job.status == "queued" and job.submitted and _source_intact(d)
             except (IsADirectoryError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
@@ -866,12 +996,26 @@ class JobStore:
                     restored.append(job)
                     continue
                 changed = job.status in ("queued", "running")
-                if changed:
+                rereads = job.rereads
+                if rereads:
+                    try:
+                        moved = rerun.roll_forward(d)
+                    except OSError as exc:
+                        self._skip(d, exc)
+                        continue
+                    if moved:
+                        job.apply_reread(moved)
+                    # 멈춘 시각을 모르니 시작·종료 시각은 접수 전의 것으로 되돌린다
+                    job.status = "queued"
+                    job.return_to_done("done" if moved else "error", INTERRUPTED_MESSAGE)
+                    changed = True
+                elif changed:
                     # mark_finished를 쓰지 않는다 — 실제로 멈춘 시각(프로세스가 죽은 때)을
                     # 모르니 finished_at은 비워 둔다(재시작 시각을 적으면 처리 시간이 서버가
                     # 내려가 있던 시간만큼 부풀려 보인다).
                     job.status = "error"
                     job.error = INTERRUPTED_MESSAGE
+                    job.retry = None
                 with self._lock:
                     self._jobs[job.id] = job
                 # 상태가 바뀐 잡만 재기록 — 터미널 잡의 meta.json mtime은 TTL GC의
@@ -882,6 +1026,8 @@ class JobStore:
                     # 어느 경로에서도 정리되지 않는다.
                     shutil.rmtree(job.dir / "work", ignore_errors=True)
                     self.save(job)
+                    if rereads:
+                        rerun.discard(job.dir)
             except Exception:
                 logger.exception("잡 메타 복원 실패: %s", d)
         def order(job: Job) -> int:
@@ -902,6 +1048,13 @@ def _int_or_none(value) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int):
         return None
     return value
+
+
+def _page_list(value) -> list[int]:
+    """meta의 페이지 번호 목록 — 없거나 손상됐으면 빈 목록."""
+    if not isinstance(value, list) or any(type(n) is not int or n < 1 for n in value):
+        return []
+    return sorted(set(value))
 
 
 def _source_intact(job_dir: Path) -> bool:
@@ -1137,6 +1290,7 @@ class Worker(threading.Thread):
         # 스레드만 기록해, PRELOAD_MODEL=0이거나 워커의 재시도 로드가 실패해도 health는
         # 'model_loaded:false, error:null'(아직 로딩 전)로 보였다 — 워커도 기록한다.
         self.load_state = load_state
+        # (잡 ID, 제출 순번) — 대기 중 취소한 잡을 다시 시도하면 앞선 항목이 큐에 남아 있다
         self._queue: queue.Queue = queue.Queue()
         # 지금 실행 중인 잡과 워커의 마지막 진행 시각 — /api/health가 워커 웨지(살아 있지만
         # 진행하지 않는 상태)를 관측할 수 있게 한다. worker_alive는 스레드 생존만 본다.
@@ -1168,6 +1322,32 @@ class Worker(threading.Thread):
             self.store.mark_submitted(job)
             self._enqueue(job)
 
+    def resubmit(self, job: Job) -> dict:
+        """끝난 잡을 다시 대기열에 넣고, 워커가 맡기 전의 모습(API JSON)을 돌려준다."""
+        with self._state_lock:
+            if self.shutting_down():
+                raise RuntimeError("서버가 종료 중입니다")
+            if self.current_job_id == job.id:
+                raise RuntimeError("앞선 실행을 정리하는 중입니다")
+            self.store.mark_resubmitted(job)
+            accepted = job.to_dict(queue_position=self.store.queue_position(job))
+            # 앞선 실행의 취소 이벤트는 이미 서 있을 수 있다
+            self.cancel_events[job.id] = threading.Event()
+            self._enqueue(job)
+            return accepted
+
+    def wait_released(self, job_id: str, timeout: float) -> bool:
+        """워커가 이 잡의 뒷정리(종료 이벤트·작업 파일)를 마칠 때까지 기다린다.
+
+        상태는 뒷정리보다 먼저 끝난 것으로 보인다 — 그 사이 다시 접수하면 새 실행의 구독자가
+        앞선 실행의 종료 이벤트를 받는다."""
+        deadline = time.monotonic() + timeout
+        while self.current_job_id == job_id:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.02)
+        return True
+
     def restore(self, jobs: list[Job]) -> None:
         """워커 시작 전, load_existing이 검증한 대기열을 디스크 쓰기 없이 복구한다."""
         for job in jobs:
@@ -1175,7 +1355,7 @@ class Worker(threading.Thread):
 
     def _enqueue(self, job: Job) -> None:
         self.cancel_events.setdefault(job.id, threading.Event())
-        self._queue.put(job.id)
+        self._queue.put((job.id, job.submit_seq))
 
     def stop(self) -> None:
         """새 잡을 더 맡지 않게 하고 스레드를 끝낸다 — 진행 중인 잡은 끝까지 둔다.
@@ -1207,6 +1387,12 @@ class Worker(threading.Thread):
     def _leave_for_next_start(self, job: Job, cancel: threading.Event) -> bool:
         """종료 중이고 아직 시작하지 않은 잡이면 대기열에 남긴다 — 참이면 마감하지 않는다."""
         return self.shutting_down() and self.store.leave_queued(job, cancel)
+
+    def _finish_canceled(self, job: Job) -> None:
+        """시작하지 못한 잡을 취소로 마감하고 알린다."""
+        _, reason = self.store.finish(job, "canceled", "사용자에 의해 취소되었습니다")
+        if not job.delete_requested:
+            self.broker.publish(job.id, "error", {"message": reason, "canceled": True})
 
     def _beat(self) -> None:
         self._last_beat = time.time()
@@ -1268,12 +1454,16 @@ class Worker(threading.Thread):
                 # 밀린 잡이 없으면 다음에 올라오는 잡은 모델 대기 상한을 처음부터 쓴다. 밀려
                 # 있던 잡끼리는 상한 하나를 나눠 쓴다 — 잡마다 상한만큼 기다렸다 실패하지 않게.
                 self.engine.renew_wait_budget()
-            job_id = self._queue.get()
+            entry = self._queue.get()
             with self._state_lock:
                 # 종료 신호를 받았으면 대기 잡을 맡지 않는다 — 제출 표식이 meta에 남아 다음
                 # 기동이 다시 제출한다(stop()과 같은 규칙, 신호 시점부터 적용)
-                if job_id is None or self.shutting_down():
+                if entry is None or self.shutting_down():
                     return
+                job_id, submit_seq = entry
+                job = self.store.get(job_id)
+                if job is not None and job.submit_seq != submit_seq:
+                    continue  # 취소한 뒤 다시 접수한 잡이다 — 뒤에 있는 새 항목의 차례에 맡는다
                 self.current_job_id = job_id
             # 잡 단위 예외 방벽 — execute_job이나 마감 경로(store.save의 OSError 등)에서
             # 예외가 새어 나와도 워커 스레드가 죽으면 안 된다. 죽으면 이후 제출되는
@@ -1293,11 +1483,7 @@ class Worker(threading.Thread):
                 if self._leave_for_next_start(job, cancel):
                     continue
                 if job.delete_requested or cancel.is_set():
-                    self.store.finish(job, "canceled", "사용자에 의해 취소되었습니다")
-                    if not job.delete_requested:
-                        self.broker.publish(
-                            job_id, "error", {"message": job.error, "canceled": True}
-                        )
+                    self._finish_canceled(job)
                     continue
                 try:
                     if not self.engine.loaded:
@@ -1315,11 +1501,7 @@ class Worker(threading.Thread):
                     if self._leave_for_next_start(job, cancel):
                         continue
                     # 대기 중 사용자가 취소 — 오류가 아니라 취소로 마감
-                    self.store.finish(job, "canceled", "사용자에 의해 취소되었습니다")
-                    if not job.delete_requested:
-                        self.broker.publish(
-                            job_id, "error", {"message": job.error, "canceled": True}
-                        )
+                    self._finish_canceled(job)
                     continue
                 except Exception as e:  # noqa: BLE001 — 로드 실패를 잡 오류로 변환
                     if self._leave_for_next_start(job, cancel):
@@ -1335,8 +1517,8 @@ class Worker(threading.Thread):
                         )
                     else:
                         logger.exception("엔진 로드 실패")
-                    self.store.finish(job, "error", message[:2000])
-                    self.broker.publish(job_id, "error", {"message": job.error})
+                    _, reason = self.store.finish(job, "error", message[:2000])
+                    self.broker.publish(job_id, "error", {"message": reason})
                     continue
                 # 기다리는 사이 종료가 시작됐으면 준비됐어도 시작하지 않는다
                 if self._leave_for_next_start(job, cancel):
@@ -1351,8 +1533,8 @@ class Worker(threading.Thread):
                 # 사용자가 치울 수 없다 — 터미널(error)로 마감한다.
                 stuck = self.store.get(job_id)
                 if stuck is not None and stuck.status in ("queued", "running"):
-                    self.store.finish(stuck, "error", "잡 처리 중 내부 오류가 발생했습니다")
-                    self.broker.publish(job_id, "error", {"message": stuck.error})
+                    _, reason = self.store.finish(stuck, "error", "잡 처리 중 내부 오류가 발생했습니다")
+                    self.broker.publish(job_id, "error", {"message": reason})
             finally:
                 if job is not None and job.delete_requested:
                     self.store.delete_dir(job)

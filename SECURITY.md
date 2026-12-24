@@ -34,12 +34,21 @@ GitHub's private vulnerability reporting or another agreed private channel.
     fails at startup, and redirects are not followed. The `local-openai` and Ollama
     clients ignore `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` and system proxy settings, so a
     proxy configured for model downloads never receives page text, questions or the
-    local key.
+    local key. The translation client also bypasses `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`
+    for local hosts (loopback, private addresses, single-label and `.local`-style names),
+    redirects included; remote hosts keep using the environment proxy, and
+    `REQUESTS_CA_BUNDLE` stays in effect.
+- Provider errors are scrubbed before they are stored or shown: connection errors carry no
+  base URL or query string, `TRANSLATE_EXTRA_BODY` values are not written to job files,
+  and a key echoed by the provider is replaced with `<redacted>`.
 - Keep `.env`, private keys, certificates, job data, and model caches outside Git and the
   Docker build context. The supplied ignore files enforce the common cases. Unknown
   `.env` keys are reported by name only (never by value) in the server log and in the
-  `config_warnings` field of the unauthenticated `GET /api/health`.
-- The application is unauthenticated and has no CSRF protection. The Compose default
+  `config_warnings` field of the unauthenticated `GET /api/health`, which also reports
+  the free and total disk space of the data volume.
+- `make backup` archives contain the uploaded PDFs and everything derived from them. They
+  are created readable by their owner only; store them accordingly.
+- The application is unauthenticated. The Compose default
   binds ports to `0.0.0.0` with `ALLOWED_HOSTS=*`, assuming a trusted network
   (VPN/Tailscale, firewalled LAN). Put authentication and TLS at a reverse proxy before
   exposing beyond that. To restore loopback-only operation set **both** values in
@@ -50,6 +59,16 @@ GitHub's private vulnerability reporting or another agreed private channel.
   or `firewalld`: Docker inserts its own forwarding rules ahead of them. "Firewalled"
   must therefore mean a network firewall, rules in the `DOCKER-USER` chain, or a
   `BIND_HOST` that is not reachable from outside (loopback, or the VPN interface address).
+- **Requests sent by other websites are refused.** `POST`, `PUT`, `PATCH` and `DELETE`
+  requests get `403` before the body is read when the browser marks them
+  `Sec-Fetch-Site: cross-site`. `same-origin` and `none` are accepted. With `same-site`,
+  or without that header (browsers send it only over HTTPS and to localhost), the host
+  and port of `Origin` must match `Host` or be listed in `TRUSTED_ORIGINS`. Requests with
+  neither header (curl, scripts) are accepted, so this is not authentication: it only
+  stops a web page open in the same browser from uploading, translating or deleting.
+  A reverse proxy must forward the original `Host` including the port
+  (`proxy_set_header Host $http_host;` in nginx), or `TRUSTED_ORIGINS` must name the
+  address users open.
 - Keep `ALLOWED_HOSTS` narrow when clients reach the service via a stable hostname/IP.
   Do not rely on the wildcard default on an untrusted network.
 - Behind a reverse proxy, set `TRUSTED_PROXY_HOPS` to the number of proxies and
@@ -65,13 +84,17 @@ GitHub's private vulnerability reporting or another agreed private channel.
   `TRANSLATE_MAX_ACTIVE=4`; a value of 0 or less disables that cap. These bound the cost
   of mistakes and casual abuse of the operator's paid LLM key — they are **not a
   substitute for authentication**, and anyone who can reach the service can still read
-  and delete documents. `docker-compose.yml` passes all four variables to every backend
-  service, so set them in `.env` to tighten the caps for container deployments too
+  and delete documents. `docker-compose.yml` passes all four variables to both web
+  services, so set them in `.env` to tighten the caps for container deployments too
   (`backend/tests/test_ci_ops_contracts.py` keeps that wiring from regressing). A key is
   checked against all of its buckets at once, so a request refused by the per-IP limit
   does not use up the per-job budget.
+- New work is admitted within limits, for uploads and retries alike:
+  `UPLOAD_RATE_LIMIT_PER_MIN=60` per client address (`429`), `MAX_QUEUED_JOBS=100`
+  waiting jobs (`503`) and `MIN_FREE_DISK_MB=1024` of free space on the data volume
+  (`507`); 0 disables a limit.
 - Other fixed limits: request bodies are capped before parsing (`MAX_UPLOAD_MB` plus
-  64 KiB for uploads, 256 KiB for `POST /render-preview`, 64 KiB elsewhere);
+  64 KiB for uploads, 96 KiB for `POST /render-preview`, 64 KiB elsewhere);
   `/render-preview` is also rate limited (16 KiB cost units, 600 units per minute per job
   and per IP, 4 concurrent renders); server-sent event streams are capped at 8
   subscribers per job and 64 in total (`503` with `Retry-After: 5` beyond that).
@@ -121,8 +144,12 @@ Uploaded PDFs, and the text an OCR model produces from them, are treated as host
   produces (52.5 million pixels).
 - Model output never reaches `eval()` (vendor patches P8/P9 use `ast.literal_eval`), and
   model bounding boxes are clamped to the page before cropping (vendor patch P22, shared
-  by the MLX port). Sidecar responses are schema-checked and sanitized; see
-  `docs/OCR_ENGINE_PROTOCOL.md`.
+  by the MLX port).
+- The web backend checks the model service's answer while it streams: every event must be
+  well formed, the whole response is capped at `OCR_SIDECAR_MAX_RESPONSE_MB` (20) and
+  bounded by `OCR_SIDECAR_READ_TIMEOUT_S`, error text copied into logs and job messages
+  is shortened, and proxy environment variables are ignored. See
+  [docs/OCR_ENGINE_PROTOCOL.md](docs/OCR_ENGINE_PROTOCOL.md).
 
 ## Browser-side protections
 
@@ -191,15 +218,18 @@ Uploaded PDFs, and the text an OCR model produces from them, are treated as host
   service installs a hash-checked lock and checks the installed packages for
   compatibility. GitHub Actions are pinned to full
   commit SHAs. Dependabot proposes backend, action and base-image updates weekly.
+- The model service image is built and scanned weekly and on demand
+  (`.github/workflows/model-image.yml`), with the same scanner and accepted list as the
+  release scan. It does not block releases.
 
 ## Container hardening
 
 Every service in `docker-compose.yml` runs as uid 1000 with `no-new-privileges` and
 `cap_drop: [ALL]`. Both web backends have a process limit of 1024.
-`ocr-cpu` also runs with a read-only root filesystem — the
+`ocr-cpu` and `ocr-cuda` also run with a read-only root filesystem — the
 `/data` volume and a 2 GB `/tmp` tmpfs (raise it together with `MAX_UPLOAD_MB`) are the
 only writable paths — and the application code inside the image is root-owned and
-read-only. The root filesystems of `ocr-cuda` and `unlimited-ocr2` remain writable.
+read-only. The root filesystem of `unlimited-ocr2` remains writable.
 
 ## Secret response
 

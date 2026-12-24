@@ -120,6 +120,28 @@ def test_a_lost_heading_is_reported_with_both_counts(run, tmp_path):
     assert path.read_text(encoding="utf-8") == before
 
 
+def test_a_lost_pdf_page_is_reported_with_both_counts(run, tmp_path):
+    path, data = _baseline(tmp_path, "en-mixed")
+    before = _rewrite(path, data)
+    damaged = (
+        "\nimport pymupdf\n"
+        "real = pymupdf.open\n"
+        "def one_page_short(*args, **kwargs):\n"
+        "    doc = real(*args, **kwargs)\n"
+        "    if kwargs.get('stream') is not None and kwargs.get('filetype') == 'pdf':\n"
+        "        doc.delete_page(-1)\n"
+        "    return doc\n"
+        "pymupdf.open = one_page_short\n"
+    )
+    result = run("en-mixed", "--update", str(path), prelude=damaged)
+    assert result.returncode == 1, result.stdout + result.stderr
+    for view in ("single", "dual"):
+        assert f"en-mixed · {view}(원본 쪽수와 다름): 기대 2, 실제 1" in result.stdout
+    assert path.read_text(encoding="utf-8") == before
+    result = run("en-mixed", "--check", str(path), prelude=damaged)
+    assert "en-mixed · single: 기대 2, 실제 1" in result.stdout, result.stdout + result.stderr
+
+
 def test_update_refuses_markdown_that_lost_its_figures(run, tmp_path):
     # 그림 파일은 그대로 잘려 나오고 본문의 링크만 사라진다 — 파일 수로는 알 수 없다
     path, data = _baseline(tmp_path, "en-mixed")

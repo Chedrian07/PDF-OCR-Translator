@@ -40,6 +40,11 @@ _EVENT_QUEUE_MAX = 2000
 _TOKEN_HISTORY_MAX_CHARS = 8 * 1024 * 1024
 # 아직 워커 큐에 제출되지 않은(업로드 중) 잡의 정렬 키 — 제출된 잡보다 항상 뒤.
 _UNSUBMITTED_SEQ = float("inf")
+# 재시작이 실행 중이던 잡을 마감하는 사유 — 정상 종료(멈춘 자리)와 다음 기동(복원)이 함께 쓴다.
+INTERRUPTED_MESSAGE = "서버 재시작으로 중단되었습니다"
+# Job.stop_reason 값
+_STOP_USER = "user"
+_STOP_SHUTDOWN = "shutdown"
 # JobStore.create가 만드는 잡 디렉터리 이름 — 재시작 정리가 이 형식만 건드린다.
 _JOB_DIR_NAME = re.compile(r"^j_[0-9a-f]{12}$")
 # SSE 구독자 상한. 브라우저 탭 하나는 채널당 스트림 1개(잡 이벤트·번역 이벤트)라
@@ -146,6 +151,10 @@ class Job:
     # 여전히 queued라, '아직 아무도 맡지 않은 대기 잡'만 API가 즉시 취소할 수 있도록
     # 상태와 별도로 둔다 — JobStore.claim/try_cancel_queued가 같은 락에서 판정한다.
     claimed: bool = False
+    # 취소 이벤트를 세운 이유(런타임 전용). 서버 종료도 사용자 취소와 같은 이벤트로 일을 멈추므로
+    # 이벤트만으로는 둘을 구분할 수 없다. 사용자 취소가 항상 이긴다. 종료 표시 없이 이벤트만
+    # 서 있으면 사용자 취소로 본다.
+    stop_reason: str | None = None
     # 실행 시작·종료 시각(UTC ISO 초 단위) — mark_running/mark_finished가 찍고 meta에
     # 남는다. created_at만으로는 대기·처리 시간을 알 수 없었다(벤치마크·운영 관측).
     # None = 아직 아님/알 수 없음: 대기 중 취소된 잡은 started_at이 없고, 서버 재시작으로
@@ -391,11 +400,33 @@ class JobStore:
 
         예전에는 취소 이벤트만 세우고 워커가 그 잡을 꺼낼 때까지(앞 잡이 끝날 때까지,
         200쪽 Metal 잡이면 수십 분) queued·대기열 위치·'취소 중…'이 그대로였고, 그
-        사이 재시작되면 canceled가 아니라 '서버 재시작으로 중단' 오류로 남았다."""
+        사이 재시작되면 canceled가 아니라 '서버 재시작으로 중단' 오류로 남았다.
+        False면 워커가 마감한다 — 종료와 겹쳐도 사용자가 취소했다는 사실은 여기서 남긴다."""
         with self._lock:
             if job.status != "queued" or job.claimed or job.delete_requested:
+                job.stop_reason = _STOP_USER
                 return False
             self.finish(job, "canceled", message)
+            return True
+
+    def interrupt(self, job: Job, cancel: threading.Event) -> None:
+        """서버 종료로 잡을 멈춘다 — 사용자가 이미 취소한 잡은 사용자 취소로 둔다."""
+        with self._lock:
+            if job.stop_reason is None and not cancel.is_set():
+                job.stop_reason = _STOP_SHUTDOWN
+            cancel.set()
+
+    def leave_queued(self, job: Job, cancel: threading.Event) -> bool:
+        """종료 때문에 시작하지 못한 잡을 대기열에 되돌린다. 되돌렸으면 True.
+
+        meta.json은 접수 때 그대로라 다음 기동이 원래 순서로 다시 제출한다. 실행을 시작했거나
+        사용자가 취소·삭제한 잡은 되돌리지 않는다. 되돌린 뒤의 취소는 try_cancel_queued가
+        바로 마감한다."""
+        with self._lock:
+            canceled = cancel.is_set() and job.stop_reason != _STOP_SHUTDOWN
+            if job.status != "queued" or job.delete_requested or canceled:
+                return False
+            job.claimed, job.stop_reason = False, None
             return True
 
     def save(self, job: Job) -> None:
@@ -424,8 +455,12 @@ class JobStore:
             job.status = pending.status
 
     def finish(self, job: Job, status: str, error: str | None = None) -> None:
-        """GET·SSE가 디스크보다 먼저 성공을 관측하지 않도록 한다."""
+        """GET·SSE가 디스크보다 먼저 성공을 관측하지 않도록 한다.
+
+        서버 종료로 멈춘 잡의 취소 마감은 재시작 중단으로 기록한다."""
         with self._lock:
+            if status == "canceled" and job.stop_reason == _STOP_SHUTDOWN:
+                status, error = "error", INTERRUPTED_MESSAGE
             pending = dataclasses.replace(job)
             pending.mark_finished(status, error)
             try:
@@ -710,7 +745,7 @@ class JobStore:
                     # 모르니 finished_at은 비워 둔다(재시작 시각을 적으면 처리 시간이 서버가
                     # 내려가 있던 시간만큼 부풀려 보인다).
                     job.status = "error"
-                    job.error = "서버 재시작으로 중단되었습니다"
+                    job.error = INTERRUPTED_MESSAGE
                 with self._lock:
                     self._jobs[job.id] = job
                 # 상태가 바뀐 잡만 재기록 — 터미널 잡의 meta.json mtime은 TTL GC의
@@ -1000,7 +1035,7 @@ class Worker(threading.Thread):
 
     def submit(self, job: Job) -> None:
         with self._state_lock:
-            if self._stopping or (self._stop_requested and self._stop_requested()):
+            if self.shutting_down():
                 raise RuntimeError("서버가 종료 중입니다")
             self.store.mark_submitted(job)
             self._enqueue(job)
@@ -1024,6 +1059,26 @@ class Worker(threading.Thread):
         with self._state_lock:
             self._stopping = True
         self._queue.put(None)
+
+    def shutting_down(self) -> bool:
+        """서버가 종료 중인가 — 종료 신호를 받은 때부터 참이다."""
+        return self._stopping or bool(self._stop_requested and self._stop_requested())
+
+    def interrupt(self) -> None:
+        """종료 때 진행 중인 잡(모델 대기 포함)을 멈춘다. stop() 뒤에 부른다."""
+        job_id = self.current_job_id
+        cancel = self.cancel_events.get(job_id)
+        if cancel is None:
+            return
+        job = self.store.get(job_id)
+        if job is None:  # 삭제된 잡 — 남길 기록이 없다
+            cancel.set()
+        else:
+            self.store.interrupt(job, cancel)
+
+    def _leave_for_next_start(self, job: Job, cancel: threading.Event) -> bool:
+        """종료 중이고 아직 시작하지 않은 잡이면 대기열에 남긴다 — 참이면 마감하지 않는다."""
+        return self.shutting_down() and self.store.leave_queued(job, cancel)
 
     def _beat(self) -> None:
         self._last_beat = time.time()
@@ -1064,9 +1119,7 @@ class Worker(threading.Thread):
             with self._state_lock:
                 # 종료 신호를 받았으면 대기 잡을 맡지 않는다 — 제출 표식이 meta에 남아 다음
                 # 기동이 다시 제출한다(stop()과 같은 규칙, 신호 시점부터 적용)
-                if job_id is None or self._stopping or (
-                    self._stop_requested is not None and self._stop_requested()
-                ):
+                if job_id is None or self.shutting_down():
                     return
                 self.current_job_id = job_id
             # 잡 단위 예외 방벽 — execute_job이나 마감 경로(store.save의 OSError 등)에서
@@ -1084,6 +1137,8 @@ class Worker(threading.Thread):
                     continue
                 cancel = self.cancel_events.setdefault(job_id, threading.Event())
                 self._beat()
+                if self._leave_for_next_start(job, cancel):
+                    continue
                 if job.delete_requested or cancel.is_set():
                     self.store.finish(job, "canceled", "사용자에 의해 취소되었습니다")
                     if not job.delete_requested:
@@ -1104,6 +1159,8 @@ class Worker(threading.Thread):
                         if self.load_state is not None:
                             self.load_state["error"] = None  # 재시도 성공 — 옛 오류는 무효
                 except JobCanceled:
+                    if self._leave_for_next_start(job, cancel):
+                        continue
                     # 대기 중 사용자가 취소 — 오류가 아니라 취소로 마감
                     self.store.finish(job, "canceled", "사용자에 의해 취소되었습니다")
                     if not job.delete_requested:
@@ -1113,10 +1170,15 @@ class Worker(threading.Thread):
                     continue
                 except Exception as e:  # noqa: BLE001 — 로드 실패를 잡 오류로 변환
                     logger.exception("엔진 로드 실패")
+                    if self._leave_for_next_start(job, cancel):
+                        continue
                     if self.load_state is not None:
                         self.load_state["error"] = str(e)[:500]
                     self.store.finish(job, "error", f"모델 로드 실패: {e}"[:2000])
                     self.broker.publish(job_id, "error", {"message": job.error})
+                    continue
+                # 기다리는 사이 종료가 시작됐으면 준비됐어도 시작하지 않는다
+                if self._leave_for_next_start(job, cancel):
                     continue
                 with autorelease_pool(self._drains_objc_pool_per_job()):
                     execute_job(

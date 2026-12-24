@@ -1766,6 +1766,7 @@ _RUNNING = "Annual report of the evaluation consortium, internal use only"
     ("header", [60, 10, 900, 36], [_RUNNING]),
     ("header", [60, 10, 900, 36], ["Sheet 3", _RUNNING]),
     ("footer", [60, 300, 900, 330], [_RUNNING]),  # 본문 위에 찍힌 줄
+    ("footer", [60, 300, 900, 330], [_RUNNING, *_lines(9)[1:4]]),
 ])
 def test_a_running_line_that_is_printed_as_an_image_stays(tmp_path, place, box, sheet):
     """같은 자리에 그림으로 인쇄돼 원본 글자에는 없는 머리말·꼬리말 — 사이의 스캔 쪽에는 그 줄 말고

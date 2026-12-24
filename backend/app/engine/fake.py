@@ -31,10 +31,30 @@ _PAGE_MD = """## 페이지 {page} — {stem}
 
 수식 렌더 예시: \\( E = mc^2 \\)"""
 
+# 영어 페이지 — (블록 종류, bbox 0–999, 내용). 글과 좌표가 sample/sample.pdf 1쪽과 같아야
+# 번역 PDF 내보내기가 원본의 글자를 찾아 바꿀 수 있다. 마크다운과 raw_pages를 같은 정의에서 만든다.
+_ENGLISH_BLOCKS = (
+    ("title", (121, 72, 702, 107), "Unlimited-OCR End-to-End Sample"),
+    ("text", (121, 119, 586, 156),
+     "This document validates PDF to Markdown conversion, "
+     "including embedded figure extraction and table structure."),
+    ("image", (121, 178, 873, 477), ""),
+    ("text", (121, 495, 385, 514), "Table 1. Model configurations"),
+    ("table", (121, 521, 710, 595),
+     "<table><tr><td>Mode</td><td>base_size</td><td>image_size</td><td>crop</td></tr>"
+     "<tr><td>gundam</td><td>1024</td><td>640</td><td>true</td></tr>"
+     "<tr><td>base</td><td>1024</td><td>1024</td><td>false</td></tr></table>"),
+    ("text", (121, 674, 725, 692),
+     "The pricing follows \\( E = mc^2 \\) style notation and includes 3.3B parameters."),
+)
+
 
 class FakeEngine(OCREngine):
     name = "fake"
     page_template = _PAGE_MD
+    # 영어로 낼 페이지의 이미지 이름(확장자 제외, 예: page_0001). 번역 검증 하네스가 채운다 —
+    # 기본 데모 출력은 전부 한국어라 번역할 문장이 없다.
+    english_pages: frozenset[str] = frozenset()
 
     def __init__(self, device: str = "cpu", delay: float = 0.02) -> None:
         self.device = device
@@ -107,11 +127,17 @@ class FakeEngine(OCREngine):
             im = im.convert("RGB")
             w, h = im.size
             crop_box = (w // 8, h // 8, w // 2, h // 2)
+            english = image_path.stem in self.english_pages
+            if english:
+                x1, y1, x2, y2 = next(box for kind, box, _ in _ENGLISH_BLOCKS if kind == "image")
+                crop_box = (x1 * w // 999, y1 * h // 999, x2 * w // 999, y2 * h // 999)
             im.crop(crop_box).save(out_dir / "images" / img_name, quality=90)
             self._record_box(out_dir, img_name, crop_box, (w, h))
             overlay = im.copy()
             ImageDraw.Draw(overlay).rectangle(crop_box, outline=(220, 30, 30), width=4)
             overlay.save(out_dir / overlay_name, quality=85)
+        if english:
+            return self._english_page(img_name)
         md = self.page_template.format(page=page_idx + 1, stem=image_path.stem, img_ref=img_name)
         nx1, ny1, nx2, ny2 = (
             int(crop_box[0] / w * 999), int(crop_box[1] / h * 999),
@@ -121,6 +147,19 @@ class FakeEngine(OCREngine):
             f"<|det|>title [60, 30, 700, 80]<|/det|>페이지 {page_idx + 1} — {image_path.stem}\n"
             f"<|det|>image [{nx1}, {ny1}, {nx2}, {ny2}]<|/det|>\n"
             f"<|det|>text [60, 620, 930, 820]<|/det|>본문 텍스트 예시입니다. 수식 \\( E = mc^2 \\) 포함."
+        )
+        return md, raw
+
+    @staticmethod
+    def _english_page(img_name: str) -> tuple[str, str]:
+        def markdown(kind: str, content: str) -> str:
+            if kind == "image":
+                return f"![](images/{img_name})"
+            return f"## {content}" if kind == "title" else content
+
+        md = "\n\n".join(markdown(kind, content) for kind, _, content in _ENGLISH_BLOCKS)
+        raw = "\n".join(
+            f"<|det|>{kind} {list(box)}<|/det|>{content}" for kind, box, content in _ENGLISH_BLOCKS
         )
         return md, raw
 

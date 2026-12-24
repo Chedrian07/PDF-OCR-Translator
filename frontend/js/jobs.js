@@ -4,7 +4,7 @@ import {
   JOB_LIST_LIMIT_MAX, JOB_LIST_PAGE, appendJobPage, armTransition, clampReaderPage, fmtFullTime,
   fmtJobTime, groundAnnounce, jobListMoreLabel, jobListUrl, jobMatchesQuery, jobModelChip,
   jobNotices, jobQueryText, jobRowSignature, normalizeJobPage, parseViewerSearch, progressPhaseText,
-  rateLimitNotice, statusLabel, warningSegments,
+  rateLimitNotice, readableTranslation, resultChanged, statusLabel, warningSegments,
 } from './core.js';
 import { armTimers, el, state } from './state.js';
 import { h, isTerminal, localGet, localRemove, safeParse, showToast } from './ui.js';
@@ -17,7 +17,8 @@ import {
 } from './live.js';
 import { onJobError, startStream, teardownConnections } from './sse.js';
 import {
-  renderError, renderPartialResult, renderResult, renderRetry, retryKeptResult, showKeptResult,
+  refreshResult, renderError, renderPartialResult, renderReread, renderResult, renderRetry,
+  retryKeptResult, showKeptResult,
 } from './results.js';
 import {
   readerIsActive, readerLangKey, readerScrollBehavior, readerTotal, resetReaderForJob, setReaderPage,
@@ -92,7 +93,7 @@ async function refreshJobsOnce() {
     if (open) {
       syncOpenJobStatus(open);
     } else if (state.displayedStatus != null
-        && (state.jobQuery || (!page.hasMore && page.total != null))) {
+        && (state.jobQuery || state.reread || (!page.hasMore && page.total != null))) {
       // 목록이 전부인데 열린 잡이 없다 — 다른 탭·API가 지웠을 수 있다. 완료 잡은 SSE가 없어
       // 삭제 알림({deleted:true})을 받지 못하므로 상세를 한 번 물어 404면 화면을 닫는다.
       // 검색 중이면 이름이 맞지 않아 빠졌을 뿐일 수 있다 — 같은 상세로 상태를 따라간다.
@@ -104,7 +105,7 @@ async function refreshJobsOnce() {
 // 목록(또는 상세)이 알려 준 열린 잡의 상태를 화면에 맞춘다.
 function syncOpenJobStatus(open) {
   noteQueuePosition(open.status, open.queue_position);
-  updateHeaderChip(open.status);
+  updateHeaderChip(open.status, open.reread);
   el.jobTime.textContent = fmtJobTime(open.created_at); // 자정이 지나면 날짜가 붙는다
   // queued 동안은 SSE progress가 없어 이 5초 목록 폴링이 유일한 대기열 위치
   // 갱신원이다 — 진행 영역의 '대기중 · N번째' 문구도 여기서 함께 갱신한다.
@@ -118,12 +119,62 @@ function syncOpenJobStatus(open) {
   if (state.displayedStatus != null
       && isTerminal(open.status) && !isTerminal(state.displayedStatus)) {
     syncOpenJob();
-  } else if (isTerminal(state.displayedStatus) && !isTerminal(open.status)) {
-    followRestartedJob(); // 다른 탭에서 다시 시도했다
+  } else if (isTerminal(state.displayedStatus) && (open.status !== state.displayedStatus
+      || (open.status !== 'done' && finishedAgain(open)))) {
+    // 다른 탭에서 다시 시도했다 — 이 탭이 숨어 있거나 폴링 사이였으면 그사이 끝났을 수도 있다
+    followRestartedJob();
   } else if (open.status === state.displayedStatus) {
     if ('retryable' in open) renderRetry(open); // 번역이 끝나는 등으로 다시 시도할 수 있게 되거나 없게 된다
     if (open.status === 'error') retryKeptResult(open);
+    if (open.status === 'done') followDoneJob(open);
   }
+}
+
+function finishedAgain(job) {
+  const before = state.rendered && state.rendered.finished_at;
+  return !!before && !!job.finished_at && job.finished_at !== before;
+}
+
+// 열어 둔 끝난 작업을 따라간다 — 읽지 못한 쪽을 다시 읽는 동안의 진행과, 끝난 뒤의 새 결과.
+function followDoneJob(job) {
+  const before = state.rendered;
+  if (before && notesKey(before) !== notesKey(job)) {
+    renderJobWarnings(job);
+    state.rendered = { ...before, warnings: job.warnings, notices: job.notices };
+  }
+  const ended = !!state.reread && !job.reread;
+  const canceled = state.cancelRequestedFor === job.job_id;
+  renderReread(job.reread);
+  if (resultChanged(before, job)) refreshOpenResult();
+  else if (ended) {
+    showToast(canceled ? '다시 읽기를 멈췄습니다. 결과는 그대로입니다.'
+      : '새로 읽은 쪽이 없어 결과는 그대로입니다.', 'warn');
+  }
+}
+
+const notesKey = (job) => JSON.stringify(jobNotices(job));
+
+// 다른 요청(언어 전환 등)에 밀리거나 받지 못하면 다음 폴링이 다시 부른다 — state.rendered는
+// 새 결과를 그린 뒤에만 바뀐다.
+let resultRefresh = null;
+
+async function refreshOpenResult() {
+  const id = state.currentJobId;
+  if (resultRefresh === id) return;
+  resultRefresh = id;
+  let job = null;
+  const gen = state.openGen;
+  try { job = await fetchJob(id); } catch (_) { /* 다음 폴링에서 */ } finally { resultRefresh = null; }
+  if (!job || job.status !== 'done' || state.displayedStatus !== 'done'
+      || state.currentJobId !== id || state.openGen !== gen || state.opening) return;
+  const translated = readableTranslation(state) === 'done';
+  state.rendered = job;
+  renderJobWarnings(job);
+  renderRetry(job);
+  renderReread(job.reread);
+  updateHeaderChip(job.status, job.reread);
+  refreshResult(job);
+  showToast(`읽지 못했던 쪽을 다시 읽어 결과를 새로 고쳤습니다.${translated ? ' 번역은 다시 해야 합니다.' : ''}`);
 }
 
 async function followUnlistedJob(id) {
@@ -372,6 +423,8 @@ function jobReadButton(job, fname) {
   return read;
 }
 
+const chipClass = (status, reread) => `chip chip-${reread ? reread.status : status}`;
+
 function jobRowTime(job) {
   return `${job.workflow === 'markdown_zip' ? 'Markdown ZIP · ' : ''}${fmtJobTime(job.created_at)}`;
 }
@@ -382,7 +435,7 @@ export function jobListItem(job) {
   const fname = job.filename || '(이름 없음)';
 
   const name = h('span', { class: 'ji-name', text: fname, title: job.filename || '' });
-  const chip = h('span', { class: `chip chip-${status}`, text: statusLabel(job) });
+  const chip = h('span', { class: chipClass(status, job.reread), text: statusLabel(job) });
   const time = h('span', { class: 'ji-time muted', text: jobRowTime(job), title: fmtFullTime(job.created_at) });
   const sub = h('span', { class: 'ji-sub' }, chip, time);
   const warn = jobListWarnBadge(jobNotices(job).warnings.length);
@@ -435,7 +488,7 @@ export function updateJobListItem(item, job) {
   item.classList.toggle('active', job.job_id === state.currentJobId);
   row.name.textContent = fname;
   row.name.title = job.filename || '';
-  row.chip.className = `chip chip-${status}`;
+  row.chip.className = chipClass(status, job.reread);
   row.chip.textContent = statusLabel(job);
   row.time.textContent = jobRowTime(job);
   row.time.title = fmtFullTime(job.created_at);
@@ -561,6 +614,7 @@ export function closeDeletedJob(id, options = {}) {
     state.displayedStatus = null;
     state.displayedPhase = null;
     state.cancelRequestedFor = null;
+    state.reread = null;
     showEmptyState();
     syncJobHash(null); // 삭제된 잡을 가리키는 해시 정리
   }
@@ -586,9 +640,9 @@ export function showJobView() {
   el.jobView.hidden = false;
 }
 
-export function updateHeaderChip(status) {
-  el.jobChip.className = `chip chip-${status}`;
-  el.jobChip.textContent = statusLabel({ status, queue_position: state.queuePos });
+export function updateHeaderChip(status, reread = null) {
+  el.jobChip.className = chipClass(status, reread);
+  el.jobChip.textContent = statusLabel({ status, queue_position: state.queuePos, reread });
 }
 
 // 잡 JSON/진행 페이로드의 대기열 위치를 상태에 흡수. queued가 아니면 해제하고,
@@ -771,25 +825,36 @@ function showJob(job, intent) {
 
 /* ============================ 다시 시도 ============================ */
 
-// 열린 작업이 다시 대기열에 들어갔다 — 방금 접수한 작업처럼 처음부터 보인다.
+// 열린 작업이 다시 대기열에 들어갔다 — 방금 접수한 작업처럼 처음부터 보인다. 끝난 결과에서
+// 읽지 못한 쪽만 다시 읽는 것이면 보던 결과를 그대로 두고 진행 줄만 더한다.
 function showRestartedJob(job) {
   const focused = typeof document !== 'undefined'
     && [el.jobRetry, el.jobRetryPages].includes(document.activeElement);
-  closeViewer({ restoreFocus: false });
   state.jobs = state.jobs.map((row) => (row.job_id === job.job_id ? job : row));
+  if (job.reread && state.displayedStatus === 'done') {
+    jobListGen += 1; // 접수 전에 떠난 목록 응답이 다시 읽기가 끝난 것처럼 보이지 않게
+    renderJobList();
+    updateHeaderChip(job.status, job.reread);
+    followDoneJob(job);
+    if (focused) el.jobRereadStop.focus({ preventScroll: true });
+    renderRetry(job);
+    return;
+  }
+  closeViewer({ restoreFocus: false });
   showJob(job, { open: false, page: 1, lang: 'orig' });
-  if (focused) el.jobStop.focus({ preventScroll: true });
+  if (focused && !el.jobStop.hidden) el.jobStop.focus({ preventScroll: true });
 }
 
-// 끝난 것으로 보이는 열린 작업이 서버에서 다시 돌고 있으면 그 화면으로 넘어간다. 완료 직전에
-// 떠난 목록 응답일 수도 있으므로 상세로 확인한다.
+// 끝난 것으로 보이는 열린 작업이 서버에서 다시 돌고 있거나 이미 다시 끝났으면 그 화면으로
+// 넘어간다. 완료 직전에 떠난 목록 응답일 수도 있으므로 상세로 확인한다.
 async function followRestartedJob() {
   const id = state.currentJobId;
   const gen = state.openGen;
   let job;
   try { job = await fetchJob(id); } catch (_) { return; }
   if (state.currentJobId !== id || state.openGen !== gen || state.opening) return;
-  if (!isTerminal(job.status) && isTerminal(state.displayedStatus)) showRestartedJob(job);
+  if (!isTerminal(state.displayedStatus)) return;
+  if (job.status !== state.displayedStatus || job.reread || finishedAgain(job)) showRestartedJob(job);
 }
 
 function setRetryPending(on) {
@@ -858,6 +923,7 @@ export function renderJob(job) {
   state.currentWorkflow = job.workflow === 'markdown_zip' ? 'markdown_zip' : 'reader';
   state.displayedStatus = job.status;
   state.keptResult = null;
+  state.rendered = isTerminal(job.status) ? job : null;
   noteQueuePosition(job.status, job.queue_position);
 
   el.jobFilename.textContent = job.filename || '(이름 없음)';
@@ -865,7 +931,7 @@ export function renderJob(job) {
   el.viewerFilename.textContent = job.filename || '논문';
   el.jobTime.textContent = fmtJobTime(job.created_at);
   el.jobTime.title = fmtFullTime(job.created_at);
-  updateHeaderChip(job.status);
+  updateHeaderChip(job.status, job.reread);
 
   // 잡의 엔진/모델 메타 칩 — 완료 후에도 어떤 모델로 변환했는지 확인 가능.
   // 구버전 잡(필드 없음)은 칩 자체를 숨긴다.
@@ -920,6 +986,7 @@ export function renderJob(job) {
   }
   if (failed) renderError(job.error, false);
   renderRetry(job);
+  renderReread(job.reread);
   if (failed) showKeptResult(job);
 }
 
@@ -1088,22 +1155,35 @@ export function applyProgress(d) {
 
 export function setStopButton(status) {
   const running = status === 'queued' || status === 'running';
+  // 사라지는 [정지]에 있던 키보드 포커스는 작업 제목으로 — body로 빠지면 Tab이 화면 맨 위부터 돈다
+  if (!running && !el.jobStop.hidden && document.activeElement === el.jobStop) {
+    el.jobFilename.focus({ preventScroll: true });
+  }
   el.jobStop.hidden = !running;
   if (!running) return;
+  // disabled로 바꾸지 않는다 — 누른 버튼이 비활성이 되면 포커스가 body로 빠진다
   const canceling = state.cancelRequestedFor === state.currentJobId;
-  el.jobStop.disabled = canceling;
+  if (canceling) el.jobStop.setAttribute('aria-busy', 'true');
+  else el.jobStop.removeAttribute('aria-busy');
   el.jobStopLabel.textContent = canceling ? '취소 중…' : '정지';
+}
+
+// 지금 보이는 정지 버튼(헤더 또는 다시 읽기 진행 줄)을 취소 요청 상태에 맞춘다.
+function syncStop() {
+  if (state.reread) renderReread(state.reread);
+  else setStopButton(state.displayedStatus);
 }
 
 export async function requestCancel() {
   const id = state.currentJobId;
   if (!id) return;
   const gen = state.openGen;
-  const status = state.displayedStatus;
+  const status = state.reread ? state.reread.status : state.displayedStatus;
   if (state.opening || (status !== 'queued' && status !== 'running')) return;
+  if (state.cancelRequestedFor === id) return; // 이미 보냈다
 
   state.cancelRequestedFor = id;
-  setStopButton(status);
+  syncStop();
 
   let ok = false;
   let gone = false;
@@ -1118,13 +1198,15 @@ export async function requestCancel() {
     }
   } catch (_) { /* network error (본문 읽기 실패는 status 미상 — SSE·폴링이 마감한다) */ }
 
-  if (state.currentJobId !== id || state.openGen !== gen) return;
+  // 다시 읽는 동안에는 언어·탭을 바꿔도(openGen 증가) 같은 작업을 보고 있다
+  if (state.currentJobId !== id || (state.openGen !== gen && !state.reread)) return;
   if (gone) {
     removeJobFromList(id);
     teardownConnections();
     state.currentJobId = null;
     state.displayedStatus = null;
     state.displayedPhase = null;
+    state.reread = null;
     showEmptyState();
     syncJobHash(null); // 404로 사라진 잡 — 해시 정리
     showToast('해당 작업을 찾을 수 없습니다.', 'warn');
@@ -1132,8 +1214,12 @@ export async function requestCancel() {
   }
   if (!ok) {
     state.cancelRequestedFor = null;
-    setStopButton(state.displayedStatus);
+    syncStop();
     showToast('취소 요청에 실패했습니다.', 'error');
+    return;
+  }
+  if (state.reread) { // 끝난 결과는 그대로다 — 다시 읽기가 멈췄는지는 목록이 알려 준다
+    refreshJobs();
     return;
   }
   // 'canceling'(실행 중·모델 로딩 대기): 러너가 다음 확인 지점에서 마감하고 종료 SSE

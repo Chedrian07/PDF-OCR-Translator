@@ -73,7 +73,7 @@ _INK_PAD_PT = 1.0
 _RULE_TEXT_GAP_PT = 0.75
 _CELL_EDGE_PAD_PT = 2.0
 # 기운 표의 셀 사각형은 기울기만큼 높이를 이미 내줬고 괘선을 장애물로 세지 않는다.
-_TILT_RULE_TEXT_GAP_PT = 0.25
+_TILT_RULE_TEXT_GAP_PT = 0.4
 # baseline: 줄 띠에서 가로 투영이 정점의 이 비율 이상인 마지막 픽셀 줄. 그 아래는
 # 디센더(g·p·y의 가는 획)뿐이라 투영이 뚝 떨어진다.
 _BASELINE_DENSITY = 0.35
@@ -118,9 +118,8 @@ _TILT_STEP_PT = 0.4
 _TILT_MIN_STEP_PT = 0.15
 # 이웃한 덮개 조각이 겹치는 폭 — 딱 맞대면 안티앨리어싱된 이음매로 원문이 비친다.
 _TILT_LAP_PT = 0.5
-# 바로 세운 분석의 괘선 상자는 실제 선보다 1px(0.5pt) 넓다. 덮개는 그 여백의 절반까지 들어간다 —
-# 괘선에 닿은 디센더 끝이 덜 남는다.
-_TILT_RULE_MARGIN_PT = 0.25
+# 괘선 상자에서 가장 짙은 행의 이 비율에 못 미치는 행은 선이 아니라 상자의 여백이다.
+_RULE_CORE = 0.3
 
 
 @dataclass(frozen=True)
@@ -237,6 +236,8 @@ class _Tilt:
 class _TablePixels:
     """표 영역의 잉크·괘선 픽셀. 기울었으면 바로 세운 좌표다."""
 
+    gray: object                        # 렌더의 밝기(uint8)와 그 종이 밝기
+    background: int
     dark: object
     shade: object                       # 종이보다 짙은 만큼의 농도(uint8)
     hrule: object
@@ -586,15 +587,32 @@ def _tilted_rules(dark, gray, background: int, length: int):
     return rule
 
 
-def _touching(rule, inside, horizontal: bool):
-    """`inside`에 조금이라도 든 선분만 남긴 괘선 마스크."""
+def _rules_of_table(rule, inside, length: int):
+    """`inside`에 `length`px 이상 든 가로 선분만 남긴 괘선 마스크 — 나머지는 이웃의 선이다."""
     import numpy as np
 
     out = np.zeros_like(rule)
-    for x0, y0, x1, y1 in _rule_boxes(rule, horizontal):
-        if (rule[y0:y1, x0:x1] & inside[y0:y1, x0:x1]).any():
-            out[y0:y1, x0:x1] = rule[y0:y1, x0:x1]
+    for x0, y0, x1, y1 in _rule_boxes(rule, horizontal=True):
+        part = rule[y0:y1, x0:x1]
+        if (part & inside[y0:y1, x0:x1]).any(axis=0).sum() >= length:
+            out[y0:y1, x0:x1] = part
     return out
+
+
+def _drawn_rows(gray, background: int, y0: int, y1: int, x0: float, x1: float) -> tuple[int, int]:
+    """괘선 상자의 행 [y0, y1)에서 [x0, x1) 구간의 선이 실제로 그려진 행의 범위.
+
+    바로 세운 분석의 상자는 선보다 위아래로 1px쯤 넓다. 덮개가 상자 앞에서 멈추면 괘선에 닿은
+    디센더의 끝이 그 여백에 점처럼 남는다. 중앙값이라 디센더 자신은 세지 않는다.
+    """
+    import numpy as np
+
+    part = gray[y0:y1, max(0, int(x0)):max(1, math.ceil(x1))]
+    depth = background - np.median(part, axis=1)
+    drawn = np.flatnonzero(depth >= max(1.0, float(depth.max()) * _RULE_CORE))
+    if not len(drawn):
+        return y0, y1
+    return y0 + int(drawn[0]), y0 + int(drawn[-1]) + 1
 
 
 def _table_pixels(page, shown, slope: float = 0.0) -> _TablePixels | None:
@@ -678,8 +696,12 @@ def _table_pixels(page, shown, slope: float = 0.0) -> _TablePixels | None:
     else:
         # OCR 상자가 기운 표의 모서리를 자르면 괘선과 글자가 상자 밖으로 이어진다. 괘선은 상자
         # 밖까지 따라가고, 맨 위와 맨 아래 괘선 사이는 상자 밖이어도 표다.
-        hrule = _touching(_tilted_rules(dark, gray, background, h_length), inside, True)
-        vrule = _touching(_tilted_rules(dark.T, gray.T, background, v_length).T, inside, False)
+        hrule = _rules_of_table(
+            _tilted_rules(dark, gray, background, h_length), inside, h_length,
+        )
+        vrule = _rules_of_table(
+            _tilted_rules(dark.T, gray.T, background, v_length), inside.T, v_length,
+        ).T
         rule_rows = np.flatnonzero(hrule.any(axis=1))
         if len(rule_rows):
             first, last = int(rule_rows[0]), int(rule_rows[-1]) + 1
@@ -689,7 +711,7 @@ def _table_pixels(page, shown, slope: float = 0.0) -> _TablePixels | None:
         dark &= inside
         shade[~inside] = 0
     return _TablePixels(
-        dark, shade, hrule, vrule, (table_x0, table_y0, table_x1, table_y1),
+        gray, background, dark, shade, hrule, vrule, (table_x0, table_y0, table_x1, table_y1),
         origin_x, origin_y, tilt,
     )
 
@@ -882,7 +904,6 @@ def _estimate_grid(page, table_rect, cells, rows: int, cols: int) -> RasterTable
             aligns.append(0)
 
     # 9) 조판 사각형과 덮개. 괘선은 셀 안쪽으로 들어온 것만 잘라 낸다.
-    # 바로 세운 분석의 괘선 상자는 이미 1px 키운 것이다.
     rule_gap = (_RULE_TEXT_GAP_PT if tilt is None else _TILT_RULE_TEXT_GAP_PT) * _ZOOM
     edge = _CELL_EDGE_PAD_PT * _ZOOM
     pad = _INK_PAD_PT * _ZOOM
@@ -906,6 +927,10 @@ def _estimate_grid(page, table_rect, cells, rows: int, cols: int) -> RasterTable
                 or ry1 + rule_gap <= lo_y or ry0 - rule_gap >= hi_y
             ):
                 continue
+            if tilt is not None:
+                ry0, ry1 = _drawn_rows(
+                    pixels.gray, pixels.background, ry0, ry1, max(rx0, x0), min(rx1, x1),
+                )
             if (ry0 + ry1) / 2 < center_y:
                 lo_y = max(lo_y, ry1 + rule_gap)
             else:
@@ -916,6 +941,10 @@ def _estimate_grid(page, table_rect, cells, rows: int, cols: int) -> RasterTable
                 or rx1 + rule_gap <= lo_x or rx0 - rule_gap >= hi_x
             ):
                 continue
+            if tilt is not None:
+                rx0, rx1 = _drawn_rows(
+                    pixels.gray.T, pixels.background, rx0, rx1, max(ry0, y0), min(ry1, y1),
+                )
             if (rx0 + rx1) / 2 < center_x:
                 lo_x = max(lo_x, rx1 + rule_gap)
             else:
@@ -949,7 +978,7 @@ def _estimate_grid(page, table_rect, cells, rows: int, cols: int) -> RasterTable
             min(float(x1), box[2] + pad), min(float(y1), box[3] + pad),
         ]
         # 기운 덮개 조각은 띠를 `step`만큼 넘으므로 괘선 앞에서 그만큼 먼저 멈춘다.
-        step = stop = 0.0
+        step = 0.0
         if tilt is not None:
             step = min([_TILT_STEP_PT * _ZOOM] + [
                 max(gap, _TILT_MIN_STEP_PT * _ZOOM)
@@ -958,27 +987,36 @@ def _estimate_grid(page, table_rect, cells, rows: int, cols: int) -> RasterTable
                 for gap in (box[1] - ry1, ry0 - box[3])
                 if gap > -(ry1 - ry0)
             ])
-            stop = step - _TILT_RULE_MARGIN_PT * _ZOOM
         for rx0, ry0, rx1, ry1 in hrules:
             if (
                 rx1 <= cover[0] or rx0 >= cover[2]
-                or ry1 + stop <= cover[1] or ry0 - stop >= cover[3]
+                or ry1 + step <= cover[1] or ry0 - step >= cover[3]
             ):
                 continue
+            if tilt is not None:
+                ry0, ry1 = _drawn_rows(
+                    pixels.gray, pixels.background, ry0, ry1,
+                    max(rx0, cover[0]), min(rx1, cover[2]),
+                )
             if (ry0 + ry1) / 2 < center_y:
-                cover[1] = max(cover[1], float(ry1) + stop)
+                cover[1] = max(cover[1], float(ry1) + step)
             else:
-                cover[3] = min(cover[3], float(ry0) - stop)
+                cover[3] = min(cover[3], float(ry0) - step)
         for rx0, ry0, rx1, ry1 in vrules:
             if (
-                rx1 + stop <= cover[0] or rx0 - stop >= cover[2]
+                rx1 + step <= cover[0] or rx0 - step >= cover[2]
                 or ry1 <= cover[1] or ry0 >= cover[3]
             ):
                 continue
+            if tilt is not None:
+                rx0, rx1 = _drawn_rows(
+                    pixels.gray.T, pixels.background, rx0, rx1,
+                    max(ry0, cover[1]), min(ry1, cover[3]),
+                )
             if (rx0 + rx1) / 2 < center_x:
-                cover[0] = max(cover[0], float(rx1) + stop)
+                cover[0] = max(cover[0], float(rx1) + step)
             else:
-                cover[2] = min(cover[2], float(rx0) - stop)
+                cover[2] = min(cover[2], float(rx0) - step)
         if cover[2] <= cover[0] or cover[3] <= cover[1]:
             ink_rects.append(None)
             cover_rects.append(())

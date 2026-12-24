@@ -46,6 +46,13 @@ _KO_TENS = ("", "열|십", "스물|스무|이십", "서른|삼십", "마흔|사�
             "예순|육십", "일흔|칠십", "여든|팔십", "아흔|구십")
 
 
+# 숫자 없이 쓰는 큰 수 — `1 million` → `백만`, `1,000` → `천`
+_KO_BARE = {
+    100: "백", 10**3: "천", 10**4: "만", 10**5: "십만", 10**6: "백만", 10**7: "천만",
+    10**8: "일?억", 10**12: "일?조",
+}
+
+
 @dataclass
 class _Number:
     """본문의 수 하나. values는 가능한 해석, plain은 단위를 떼고 읽은 값."""
@@ -193,6 +200,9 @@ def numbers_differ(source: str, output: str, *, repeated: bool = False) -> bool:
         if len(number.parts) > 1 and (apart if number.values else loose.keys()) >= set(number.parts):
             continue
         if number.ordinal and re.search(_KO_TENS[number.ordinal // 10], output):
+            continue
+        words = [_KO_BARE[value] for value in number.values if value in _KO_BARE]
+        if words and re.search(rf"(?<![\d가-힣])(?:{'|'.join(words)})", output):
             continue
         return True
     return False

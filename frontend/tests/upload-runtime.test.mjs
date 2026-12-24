@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
+import { UPLOAD_RESPONSE_TIMEOUT_MS } from '../js/api.js';
 import { EL_IDS, el, state } from '../js/state.js';
 import { handleUpload } from '../js/upload.js';
 import { installFakeDom, mount } from './helpers/fake-dom.mjs';
@@ -65,8 +66,10 @@ for (const [event, status, body] of [
 ]) {
   test(`uncertain upload cannot be immediately submitted again (${event} ${status || ''})`, async (t) => {
     const { requests, lists } = setup(t, ['ambiguous.pdf']);
+    if (event === 'timeout') t.mock.timers.enable({ apis: ['setTimeout'] });
     const pending = handleUpload();
     if (event === 'abort') el.uploadCancel.onclick();
+    else if (event === 'timeout') t.mock.timers.tick(UPLOAD_RESPONSE_TIMEOUT_MS);
     else requests[0].end(event, status, body);
     await pending;
     assert.match(el.uploadError.textContent, /접수 여부 미확인/);

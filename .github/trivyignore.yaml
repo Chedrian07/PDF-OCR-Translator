@@ -1,6 +1,6 @@
 # release.yml이 push 전에 돌리는 trivy 이미지 스캔(HIGH/CRITICAL, 수정판 있는 것만)과
-# model-image.yml의 SGLang 이미지 스캔이 쓰는 수용 목록이다. 항목마다 이유와 재검토 기한(expired_at)을 둔다 — 기한이 지나면 무시가
-# 풀려 릴리스가 실패하므로 그 전에 다시 판단한다. purls로 지금 고정한 버전에만 건다:
+# model-image.yml의 SGLang 이미지 스캔이 쓰는 수용 목록이다. 항목마다 이유와 재검토
+# 기한(expired_at)을 둔다 — 기한이 지나면 무시가 풀려 릴리스가 실패하므로 그 전에 다시 판단한다. purls로 지금 고정한 버전에만 건다:
 # 버전을 올리면 이 무시는 자동으로 무효가 된다.
 #
 # transformers 4.57.1: 벤더 모델 코드(backend/app/vendor/unlimited_ocr2)가 4.57.1 API에

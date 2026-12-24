@@ -4258,6 +4258,9 @@ def _process_pages(fitz, doc, trans_pages, orig_pages, fonts, result, misregiste
         opage = orig_pages.get(pno)
         if not isinstance(pno, int) or not (1 <= pno <= doc.page_count) or opage is None:
             continue
+        # 앞에서 읽은 쪽(등록 판정·이전 쪽)의 글꼴·이미지 캐시를 비운다. 리소스를 쪽마다 따로 든
+        # 200쪽 합본에서 빌드 201 → 171초, 최대 메모리 409 → 279MB이고 출력은 같다.
+        fitz.TOOLS.store_shrink(100)
         try:
             _process_page(fitz, doc[pno - 1], pno, tpage, opage, fonts, result, misregistered)
         except PdfExportError:

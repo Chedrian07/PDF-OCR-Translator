@@ -171,8 +171,10 @@ def test_a_bibliography_in_one_list_keeps_the_source(tmp_path, cfg, entries, mar
     ["J. Smith and A. Doe contributed equally to this work, 2021."],
     ["T. Brown acknowledges support from the Harbor Trust (2019)."],
     ["He et al. (2016) introduced deeper maps. Huang et al. (2017) connected every map to all later maps."],
+    ["The station complies with the Water Act, 2014.", "Inspections follow the River Act, 2018.",
+     "Spare parts appear in the Pump Catalog, 2021."],
 ], ids=["dated prose", "release words", "release dates", "product releases", "author sentence",
-        "funding sentence", "cited authors"])
+        "funding sentence", "cited authors", "dated statements"])
 @pytest.mark.parametrize("separate", [True, False])
 @pytest.mark.parametrize("layout", [True, False])
 def test_dated_body_text_is_translated_everywhere(tmp_path, cfg, lines, separate, layout):  # noqa: F811
@@ -229,6 +231,23 @@ def test_line_breaks_do_not_turn_body_text_into_entries(tmp_path, cfg, width, la
     assert report["reference_rule"]["md_only"] == report["reference_rule"]["layout_only"] == 0
     # 제목 다섯·본문 여섯, layout은 References 제목도 옮긴다
     assert client.unit_calls == (12 if layout else 11)
+
+
+@pytest.mark.parametrize("lines", [
+    ["The station complies with the Water Act, 2014.",
+     "Inspections follow the schedule set by the River Authority, 2018.",
+     "Spare parts appear in the Pump Catalog, 2021."],
+    ["First crane delivered (2002).", "North quay opened (2004).", "Remote control introduced (2015)."],
+], ids=["statements", "milestones"])
+@pytest.mark.parametrize("mark", ["{line}", "- {line}", "{n}. {line}"], ids=["one paragraph", "bullets", "numbers"])
+@pytest.mark.parametrize("layout", [True, False])
+def test_one_dated_sentence_per_line_is_translated(tmp_path, cfg, lines, mark, layout):  # noqa: F811
+    _write_list(tmp_path, "Reference", [mark.format(n=n, line=line) for n, line in enumerate(lines, 1)], layout=layout)
+    markdown, blocks, report, client = _run(tmp_path, cfg)
+    assert [line for line in lines if line in markdown or line in "\n".join(blocks)] == []
+    assert "references" not in report["skip_reasons"]
+    # 문서 제목·본문·장 제목, 이어진 줄은 Markdown에서 유닛 하나, layout에서 블록마다 하나다
+    assert client.unit_calls == 3 + (len(lines) if layout else 1)
 
 
 def test_undated_entries_between_others_keep_the_source(tmp_path, cfg):  # noqa: F811

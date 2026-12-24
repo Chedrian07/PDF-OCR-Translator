@@ -26,6 +26,7 @@ from pathlib import Path
 
 from .artifacts import layout_has_text_blocks
 from .fidelity import normalize as _comparable_text
+from .layout import CONTROL_TAG
 from .page_index import write_index
 
 logger = logging.getLogger(__name__)
@@ -36,7 +37,7 @@ _GLOBAL_IMAGE = re.compile(r"!\[\]\(images/(p\d+_(?:x\d+_)?\d+\.jpg)\)")
 _FILE_MULTI = re.compile(r"^page_(\d+)_(\d+)\.jpg$")
 _FILE_SINGLE = re.compile(r"^(\d+)\.jpg$")
 _BOXES_FILE = re.compile(r"^result_with_boxes_(\d+)\.jpg$")
-_SPECIAL_TOKEN = re.compile(r"<\|[^|>]{0,64}\|>")
+_SPECIAL_TOKEN = re.compile(r"<\|[^|>]{0,64}\|>")  # 원본 대조용 정규화 전용 — 본문은 CONTROL_TAG만 지운다
 # 코드펜스(``` / ~~~) 여닫이 줄 — 최대 3칸 들여쓰기까지 펜스로 인정(CommonMark)
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 # 렌더 단계가 남긴 경고를 잡 경고로 승계할 때의 상한 (runner의 40칸 예산 보호)
@@ -372,7 +373,7 @@ def _neutralize_separator(page_md: str, page_separator: str) -> str:
 
 
 def _clean(page_md: str, page_separator: str = "") -> str:
-    page_md = _SPECIAL_TOKEN.sub("", page_md).strip()
+    page_md = CONTROL_TAG.sub("", page_md).strip()
     # 홀로 있는 CR은 Markdown 파서만 줄바꿈으로 센다 — 번역 조립의 줄 범위가 밀린다
     page_md = re.sub(r"\r(?!\n)", "\n", page_md)
     if page_separator:

@@ -295,7 +295,10 @@ async function syncEndedJob(ended) {
     return;
   }
   if (job && job.status !== shown) return;
-  if (job) renderRetry(job);
+  if (job) {
+    state.rendered = job;
+    renderRetry(job);
+  }
   if (shown === 'error') showKeptResult(job || ended);
 }
 

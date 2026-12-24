@@ -42,6 +42,7 @@ from .merge import (
     CompletedPrefix,
     IncrementalMerger,
     keep_leading_pages,
+    load_title_levels,
     split_pages,
 )
 from . import artifacts, pdf_worker, rerun
@@ -195,7 +196,7 @@ def _piece_is_foreign(
 
 def _page_from_slots(
     merger: IncrementalMerger, raws: list[str], start_page: int, sources: list[int],
-    page: int, page_dir: Path,
+    page: int, page_dir: Path, title_levels: list[list],
 ) -> ChunkResult:
     """청크의 sources번째 모델 페이지들을 물리 페이지 page의 결과로 꾸린다(없으면 빈 페이지).
 
@@ -241,6 +242,9 @@ def _page_from_slots(
     (page_dir / "boxes.json").write_text(json.dumps(boxes), encoding="utf-8")
     raw = "\n".join(raws[k] for k in sources)
     (page_dir / "raw_pages.json").write_text(json.dumps({"pages": [raw]}), encoding="utf-8")
+    if title_levels:
+        levels = [level for k in sources if k < len(title_levels) for level in title_levels[k]]
+        (page_dir / "title_levels.json").write_text(json.dumps([levels]), encoding="utf-8")
     return ChunkResult(page_dir, page, 1, "\n\n".join(parts), single=True)
 
 
@@ -1419,7 +1423,7 @@ def execute_job(
                 return [
                     (check, _page_from_slots(
                         merger, raws, start_page, sources[page - start_page], page,
-                        work_dir / "order" / f"page_{page:04d}",
+                        work_dir / "order" / f"page_{page:04d}", load_title_levels(work_dir),
                     ))
                     for page, check in after.items()
                 ]

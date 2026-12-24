@@ -32,6 +32,7 @@ from .flight import SingleFlight
 from .glossary import Glossary, build_glossary
 from .masking import (
     _TOKEN_RE,
+    drop_joined_quote_marks,
     is_degenerate_repetition,
     is_table,
     mask,
@@ -524,12 +525,12 @@ class _TranslationRun:
         return self.cfg.max_output_tokens
 
     def _run_pass(
-        self, prompt: str, max_toks: int, mapping: dict, masked: str = "",
+        self, prompt: str, max_toks: int, mapping: dict, masked: str = "", kind: str = "",
     ) -> tuple[str, list, list, int, str]:
         """complete → sanitize → unmask 한 번. (복원문, missing, dup, 치환건수, 정리된_원출력).
 
         masked(마스킹된 원문)를 주면 원문 산문에 원래 있던 `<t1`류 문자열을 잔여 플레이스
-        홀더로 오인하지 않는다(translate-llm-9).
+        홀더로 오인하지 않는다(translate-llm-9). kind는 md 유닛의 블록 종류다.
         """
         self.usage.add_call()
         raw = self.client.complete(prompts.SYSTEM_TRANSLATE, prompt, max_tokens=max_toks)
@@ -540,6 +541,8 @@ class _TranslationRun:
             self.timeout_streak = 0  # 엔드포인트가 살아 있다 — 연속 시간 초과 집계를 되돌린다
         clean, sc = sanitize_translation(raw, masked, mapping)
         restored, missing, dup = unmask(clean, mapping, masked)
+        if kind in ("list", "blockquote") and not missing and not dup:
+            restored = unmask(drop_joined_quote_marks(clean, mapping), mapping, masked)[0]
         return restored, missing, dup, sc, clean
 
     def _note_timeout(self, exc: TranslateTimeout) -> None:
@@ -665,7 +668,7 @@ class _TranslationRun:
             unit_kind=unit_kind,
         )
         try:
-            restored, missing, dup, sc, clean = self._run_pass(prompt, max_toks, mapping, masked)
+            restored, missing, dup, sc, clean = self._run_pass(prompt, max_toks, mapping, masked, md_kind)
         except TranslateError:
             return None
         stats["sanitized"] += sc
@@ -676,7 +679,7 @@ class _TranslationRun:
             return None
         try:
             rprompt = prompts.build_repair_prompt(masked, clean, missing + dup)
-            r_restored, r_missing, r_dup, r_sc, _ = self._run_pass(rprompt, max_toks, mapping, masked)
+            r_restored, r_missing, r_dup, r_sc, _ = self._run_pass(rprompt, max_toks, mapping, masked, md_kind)
             stats["sanitized"] += r_sc
             if not self._rejected(src, r_restored, r_missing, r_dup, mapping, md_kind):
                 stats.setdefault("fragments", []).append((src, r_restored))
@@ -817,7 +820,9 @@ class _TranslationRun:
         #    분할하면 반쪽은 예산 안에 들고 생성도 짧아진다(종전엔 잡 전체 실패).
         rejection = ""
         try:
-            restored, missing, dup, sc, clean = self._run_pass(prompt, max_toks, mapping, masked)
+            restored, missing, dup, sc, clean = self._run_pass(
+                prompt, max_toks, mapping, masked, _md_kind(u),
+            )
         except TranslateUnitRejected as e:
             if not self._may_degrade(e):
                 raise
@@ -849,7 +854,9 @@ class _TranslationRun:
         if not rejection and _repair_worthy(masked, clean, missing, dup):
             try:
                 rprompt = prompts.build_repair_prompt(masked, clean, missing + dup)
-                r_restored, r_missing, r_dup, r_sc, _ = self._run_pass(rprompt, max_toks, mapping, masked)
+                r_restored, r_missing, r_dup, r_sc, _ = self._run_pass(
+                    rprompt, max_toks, mapping, masked, _md_kind(u),
+                )
                 stats["sanitized"] += r_sc
                 if not self._rejected(u.src, r_restored, r_missing, r_dup, mapping, _md_kind(u)):
                     stats["repaired"] = 1

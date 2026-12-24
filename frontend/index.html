@@ -414,6 +414,16 @@
                 <span id="viewer-translate-error" class="translate-error viewer-only" role="status" hidden></span>
                 <!-- 번역 전 CTA — 기존 번역 시작 경로(startTranslate)로 위임 (JS가 표시/숨김) -->
                 <button id="reader-translate-btn" class="btn btn-primary reader-cta" type="button" hidden>한국어로 읽기</button>
+                <!-- 본문에서 찾기 — 레일은 현재 페이지 주변만 그려 브라우저의 찾기로는 나머지를 못 찾는다 -->
+                <div id="reader-find" class="reader-find" role="search">
+                  <input id="reader-find-input" type="search" placeholder="본문에서 찾기" aria-label="현재 언어의 본문에서 찾기"
+                         title="현재 언어의 본문 전체에서 찾습니다 (수식 제외). Enter 다음 · Shift+Enter 이전"
+                         maxlength="200" autocomplete="off" spellcheck="false" enterkeyhint="search">
+                  <span id="reader-find-status" class="reader-find-status" role="status"></span>
+                  <button id="reader-find-clear" class="icon-btn-sm" type="button" aria-label="찾는 말 지우기" title="찾는 말 지우기" hidden></button>
+                  <button id="reader-find-prev" class="pager-btn" type="button" aria-label="이전 결과" title="이전 결과 (Shift+Enter)" disabled>▲</button>
+                  <button id="reader-find-next" class="pager-btn" type="button" aria-label="다음 결과" title="다음 결과 (Enter)" disabled>▼</button>
+                </div>
               </div>
               <!-- 읽은 분량 표시 — 연속 스크롤에서 현재 위치를 한눈에 (JS가 폭 갱신) -->
               <div class="reader-progress" aria-hidden="true">

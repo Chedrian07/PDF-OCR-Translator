@@ -5,6 +5,7 @@ OCR 레이아웃의 논리 줄과 원문 PDF의 시각 줄이 어긋나는 블�
 """
 from __future__ import annotations
 
+import logging
 import math
 import re
 from collections.abc import Callable
@@ -15,6 +16,9 @@ from ..pdf import quiet_fitz
 from .geometry import _rect_overlap_area
 from .models import _LineSegment, _SourceSpan, _TextPaint
 from .text import _plain_text
+
+# 패키지로 쪼개기 전과 같은 로거 이름을 유지한다(핸들러·필터 설정 호환).
+logger = logging.getLogger(__package__)
 
 
 def _block_rect(fitz, page, bbox):
@@ -44,15 +48,74 @@ _BLANK_SPAN_CHARS = (
 _STACKED_ORIGIN_EM = 0.3
 
 
-def _source_span_records(fitz, page) -> list[_SourceSpan]:
-    """페이지 텍스트 span과 소유권·스타일 판정에 필요한 메타를 읽는다."""
-    out: list[_SourceSpan] = []
+def _page_fields(fitz, page) -> list[tuple[object, bool]]:
+    """페이지에 보이는 양식 필드 — `(비회전 사각형, 체크 상자·라디오 단추인가)` 목록."""
+    fields: list[tuple[object, bool]] = []
+    mu = fitz.mupdf
+    try:
+        # page.widgets()는 필드마다 속성을 모두 읽어 필드 400개인 쪽에서 0.36초가 걸린다.
+        widget = mu.pdf_first_widget(mu.pdf_page_from_fz_page(page.this))
+        while widget.m_internal:
+            rect = fitz.Rect(mu.pdf_bound_annot(widget)) * page.derotation_matrix
+            rect.normalize()
+            if not (rect.is_empty or mu.pdf_annot_flags(widget) & fitz.PDF_ANNOT_IS_HIDDEN):
+                fields.append((rect, mu.pdf_widget_type(widget) in (
+                    fitz.PDF_WIDGET_TYPE_CHECKBOX, fitz.PDF_WIDGET_TYPE_RADIOBUTTON,
+                )))
+            widget = mu.pdf_next_widget(widget)
+    except Exception:  # noqa: BLE001 — 손상된 필드가 내보내기를 막지 않는다
+        logger.warning("PDF 내보내기: 양식 필드를 모두 읽지 못함", exc_info=True)
+    return fields
+
+
+def _page_text_blocks(fitz, page) -> tuple[list[dict], list[dict]]:
+    """(페이지 글자, 양식 필드의 글자) rawdict 블록.
+
+    한 번에 뽑으면 라벨 'Name:'과 바로 옆 필드의 값이 한 span으로 이어져 가를 수 없다.
+    """
     try:
         # rawdict — dict와 같은 구조에 글자별 원점이 붙는다(비용 같음, 실측 25쪽 0.16 s).
         # 세로로 쌓인 span(_STACKED_ORIGIN_EM)은 글자 원점으로만 알 수 있다.
-        blocks = page.get_text("rawdict").get("blocks", ())
+        if page.first_widget is None:
+            return page.get_text("rawdict").get("blocks", []), []
+        mu = fitz.mupdf
+        area = page.rect * page.derotation_matrix
+        area.normalize()
+
+        def extract(*runs) -> list[dict]:
+            textpage = mu.FzStextPage(mu.FzRect(*area))
+            device = mu.fz_new_stext_device(textpage, mu.FzStextOptions(fitz.TEXTFLAGS_RAWDICT))
+            for run in runs:
+                run(page.this, device, mu.FzMatrix(*page.derotation_matrix), mu.FzCookie())
+            mu.fz_close_device(device)
+            return fitz.TextPage(textpage).extractRAWDICT().get("blocks", [])
+
+        return (
+            extract(mu.fz_run_page_contents, mu.fz_run_page_annots),
+            extract(mu.fz_run_page_widgets),
+        )
     except Exception:  # noqa: BLE001 — 텍스트 레이어가 없으면 빈 목록
-        return out
+        return [], []
+
+
+def _source_span_records(fitz, page) -> list[_SourceSpan]:
+    """페이지 텍스트 span과 소유권·스타일 판정에 필요한 메타를 읽는다.
+
+    양식 필드의 값은 `field`로 표시한다. 체크 상자의 표시는 글이 아니라서 뺀다.
+    """
+    blocks, field_blocks = _page_text_blocks(fitz, page)
+    records = _span_records(fitz, blocks)
+    if field_blocks:
+        marks = [rect for rect, is_mark in _page_fields(fitz, page) if is_mark]
+        records.extend(
+            replace(span, field=True) for span in _span_records(fitz, field_blocks)
+            if not any(rect.contains((span.rect.tl + span.rect.br) / 2) for rect in marks)
+        )
+    return records
+
+
+def _span_records(fitz, blocks) -> list[_SourceSpan]:
+    out: list[_SourceSpan] = []
     for block in blocks:
         for line in block.get("lines", ()):
             raw_dir = line.get("dir") or (1.0, 0.0)

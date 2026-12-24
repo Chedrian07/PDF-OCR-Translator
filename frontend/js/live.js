@@ -476,7 +476,7 @@ export function appendPreviewFragment(html, withSep) {
   return nodes;
 }
 
-// 413(서버 본문 상한 256KiB) 또는 연속 실패 시 라이브 프리뷰를 중단하고 원인에 맞는
+// 413(서버 본문 상한 96KiB) 또는 연속 실패 시 라이브 프리뷰를 중단하고 원인에 맞는
 // 한 줄 안내를 남긴다(일시 장애 중단에 '문서가 커서'라고 표시하지 않도록).
 // 429(레이트리밋·동시 렌더 상한)는 실패가 아니다 — Retry-After만큼 쉬고 이어 간다.
 // 잡 완료 후 결과 탭(/html) 렌더는 이와 무관하게 기존 경로로 동작한다.
@@ -494,7 +494,7 @@ export function stopLivePreview(message) {
 // Throttled, latest-wins (queue of 1): at most one cycle in flight; tokens
 // arriving mid-flight mark it dirty and exactly one follow-up is scheduled.
 // 증분 렌더: 확정 페이지는 최초 1회만 POST해 HTML을 캐시하고, 이후에는
-// 미확정 꼬리만 재전송한다 — 누적 전체 재전송(O(n²)·256KiB 413 루프)을 피한다.
+// 미확정 꼬리만 재전송한다 — 누적 전체 재전송(O(n²)·96KiB 413 루프)을 피한다.
 // 백로그(중간에 연 잡의 확정 페이지들)는 몇 장씩 겹쳐 보내고 받은 순서대로 바로
 // 반영한다 — 실패하면 그 앞까지는 남기고 다음 사이클이 실패한 페이지부터 잇는다.
 export async function runPreviewRender() {

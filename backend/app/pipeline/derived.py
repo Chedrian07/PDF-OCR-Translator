@@ -24,9 +24,10 @@ import sys
 import tempfile
 import threading
 import time
+import typing
 from pathlib import Path
 
-from . import artifacts, pdf_worker
+from . import artifacts, pdf_worker, publication
 from .publication import output_dir
 from ..storage import atomic_json
 from .pdf import render_pdf_pages
@@ -232,6 +233,7 @@ def export_wait_budget(seconds: float | None = None):
             _EXPORT_WAIT.remaining = None
             _EXPORT_WAIT.waited = 0.0
             _release_request_place()
+            _start_queued_warm()
 
 
 @contextlib.contextmanager
@@ -441,6 +443,7 @@ def _job_render_guard(job_id: str, *, request: bool = True):
                 else:
                     _JOB_LOCK_REFS.pop(job_id, None)
                 _evict_idle_job_locks()
+            _start_queued_warm()
 
 
 def _evict_idle_job_locks() -> None:
@@ -456,7 +459,10 @@ def _evict_idle_job_locks() -> None:
 
 # ── facsimile 검증 메모 ───────────────────────────────────────────────────
 def _forget_job_caches(job_id: str) -> None:
-    """잡 삭제 시 프로세스 내 파생 캐시(락·검증 메모)를 함께 버린다."""
+    """잡 삭제 시 프로세스 내 파생 캐시(락·검증 메모)와 줄 선 예열을 함께 버린다."""
+    with _WARM_GUARD:
+        for key in [k for k in _WARM_QUEUE if k[0] == job_id]:
+            del _WARM_QUEUE[key]
     with _FACSIMILE_LOCKS_GUARD:
         if not _JOB_LOCK_REFS.get(job_id):
             _FACSIMILE_LOCKS.pop(job_id, None)
@@ -1134,36 +1140,56 @@ def _try_facsimile_pages(
 # 두면 그 대기가 클릭에서 사라진다.
 #
 # 예열은 **사용자 요청을 밀어내면 안 된다**. 그래서
-#  - 슬롯·락을 즉시 얻지 못하면 조용히 포기한다(대기 예산 0). 클릭이 직접
-#    만들면 되고, 예열이 큐를 잡고 있다가 진짜 클릭을 503으로 만들지 않는다.
+#  - 슬롯·락을 즉시 얻지 못하면 그 자리에서 기다리지 않고 물러난다(대기 예산 0).
+#    예열이 큐를 잡고 있다가 진짜 클릭을 503으로 만들지 않는다. 물러난 예열은
+#    _WARM_QUEUE에 남았다가, 기다리는 요청이 없고 자리가 비었을 때 다시 돈다. 예전에는
+#    버려서, 두 번역이 잇달아 끝나면 두 번째 문서는 첫 클릭이 빌드 전체를 기다렸다.
 #  - (job, lang)마다 하나만 돈다. 번역 완료와 폰트 백필이 연달아 예열을
 #    부탁해도 빌드는 한 번이다.
 #  - 다만 예열이 **도는 중에** 들어온 부탁은 버리지 않는다(dirty). 그 부탁은 진행
 #    중 빌드가 이미 읽은 입력보다 새 입력(방금 끝난 재번역 등) 때문에 왔을 수 있다 —
 #    예전에는 조용히 버려져 옛 번역 PDF가 다음 무효화 전까지 캐시로 남았다. 진행 중
 #    예열이 끝나면 한 번 더 돈다(캐시가 이미 최신이면 그 회차는 즉시 끝난다).
+class _WarmRequest(typing.NamedTuple):
+    job: object
+    lang: str
+    settings: object
+    build: object
+    writers: object | None
+    stopping: typing.Callable[[], bool] | None
+
+
 _WARM_INFLIGHT: set[tuple[str, str]] = set()
 # A second request may refer to a newer published run. Coalesce requests
 # while remembering which immutable output directory must be warmed next.
-_WARM_DIRTY: dict[tuple[str, str], tuple] = {}
+_WARM_DIRTY: dict[tuple[str, str], _WarmRequest] = {}
+# 자리를 얻지 못하고 물러난 예열(온 순서). 잡·언어마다 마지막 부탁 하나뿐이고, 여기 있는 동안은
+# _WARM_INFLIGHT에 없다 — 그 문서를 누른 클릭은 예열을 기다리지 않고 직접 만든다.
+_WARM_QUEUE: dict[tuple[str, str], _WarmRequest] = {}
 _WARM_GUARD = threading.Lock()
 # 같은 예열 스레드가 dirty로 다시 도는 최대 회차 — 입력이 계속 바뀌는 병적인
 # 경우에도 스레드가 끝나게 한다(남은 부탁은 다음 요청이 직접 만든다).
 _WARM_MAX_ROUNDS = 4
 
 
-def warm_translated_pdf(job, lang: str, settings, *, build=build_translated_pdf) -> bool:
+def warm_translated_pdf(
+    job, lang: str, settings, *, build=build_translated_pdf,
+    on_busy: typing.Callable[[], None] | None = None,
+) -> bool:
     """export.{lang}.pdf를 지금 만들어 둔다 — 이미 최신이면 아무 일도 하지 않는다.
 
     호출 스레드에서 동기로 돈다. 백그라운드 실행은 `warm_translated_pdf_async`.
     실제로 빌드를 돌렸는지 여부와 무관하게, 끝났을 때 캐시가 최신이면 True.
+    on_busy는 빌드가 실패한 것이 아니라 자리를 얻지 못했을 때 부른다.
     """
     # 예산 0 고정 — 어떤 대기도 하지 않고, 예열 대기 연장도 받지 않는다. 경합하면 포기한다.
     with _warm_budget():
         try:
             _ensure_translated_pdf(job, lang, settings, build=build)
         except PdfExportBusyError:
-            logger.debug("PDF 예열 건너뜀(경합): %s/%s", job.id, lang)
+            logger.debug("PDF 예열 보류(경합): %s/%s", job.id, lang)
+            if on_busy is not None:
+                on_busy()
             return False
         except Exception:  # noqa: BLE001 — 예열 스레드가 traceback을 남기고 죽지 않게
             # 예열 실패는 사용자에게 알리지 않는다 — 클릭 시 같은 경로가 다시
@@ -1173,56 +1199,138 @@ def warm_translated_pdf(job, lang: str, settings, *, build=build_translated_pdf)
     return True
 
 
-def warm_translated_pdf_async(job, lang: str, settings, *, build=build_translated_pdf, writers=None) -> bool:
+def warm_translated_pdf_async(
+    job, lang: str, settings, *, build=build_translated_pdf, writers=None,
+    stopping: typing.Callable[[], bool] | None = None,
+) -> bool:
     """`warm_translated_pdf`를 데몬 스레드에서 돌린다. 새로 시작했으면 True.
 
     같은 (job, lang) 예열이 이미 돌고 있으면 새로 띄우지 않고 dirty로 표시한다 —
-    진행 중 예열이 끝나면 같은 스레드가 한 번 더 돈다.
+    진행 중 예열이 끝나면 같은 스레드가 한 번 더 돈다. 자리를 얻지 못하면 줄을 섰다가
+    나중에 돈다. stopping은 서버가 종료 중인지 알려 준다 — 줄 선 예열을 그때는 시작하지 않는다.
     """
     key = (job.id, lang)
+    request = _WarmRequest(job, lang, settings, build, writers, stopping)
     with _WARM_GUARD:
+        _WARM_QUEUE.pop(key, None)  # 이 부탁이 줄 서 있던 옛 부탁을 대신한다
         if key in _WARM_INFLIGHT:
-            _WARM_DIRTY[key] = (job, settings, build)
+            _WARM_DIRTY[key] = request
             return False
         _WARM_INFLIGHT.add(key)
+    _launch_warm(request)
+    return True
+
+
+def _warm_wanted(request: _WarmRequest) -> bool:
+    """줄을 서 있는 사이 잡이 지워졌거나, 더 새 번역이 공개됐거나, 서버가 종료 중이면 만들지 않는다."""
+    job = request.job
+    if getattr(job, "delete_requested", False) or (request.stopping is not None and request.stopping()):
+        return False
+    if not isinstance(job, publication.Snapshot):
+        return True
+    current = publication.last_success(
+        job.dir, request.lang, publication.state_for(job.dir, request.lang))
+    return current is None or current.get("run_id") == job.run_id
+
+
+def _launch_warm(request: _WarmRequest) -> None:
+    """예열 스레드를 띄운다 — 호출자가 _WARM_INFLIGHT에 표시한 뒤에 부른다."""
+    key = (request.job.id, request.lang)
 
     def _finish() -> None:
         with _WARM_GUARD:
             _WARM_DIRTY.pop(key, None)
             _WARM_INFLIGHT.discard(key)
 
-    def _run() -> None:
+    def _rounds(current: _WarmRequest) -> None:
         rounds = 0
-        current, config, builder = job, settings, build
+        while True:
+            rounds += 1
+            lost = threading.Event()
+            if _warm_wanted(current):
+                warm_translated_pdf(
+                    current.job, current.lang, current.settings, build=current.build,
+                    on_busy=lost.set,
+                )
+            # dirty 확인과 inflight 해제를 같은 락에서 한다 — 그 사이에 온 부탁은
+            # dirty로 남아 다음 회차가 되거나, 해제 뒤라면 새 스레드를 띄운다.
+            with _WARM_GUARD:
+                if key not in _WARM_DIRTY:
+                    _WARM_INFLIGHT.discard(key)
+                    if lost.is_set() and _prewarm_allowed():
+                        _WARM_QUEUE[key] = current
+                    return
+                current = _WARM_DIRTY.pop(key)
+                if rounds >= _WARM_MAX_ROUNDS:
+                    _WARM_INFLIGHT.discard(key)
+                    logger.warning("PDF 예열 재요청이 계속돼 %d회에서 멈춤: %s/%s", rounds, *key)
+                    return
+
+    def _run() -> None:
         try:
-            while True:
-                rounds += 1
-                warm_translated_pdf(current, lang, config, build=builder)
-                # dirty 확인과 inflight 해제를 같은 락에서 한다 — 그 사이에 온 부탁은
-                # dirty로 남아 다음 회차가 되거나, 해제 뒤라면 새 스레드를 띄운다.
-                with _WARM_GUARD:
-                    if key not in _WARM_DIRTY:
-                        _WARM_INFLIGHT.discard(key)
-                        return
-                    current, config, builder = _WARM_DIRTY.pop(key)
-                    if rounds >= _WARM_MAX_ROUNDS:
-                        _WARM_INFLIGHT.discard(key)
-                        logger.warning("PDF 예열 재요청이 계속돼 %d회에서 멈춤: %s/%s",
-                                       rounds, job.id, lang)
-                        return
+            _rounds(request)
         except BaseException:
             _finish()
             raise
+        finally:
+            _start_queued_warm()
 
     try:
-        thread = threading.Thread(target=_run, name=f"pdf-warm-{job.id}-{lang}", daemon=True)
-        if writers is None:
+        thread = threading.Thread(target=_run, name=f"pdf-warm-{key[0]}-{key[1]}", daemon=True)
+        if request.writers is None:
             thread.start()
         else:
-            writers.start(thread)
+            request.writers.start(thread)
     except BaseException:
         # 스레드를 못 띄우면 inflight 표식이 영구히 남아 이후 예열이 전부 '진행 중'으로
         # 건너뛰어지고 클릭이 헛되이 예열 대기 상한을 받는다 — 표식을 거둔다.
         _finish()
         raise
-    return True
+
+
+def _prewarm_allowed() -> bool:
+    """예열 몫의 슬롯이 있는 설정인가 — 상한 1이면 예열은 빌드하지 않으므로 줄도 서지 않는다."""
+    return _pdf_export_slots() is None or _warm_build_slots() is not None
+
+
+def _warm_slot_free() -> bool:
+    """줄 선 예열을 지금 시작해도 되는가 (_WARM_GUARD를 쥔 채로만 부른다).
+
+    자리를 쥐었거나 기다리는 요청의 몫을 먼저 뺀다 — 막 빈 슬롯을 기다리던 클릭보다 예열이 먼저
+    가져가지 않게. 세마포어도 직접 확인해, 바로 다시 밀려날 예열을 되풀이해 띄우지 않는다."""
+    slots, warm_slots = _pdf_export_slots(), _warm_build_slots()
+    if slots is None:
+        return True
+    running = len(_WARM_INFLIGHT)  # 막 띄워 아직 슬롯을 잡지 않은 예열도 센다
+    if warm_slots is None or running >= _WARM_SLOTS_SIZE:
+        return False
+    if _EXPORT_REQUESTS + running >= _PDF_EXPORT_SLOTS_SIZE:
+        return False
+    if not warm_slots.acquire(blocking=False):
+        return False
+    try:
+        if not slots.acquire(blocking=False):
+            return False
+        slots.release()
+        return True
+    finally:
+        warm_slots.release()
+
+
+def _start_queued_warm() -> None:
+    """자리가 났으면 줄 선 예열 하나를 시작한다 — 요청이 자리나 잡 락을 놓을 때, 예열이 끝날 때 부른다.
+
+    줄에 넣은 쪽도 넣은 **뒤에** 부른다. 넣기 직전에 난 자리를 아무도 알려 주지 않아 줄에 영영
+    남는 일이 없게. 잡 락을 누가 쓰고 있는 문서는 건너뛴다(그 락을 놓을 때 다시 불린다)."""
+    if not _WARM_QUEUE:
+        return
+    try:
+        with _WARM_GUARD:
+            key = next((k for k in _WARM_QUEUE if not _JOB_LOCK_REFS.get(k[0])), None)
+            if key is None or not _warm_slot_free():
+                return
+            request = _WARM_QUEUE.pop(key)
+            _WARM_INFLIGHT.add(key)
+        _launch_warm(request)
+    except Exception:  # noqa: BLE001 — 예열을 못 띄워도(종료 중 등) 자리를 놓던 요청은 깨지 않는다
+        logger.debug("줄 선 PDF 예열 시작 실패", exc_info=True)

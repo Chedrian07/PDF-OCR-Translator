@@ -112,10 +112,14 @@ def _url_end(url: str) -> int:
     번역문에서 토큰이 문장 가운데로 옮겨질 때 마침표·괄호도 따라갔다.
     """
     end = len(url)
+    # 짝 없이 남은 닫는 괄호 수 — 한 글자 뺄 때마다 다시 세면 `)`가 반복된 OCR 출력에서 멈춘다
+    unpaired = {close: url.count(close) - url.count(opener) for close, opener in _CLOSING_BRACKETS.items()}
     while end and url[end - 1] in ".,;:!?*)]}":
-        opener = _CLOSING_BRACKETS.get(url[end - 1])
-        if opener and url.count(url[end - 1], 0, end) <= url.count(opener, 0, end):
-            break
+        last = url[end - 1]
+        if last in unpaired:
+            if unpaired[last] <= 0:
+                break
+            unpaired[last] -= 1
         end -= 1
     return end
 
@@ -964,11 +968,31 @@ def numbers_changed(src: str, out: str, mapping: dict) -> bool:
     )
 
 
+# 저자·연도식 서지 항목 — `Smith, J., & Doe, A. (2020). …`, `J. Smith, A. Doe, …, 2020`,
+# `Jane Doe and John Smith. 2020. …`. 번호가 없어 should_skip은 참고문헌으로 보지 못한다.
+_CITATION_RE = re.compile(
+    r"\W*(?:(?:[^\W\d_][\w'’-]*[ ]){0,2}[^\W\d_][\w'’-]+,\s*[A-Z]\.|(?:[A-Z]\.[ -]?)+[A-Z][\w'’-]+(?:,|\s+and\b))"
+    r"[^\n]*(?:\n[^\n]*)*?\b(?:19|20)\d{2}[a-z]?\b"
+    r"|\W*[A-Z][^.\n]*(?:\n[^.\n]*)?\.\s(?:19|20)\d{2}[a-z]?\.\s"
+)
+
+
+def _name_line(line: str) -> bool:
+    """주소·소속처럼 거의 모든 낱말이 대문자로 시작하는 줄 — `…, U.S.A.`의 마침표는 문장 끝이 아니다."""
+    words = _WORD.findall(line)
+    return sum(word.istitle() for word in words) >= 0.8 * len(words)
+
+
 def reads_like_prose(text: str) -> bool:
-    """문장이 있는 글인가 — 이름·소속·코드 조각은 원문 그대로 나와도 번역 실패가 아니다."""
+    """문장이 있는 글인가 — 이름·소속·서지·코드 조각은 원문 그대로 나와도 번역 실패가 아니다."""
+    if _CITATION_RE.match(text):
+        return False
     return any(
         _prose_line(line)
-        or (_SENTENCE_END.search(line) and not _code_line(line) and len(_WORD.findall(line)) >= 4)
+        or (
+            _SENTENCE_END.search(line) and not _code_line(line) and not _name_line(line)
+            and len(_WORD.findall(line)) >= 4
+        )
         for line in text.splitlines()
     )
 

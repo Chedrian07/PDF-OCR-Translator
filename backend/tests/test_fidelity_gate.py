@@ -1595,18 +1595,24 @@ def _lines(page: int, count: int = 14) -> list[str]:
 
 
 class MisplacedMarkerEngine(PageDroppingEngine):
-    """쪽의 줄마다 블록 하나를 내고, chunk[쪽]이 있으면 청크에서는 그 줄들을 그 쪽에 낸다."""
+    """쪽의 줄마다 블록 하나를 내고, chunk[쪽]이 있으면 청크에서는 그 줄들을 그 쪽에 낸다.
+
+    어긋나게 낸 줄의 좌표는 실제 모델처럼 그 줄이 인쇄된 쪽의 것이다."""
 
     def __init__(self, pages: dict[int, list[str]], chunk: dict[int, list[str]]):
         super().__init__()
         self.pages, self.chunk = pages, chunk
 
-    @staticmethod
-    def _blocks(lines: list[str]) -> str:
-        return "\n".join(
-            f"<BLOCK>{'title<LEVEL1>' if line.startswith('Part ') else 'text'}"
-            f"[60, {40 + 40 * i}, 930, {70 + 40 * i}]<FORK>{line}" for i, line in enumerate(lines)
-        )
+    def _blocks(self, page: int, lines: list[str]) -> str:
+        out = []
+        for line in lines:
+            home = self.pages[page] if line in self.pages[page] else next(
+                (known for known in self.pages.values() if line in known), lines,
+            )
+            y = 40 + 40 * home.index(line)
+            label = "title<LEVEL1>" if line.startswith("Part ") else "text"
+            out.append(f"<BLOCK>{label}[60, {y}, 930, {y + 30}]<FORK>{line}")
+        return "\n".join(out)
 
     @staticmethod
     def _stream(sink, raw: str) -> None:
@@ -1616,7 +1622,7 @@ class MisplacedMarkerEngine(PageDroppingEngine):
 
     def run_multi(self, image_paths, out_dir, sink, cancel):
         raw = "".join(
-            PAGE_MARKER + "\n" + self._blocks(self.chunk.get(page, self.pages[page]))
+            PAGE_MARKER + "\n" + self._blocks(page, self.chunk.get(page, self.pages[page]))
             for page in map(self._page_of, image_paths)
         )
         self._stream(sink, raw)
@@ -1626,7 +1632,7 @@ class MisplacedMarkerEngine(PageDroppingEngine):
     def run_single(self, image_path, out_dir, sink, cancel):
         page = self._page_of(image_path)
         self.single_calls.append(page)
-        raw = self._blocks(self.pages[page])
+        raw = self._blocks(page, self.pages[page])
         self._stream(sink, raw)
         return save_results_single(raw, Image.open(image_path).convert("RGB"), str(out_dir))
 
@@ -1711,7 +1717,7 @@ def test_lines_next_to_a_scan_stay_and_are_reported(tmp_path, words):
 
 @pytest.mark.parametrize("in_text_layer", [True, False])
 def test_text_that_both_pages_have_stays(tmp_path, in_text_layer):
-    """두 쪽에 모두 인쇄된 글은 겹친 것이 아니다 — 원본에 글자가 아니라 그림으로 있어도."""
+    """두 쪽에 모두 인쇄된 글은 겹친 것이 아니다 — 꼬리말이 글자가 아니라 그림으로 있어도."""
     footer = "Copyright of the evaluation consortium, all rights reserved"
     opening = "The following table repeats the settings of the evaluation run"
     pages = {
@@ -1728,3 +1734,18 @@ def test_text_that_both_pages_have_stays(tmp_path, in_text_layer):
     assert held == [_lines(1), pages[2], pages[3], _lines(4)]
     assert not any("겹쳐" in w for w in job.warnings), job.warnings
     assert not any("붙어 있던" in n for n in job.notices), job.notices
+
+
+@pytest.mark.parametrize("reread", [2, 3])
+def test_a_line_printed_as_an_image_is_not_taken_for_the_neighbours(tmp_path, reread):
+    """2쪽의 끝과 3쪽의 처음에 같은 줄이 그림으로 인쇄돼 있다 — 원본 글자만으로는 남의 글로 보인다."""
+    line = "Results of the evaluation run, continued on the next sheet"
+    pages = {2: [*_lines(2), line], 3: [line, *_lines(3)]}
+    lost = {2: pages[2][8:]} if reread == 2 else {3: pages[3][:6]}
+    job, engine, held = _misplaced(
+        tmp_path, lost, pages=pages, printed={2: _lines(2), 3: _lines(3)},
+    )
+
+    assert engine.single_calls == [reread]
+    assert held == [_lines(1), pages[2], pages[3], _lines(4)]
+    assert len([w for w in job.warnings if "겹쳐 있는 것 같습니다" in w]) == 1, job.warnings

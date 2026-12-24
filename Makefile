@@ -29,16 +29,18 @@ setup-native:     ## C++ 가속 모듈 설치 (선택 — 없어도 순수 파�
 # 무시된다(.env는 이미 있는 환경변수를 덮지 않는다). 지정: make dev OCR_DEVICE=cpu
 # --timeout-graceful-shutdown 5: 열린 SSE 스트림·keep-alive 연결이 종료(Ctrl+C·--reload 재시작)를
 # 무기한 붙잡지 않게 한다 — Dockerfile의 uvicorn과 같은 값.
+# --no-proxy-headers: X-Forwarded-For는 앱의 TRUSTED_PROXY_* 판정만 읽는다. uvicorn 기본값은
+# 루프백 피어의 헤더를 무조건 믿어, 같은 PC의 프록시 뒤에서 IP별 요청 상한을 피할 수 있었다.
 # PORT: 개발 서버 포트(기본 8000) — 8000을 다른 서버가 쓰면 make dev PORT=8010
 PORT ?= 8000
 
 dev:              ## 로컬 개발 서버 — http://127.0.0.1:$(PORT) (디바이스 자동 선택, 기본 8000)
 	cd backend && uv run uvicorn app.main:app --reload --host 127.0.0.1 --port $(PORT) \
-		--timeout-graceful-shutdown 5
+		--timeout-graceful-shutdown 5 --no-proxy-headers
 
 dev-metal:        ## torch MPS(Metal) 폴백으로 개발 서버 — MLX와 결과·속도 비교용
 	cd backend && OCR_DEVICE=metal uv run uvicorn app.main:app --reload --host 127.0.0.1 --port $(PORT) \
-		--timeout-graceful-shutdown 5
+		--timeout-graceful-shutdown 5 --no-proxy-headers
 
 test:             ## 핵심 로컬 3종 — backend pytest · ruff · frontend (node --test)
 	cd backend && uv run pytest

@@ -444,18 +444,21 @@ def _touching_groups(rects, gap: float) -> list[list[int]]:
     free = np.ones(len(boxes), dtype=bool)
     remaining = len(boxes)
     heights = y1 - y0
-    seeds = np.argsort(-heights, kind="stable")
+    seeds = np.argsort(-heights, kind="stable").tolist()
+    tallest = 0   # 아직 묶이지 않은 것 중 가장 높은 사각형(seeds의 자리)
     groups = []
-    for seed in seeds.tolist():
+    for seed in seeds:
         if not free[seed]:
             continue
         free[seed] = False
         remaining -= 1
-        # 남은 사각형은 모두 seed보다 낮다 — y0가 이보다 위면 아래로 닿지 못한다.
-        reach = float(heights[seed]) + gap
         members, queue = [seed], [seed] if solid[seed] else []
         while queue and remaining:
             at = queue.pop()
+            while not free[seeds[tallest]]:
+                tallest += 1
+            # y0가 남은 것의 최대 높이보다 더 위에 있으면 여기까지 닿지 못한다.
+            reach = heights[seeds[tallest]] + gap
             low = int(np.searchsorted(y0, y0[at] - reach, side="left"))
             high = int(np.searchsorted(y0, y1[at] + gap, side="left"))
             near = low + np.flatnonzero(

@@ -63,7 +63,7 @@ from .models import (
     _TextFitPlan,
     _TextPaint,
 )
-from .raster_tables import raster_table_grid
+from .raster_tables import plan_tilted_cell, raster_table_grid
 from .report import PdfExportError, PdfExportResult
 from .spans import (
     _assign_source_spans,
@@ -1564,8 +1564,12 @@ def _plan_table_block(
             for rect in cell_zone
         )
     ]
-    table_avoid.extend(ctx.field_obstacles(block_index))
-    if raster_grid is not None:
+    tilted = raster_grid is not None and raster_grid.tilt is not None
+    if tilted:
+        # 기운 표의 셀 사각형은 기운 괘선과 이웃 셀을 이미 피해 잡는다(plan_tilted_cell).
+        # 그 똑바른 상자끼리는 겹치므로 장애물로 세면 자리가 있는 셀도 충돌로 떨어진다.
+        table_avoid = []
+    elif raster_grid is not None:
         # 스캔 표에는 span이 없다 — 남는 원문은 바뀌지 않은 셀의 글자 픽셀과 괘선이다.
         changed_set = set(changed)
         table_avoid.extend(raster_grid.rule_rects)
@@ -1573,6 +1577,7 @@ def _plan_table_block(
             ink for index, ink in enumerate(raster_grid.ink_rects)
             if ink is not None and index not in changed_set
         )
+    table_avoid.extend(ctx.field_obstacles(block_index))
     failed_cell: _TableCell | None = None
     for cell_index, old_cell, new_cell, cell_rect in changed_cell_specs:
         new_text = _portable_text_for_font(
@@ -1588,7 +1593,13 @@ def _plan_table_block(
             cell_align = raster_grid.aligns[cell_index]
             if raster_grid.font_pt:
                 base_pt = min(12.0, max(_MIN_FONT_PT, raster_grid.font_pt * 1.03))
-        plan = _plan_single_line(
+        tilted_plan = None
+        if tilted:
+            cell_rect, tilted_plan = plan_tilted_cell(
+                ctx.page, raster_grid, cell_index, new_text, base_pt,
+                ctx.fonts.table_name, ctx.fonts.table_ff, align=cell_align, bold=cell_bold,
+            )
+        plan = tilted_plan or _plan_single_line(
             ctx.page,
             cell_rect,
             new_text,
@@ -1600,7 +1611,7 @@ def _plan_table_block(
             bold=cell_bold,
             avoid_rects=table_avoid,
         )
-        if plan is None:
+        if plan is None and not (tilted and cell_rect.is_empty):
             plan = _plan_shrink_to_fit(
                 ctx.page,
                 cell_rect,
@@ -1622,7 +1633,7 @@ def _plan_table_block(
         if plan is None or plan.fontsize + 0.01 < readable_floor:
             failed_cell = old_cell
             break
-        if raster_grid is not None and raster_grid.baselines:
+        if raster_grid is not None and raster_grid.baselines and not tilted:
             plan = _align_to_baseline(
                 ctx.page, plan, raster_grid.baselines[cell_index], cell_rect, table_avoid,
             )
@@ -1639,6 +1650,7 @@ def _plan_table_block(
                 span for span in ctx.source_records
                 if cell_rect.contains((span.rect.tl + span.rect.br) / 2)
             ]),
+            redact_rects=raster_grid.cover_rects[cell_index] if tilted else (),
         ))
     if failed_cell is not None:
         result.keep("table_cell_no_fit", changed_cells)
@@ -2865,10 +2877,12 @@ _RASTER_ERASE_MIN_PIECE_PT = 2 * _RASTER_ERASE_PAD_PT + 0.01
 _FIELD_BORDER_PT = 1.5
 
 
-def _raster_erase_regions(ctx: _PageContext, targets) -> tuple[list, set[int]]:
+def _raster_erase_regions(ctx: _PageContext, targets) -> tuple[list, list, set[int]]:
     """원문이 래스터인 교체 대상마다 덮을 원래 영역(번역이 옮겨 가도 원래 자리).
 
-    `(덮을 영역 목록, 덮을 곳이 남지 않은 블록 인덱스)`를 낸다. 표 셀의 `source_rect`는
+    `(덮을 영역 목록, 영역마다 바탕색을 고를 자리, 덮을 곳이 남지 않은 블록 인덱스)`를 낸다.
+    바탕색은 덮을 영역에서 고르되, 기운 표의 셀은 잘게 나뉜 조각마다 글자색이 골라지거나
+    조각끼리 색이 달라지지 않게 셀 전체에서 하나를 고른다. 표 셀의 `source_rect`는
     셀 사각형이 아니라 그 셀 글자 잉크의 상자다(raster_tables) — 괘선과 이웃 셀 글자를
     덮지 않으므로 여유를 더하지 않는다.
 
@@ -2905,6 +2919,7 @@ def _raster_erase_regions(ctx: _PageContext, targets) -> tuple[list, set[int]]:
         for field_rect in ctx.fields
     )
     regions: list = []
+    samples: list = []
     uncovered: set[int] = set()
     seen: set[tuple] = set()
     for target in targets:
@@ -2912,16 +2927,21 @@ def _raster_erase_regions(ctx: _PageContext, targets) -> tuple[list, set[int]]:
             continue
         if target.kind not in ("text", "listing", "table") or target.source_rect is None:
             continue
-        region = +target.source_rect
+        sliced = target.kind == "table" and bool(target.redact_rects)
+        if sliced:
+            # 기운 스캔 표의 셀 — 상자 하나로 덮으면 옆의 기운 괘선과 이웃 행까지 지운다.
+            pieces = [+rect for rect in target.redact_rects]
+        else:
+            pieces = [+target.source_rect]
         if target.kind == "text":
-            region += (
+            pieces[0] += (
                 -_RASTER_ERASE_PAD_PT, -_RASTER_ERASE_PAD_PT,
                 _RASTER_ERASE_PAD_PT, _RASTER_ERASE_PAD_PT,
             )
-        region &= ctx.page.mediabox
-        if region.is_empty:
+        pieces = [piece & ctx.page.mediabox for piece in pieces]
+        pieces = [piece for piece in pieces if not piece.is_empty]
+        if not pieces:
             continue
-        pieces = [region]
         for index, keep_out in protected:
             if index != target.block_index:
                 pieces = [
@@ -2941,7 +2961,8 @@ def _raster_erase_regions(ctx: _PageContext, targets) -> tuple[list, set[int]]:
                 continue
             seen.add(key)
             regions.append(piece)
-    return regions, uncovered
+            samples.append(target.source_rect if sliced else piece)
+    return regions, samples, uncovered
 
 
 def _sample_clip(fitz, page, region, zoom: float):
@@ -3386,8 +3407,8 @@ def _process_page(
 
     # 래스터 원문을 덮을 영역과 그 바탕색은 페이지를 건드리기 **전에** 정한다 —
     # 리댁션 뒤 렌더는 이미 덮인 색을 샘플링한다.
-    erase_regions, uncovered = _raster_erase_regions(base_ctx, targets)
-    erase_fills = _raster_background_fills(fitz, page, erase_regions)
+    erase_regions, erase_samples, uncovered = _raster_erase_regions(base_ctx, targets)
+    erase_fills = _raster_background_fills(fitz, page, erase_samples)
     _warn_unerased_raster_sources(base_ctx, targets, visuals, result)
     for index in sorted(uncovered):
         result.warnings.append(

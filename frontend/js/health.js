@@ -166,11 +166,18 @@ function healthBadgeSpecs(d, status) {
     });
   }
 
-  if (Number.isInteger(d.quarantined_jobs) && d.quarantined_jobs > 0) {
+  const count = (n) => (Number.isInteger(n) && n > 0 ? n : 0);
+  const quarantined = count(d.quarantined_jobs);
+  const skipped = count(d.skipped_jobs);
+  if (quarantined + skipped) {
     specs.push({
       key: 'quarantine', cls: 'badge badge-warn', lead: '',
-      text: `읽을 수 없는 작업 ${d.quarantined_jobs}개`,
-      title: '작업 정보를 읽을 수 없어 따로 보관한 작업입니다. 작업 목록에 보이지 않으며, 원본 파일은 서버의 데이터 폴더에 남아 있습니다. 자세한 내용은 서버 로그를 확인해 주세요.',
+      text: `읽을 수 없는 작업 ${quarantined + skipped}개`,
+      title: [
+        quarantined && `작업 정보를 읽을 수 없어 따로 보관한 작업 ${quarantined}개.`,
+        skipped && `저장 장치 오류 등으로 이번 시작에 읽지 못한 작업 ${skipped}개 — 옮기지 않았으며, 원인을 해결하고 서버를 다시 시작하면 다시 읽습니다.`,
+        '작업 목록에 보이지 않으며, 파일은 서버의 데이터 폴더에 남아 있습니다. 자세한 내용은 서버 로그를 확인해 주세요.',
+      ].filter(Boolean).join('\n'),
     });
   }
   return specs;

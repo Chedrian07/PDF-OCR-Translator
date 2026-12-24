@@ -1968,10 +1968,7 @@ def _plan_text_block(
         # 모든 줄을 제자리에 넣을 수 있을 때만 여기서 확정한다. 일부만
         # 되면 흘려 넣기가 더 많이 회수할 수 있으므로 flow에 맡기고,
         # 그마저 실패하면 아래 개별 배치에서 줄 단위로 부분 회수한다.
-        if (
-            listing_changed and len(listing_targets) == listing_changed
-            and not (split and listing_dropped)
-        ):
+        if listing_changed and len(listing_targets) == listing_changed:
             targets.extend(listing_targets)
             _keep_dropped_listing_lines(ctx, block_index, listing_dropped, result)
             # 바뀌지 않은 줄·정렬 실패 줄은 지워지지 않는다 — 같은 패스의 flow가
@@ -2021,7 +2018,7 @@ def _is_printed_box(span: _SourceSpan, check_boxes) -> bool:
     """체크 상자·라디오 단추 밑에 글자로 찍힌 상자인가 — 필드의 테두리이므로 라벨과 함께 지우지 않는다."""
     text = span.text.strip()
     return (
-        len(text) == 1
+        len(text) == 1 and not span.field
         and (not text.isalnum() or _SYMBOL_FONT_RE.search(span.font) is not None)
         and any(box.contains((span.rect.tl + span.rect.br) / 2) for box in check_boxes)
     )
@@ -3509,11 +3506,7 @@ def _process_page(
     page_fields = _page_fields(fitz, page)
     fields = [rect for rect, _is_mark in page_fields]
     check_boxes = [rect for rect, is_mark in page_fields if is_mark]
-    printed_boxes = [span for span in source_records if _is_printed_box(span, check_boxes)]
-    if printed_boxes:
-        source_records = [
-            span for span in source_records if not any(span is box for box in printed_boxes)
-        ]
+    source_records = [span for span in source_records if not _is_printed_box(span, check_boxes)]
     source_ownership, unowned_source, ambiguous_blocks = _assign_source_spans(
         page, block_rects, oblocks, source_records,
     )
@@ -3524,7 +3517,6 @@ def _process_page(
     raster_blocks = _raster_backed_blocks(block_rects, oblocks, source_records, visuals)
     backdrop = _Backdrop(page)
     field_blocks = _settle_field_spans(source_ownership, unowned_source, oblocks)
-    unowned_source.extend(printed_boxes)
     base_ctx = _PageContext(
         fitz, page, pno, aspect, oblocks, tblocks, block_rects,
         source_records, source_ownership, unowned_source, ambiguous_blocks,

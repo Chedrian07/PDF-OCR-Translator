@@ -137,9 +137,9 @@ NEIGHBOURS = (
 
 def _draw_tilt_table(
     rule_pt: float, *, cells=None, rules=True, neighbours=False, grid=False, rows=TILT_ROWS,
-    xs=TILT_XS, ys=TILT_YS, header_fill=None,
+    xs=TILT_XS, ys=TILT_YS, header_fill=None, rule_gray=0.0, rule_ys=None, fontsize=10,
 ):
-    """`cells`에 든 셀(없으면 전부)과 괘선을 벡터로 그린 쪽."""
+    """`cells`에 든 셀(없으면 전부)과 괘선(`rule_ys`가 없으면 모든 행 사이)을 벡터로 그린 쪽."""
     doc = fitz.open()
     page = doc.new_page(width=PAGE_W, height=PAGE_H)
     if header_fill is not None:
@@ -147,15 +147,19 @@ def _draw_tilt_table(
     for row, values in enumerate(rows):
         for col, text in enumerate(values):
             if cells is None or (row, col) in cells:
-                page.insert_text((xs[col] + 6, (ys[row] + ys[row + 1]) / 2 + 4), text, fontsize=10)
+                page.insert_text(
+                    (xs[col] + 6, (ys[row] + ys[row + 1]) / 2 + 0.4 * fontsize), text,
+                    fontsize=fontsize,
+                )
     if neighbours:
         for x, y, text in NEIGHBOURS:
             page.insert_text((x, y), text, fontsize=10)
     if rules:
-        for y in ys:
-            page.draw_line((xs[0], y), (xs[-1], y), width=rule_pt)
+        ink = (rule_gray,) * 3
+        for y in rule_ys or ys:
+            page.draw_line((xs[0], y), (xs[-1], y), width=rule_pt, color=ink)
         for x in xs if grid else ():
-            page.draw_line((x, ys[0]), (x, ys[-1]), width=rule_pt)
+            page.draw_line((x, ys[0]), (x, ys[-1]), width=rule_pt, color=ink)
     return doc
 
 
@@ -203,13 +207,17 @@ def _html(rows) -> str:
     ) + "</table>"
 
 
+def _cut_box(degrees: float, box=TILT_BOX) -> fitz.Rect:
+    """기울기 전 크기의 상자 — 기운 표의 모서리를 자른다."""
+    around = _tilted_box(degrees, box)
+    x, y = (around.x0 + around.x1) / 2, (around.y0 + around.y1) / 2
+    half_w, half_h = (box[2] - box[0]) / 2, (box[3] - box[1]) / 2
+    return fitz.Rect(x - half_w, y - half_h, x + half_w, y + half_h)
+
+
 def _tilt_grid(doc, degrees: float, *, cut: bool = False):
     cells, rows, cols = _table_cells(_html(TILT_ROWS))
-    box = _tilted_box(degrees)
-    if cut:                                        # 기울기 전 크기의 상자
-        x, y = (box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2
-        half_w, half_h = (TILT_BOX[2] - TILT_BOX[0]) / 2, (TILT_BOX[3] - TILT_BOX[1]) / 2
-        box = fitz.Rect(x - half_w, y - half_h, x + half_w, y + half_h)
+    box = _cut_box(degrees) if cut else _tilted_box(degrees)
     return raster_table_grid(doc[0], box, cells, rows, cols)
 
 
@@ -377,14 +385,19 @@ def test_slope_search_does_not_grow_with_the_square_of_the_page_size():
     assert steps(6400) < steps(1600) * 4
 
 
-def _dark(page, level: int = 120) -> np.ndarray:
+def _gray(page) -> np.ndarray:
     pixmap = page.get_pixmap(dpi=144, colorspace=fitz.csGRAY, alpha=False)
     pixels = np.frombuffer(pixmap.samples, dtype=np.uint8)
-    return pixels.reshape(pixmap.height, pixmap.stride)[:, :pixmap.width] < level
+    return pixels.reshape(pixmap.height, pixmap.stride)[:, :pixmap.width].astype(int)
+
+
+def _dark(page, level: int = 120) -> np.ndarray:
+    return _gray(page) < level
 
 
 def _export_tilted(
     tmp_path, source, degrees: float, rotation: int = 0, ko=TILT_KO, rows=TILT_ROWS, box=TILT_BOX,
+    cut: bool = False,
 ):
     job_dir = tmp_path / "job"
     job_dir.mkdir()
@@ -395,7 +408,7 @@ def _export_tilted(
         page.set_rotation(rotation)
         source = turned
     source.save(job_dir / "source.pdf")
-    box = _tilted_box(degrees, box)
+    box = _cut_box(degrees, box) if cut else _tilted_box(degrees, box)
     bbox = [
         box.x0 / PAGE_W * 999, box.y0 / PAGE_H * 999, box.x1 / PAGE_W * 999, box.y1 / PAGE_H * 999,
     ]
@@ -473,6 +486,120 @@ def test_hairline_rules_of_a_tilted_table_survive_the_covers(tmp_path, degrees, 
     with fitz.open(result.path) as after:
         lost = (rules & ~_dark(after[0], 215)).sum()
     assert rules.sum() > 4000 and lost <= rules.sum() * 0.01, lost
+
+
+DENSE_ROWS = (
+    ("Item", "Dataset", "Status"),
+    ("Item A", "ImageNet", "Full"),
+    ("Item B", "ImageNet", "Full"),
+    ("Group jpqy", "CIFAR", "Null"),
+    ("Item D", "CIFAR", "Null"),
+    ("Typography", "Digits", "Yes"),
+)
+DENSE_KO = tuple(
+    tuple(f"번역{'가나다라마바'[row]}{'가나다'[col]}" for col in range(3)) for row in range(6)
+)
+
+
+def _export_dense(tmp_path, degrees: float, dpi: int, pitch: float, rule_pt: float, *,
+                  noisy=False, cut=False, order=range(6), **drawn):
+    """행이 촘촘한 표를 모두 번역해 내보낸다.
+
+    `(결과, 괘선 픽셀 수, 지워진 괘선 픽셀 수, 번역 밖에 남은 원문 글자 픽셀 수)`.
+    """
+    rows = tuple(DENSE_ROWS[index] for index in order)
+    ys = tuple(200 + pitch * index for index in range(len(rows) + 1))
+
+    def scan(**parts):
+        return _scan_of(
+            _draw_tilt_table(rule_pt, rows=rows, ys=ys, **drawn, **parts), degrees, dpi,
+            noisy=noisy and not parts,
+        )
+
+    job_dir, result = _export_tilted(
+        tmp_path, scan(), degrees, ko=DENSE_KO[:len(rows)], rows=rows, cut=cut,
+        box=(TILT_XS[0], ys[0], TILT_XS[-1], ys[-1]),
+    )
+    with scan(cells=()) as doc:
+        rules = _dark(doc[0], 235)
+    with scan(rules=False) as doc:
+        text = _gray(doc[0])
+    with fitz.open(job_dir / "source.pdf") as before, fitz.open(result.path) as after:
+        original, exported = _gray(before[0]), _gray(after[0])
+        for info in after[0].get_images(full=True):
+            after[0].delete_image(info[0])
+        translation = _dark(after[0], 200)
+    # 괘선은 스캔 그대로거나(번역이 겹치면 더 짙다) 덮여서 밝아졌거나 둘 중 하나다.
+    rules &= text > 250
+    lost = (rules & (exported >= original + 12)).sum()
+    left = ((text < 120) & (exported < 120) & ~translation).sum()
+    return result, rules.sum(), lost, left
+
+
+@pytest.mark.parametrize(
+    ("degrees", "dpi", "pitch", "rule_pt", "drawn"),
+    [
+        (2.3, 300, 12.5, 0.5, {}),
+        (0.9, 150, 13, 1.0, {"rule_ys": (200, 213, 265)}),
+        (2.3, 300, 12.5, 0.5, {"grid": True}),
+    ],
+    ids=["rows", "booktabs", "grid"],
+)
+def test_letter_stems_stacked_in_dense_rows_are_not_a_rule(
+    tmp_path, degrees, dpi, pitch, rule_pt, drawn,
+):
+    """행마다 같은 말로 시작하는 표 — 위아래로 겹친 'I'의 세로획을 세로 괘선으로 보고 남겼다."""
+    result, rules, lost, left = _export_dense(
+        tmp_path, degrees, dpi, pitch, rule_pt, order=(0, 1, 2, 1, 2), fontsize=9, **drawn,
+    )
+
+    assert result.table_cells_replaced == 15, result.report()
+    assert left <= 10, left
+    assert rules > 2000 and lost <= rules * 0.01, (rules, lost)
+
+
+@pytest.mark.parametrize(
+    ("degrees", "dpi", "pitch", "rule_pt", "rule_gray", "noisy"),
+    [
+        (0.6, 300, 14, 0.3, 0.5, True),
+        (-1.5, 200, 16, 0.2, 0.3, False),
+        (-2.0, 300, 15, 0.3, 0.5, True),
+        (-2.8, 300, 14, 0.4, 0.5, False),
+        (1.3, 200, 15, 0.4, 0.0, False),
+    ],
+)
+def test_faint_hairlines_survive_under_words_with_descenders(
+    tmp_path, degrees, dpi, pitch, rule_pt, rule_gray, noisy,
+):
+    """흐린 가는 괘선은 디센더 아래에서 괘선으로 보이지 않아 단어 폭만큼 지워졌다."""
+    result, rules, lost, left = _export_dense(
+        tmp_path, degrees, dpi, pitch, rule_pt, rule_gray=rule_gray, noisy=noisy,
+    )
+
+    assert result.table_cells_replaced == 18, result.report()
+    assert rules > 4000 and lost <= rules * 0.01, (rules, lost)
+    assert left <= 10, left
+
+
+@pytest.mark.parametrize("degrees", [2.8, -2.8])
+def test_box_that_cuts_the_corners_of_a_tilted_table_erases_whole_words(tmp_path, degrees):
+    """상자가 바깥 행을 비스듬히 자르면 잘린 글자의 나머지가 번역 곁에 남고, 상자 밖으로
+    이어진 괘선은 지워졌다."""
+    result, rules, lost, left = _export_dense(tmp_path, degrees, 200, 18, 0.4, cut=True)
+
+    assert result.table_cells_replaced == 18, result.report()
+    assert left <= 10, left
+    assert rules > 4000 and lost <= rules * 0.01, (rules, lost)
+
+
+@pytest.mark.parametrize("rule_pt", [0.4, 0.5])
+def test_rules_of_a_straight_table_survive_under_descenders(tmp_path, rule_pt):
+    """덮개는 괘선 앞에서 멈추도록 재지만, 0.5pt씩 더 크게 그려져 괘선을 깎았다."""
+    result, rules, lost, left = _export_dense(tmp_path, 0.0, 200, 16, rule_pt)
+
+    assert result.table_cells_replaced == 18, result.report()
+    assert rules > 4000 and lost <= rules * 0.01, (rules, lost)
+    assert left == 0, left
 
 
 @pytest.mark.parametrize("degrees", [2.5, -2.5])

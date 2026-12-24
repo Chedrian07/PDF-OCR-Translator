@@ -1,0 +1,130 @@
+{
+  "description": "Expected output of scripts/replay_unlimited2.py --check. README.md in this folder says when it may be rewritten.",
+  "input": "OCR output recorded in ../results/2026-10-31 (candidate), pages at 100 DPI, offline mock translation",
+  "minimums_note": "Quality floors, edited by hand only; --update never writes them. Set on 2026-12-25 from the scores of that day. Margins: character error rate +0.005 (the input is fixed, so this only leaves room for a deliberate change of a few characters), figure overlap about -0.015 (a small change of the crop refinement). Counts (cells, tables, equations, formulas, figures, headings, landmarks) and the reading order have no margin: each of them is a whole item that was there or is lost. Scores that are zero or cannot be measured on a document have no floor.",
+  "expected": {
+    "en-mixed": {
+      "pages": 2,
+      "source_md": "a38bf089cd63fe1f7d8ae5b073247d4488cab1e0e2ba78132cef59c4794158e3",
+      "translated_md": "344ef0a531c83d52bb3648d05440811ca6a9638e240255ba7aa7397ee42442c9",
+      "headings": 2,
+      "figures": 2,
+      "translated": 10,
+      "cached": 0,
+      "skipped": 2,
+      "kept": 0,
+      "mock_calls": 10,
+      "single": 2,
+      "dual": 2,
+      "warnings": 0
+    },
+    "scan": {
+      "pages": 1,
+      "source_md": "d303c72a25681744377a7ea312b34297c3fdb181c3549318c1427b90356c1122",
+      "translated_md": "d303c72a25681744377a7ea312b34297c3fdb181c3549318c1427b90356c1122",
+      "headings": 1,
+      "figures": 1,
+      "translated": 0,
+      "cached": 0,
+      "skipped": 21,
+      "kept": 0,
+      "mock_calls": 0,
+      "single": 1,
+      "dual": 1,
+      "warnings": 0
+    },
+    "ko-report": {
+      "pages": 1,
+      "source_md": "2913121f10ca54c742e8c73e27d1a73d55083dff8e875e2ac31ac98101217c74",
+      "translated_md": "2913121f10ca54c742e8c73e27d1a73d55083dff8e875e2ac31ac98101217c74",
+      "headings": 1,
+      "figures": 1,
+      "translated": 0,
+      "cached": 0,
+      "skipped": 23,
+      "kept": 0,
+      "mock_calls": 0,
+      "single": 1,
+      "dual": 1,
+      "warnings": 0
+    },
+    "columns": {
+      "pages": 1,
+      "source_md": "e70223cbecd91fd3f537ec69594b21052a358d55c50765bf56e70f8253397bc6",
+      "translated_md": "af8c134af9e666166c43956559b8b8c0b0d3b84bb240966d60cf3877b0f247ca",
+      "headings": 1,
+      "figures": 0,
+      "translated": 17,
+      "cached": 0,
+      "skipped": 0,
+      "kept": 0,
+      "mock_calls": 17,
+      "single": 1,
+      "dual": 1,
+      "warnings": 0
+    },
+    "long-32": {
+      "pages": 32,
+      "source_md": "281ae1c46780b5ca31c75ce6a4464a984621d0c99764c6bd6b49e75f85fcbc9f",
+      "translated_md": "d5a48f0e3e1d9f0a2f2bfb7db85dbaf31b90f109fb9929226013fe4afd2ecd8d",
+      "headings": 32,
+      "figures": 32,
+      "translated": 50,
+      "cached": 270,
+      "skipped": 32,
+      "kept": 0,
+      "mock_calls": 51,
+      "single": 32,
+      "dual": 32,
+      "warnings": 0
+    }
+  },
+  "minimums": {
+    "en-mixed": {
+      "max_normalized_alphanumeric_cer": 0.005,
+      "min_correct_cells": 12,
+      "min_exact_numeric_cells": 4,
+      "min_exact_tables": 1,
+      "min_matched_equations": 1,
+      "min_formula_markup_count": 1,
+      "min_figure_mean_iou": 0.98,
+      "min_figures": 2,
+      "min_headings": 2
+    },
+    "scan": {
+      "max_normalized_alphanumeric_cer": 0.072,
+      "min_correct_cells": 12,
+      "min_exact_tables": 1,
+      "min_matched_equations": 1,
+      "min_formula_markup_count": 1,
+      "min_figures": 1,
+      "min_headings": 1
+    },
+    "ko-report": {
+      "max_normalized_alphanumeric_cer": 0.072,
+      "min_correct_cells": 12,
+      "min_exact_tables": 1,
+      "min_formula_markup_count": 1,
+      "min_figure_mean_iou": 0.96,
+      "min_figures": 1,
+      "min_headings": 1
+    },
+    "columns": {
+      "max_normalized_alphanumeric_cer": 0.005,
+      "min_reading_order_landmarks_found": 16,
+      "min_reading_order_pair_accuracy": 1.0,
+      "min_headings": 1
+    },
+    "long-32": {
+      "max_normalized_alphanumeric_cer": 0.005,
+      "min_correct_cells": 192,
+      "min_exact_numeric_cells": 64,
+      "min_exact_tables": 16,
+      "min_matched_equations": 16,
+      "min_formula_markup_count": 16,
+      "min_figure_mean_iou": 0.98,
+      "min_figures": 32,
+      "min_headings": 32
+    }
+  }
+}

@@ -16,6 +16,8 @@ export const state = {
   viewController: null,
   currentWorkflow: 'reader',
   displayedStatus: null,
+  rendered: null,         // 화면에 그린 끝난 작업 — 다른 탭의 다시 읽기로 결과가 바뀌었는지 비교한다
+  reread: null,           // 읽지 못한 쪽만 다시 읽는 중 {status, queue_position, progress} — 결과는 그대로 보인다
   displayedPhase: null,   // 마지막 진행 phase — loading→render 전이에서 라이브 뷰 오픈 판정
   queuePos: null, // 열린 잡의 마지막 대기열 위치 — queued가 아니게 되면 해제
   jobWarningsOpen: false, // 잡 품질 경고 목록 펼침 여부 — 잡을 바꾸면 접는다
@@ -258,6 +260,12 @@ export const EL_IDS = {
   jobFailedPages: 'job-failed-pages',
   jobFailedPagesText: 'job-failed-pages-text',
   jobRetryPages: 'job-retry-pages',
+  jobReread: 'job-reread',
+  jobRereadPhase: 'job-reread-phase',
+  jobRereadCount: 'job-reread-count',
+  jobRereadTrack: 'job-reread-track',
+  jobRereadFill: 'job-reread-fill',
+  jobRereadStop: 'job-reread-stop',
   resultSection: 'result-section',
   dlMd: 'dl-md',
   dlZip: 'dl-zip',

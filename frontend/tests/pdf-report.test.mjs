@@ -10,9 +10,10 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync, readdirSync } from 'node:fs';
 
 import {
-  PDF_REPORT_MAX_WARNINGS, pdfKeptReasonLabel, pdfReportDetails, pdfReportMessage, pdfReportUrl,
+  PDF_KEPT_LABELS, PDF_REPORT_MAX_WARNINGS, pdfKeptReasonLabel, pdfReportDetails, pdfReportMessage, pdfReportUrl,
 } from '../js/core.js';
 import { EL_IDS, el, state } from '../js/state.js';
 import { applyPdfExport, downloadPdfWithReport } from '../js/reader.js';
@@ -84,6 +85,69 @@ test('pdfKeptReasonLabel: 새 사유·접두 사유·모르는 사유', () => {
   assert.equal(pdfKeptReasonLabel('preserved:code'), '번역 단계에서 보존(code)');
   assert.equal(pdfKeptReasonLabel('future_reason'), 'future_reason', '개수를 잃지 않게 키 그대로');
   assert.equal(pdfKeptReasonLabel('toString'), 'toString', '프로토타입 이름에 속지 않는다');
+});
+
+// result.keep(…)의 첫 인자 — 괄호·대괄호 안의 쉼표는 건너뛴다.
+function keepArguments(source) {
+  const args = [];
+  for (const call of source.matchAll(/\.keep\(/g)) {
+    const from = call.index + call[0].length;
+    let depth = 0;
+    let at = from;
+    for (; at < source.length; at += 1) {
+      const ch = source[at];
+      if (depth === 0 && (ch === ',' || ch === ')')) break;
+      if ('([{'.includes(ch)) depth += 1;
+      else if (')]}'.includes(ch)) depth -= 1;
+    }
+    args.push(source.slice(from, at).trim());
+  }
+  return args;
+}
+
+test('서버가 남기는 보존 사유에는 모두 한국어 이름이 있다', () => {
+  const dir = new URL('../../backend/app/pipeline/pdf_export/', import.meta.url);
+  const files = readdirSync(dir).filter((name) => name.endsWith('.py'));
+  const sources = new Map(files.map((name) => [name, readFileSync(new URL(name, dir), 'utf8')]));
+  const all = [...sources.values()].join('\n');
+  const quoted = (text) => [...text.matchAll(/"([a-z_]+)"/g)].map((m) => m[1]);
+  const reasons = new Set();
+  const prefixes = new Set();
+  for (const arg of keepArguments(all)) {
+    const prefix = arg.match(/^f"(\w+:)\{\w+\}"$/);
+    if (prefix) {
+      prefixes.add(prefix[1]);
+    } else if (/^"[a-z_]+"(\s+if\s+\w+\s+else\s+"[a-z_]+")?$/.test(arg)) {
+      for (const key of quoted(arg)) reasons.add(key);
+    } else {
+      // 이 모양은 사유를 _unerasable_blocks가 정한다. 새 모양이 생기면 여기에 읽는 법을 더한다.
+      assert.equal(arg, 'ctx.unerasable[block_index]', '사유를 읽을 수 없는 keep() 호출');
+      const body = all.split('def _unerasable_blocks(')[1].split('\ndef ')[0];
+      const assigned = [...body.matchAll(/out\[index\] = (.+)/g)].map((m) => m[1]);
+      assert.ok(assigned.length > 0);
+      for (const value of assigned) {
+        assert.match(value, /^"[a-z_]+"/);
+        reasons.add(quoted(value)[0]);
+      }
+    }
+  }
+  for (const [name, source] of sources) { // 집계는 keep()을 거친다
+    if (name !== 'report.py') assert.doesNotMatch(source, /kept_reasons\[[^\]]+\]\s*\+?=(?!=)/, name);
+  }
+  assert.ok(reasons.size >= 10, `사유를 찾지 못했다: ${[...reasons]}`);
+  assert.deepEqual([...reasons].filter((key) => !Object.hasOwn(PDF_KEPT_LABELS, key)), [], '이름이 없는 사유');
+  assert.deepEqual([...prefixes].sort(), ['preserve_type:', 'preserved:']);
+  const types = quoted(sources.get('constants.py').match(/_PRESERVE_TYPES = frozenset\((.+)\)/)[1]);
+  assert.ok(types.length > 0);
+  for (const type of types) assert.doesNotMatch(pdfKeptReasonLabel(`preserve_type:${type}`), new RegExp(type));
+});
+
+test('지우거나 배치할 수 없는 원문의 보존 사유를 풀어 쓴다', () => {
+  const { lines } = pdfReportDetails({
+    kept: 6, kept_reasons: { form_field: 3, outlined_text: 2, page_user_unit: 1 },
+  });
+  assert.deepEqual(lines, ['원문 보존 사유 — 양식 필드의 값이거나 필드와 겹침 3'
+    + ' · 글자가 윤곽선·그림이라 지울 수 없음 2 · 페이지 배율(UserUnit) 미지원으로 건너뜀 1']);
 });
 
 test('pdfReportUrl·pdfReportMessage: 같은 잡·언어의 리포트 주소, 헤더 요약의 스캔 지움', () => {

@@ -62,6 +62,36 @@ def test_echo_growth_shape_is_detectable():
     assert verify_e2e.scaffolding_hits(polluted)
 
 
+@pytest.mark.parametrize("fault", sorted(verify_e2e._FAULT_FAILS_RUN))
+def test_faults_without_korean_must_fail_the_run(fault, tmp_path):
+    """목 서버의 결함 출력으로 실제 엔진을 돌린다 — 하네스가 기대하는 상태·문구와 어긋나면 잡는다."""
+    from app.translate.engine import run_translation
+    from app.translate.types import TranslateConfig, TranslateError
+
+    (tmp_path / "result.md").write_text("# Introduction\n\n" + "\n\n".join(
+        f"Paragraph {n} explains the training procedure and it reports the loss." for n in range(100, 130)
+    ), encoding="utf-8")
+    srv = _serve_mock()
+    try:
+        cfg = TranslateConfig(
+            base_url=f"http://127.0.0.1:{srv.server_address[1]}/v1?fault={fault}", api_key="k",
+            model="m", api_mode="chat", max_retries=0, concurrency=2,
+        )
+        with pytest.raises(TranslateError):
+            run_translation(tmp_path, "ko", cfg)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    state = json.loads((tmp_path / "translations/ko/state.json").read_text(encoding="utf-8"))
+    assert verify_e2e.failed_run_problem(fault, state, "") == ""
+    assert not (tmp_path / "result.ko.md").exists()
+
+    # 산출물이 비어도 통과하는 검사가 아니다
+    assert verify_e2e.failed_run_problem(fault, {"status": "done"}, "")
+    assert verify_e2e.failed_run_problem(fault, {"status": "error", "error": "연결 실패"}, "")
+    assert verify_e2e.failed_run_problem(fault, state, "본문")
+
+
 # ───────────────── 번역은 있는데 PDF가 버린 페이지 (신고 결함) ─────────────────
 
 def _page(text: str) -> dict:

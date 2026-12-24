@@ -76,7 +76,7 @@ Performance figures below were measured on an Apple M4 Max on a quiet machine on
 - Links over translated text (citations, section and figure references, URLs, e-mail addresses) are kept. Redaction used to remove them, so a translated 25-page paper kept only 17 of its 167 links. The original link is put back after the text is replaced and moved onto the same citation number or URL in the translation when that text appears there unambiguously (135 of the 147 removed links in that paper); otherwise it stays where it was.
 - Text blocks on scanned pages are sized from the original text instead of the translation, so paragraphs set in one size in the scan come out in one size (a scanned page used to mix 8.8 to 13.3 pt body text).
 - Scan covers leave overlapping figures and kept blocks intact; tiled and margined scans and searchable scans with the text layer under the image are recognised; narrow multi-line scan columns are no longer kept as vertical text; lines set in fonts with degenerate metrics are removed.
-- `PDF_EXPORT_FORMAT_VERSION` is now 18 (cached translated PDFs are rebuilt once) and `ENRICH_VERSION` 6.
+- `PDF_EXPORT_FORMAT_VERSION` is now 19 (cached translated PDFs are rebuilt once) and `ENRICH_VERSION` 6.
 
 ### API and UI
 

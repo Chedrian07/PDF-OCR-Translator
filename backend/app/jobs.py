@@ -303,6 +303,8 @@ class JobStore:
         # 읽지 못해 제자리에 두고 건너뛴 작업 수 — 둘 다 목록에 보이지 않는 작업이다.
         self.quarantined_jobs = 0
         self._skipped: set[str] = set()
+        # 서버가 종료 중인가 — Worker가 자기 판정(Worker.shutting_down)을 연결한다.
+        self.shutting_down: Callable[[], bool] = lambda: False
         self._lock = threading.RLock()
 
     def create(
@@ -466,9 +468,13 @@ class JobStore:
     def finish(self, job: Job, status: str, error: str | None = None) -> None:
         """GET·SSE가 디스크보다 먼저 성공을 관측하지 않도록 한다.
 
-        서버 종료로 멈춘 잡의 취소 마감은 재시작 중단으로 기록한다."""
+        서버 종료로 멈춘 잡은 재시작 중단으로 기록한다. 종료 중에 난 오류도 같다 — PDF 워커가
+        같은 신호로 먼저 죽으면 멀쩡한 문서가 손상된 PDF로 남는다."""
         with self._lock:
-            if status == "canceled" and job.stop_reason == _STOP_SHUTDOWN:
+            stopped = job.stop_reason == _STOP_SHUTDOWN
+            if status == "error" and job.status == "running" and job.stop_reason is None:
+                stopped = self.shutting_down()
+            if stopped and status != "done":
                 status, error = "error", INTERRUPTED_MESSAGE
             pending = dataclasses.replace(job)
             pending.mark_finished(status, error)
@@ -1114,6 +1120,7 @@ class Worker(threading.Thread):
         # 그 사이 실행 중 잡이 끝나면 다음 대기 잡을 맡아, 프로세스와 함께 죽은 그 잡이 다음
         # 기동에 '서버 재시작으로 중단' 오류가 됐다(감사 delta-api-frontend-infra-3).
         self._stop_requested = stop_requested
+        store.shutting_down = self.shutting_down
 
     def _settings_for(self, job: Job) -> "Settings":
         """이 잡을 실행할 설정 — 페이지 구분자는 잡에 고정된 값을 쓴다(재시작으로 다시

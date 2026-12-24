@@ -13,8 +13,8 @@ import assert from 'node:assert/strict';
 
 import { EL_IDS, el, state } from '../js/state.js';
 import {
-  closeRetranslateConfirm, confirmRetranslate, initTranslateForJob, openRetranslateConfirm,
-  retryFailedTranslation, startTranslate, teardownTranslate,
+  cancelTranslate, closeRetranslateConfirm, confirmRetranslate, initTranslateForJob,
+  openRetranslateConfirm, retryFailedTranslation, startTranslate, teardownTranslate,
 } from '../js/translate.js';
 import { assertSameNode, installFakeDom, mount } from './helpers/fake-dom.mjs';
 
@@ -36,7 +36,7 @@ const REPORT = {
   kept_reasons: DONE.kept_reasons, skip_reasons: DONE.skip_reasons,
 };
 
-function setup(t, { translateState = DONE, post, report = REPORT } = {}) {
+function setup(t, { translateState = DONE, post, cancel, report = REPORT } = {}) {
   const doc = installFakeDom(t);
   const savedState = { ...state };
   const savedEls = { ...el };
@@ -55,9 +55,13 @@ function setup(t, { translateState = DONE, post, report = REPORT } = {}) {
     readerPages: { orig: null, ko: null }, readerOutline: { orig: null, ko: null },
     readerAlignments: { orig: new Map(), ko: new Map() },
   });
-  const server = { state: translateState, post, report, posts: [], gets: [] };
+  const server = { state: translateState, post, report, posts: [], gets: [], cancels: 0 };
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     const path = String(url);
+    if (path.includes('/translate/cancel')) {
+      server.cancels += 1;
+      return cancel ? cancel() : reply(200, {});
+    }
     if (init && init.method === 'POST') {
       server.posts.push(JSON.parse(init.body));
       return server.post ? server.post() : reply(202, { status: 'running', run_id: NEW, last_success: { run_id: OLD } });
@@ -208,6 +212,50 @@ for (const canceled of [false, true]) {
     assert.match(el.toast.textContent, /이전 번역/);
   });
 }
+
+test('키보드로 다시 번역을 취소하면 포커스가 언어 토글로 간다', async (t) => {
+  const { doc, server, sources } = setup(t);
+  await initTranslateForJob();
+  el.translateRetryFailed.focus();
+  await retryFailedTranslation();
+  assertSameNode(assert, doc.activeElement, el.translateCancel);
+  const first = cancelTranslate();
+  await cancelTranslate();
+  await first;
+  assert.equal(server.cancels, 1, '기다리는 동안 또 눌러도 한 번만 보낸다');
+  assert.equal(el.translateCancel.getAttribute('aria-disabled'), 'true');
+  server.state = { status: 'canceled', run_id: NEW, last_success: { run_id: OLD }, current: 0, total: 3 };
+  sources[0].emit('error', { run_id: NEW, canceled: true });
+  await flush();
+  assertSameNode(assert, doc.activeElement, el.langOrig);
+  await retryFailedTranslation();
+  assert.equal(el.translateCancel.hasAttribute('aria-disabled'), false, '다음 번역은 다시 취소할 수 있다');
+});
+
+test('첫 번역을 키보드로 취소하면 포커스가 번역 버튼으로 돌아간다', async (t) => {
+  const { doc, server, sources } = setup(t, { translateState: { status: 'none' } });
+  await initTranslateForJob();
+  el.translateBtn.focus();
+  await startTranslate();
+  await cancelTranslate();
+  server.state = { status: 'canceled', run_id: NEW, last_success: null };
+  sources[0].emit('error', { run_id: NEW, canceled: true });
+  await flush();
+  assert.equal(el.translateBtn.hidden, false);
+  assertSameNode(assert, doc.activeElement, el.translateBtn);
+});
+
+test('취소 요청이 실패하면 포커스를 둔 채 다시 취소할 수 있다', async (t) => {
+  const { doc, server } = setup(t, { cancel: () => reply(500, {}) });
+  await initTranslateForJob();
+  el.translateRetryFailed.focus();
+  await retryFailedTranslation();
+  await cancelTranslate();
+  assert.match(el.toast.textContent, /취소 요청에 실패/);
+  assertSameNode(assert, doc.activeElement, el.translateCancel);
+  await cancelTranslate();
+  assert.equal(server.cancels, 2);
+});
 
 test('상태를 확인하지 못해도 이미 있던 번역을 화면에서 지우지 않는다', async (t) => {
   const { sources } = setup(t);

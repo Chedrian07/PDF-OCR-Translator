@@ -108,6 +108,10 @@ def replay(root: Path, output: Path, data: Path):
                 assert "/api/jobs/" not in html
                 assert html.count("data:image/png;base64,") == count
                 row["translated_md" if suffix else "source_md"] = hashlib.sha256(text.encode()).hexdigest()
+                # Every title block is a Markdown heading, in the source and in the translation.
+                titles = len(fetch("/outline" + suffix).json()["items"])
+                assert len(re.findall(r"^#{1,6} \S", text, re.MULTILINE)) == titles, name
+                row["headings"] = titles
             for scope in ("all", "original"):
                 with zipfile.ZipFile(io.BytesIO(fetch("/archive?scope=" + scope).content)) as z:
                     assert z.testzip() is None and "result.md" in z.namelist()

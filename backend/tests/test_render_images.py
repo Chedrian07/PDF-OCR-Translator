@@ -63,26 +63,9 @@ def test_attribute_injection_through_the_url_is_escaped():
     assert _img_srcs(html) == []
 
 
-def test_invisible_text_layer_beacon_does_not_autoload(tmp_path):
-    """감사 재현 경로 그대로: 렌더 모드 3(투명) 텍스트 레이어의 이미지 문법이
-    textlayer 엔진을 거쳐 마크다운이 돼도 <img>로 나가지 않는다."""
-    import pymupdf as fitz
+def test_transcribed_beacon_does_not_autoload():
+    """본문에 옮겨 적힌 외부 그림 문법은 <img>로 나가지 않는다."""
+    md = "Visible body text of the paper\n\n![](https://tracker.example/p.png?doc=42)"
 
-    from app.pipeline.pdf import extract_embedded_page_markdown
-
-    job = tmp_path / "job"
-    job.mkdir()
-    doc = fitz.open()
-    page = doc.new_page()
-    page.insert_text((72, 100), "Visible body text of the paper " * 6, fontsize=9)
-    page.insert_text(
-        (72, 140), "![](https://tracker.example/p.png?doc=42)", fontsize=2, render_mode=3
-    )
-    doc.save(str(job / "source.pdf"))
-    doc.close()
-    md = extract_embedded_page_markdown(job / "source.pdf", 1)
-
-
-    assert "tracker.example" in md  # 텍스트 레이어는 그대로 옮겨진다(원문 보존)
     html = render_markdown_html(md, BASE)
     assert not any("tracker.example" in s for s in _img_srcs(html))

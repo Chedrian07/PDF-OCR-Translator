@@ -996,3 +996,122 @@ def test_scanned_marks_that_look_like_rules_between_fields_are_text(
 
     assert (result.replaced, result.kept_reasons) == (0, {"form_field": 1}), result.report()
     assert not _korean_spans(exported[0])
+
+
+def _scanned_form(words, rules):
+    drawn = fitz.open()
+    page = drawn.new_page()
+    for point, word in words:
+        page.insert_text(point, word, fontsize=11)
+    for x0, x1, y in rules:
+        page.draw_line((x0, y), (x1, y), width=1)
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_image(page.rect, pixmap=drawn[0].get_pixmap(dpi=150, colorspace=fitz.csGRAY))
+    return doc, page
+
+
+BLANK = "______________"
+HINT = "Write the city where you live now, in capitals"
+HINT_KO = "현재 거주하는 도시를 대문자로 쓰십시오"
+NEXT = "This paragraph is another block of the page and stays where it is."
+NEXT_KO = "이 문단은 같은 쪽의 다른 블록이며 제자리에 있어야 합니다."
+
+
+@pytest.mark.parametrize("end", [150, 200, 300])       # 밑줄이 필드에서 끝나거나 필드를 지나간다
+@pytest.mark.parametrize("words, top, bottom, text, translated", [
+    ([((60, 200), "City:"), ((60, 216), HINT)], 189, 220,
+     f"City: {BLANK}\n{HINT}", f"도시: {BLANK}\n{HINT_KO}"),
+    ([((60, 200), "City:"), ((60, 216), HINT)], 189, 220, f"City:\n{HINT}", f"도시:\n{HINT_KO}"),
+    ([((60, 184), "Please print in capital letters"), ((60, 200), "City:")], 173, 204,
+     f"Please print in capital letters\nCity: {BLANK}", f"대문자로 기재하십시오\n도시: {BLANK}"),
+    ([((60, 200), "City:")], 189, 204, f"City: {BLANK}", f"현재 거주하는 도시: {BLANK}"),
+])
+def test_scanned_label_that_does_not_fit_before_its_field_is_kept(
+    tmp_path, end, words, top, bottom, text, translated,
+):
+    """라벨 칸에 다 들어가지 않는 글을 그 좁은 칸에 흘리면 쪽 아래까지 한두 글자씩 이어진다."""
+    doc, page = _scanned_form([*words, ((60, 260), NEXT)], [(88, end, 202)])
+    _field(page, "city", (88, 188, 150, 204))
+    result, exported = _build(tmp_path, _reopened(doc), [
+        ("text", (60, top, max(end + 1, 290 if len(words) > 1 else 0), bottom), text, translated),
+        ("text", (60, 249, 400, 264), NEXT, NEXT_KO),
+    ])
+
+    assert (result.replaced, result.kept_reasons) == (1, {"form_field": 1}), result.report()
+    [below] = _korean_spans(exported[0])
+    assert below["bbox"][1] == pytest.approx(249, abs=2)
+
+
+def test_scanned_label_of_two_lines_beside_a_tall_field_is_translated(tmp_path):
+    doc, page = _scanned_form(
+        [((60, 200), "Full name of the"), ((60, 214), "applicant")], [(160, 360, 216)],
+    )
+    _field(page, "name", (160, 188, 300, 218))
+    result, exported = _build(tmp_path, _reopened(doc), [(
+        "text", (60, 189, 361, 218), f"Full name of the applicant {BLANK}",
+        f"신청인의 성명 전체 {BLANK}",
+    )])
+
+    assert (result.replaced, result.kept) == (1, 0), result.report()
+    lines = _korean_spans(exported[0])
+    assert "".join("".join(line["text"].split()) for line in lines) == "신청인의성명전체"
+    assert all(line["bbox"][2] <= 160 and line["origin"][1] <= 220 for line in lines)
+
+
+@pytest.mark.parametrize("end", [150, 200])
+@pytest.mark.parametrize("start, label, tail, text, translated", [
+    (222, "I hereby certify that my name is", ".",
+     f"I hereby certify that my name is {BLANK}.", f"본인의 이름이 {BLANK}임을 증명합니다."),
+    (112, "Signed at", ".", f"Signed at {BLANK}.", f"{BLANK}에서 서명함."),
+    (100, "Office:", "-", f"Office: {BLANK} -", f"사무실: {BLANK} -"),
+    (100, "Office:", ":", f"Office: {BLANK} :", f"사무실: {BLANK} :"),
+])
+def test_scanned_row_with_marks_after_the_blank_is_kept(
+    tmp_path, end, start, label, tail, text, translated,
+):
+    """빈칸 뒤의 마침표·붙임표는 스캔에서 티끌만 하지만 읽은 글이 빈칸에서 나뉜다."""
+    end += start - 88
+    doc, page = _scanned_form([((60, 200), label), ((end + 3, 200), tail)], [(start, end, 202)])
+    _field(page, "blank", (start, 186, start + 62, 204))
+    result, exported = _build(tmp_path, _reopened(doc), [
+        ("text", (60, 189, end + 10, 204), text, translated),
+    ])
+
+    assert (result.replaced, result.kept_reasons) == (0, {"form_field": 1}), result.report()
+    assert not _korean_spans(exported[0])
+
+
+@pytest.mark.parametrize("after", ["USD", "km", "1", "l"])
+def test_scanned_text_the_ocr_missed_after_a_narrow_field_keeps_the_label(tmp_path, after):
+    """읽은 글이 빈칸으로 끝나고 필드도 좁으면 필드 뒤의 글자는 픽셀로만 알 수 있다."""
+    doc, page = _scanned_form([((60, 200), "City:"), ((205, 200), after)], [(88, 200, 202)])
+    _field(page, "city", (88, 186, 150, 204))
+    result, exported = _build(tmp_path, _reopened(doc), [
+        ("text", (60, 189, 260, 204), f"City: {BLANK}", f"도시: {BLANK}"),
+    ])
+
+    assert (result.replaced, result.kept_reasons) == (0, {"form_field": 1}), result.report()
+    assert not _korean_spans(exported[0])
+
+
+@pytest.mark.parametrize("box, second, text, translated", [
+    ((100, 190, 112, 202), "Tick the box only if you agree with all the terms",
+     "Agree ☐\nTick the box only if you agree with all the terms",
+     "동의 ☐\n모든 약관에 동의하는 경우에만 표시하십시오"),
+    ((150, 206, 162, 218), "privacy policy",
+     "I agree to the terms of service and the general privacy policy ☐",
+     "본인은 서비스 약관과 일반 개인정보 처리방침에 동의합니다 ☐"),
+])
+def test_scanned_box_after_one_line_of_a_block_does_not_squeeze_the_block(
+    tmp_path, box, second, text, translated,
+):
+    first = "Agree" if second.startswith("Tick") else "I agree to the terms of service and the general"
+    doc, page = _scanned_form([((60, 200), first), ((60, 216), second)], [])
+    _field(page, "agree", box, fitz.PDF_WIDGET_TYPE_CHECKBOX, **BOX)
+    result, exported = _build(tmp_path, _reopened(doc), [
+        ("text", (60, 189, 300, 220), text, translated),
+    ])
+
+    assert (result.replaced, result.kept) == (1, 0), result.report()
+    assert len(_korean_spans(exported[0])) <= 3

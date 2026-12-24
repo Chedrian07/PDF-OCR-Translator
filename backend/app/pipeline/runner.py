@@ -820,7 +820,10 @@ def _page_input(job: "Job", page: int, settings: "Settings", cancel: threading.E
     )
     if page not in artifacts.render_failures(fresh_dir):
         os.replace(fresh_dir / path.name, path)
-        atomic_json(pages_dir / "render_failures.json", sorted(failures - {page}))
+        # 그 사이 리더가 다른 페이지를 다시 만들었을 수 있다(derived.retry_source_page) — 기록을 새로 읽는다
+        atomic_json(
+            pages_dir / "render_failures.json", sorted(artifacts.render_failures(pages_dir) - {page}),
+        )
     return path
 
 
@@ -828,7 +831,17 @@ def _finish_reread(
     job: "Job", store: "JobStore", merger: "rerun.FailedPagesMerger | None",
     status: str, message: str,
 ) -> tuple[str, str | None]:
-    """실패한 페이지만 다시 읽던 잡을 마감한다 — 끝까지 읽은 페이지까지는 결과에 반영한다."""
+    """실패한 페이지만 다시 읽던 잡을 마감한다 — 끝까지 읽은 페이지까지는 결과에 반영한다.
+
+    파일을 옮기고 잡이 완료로 돌아갈 때까지가 한 번의 교체다 — 그동안 결과를 읽는 요청은 기다린다."""
+    with job.result_switch.replacing():
+        return _publish_reread(job, store, merger, status, message)
+
+
+def _publish_reread(
+    job: "Job", store: "JobStore", merger: "rerun.FailedPagesMerger | None",
+    status: str, message: str,
+) -> tuple[str, str | None]:
     if merger is not None and not job.delete_requested:
         try:
             job.apply_reread(merger.publish(job.warnings, job.notices))
@@ -896,6 +909,7 @@ def execute_job(
             if moved:  # 앞선 시도가 확정하고 다 옮기지 못한 결과
                 job.apply_reread(moved)
                 store.save(job)
+            job.result_whole = True
             merger = rerun.FailedPagesMerger(job.dir, settings.page_separator, job.failed_pages)
             shutil.rmtree(job.dir / "work", ignore_errors=True)
             total = len(merger.pages_md)

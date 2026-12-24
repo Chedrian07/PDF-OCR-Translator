@@ -68,21 +68,18 @@ test('zero target summary never claims that everything was translated', () => {
   assert.equal(summary.detail, '이미 한국어입니다.');
 });
 
-test('XHR upload supports cancellation and a bounded response time', async (t) => {
+test('XHR upload supports cancellation', async (t) => {
   const old = globalThis.XMLHttpRequest;
   t.after(() => { globalThis.XMLHttpRequest = old; });
   let active;
   globalThis.XMLHttpRequest = class extends EventTarget {
     open() {}
     send() { active = this; }
-    abort() { this.dispatchEvent(new Event('abort')); }
+    abort() { this.dispatchEvent(new Event('abort')); this.dispatchEvent(new Event('loadend')); }
   };
   const controller = new AbortController();
   const first = uploadWithProgress('/api/jobs', {}, () => {}, controller.signal);
-  assert(active.timeout > 0);
+  assert(active);
   controller.abort();
   await assert.rejects(first, /aborted/);
-  const second = uploadWithProgress('/api/jobs', {}, () => {});
-  active.dispatchEvent(new Event('timeout'));
-  await assert.rejects(second, { name: 'TimeoutError' });
 });

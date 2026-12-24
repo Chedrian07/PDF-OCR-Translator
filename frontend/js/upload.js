@@ -5,7 +5,7 @@ import { classifyFiles, fileSizeError, parseRetryAfter, selectionSummary, summar
 import { el, state } from './state.js';
 import { safeParse, showToast } from './ui.js';
 import { uploadWithProgress } from './api.js';
-import { openJob, refreshJobs, upsertJob } from './jobs.js';
+import { openJob, refreshJobs, revealJob, startedTyping, upsertJob } from './jobs.js';
 
 /* ============================ Upload ============================ */
 
@@ -191,6 +191,7 @@ export async function handleUpload() {
   const controller = new AbortController();
   if (el.uploadCancel) el.uploadCancel.onclick = () => controller.abort();
   const openGen = state.openGen;
+  const focused = document.activeElement;
   setUploading(true);
   for (let i = 0; i < valid.length; i += 1) {
     if (controller.signal.aborted) {
@@ -291,6 +292,10 @@ export async function handleUpload() {
     showToast(`업로드 요약 — ${counts.filter(Boolean).join(' · ')}`, successCount || unknown.length ? 'warn' : 'error');
   } else if (valid.length > 1) {
     showToast(`${successCount}개 파일이 업로드되었습니다.`);
+  }
+  // 모두 접수된 뒤에 옮긴다 — 보내는 동안의 진행률·취소 버튼과 실패 사유는 업로드 영역에 있다.
+  if (firstJobId && !failures.length && !unknown.length && !unsent.length && !startedTyping(focused)) {
+    revealJob(firstJobId);
   }
   refreshJobs();
 }

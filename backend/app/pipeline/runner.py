@@ -641,8 +641,9 @@ _FAILED_PAGE_MD = "> ⚠️ 이 페이지는 변환에 실패했습니다"
 # 실측: 200 DPI에서 반복 생성으로 실패한 16쪽 중 6쪽은 300 DPI 한 장 읽기만으로 돌아왔다.
 RESCUE_DPI = 300
 # 텍스트 레이어가 없어 충실도로 판정할 수 없는 페이지는, 인식 불가로 남긴 줄의 높이가
-# 페이지 높이의 이 비율 이하일 때만 영역 재처리 결과를 채택한다.
-_RESCUE_MAX_UNREADABLE_SHARE = 0.10
+# 페이지 높이의 이 비율을 넘을 때만 영역 재처리 결과를 버린다. 못 읽은 곳도 원본 이미지와
+# 안내로 페이지에 남으므로, 절반까지는 읽은 글을 살리는 편이 자리표시자보다 낫다.
+_RESCUE_MAX_UNREADABLE_SHARE = 0.50
 
 
 def _empty_device_cache() -> None:
@@ -1097,7 +1098,8 @@ def execute_job(
                 # 텍스트가 없는 줄이 있다 — 보이기는 하지만 검색·복사·번역이 안 된다
                 filled = f", {result.filled}줄은 원본 PDF 텍스트도 함께" if result.filled else ""
                 merger.warnings.append(
-                    f"{recovered} — 끝내 읽지 못한 {result.unreadable}줄은 원본 줄 이미지로 "
+                    f"{page_number}페이지: 반복 생성으로 실패해 영역을 나눠 다시 읽었지만 일부만 "
+                    f"복구했습니다 — 끝내 읽지 못한 {result.unreadable}줄은 원본 줄 이미지로 "
                     f"넣었습니다(텍스트 없음 {image_only}줄{filled}) ({how})"
                 )
             elif result.unreadable:

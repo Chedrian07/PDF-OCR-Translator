@@ -283,23 +283,76 @@ def test_a_page_that_always_takes_the_service_down_is_the_only_one_lost(tmp_path
     # 청크 두 번, 그 페이지 단독 두 번 — 그 뒤로는 보내지 않는다
     assert [r for r in fake.requests if 11 in r] == [list(range(9, 17))] * 2 + [[11]] * 2
     assert len(job.warnings) == 1
-    assert job.warnings[0].startswith("11페이지: 모델 서비스 중단")
+    assert job.warnings[0].startswith("11페이지: 모델 서비스 장애로 플레이스홀더 삽입")
+
+
+def test_neighbouring_pages_that_take_the_service_down_are_both_isolated(tmp_path, fake_service):
+    """청크의 첫 두 쪽이 원인이면 청크·두 쪽이 연달아 실패한다 — 그래도 나머지는 변환한다.
+    그 뒤의 한 쪽은 사이에 성공한 쪽이 있어 이어진 실패로 세지 않는다."""
+    def behave(pages, single, handler):
+        if {9, 10, 12} & set(pages):
+            return fake.crash(probes=1)
+        return [_page_text(p) for p in pages]
+
+    fake = fake_service(behave)
+    job, _engine, _events = _run(tmp_path, fake, pages=24)
+
+    assert job.status == "done", job.error
+    assert [FAILED_MARK in s for s in _segments(job)] == [n in (9, 10, 12) for n in range(1, 25)]
+
+
+@pytest.mark.parametrize("mode, sent", [
+    # 청크 두 번, 이어지는 세 쪽을 두 번씩
+    ("multi", [1] + [9] * 4 + [10] * 2 + [11] * 2),
+    ("per_page", list(range(1, 9)) + [9] * 2 + [10] * 2 + [11] * 2),
+])
+def test_a_service_that_dies_on_every_request_ends_the_job(tmp_path, fake_service, mode, sent):
+    """요청마다 죽었다 살아나는 서비스 — 남은 쪽을 모두 자리표시자로 채우고 done이 되면 안 된다."""
+    def behave(pages, single, handler):
+        if pages[0] >= 9:
+            return fake.crash(probes=1)
+        return [_page_text(p) for p in pages]
+
+    fake = fake_service(behave)
+    job, _engine, events = _run(tmp_path, fake, mode=mode)
+
+    assert job.status == "error"
+    assert "요청을 처리할 때마다 중단돼" in job.error and "8페이지까지" in job.error
+    assert [r[0] for r in fake.requests] == sent
+    segments = _segments(job)
+    assert segments[:8] == [f"page {n} body" for n in range(1, 9)]
+    assert len(segments) == 10 and all(FAILED_MARK in s for s in segments[8:])
+    assert not any("이어서 변환했습니다" in n for n in job.notices)
+    assert events[-1] == ("error", {"message": job.error})
 
 
 def test_a_service_that_says_ready_but_refuses_requests_does_not_cost_pages(
-    tmp_path, fake_service,
+    tmp_path, fake_service, monkeypatch,
 ):
     """/ready는 200인데 생성만 503 — 페이지 탓이 아니므로 자리표시자로 넘기지 않는다."""
+    monkeypatch.setattr(runner_mod, "_OUTAGE_SETTLE_S", 0.01)
+    settles = []
+
+    class Cancel(threading.Event):
+        def wait(self, timeout=None):
+            settles.append(timeout)
+            return super().wait(timeout)
+
     def behave(pages, single, handler):
         if len(fake.requests) >= 2:
             return handler.reply(503, {})
         return [_page_text(p) for p in pages]
 
     fake = fake_service(behave)
-    job, _engine, _events = _run(tmp_path, fake)
+    job, _engine, _events = _run(tmp_path, fake, cancel=Cancel())
 
     assert job.status == "error" and "모델 서비스" in job.error
     assert _segments(job) == [f"page {n} body" for n in range(1, 9)]
+    # 다시 보내기 전에만 기다린다 — 마지막 시도 뒤에는 바로 끝낸다
+    assert len(fake.requests) == 7
+    assert settles == [0.01 * 2**i for i in range(5)]
+    # 이어서 변환한 적이 없으니 그렇게 적지 않는다
+    assert job.notices == []
 
 
 @pytest.mark.parametrize("stuck", [False, True])
@@ -438,115 +491,114 @@ def test_server_messages_are_bounded_and_carry_no_document_text(body, expected):
 # ── 반복으로 끊긴 청크의 앞 페이지 ───────────────────────────────────────────
 
 _LOOP = "and again and again, " * 20
+_WORDS = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel"]
 
 
-def _looping(loop_page, before=()):
-    """loop_page가 든 청크만 그 페이지에서 반복에 빠진다. before는 앞 세그먼트를 바꾼다."""
+def _source(page: int, lines=range(20)) -> str:
+    word = _WORDS[page - 1]
+    return "\n".join(f"{word} sentence {i} about {word}{i}" for i in lines)
+
+
+def _spoken(page: int, lines=range(20)) -> str:
+    return "<PAGE><BLOCK>text[10, 10, 900, 900]<FORK>" + _source(page, lines)
+
+
+def _worded_pdf(pages: int, text_layer: bool = True) -> bytes:
+    """쪽마다 낱말이 다른 PDF. text_layer=False면 같은 문서의 스캔본이다."""
+    import fitz
+
+    if not text_layer:
+        return _pdf(pages)
+    doc = fitz.open()
+    for page in range(1, pages + 1):
+        doc.new_page(width=_BASE_WIDTH + _STEP * page, height=300).insert_textbox(
+            fitz.Rect(10, 10, 200, 290), _source(page), fontsize=7,
+        )
+    data = doc.tobytes()
+    doc.close()
+    return data
+
+
+def _looping(before):
+    """여러 쪽 요청은 before를 낸 뒤 반복에 빠지고, 한 쪽 요청은 제대로 읽는다."""
     def behave(pages, single, handler):
-        if single or loop_page not in pages:
-            return [_page_text(p) for p in pages]
-        head = list(before) or [_page_text(p) for p in pages if p < loop_page]
-        return [*head, _page_text(loop_page), *[_LOOP] * 200]
+        return [_spoken(p) for p in pages] if single else [*before, *[_LOOP] * 200]
 
     return behave
 
 
-def test_a_loop_keeps_the_pages_that_were_already_complete(tmp_path, fake_service):
-    figure = "<PAGE><BLOCK>image[100, 100, 800, 800]<FORK>\n<BLOCK>text[10, 810, 900, 900]<FORK>page 1 body"
-    before = [figure] + [_page_text(p) for p in range(2, 8)]
-    fake = fake_service(_looping(8, before))
-    job, _engine, events = _run(tmp_path, fake, pages=8)
-
+def _assert_every_page_in_place(job, pages: int) -> None:
+    """모든 쪽의 본문이 result.md와 layout.json의 제자리에 한 번씩만 있다."""
     assert job.status == "done", job.error
-    assert fake.requests == [list(range(1, 9)), [8]]  # 예전에는 8쪽을 모두 다시 읽었다
-    segments = _segments(job)
-    assert "page 1 body" in segments[0]
-    assert segments[1:] == [f"page {n} body" for n in range(2, 9)]
-    # 남긴 페이지의 그림 크롭과 레이아웃도 함께 남는다
-    crop = segments[0].split("](", 1)[1].split(")", 1)[0]
-    assert (job.dir / crop).is_file()
     layout = json.loads((job.dir / "layout.json").read_text(encoding="utf-8"))
-    assert [p["page"] for p in layout] == list(range(1, 9))
-    assert "page 2 body" in json.dumps(layout[1])
+    assert [p["page"] for p in layout] == list(range(1, pages + 1))
+    segments = _segments(job)
+    assert len(segments) == pages
+    for index, word in enumerate(_WORDS[:pages]):
+        for text in (segments[index], json.dumps(layout[index])):
+            assert [text.count(f"about {word}{i}") >= 1 for i in range(20)] == [True] * 20, index
+            assert not any(f"{other} sentence" in text for other in _WORDS if other != word), index
+        assert segments[index].count(f"about {word}7") == 1
+
+
+def test_a_loop_keeps_the_pages_that_were_already_complete(tmp_path, fake_service):
+    figure = (
+        "<PAGE><BLOCK>image[100, 100, 800, 800]<FORK>\n<BLOCK>text[10, 810, 900, 900]<FORK>"
+        + _source(1)
+    )
+    fake = fake_service(_looping([figure] + [_spoken(p) for p in range(2, 9)]))
+    job, _engine, events = _run(tmp_path, fake, pdf=_worded_pdf(8))
+
+    assert fake.requests == [list(range(1, 9)), [8]]  # 예전에는 8쪽을 모두 다시 읽었다
+    _assert_every_page_in_place(job, 8)
+    # 남긴 페이지의 그림 크롭도 함께 남는다
+    crop = _segments(job)[0].split("](", 1)[1].split(")", 1)[0]
+    assert (job.dir / crop).is_file()
     assert any("앞 7쪽은 유지" in n for n in job.notices)
     assert job.warnings == []
 
     live = client_view(events).split("<PAGE>")
     assert len(live) == 9
-    assert all(f"page {n} body" in live[n] for n in range(1, 9))
+    assert all(f"{word} sentence" in live[n] for n, word in enumerate(_WORDS, 1))
 
 
-@pytest.mark.parametrize("skipped, reread", [(None, [6]), (3, [3, 4, 5, 6])])
-def test_a_loop_in_a_document_with_a_text_layer_keeps_the_confirmed_pages(
-    tmp_path, fake_service, skipped, reread,
-):
-    """원본 본문과 대조해 앞 페이지를 정한다 — 모델이 건너뛴 쪽이 있으면 거기부터 다시 읽는다."""
-    words = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"]
-
-    def source(page):
-        word = words[page - 1]
-        return "\n".join(f"{word} sentence {i} about {word}{i}" for i in range(20))
-
-    def spoken(page):
-        return "<PAGE><BLOCK>text[10, 10, 900, 900]<FORK>" + source(page)
-
-    def behave(pages, single, handler):
-        if single:
-            return [spoken(p) for p in pages]
-        return [spoken(p) for p in pages if p != skipped] + [_LOOP] * 200
-
-    import fitz
-
-    doc = fitz.open()
-    for page in range(1, 7):
-        doc.new_page(width=_BASE_WIDTH + _STEP * page, height=300).insert_textbox(
-            fitz.Rect(10, 10, 200, 290), source(page), fontsize=7,
-        )
-    data = doc.tobytes()
-    doc.close()
-    fake = fake_service(behave)
-    job, _engine, _events = _run(tmp_path, fake, pdf=data)
-
-    assert job.status == "done", job.error
-    assert fake.requests == [[1, 2, 3, 4, 5, 6]] + [[p] for p in reread]
-    segments = _segments(job)
-    assert len(segments) == 6
-    for word, segment in zip(words, segments, strict=True):
-        assert f"{word}19" in segment and not any(f"{o}3" in segment for o in words if o != word)
-    layout = json.loads((job.dir / "layout.json").read_text(encoding="utf-8"))
-    assert [p["page"] for p in layout] == list(range(1, 7))
-
-
-@pytest.mark.parametrize("before", [
-    pytest.param([_page_text(1), _page_text(2), _page_text(2)], id="repeated-page"),
-    pytest.param([_page_text(1), "<PAGE>", _page_text(2)], id="empty-page"),
-    pytest.param([_page_text(1).removeprefix("<PAGE>"), _page_text(2)], id="no-first-marker"),
-    pytest.param([_page_text(1), _page_text(2) + "1234567890 " * 600], id="may-be-capped"),
+@pytest.mark.parametrize("before, first_reread", [
+    pytest.param(
+        [_spoken(1), _spoken(2), _spoken(3, range(10)), _spoken(3, range(10, 20)),
+         *map(_spoken, (4, 5, 6))], 3, id="split-page",
+    ),
+    pytest.param(
+        [_spoken(1), _spoken(2), _spoken(3) + "\n" + _source(4), *map(_spoken, (5, 6, 7, 8))],
+        3, id="merged-pages",
+    ),
+    # 건너뛴 쪽의 본문이 바로 앞 쪽에 섞였을 수 있어 그 앞 쪽부터 읽는다
+    pytest.param([*map(_spoken, (1, 2, 4, 5, 6))], 2, id="skipped-page"),
+    # 뒤에서 쪼갠 쪽이 건너뛴 쪽의 자리를 메워 쪽 번호가 다시 맞는다
+    pytest.param(
+        [_spoken(1), _spoken(3), _spoken(4, range(10)), _spoken(4, range(10, 20)),
+         _spoken(5), _spoken(6)], 1, id="skipped-then-split",
+    ),
+    pytest.param([_spoken(1), _spoken(2), _spoken(2), _spoken(3)], 2, id="repeated-page"),
+    pytest.param([_spoken(1), "<PAGE>", _spoken(2), _spoken(3)], 1, id="empty-page"),
+    pytest.param([_spoken(1).removeprefix("<PAGE>"), _spoken(2), _spoken(3)], 1,
+                 id="no-first-marker"),
+    pytest.param([_spoken(1), _spoken(2) + "1234567890 " * 600, _spoken(3)], 2,
+                 id="may-be-capped"),
+    pytest.param([_spoken(1), _spoken(2), _spoken(3) + _LOOP * 10 + _spoken(4)], 3,
+                 id="next-page-in-the-same-delta"),
 ])
-def test_a_loop_after_unclear_page_markers_rereads_the_unconfirmed_pages(
-    tmp_path, fake_service, before,
+@pytest.mark.parametrize("text_layer", [True, False])
+def test_a_loop_never_loses_or_moves_a_page(
+    tmp_path, fake_service, before, first_reread, text_layer,
 ):
-    """대조할 텍스트 레이어가 없다 — 마커가 애매하면 남기지 않고 다시 읽는다."""
-    fake = fake_service(_looping(5, before))
-    job, _engine, _events = _run(tmp_path, fake, pages=5)
+    """원본 본문과 제자리가 확인된 앞 쪽만 남긴다. 스캔본은 확인할 수 없어 모두 다시 읽는다."""
+    fake = fake_service(_looping(before))
+    job, _engine, _events = _run(tmp_path, fake, pdf=_worded_pdf(8, text_layer))
 
-    assert job.status == "done", job.error
-    assert _segments(job) == [f"page {n} body" for n in range(1, 6)]
-
-
-def test_the_looping_page_is_never_kept_when_the_next_page_began_in_the_same_delta(
-    tmp_path, fake_service,
-):
-    def behave(pages, single, handler):
-        if single:
-            return [_page_text(p) for p in pages]
-        return [_page_text(1), _page_text(2) + _LOOP * 10 + _page_text(3)]
-
-    fake = fake_service(behave)
-    job, _engine, _events = _run(tmp_path, fake, pages=4)
-
-    assert _segments(job) == [f"page {n} body" for n in range(1, 5)]
-    assert fake.requests == [[1, 2, 3, 4], [2], [3], [4]]
+    _assert_every_page_in_place(job, 8)
+    assert "1234567890" not in "".join(_segments(job))
+    first = first_reread if text_layer else 1
+    assert fake.requests == [list(range(1, 9))] + [[p] for p in range(first, 9)]
 
 
 # ── 잡 시작 전 대기 ──────────────────────────────────────────────────────────

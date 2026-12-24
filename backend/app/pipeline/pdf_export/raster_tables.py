@@ -83,6 +83,9 @@ _ASCENT_EM = 0.71
 # 기울기 탐색 범위(±3도)와 투영을 모으는 세로 조각의 폭.
 _MAX_TILT = math.tan(math.radians(3.0))
 _TILT_STRIP_PX = 8
+# 표가 이보다 넓으면(px) 줄인 사본에서 기울기를 먼저 찾는다 — 탐색 비용은 폭의 제곱에 비례한다.
+# A4 가로(1684px)까지는 줄이지 않는다.
+_TILT_SEARCH_PX = 1700
 # 바탕의 이 비율보다 밝으면 종이(와 스캔 잡음)다. 기울기는 흐린 괘선의 농도 중심으로
 # 재므로 잉크 문턱(_DARK_RATIO)보다 옅은 픽셀까지 센다.
 _PAPER_RATIO = 0.85
@@ -90,8 +93,18 @@ _PAPER_RATIO = 0.85
 _TILT_MIN_DRIFT_PX = 0.4
 # 괘선 하나를 따라가는 창의 반높이(px).
 _TILT_WINDOW_PX = 4
+# 괘선의 농도 중심이 직선에서 이만큼(px) 벗어나는 것은 픽셀 격자에 걸친 계단이다.
+_TILT_FIT_SLACK_PX = 0.25
 # 괘선으로 재지 못해 투영만 볼 때: 날카로움(제곱합)이 바른 투영보다 이만큼 높아야 한다.
 _TILT_MIN_GAIN = 1.05
+# 바로 세운 렌더의 흐린 괘선: 세 행의 농도 합이 검정 한 행의 이 비율 이상이면 선이다. 한 행만으로
+# 잉크가 되는 농도(1 - _DARK_RATIO)보다 낮아, 토막이라도 잉크로 보이는 괘선은 전체가 잡힌다.
+_FAINT_RULE_LEVEL = 0.3
+# 그 선에서 이만큼(px) 떨어진 위아래 행은 이 비율보다 옅어야 한다(글자 획이 아니다).
+_FAINT_RULE_REACH_PX = 3
+_FAINT_RULE_BLANK = 0.12
+# 잡음과 JPEG 얼룩이 괘선을 끊지 않게 농도를 선을 따라 평균하는 길이(px).
+_FAINT_RULE_MEAN_PX = 16
 # 기운 띠를 똑바른 사각형으로 나눠 덮을 때 한 장이 띠 밖으로 나가도 되는 높이. 글자가
 # 괘선에 이보다 가까우면 그 틈만큼으로 줄인다(하한까지) — 덮개는 괘선에 닿지 않는다.
 _TILT_STEP_PT = 0.4
@@ -374,50 +387,111 @@ def _grown(mask):
     return out
 
 
+def _strip_profiles(shade):
+    """세로 조각마다의 가로 투영(조각 x 행)과, 표 가운데에서 잰 조각 중심의 x(px)."""
+    import numpy as np
+
+    width = shade.shape[1]
+    edges = np.arange(0, width, _TILT_STRIP_PX)
+    profiles = np.add.reduceat(shade, edges, axis=1, dtype=np.int64).T
+    return profiles, np.minimum(edges + _TILT_STRIP_PX / 2, width) - width / 2
+
+
+def _strip_shifts(centers, slope: float) -> list[int]:
+    """기울기 `slope`인 선이 조각마다 표 가운데보다 내려간 행 수."""
+    import numpy as np
+
+    return np.rint(centers * slope).astype(int).tolist()
+
+
+def _project(profiles, centers, slope: float, pad: int):
+    """`slope` 방향의 투영. 앞뒤로 `pad`행이 더 있다."""
+    import numpy as np
+
+    height = profiles.shape[1]
+    total = np.zeros(height + 2 * pad, dtype=np.int64)
+    for shift, profile in zip(_strip_shifts(centers, slope), profiles):
+        total[pad - shift:pad - shift + height] += profile
+    return total
+
+
+def _tilt_pad(width: int) -> int:
+    return int(math.ceil(_MAX_TILT * width)) + _TILT_WINDOW_PX + 2
+
+
+def _sharpness(profiles, centers, slope: float, pad: int, blur: bool = False) -> float:
+    """투영의 날카로움(제곱합) — 괘선은 맞는 기울기에서만 한 줄에 모인다."""
+    import numpy as np
+
+    total = _project(profiles, centers, slope, pad).astype(np.float64)
+    if blur:
+        total = total[1:] + total[:-1]
+    return float((total * total).sum())
+
+
+def _sharpest(profiles, centers, candidates, pad: int, blur: bool = False) -> float:
+    # 같은 점수면 덜 기운 쪽 — 바른 표가 반올림 때문에 기운 표가 되지 않는다.
+    return max(candidates, key=lambda slope: (
+        _sharpness(profiles, centers, slope, pad, blur), -abs(slope),
+    ))
+
+
+def _search_slope(shade) -> float:
+    """±`_MAX_TILT` 전체에서 투영이 가장 날카로운 기울기(표 폭에서 0.25px 단위)."""
+    width = shade.shape[1]
+    profiles, centers = _strip_profiles(shade)
+    pad = _tilt_pad(width)
+    coarse, fine = 2.0 / width, 0.25 / width
+    reach = int(_MAX_TILT / coarse)
+    guess = _sharpest(
+        profiles, centers, [index * coarse for index in range(-reach, reach + 1)], pad, blur=True,
+    )
+    return _sharpest(profiles, centers, [guess + index * fine for index in range(-12, 13)], pad)
+
+
+def _fit_line(xs, ys) -> float:
+    """직선의 기울기. 괘선 곁의 글자(디센더)가 농도 중심을 끌어간 점은 빼고 맞춘다."""
+    import numpy as np
+
+    line = np.polyfit(xs, ys, 1)
+    for _ in range(3):
+        error = np.abs(ys - np.polyval(line, xs))
+        kept = error <= max(_TILT_FIT_SLACK_PX, 3.0 * float(np.median(error)))
+        line = np.polyfit(xs[kept], ys[kept], 1)
+    return float(line[0])
+
+
 def _rule_slope(shade) -> float:
     """표 잉크의 기울기(표시 공간 dy/dx). 바르거나 알 수 없으면 0. `shade`는 픽셀 농도다.
 
-    후보 기울기마다 농도를 그 방향으로 투영해 가장 날카로운(제곱합이 큰) 것을 고른다 —
-    괘선은 맞는 기울기에서만 한 줄에 모인다. 그다음 가장 짙은 괘선을 따라가며 조각마다
-    농도 중심을 재어 직선을 맞춘다(1px 아래의 기울기까지 갈린다). 세로 조각별 투영을 한 번
-    만들어 밀어 더하므로 비용은 어두운 픽셀 수와 무관하다.
+    후보 기울기마다 농도를 그 방향으로 투영해 가장 날카로운 것을 고르고, 가장 짙은 괘선을
+    따라가며 조각마다 농도 중심을 재어 직선을 맞춘다(1px 아래의 기울기까지 갈린다). 세로
+    조각별 투영을 한 번 만들어 밀어 더하므로 비용은 어두운 픽셀 수와 무관하다.
     """
     import numpy as np
 
     height, width = shade.shape
-    edges = np.arange(0, width, _TILT_STRIP_PX)
-    profiles = np.add.reduceat(shade, edges, axis=1, dtype=np.int64).T
-    centers = np.minimum(edges + _TILT_STRIP_PX / 2, width) - width / 2
-    pad = int(math.ceil(_MAX_TILT * width)) + _TILT_WINDOW_PX + 2
-
-    def shifts(slope: float) -> list[int]:
-        return np.rint(centers * slope).astype(int).tolist()
-
-    def project(slope: float):
-        total = np.zeros(height + 2 * pad, dtype=np.int64)
-        for shift, profile in zip(shifts(slope), profiles):
-            total[pad - shift:pad - shift + height] += profile
-        return total
-
-    def sharpness(slope: float, blur: bool = False) -> float:
-        total = project(slope).astype(np.float64)
-        if blur:
-            total = total[1:] + total[:-1]
-        return float((total * total).sum())
-
-    def best(candidates, blur: bool = False) -> float:
-        # 같은 점수면 덜 기운 쪽 — 바른 표가 반올림 때문에 기운 표가 되지 않는다.
-        return max(candidates, key=lambda slope: (sharpness(slope, blur), -abs(slope)))
-
-    coarse, fine = 2.0 / width, 0.25 / width
-    reach = int(_MAX_TILT / coarse)
-    guess = best([index * coarse for index in range(-reach, reach + 1)], blur=True)
-    guess = best([guess + index * fine for index in range(-12, 13)])
+    factor = math.ceil(width / _TILT_SEARCH_PX)
+    if factor > 1 and height >= factor:
+        rows, cols = height // factor, width // factor
+        small = shade[:rows * factor, :cols * factor].reshape(rows, factor, cols, factor)
+        guess = _search_slope(small.sum(axis=(1, 3), dtype=np.int64))
+    else:
+        factor = 1
+        guess = _search_slope(shade)
+    profiles, centers = _strip_profiles(shade)
+    pad = _tilt_pad(width)
+    if factor > 1:
+        # 줄인 사본의 1px은 원래의 `factor`px이다.
+        fine, reach = 0.25 / width, max(12, 4 * factor)
+        guess = _sharpest(
+            profiles, centers, [guess + index * fine for index in range(-reach, reach + 1)], pad,
+        )
 
     # 가장 짙은 줄이 위아래가 빈 얇은 선(괘선)이면 그 농도 중심에 직선을 맞춘다.
     offsets = np.arange(-_TILT_WINDOW_PX, _TILT_WINDOW_PX + 1)
-    row = int(project(guess).argmax()) - pad
-    lines = row + np.array(shifts(guess))[:, None] + offsets
+    row = int(_project(profiles, centers, guess, pad).argmax()) - pad
+    lines = row + np.array(_strip_shifts(centers, guess))[:, None] + offsets
     seen = (lines >= 0) & (lines < height)
     window = np.where(
         seen, np.take_along_axis(profiles, np.clip(lines, 0, height - 1), axis=1), 0,
@@ -427,32 +501,39 @@ def _rule_slope(shade) -> float:
     on_rule = (weight > typical * 0.4) & (window[:, 0] + window[:, -1] <= weight * 0.05)
     if typical > 0 and int(on_rule.sum()) >= max(6, len(centers) / 3):
         middle = (lines * window).sum(axis=1)[on_rule] / weight[on_rule]
-        slope = float(np.polyfit(centers[on_rule], middle, 1)[0])
+        slope = _fit_line(centers[on_rule], middle)
         return slope if abs(slope) * width >= _TILT_MIN_DRIFT_PX else 0.0
-    if abs(guess) * width < 1.0 or sharpness(guess) < sharpness(0.0) * _TILT_MIN_GAIN:
+    if abs(guess) * width < 1.0 or (
+        _sharpness(profiles, centers, guess, pad)
+        < _sharpness(profiles, centers, 0.0, pad) * _TILT_MIN_GAIN
+    ):
         return 0.0
     return guess
 
 
-def _rule_ink(dark, shade, background: int):
-    """바로 세운 렌더에서 가로 괘선 후보 — 1px 키운 잉크와, 두 행에 번져 옅어진 가는 선.
+def _rule_ink(dark, gray, background: int):
+    """바로 세운 렌더에서 가로 괘선 후보 — 1px 키운 잉크와, 여러 행에 번져 옅어진 가는 선.
 
-    0.4pt 괘선은 분석 배율에서 1px이 안 된다. 두 행에 반씩 걸치면 둘 다 잉크 문턱 아래로
-    내려가 괘선이 토막 나고, 남은 토막이 글자로 섞인다. 두 행의 농도를 더하면 잉크이면서
-    그 위아래가 빈 곳만 더한다(셀 음영·글자 획은 위아래가 비어 있지 않다).
+    0.2~0.4pt 괘선은 분석 배율에서 1px이 안 된다. 두세 행에 나뉘면 잉크 문턱을 군데군데만
+    넘어, 남은 토막이 글자로 섞이고 덮개가 그 괘선을 지웠다. 그래서 문턱을 넘은 픽셀이 아니라
+    선을 따라 평균한 세 행의 농도 합으로 찾는다. 위아래가 빈 곳만이다(셀 음영·글자 획은
+    위아래가 비어 있지 않다).
     """
     import numpy as np
 
-    out = _grown(dark)
-    if dark.shape[0] < 6:
-        return out
-    dense = shade.astype(np.int32)
-    faint = background * (_PAPER_RATIO - _DARK_RATIO)   # 잉크 문턱에 걸치는 농도
-    pair = dense[2:-3] + dense[3:-2] >= faint
-    pair &= (dense[:-5] < faint / 4) & (dense[5:] < faint / 4)
-    out[2:-3] |= pair
-    out[3:-2] |= pair
-    return out
+    height, width = dark.shape
+    reach, half = _FAINT_RULE_REACH_PX, _FAINT_RULE_MEAN_PX // 2
+    total = np.zeros((height + 2 * reach, width + 1), dtype=np.int32)
+    np.cumsum(background - gray.astype(np.int32), axis=1, out=total[reach:-reach, 1:])
+    xs = np.arange(width)
+    low, high = np.clip(xs - half, 0, None), np.clip(xs + half, None, width)
+    level = (total[:, high] - total[:, low]).astype(np.float32)
+    level /= ((high - low) * background).astype(np.float32)
+    above, below = level[:-2 * reach], level[2 * reach:]
+    middle = level[reach - 1:-reach - 1] + level[reach:-reach] + level[reach + 1:-reach + 1]
+    line = middle - 1.5 * (above + below) >= _FAINT_RULE_LEVEL
+    line &= (above < _FAINT_RULE_BLANK) & (below < _FAINT_RULE_BLANK)
+    return _grown(dark) | line
 
 
 def _table_pixels(page, shown, slope: float = 0.0) -> _TablePixels | None:
@@ -519,17 +600,18 @@ def _table_pixels(page, shown, slope: float = 0.0) -> _TablePixels | None:
     if inside is not None:
         dark &= inside
         shade[~inside] = 0
+        gray = np.where(inside, gray, background)
     if not dark.any():
         return None
 
     # 2) 괘선을 떼어 낸다 — 글자 잉크의 투영을 흐리고, 덮개가 지워서는 안 되는 픽셀이다.
     #    바로 세운 렌더의 괘선은 픽셀 행 두셋에 번져 있다. 1px 키워 이어 붙이고, 키운
     #    채로 떼어 내야 가장자리의 옅은 픽셀이 글자로 남지 않는다.
-    hrule = _long_runs(dark if tilt is None else _rule_ink(dark, shade, background), max(
+    hrule = _long_runs(dark if tilt is None else _rule_ink(dark, gray, background), max(
         int(round(_HRULE_MIN_PT * _ZOOM)),
         int(round((table_x1 - table_x0) * _HRULE_MIN_FRACTION)),
     ))
-    vrule = _long_runs(dark.T if tilt is None else _rule_ink(dark.T, shade.T, background), max(
+    vrule = _long_runs(dark.T if tilt is None else _rule_ink(dark.T, gray.T, background), max(
         int(round(_VRULE_MIN_PT * _ZOOM)),
         int(round((table_y1 - table_y0) * _VRULE_MIN_FRACTION)),
     )).T
@@ -599,8 +681,11 @@ def _estimate_grid(page, table_rect, cells, rows: int, cols: int) -> RasterTable
         (y0, y1) for y0, y1 in merged
         if table_y0 <= (y0 + y1) / 2 <= table_y1
         and int(row_counts[y0:y1].sum()) >= _MIN_BAND_INK_PX
-        # 표 상자가 기운 괘선을 비스듬히 자르면 뾰족해진 끝이 괘선에서 떨어져 줄처럼 남는다.
-        and not (tilt is not None and any(y0 >= rule[1] and y1 <= rule[3] for rule in hrules))
+        # 표 상자가 기운 괘선을 비스듬히 자르면 뾰족해진 끝이 괘선에서 떨어져 줄처럼 남고, 굵은
+        # 괘선의 번진 가장자리도 1~2px 띠로 남는다.
+        and not (tilt is not None and any(
+            y0 >= rule[1] - merge_px and y1 <= rule[3] + merge_px for rule in hrules
+        ))
     ]
     if len(bands) < rows:
         return None

@@ -1196,7 +1196,7 @@ def _font_backfill_once(job, lang: str | None, st, target: Path) -> None:
         tmp.write_text(json.dumps(pages, ensure_ascii=False), encoding="utf-8")
         # 기다리는 사이 다른 쓰기(재번역·재병합)가 산출물을 바꿨으면 낡은 입력의 결과로 덮지
         # 않는다 — 새 산출물은 그것을 읽는 다음 요청이 다시 백필한다.
-        with _job_render_guard(job.id):
+        with _job_render_guard(job.id, request=False):
             if job.delete_requested or getattr(getattr(st, "shutdown", None), "requested", False):
                 return
             current = target.stat()
@@ -1264,8 +1264,12 @@ def _await_export_layout_fonts(job, lang: str | None, st, settings) -> None:
         if _layout_fonts_stale(job, which)
         and (task := _start_font_backfill(job, which, st, artifacts.layout(output_dir(job, which), which)))
     ]
-    for task in tasks:
-        task.done.wait(max(0.0, deadline - time.monotonic()))
+    if not tasks:
+        return
+    with derived.export_wait_budget():
+        derived.hold_request_place()
+        for task in tasks:
+            task.done.wait(max(0.0, deadline - time.monotonic()))
 
 
 # 좌표 텍스트 블록이 하나도 없는 layout(그림 전용 엔진의 옛 잡·전면 스캔)의 404 문구

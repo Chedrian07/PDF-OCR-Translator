@@ -339,7 +339,7 @@ class BrokerSink:
     - multi 호출: 모델이 페이지마다 <PAGE>를 낸다 → 통과시키며 카운트
     - single 호출(per_page 모드·폴백 재처리): 모델은 마커를 내지 않는다 →
       서버가 페이지 시작에 하나 주입하고 모델이 흘린 마커는 제거한다
-    - 합성 페이지(텍스트 레이어 복구·실패 플레이스홀더): emit_page()로 직접 프레이밍
+    - 합성 페이지(실패 플레이스홀더, 원래 결과로 되돌린 페이지): emit_page()로 직접 프레이밍
 
     이 불변식이 없으면 폴백 재처리 동안 진행률이 멈추고(마커가 없어 페이지가
     올라가지 않음) 이후 모든 박스가 한 페이지에 쌓인다. 폐기(재처리)에는
@@ -486,7 +486,7 @@ class BrokerSink:
     def emit_page(self, page: int, text: str) -> None:
         """스트리밍 없이 만들어진 페이지를 라이브 스트림에도 같은 프레이밍으로 넣는다.
 
-        텍스트 레이어 복구·실패 플레이스홀더가 대상이다 — 세그먼트를 건너뛰면
+        실패 플레이스홀더와 원래 결과로 되돌린 페이지가 대상이다 — 세그먼트를 건너뛰면
         이후 모든 페이지의 프리뷰 경계와 박스 귀속이 한 칸씩 밀린다."""
         self.set_chunk(page, expect_markers=False)
         self.on_text(text or " ")
@@ -1085,7 +1085,7 @@ def execute_job(
                 """엔진 호출을 1회 재시도하되 의미 반복은 즉시 호출자에게 넘긴다.
 
                 반복 감지는 재시도해도 같은 내용에서 재발하므로 재시도 대상이
-                아니다 — 복구(per_page 강등·텍스트 레이어 폴백)는 호출자 몫.
+                아니다 — 복구(페이지별 재처리·영역 재처리)는 호출자 몫.
                 `retry_same_page=False`인 예외(읽기 시간 초과·서버가 거부한 요청)와
                 retry=False인 호출도 재시도 없이 곧바로 호출자의 페이지 격리로 넘긴다.
                 모델 서비스 중단은 여기 오기 전에 _call_engine이 기다려 다시 보낸다."""
@@ -1443,11 +1443,10 @@ def execute_job(
             def _recover_chunk_per_page(chunk_error: Exception) -> tuple[bool, Exception]:
                 """multi 청크의 실패를 페이지 단위로 격리한다.
 
-                순서는 페이지별 single(1회 재시도) → PDF 텍스트 레이어 → 플레이스홀더다.
+                순서는 페이지별 single(1회 재시도) → 영역 재처리(반복 생성만) → 플레이스홀더다.
                 반복·출력 상한(RepetitiveOutputError)뿐 아니라 일반 예외(8쪽 prefill OOM,
                 벤더가 특정 페이지에서 내는 예외)도 이 길로 온다 — 예전에는 재시도까지
-                실패하면 청크 전 페이지가 플레이스홀더가 됐다(per_page 모드라면 텍스트
-                레이어로 살았을 페이지까지). 출력 상한이나 반복으로 끊긴 청크는 끝까지
+                실패하면 청크 전 페이지가 플레이스홀더가 됐다. 출력 상한이나 반복으로 끊긴 청크는 끝까지
                 생성된 앞 페이지를 그대로 살리고 끊긴 페이지부터만 다시 처리한다.
                 """
                 if cancel.is_set():
@@ -1484,8 +1483,8 @@ def execute_job(
                     head = f"청크 변환 실패로 페이지별 재처리 ({chunk_error.__class__.__name__})"
                 logger.warning("%s: %s — %s", span, head, str(chunk_error)[:200])
                 # 재처리 경위는 참고다 — 페이지별 single이 성공하면 내용·품질 손실이 없다.
-                # 그래도 살리지 못한 페이지는 아래에서 페이지마다 경고(텍스트 레이어 복구·
-                # 플레이스홀더)로 따로 남는다.
+                # 그래도 살리지 못한 페이지는 아래에서 페이지마다 플레이스홀더 경고로
+                # 따로 남는다.
                 merger.notices.append(f"{span}: {head} ({str(chunk_error)[:200]})")
 
                 if keep:
@@ -1584,7 +1583,7 @@ def execute_job(
                 return keep == 0 and failed_pages == len(chunk), last_error
 
             def _recover_single_page_chunk(page_error: Exception) -> bool:
-                """Keep a failed page in place without substituting embedded text.
+                """실패한 페이지를 제자리에 플레이스홀더로 남긴다 — PDF의 글자로 대신하지 않는다.
 
                 반복 생성 페이지는 자리표시자 전에 영역 단위로 한 번 더 읽는다(살리면 True)."""
                 if cancel.is_set():
@@ -1628,7 +1627,7 @@ def execute_job(
             except (JobCanceled, _JobStopped):
                 raise
             except Exception as chunk_error:  # noqa: BLE001 — 청크 단위 격리
-                # 복구(페이지별 single·텍스트 레이어) 전에 실패 시도의 프레임을 놓고 캐시를
+                # 복구(페이지별 single·영역 재처리) 전에 실패 시도의 프레임을 놓고 캐시를
                 # 반환한다 — 예외를 쥔 채 단독 재처리를 돌리면 traceback이 붙잡은 8쪽 시도의
                 # KV·활성화가 살아 있어 '1쪽씩이면 통과'해야 할 OOM이 그대로 재발한다.
                 # (_detach는 클래스·메시지·partial_output·limit_label을 그대로 둔다)
@@ -1638,7 +1637,7 @@ def execute_job(
                 if job.mode == "per_page" or (
                     len(chunk) == 1 and not isinstance(chunk_error, RepetitiveOutputError)
                 ):
-                    # 1쪽 청크: 텍스트 레이어부터(반복 생성은 multi 모드면 아래 single 재처리)
+                    # 다시 나눌 페이지가 없다(반복 생성은 multi 모드면 아래 single 재처리)
                     if not _recover_single_page_chunk(chunk_error):
                         failed_chunks += 1
                         last_chunk_error = _detach(chunk_error)
@@ -1735,8 +1734,8 @@ def execute_job(
 
     except JobCanceled:
         sink.flush()
-        # 취소·오류로 끝나도 그때까지 쌓인 경고(플레이스홀더·재처리·텍스트 레이어
-        # 복구 등)는 남긴다 — 부분 결과는 보존되는데 왜 그런지가 사라지면
+        # 취소·오류로 끝나도 그때까지 쌓인 경고(플레이스홀더·재처리 등)는
+        # 남긴다 — 부분 결과는 보존되는데 왜 그런지가 사라지면
         # 사용자는 정상 변환된 부분과 구분할 수 없다.
         if merger is not None:
             gate.report(merger)

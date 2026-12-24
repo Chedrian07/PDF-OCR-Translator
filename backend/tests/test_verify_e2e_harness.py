@@ -365,6 +365,15 @@ def test_d1_md_unit_wholly_covered_by_a_layout_block_is_not_planned():
     assert over == {SAME: (2, 1)}
 
 
+def test_d1_text_repeated_on_two_pages_is_planned_once_per_layout_block():
+    """쪽마다 번역이 달라도 Markdown 문단은 그 쪽의 블록 번역을 쓴다."""
+    source = [{**_lay(SAME)[0], "page": number} for number in (1, 2)]
+    translated = [{"page": n, "blocks": [{"content": f"{n}쪽에 옮긴 문장."}]} for n in (1, 2)]
+    allowed, _, pending = verify_e2e.d1_unit_plan(
+        f"{SAME}\n\n---\n\n{SAME}", source, translated_pages=translated)
+    assert allowed == {SAME: 2} and pending == 0
+
+
 LINE1 = "First line of the covered paragraph."
 LINE2 = "Second line of the covered paragraph."
 

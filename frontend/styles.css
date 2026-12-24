@@ -132,12 +132,12 @@ a { color: var(--accent); }
 /* ---- Header ------------------------------------------------------------- */
 .app-header {
   flex: 0 0 auto;
-  height: var(--header-h);
+  min-height: var(--header-h); /* 좁은 화면에서 상태 배지가 여러 줄이 되면 함께 늘어난다 */
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 0 16px;
+  padding: 6px 16px;
   background: var(--bg-elev);
   border-bottom: 1px solid var(--border);
   z-index: 10;
@@ -374,6 +374,7 @@ a { color: var(--accent); }
 }
 
 #upload-btn { margin-top: 12px; }
+#upload-cancel { margin-top: 8px; }
 
 /* ---- Options ------------------------------------------------------------ */
 .options { padding: 0; }
@@ -2277,6 +2278,13 @@ body.viewer-mode .toast { z-index: 220; }
 .production-viewer.is-open .reader-map-source {
   display: block;
   font-family: ui-serif, Georgia, "Times New Roman", serif;
+}
+
+/* 번역 요약과 다시 번역 버튼까지 보이면 도구 막대가 한 줄에 다 들어가지 않는다 — 버튼 글자가
+   세로로 꺾여 잘리지 않게 줄을 나눈다. */
+@media (max-width: 1500px) {
+  .production-viewer.is-open .viewer-toolbar { flex-wrap: wrap; }
+  .production-viewer.is-open .viewer-toolbar > :not(.viewer-document-meta) { flex-shrink: 0; white-space: nowrap; }
 }
 
 @media (max-width: 1180px) {

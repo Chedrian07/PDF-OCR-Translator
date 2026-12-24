@@ -169,8 +169,11 @@ def figure_slots(raw: str) -> list[list[int]]:
     return [e["crop_indices"] for e in _grounding_events(raw) if "crop_indices" in e]
 
 
-def parse_page_blocks(raw: str) -> list[dict]:
+def parse_page_blocks(raw: str, title_levels: list | None = None) -> list[dict]:
     """한 페이지 raw 출력 → 문서 순서의 블록 리스트.
+
+    title_levels(제목 순서대로 모델이 준 깊이)를 주면 제목 블록에 `level`(1–6)을
+    남긴다. 제목 수가 다르면 어느 제목의 깊이인지 알 수 없어 쓰지 않는다.
 
     image 블록의 `crop_index`는 벤더 저장 순서와 동일해야 크롭 파일과 매핑된다:
     re_match는 ref류 매치 전체를 먼저, inline det류를 나중에 모으고
@@ -182,6 +185,10 @@ def parse_page_blocks(raw: str) -> list[dict]:
     # math as the saved Markdown and live stream in layout views/exports.
     raw = recover_math_delimiters(raw)
     events = _grounding_events(raw)
+    titles = [e for e in events if e["label"].lower() == "title"]
+    if title_levels and len(titles) == len(title_levels):
+        for event, level in zip(titles, title_levels, strict=True):
+            event["level"] = level
     blocks: list[dict] = []
     for i, e in enumerate(events):
         content_end = events[i + 1]["start"] if i + 1 < len(events) else len(raw)
@@ -193,6 +200,8 @@ def parse_page_blocks(raw: str) -> list[dict]:
             if "crop_indices" in e:
                 block["crop_index"] = e["crop_indices"][bi]
                 block["content"] = ""
+            if type(e.get("level")) is int and 1 <= e["level"] <= 6:
+                block["level"] = e["level"]
             blocks.append(block)
     return blocks
 

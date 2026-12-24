@@ -249,6 +249,17 @@ test('Enter는 기다리던 검색을 바로 하고, 한글 조합 중의 Enter�
   assert.equal(status(), '1 / 2');
 });
 
+test('찾은 말을 지웠다 다시 쓰고 바로 Enter를 눌러도 다음 결과로 간다', (t) => {
+  const { type, key } = setup(t, ['논문 논문']);
+  type('논문');
+  el.readerFindInput.value = '논';
+  onReaderFindInput();
+  el.readerFindInput.value = '논문';
+  onReaderFindInput();
+  key('Enter');
+  assert.equal(status(), '2 / 2');
+});
+
 test('언어를 바꾸면 비우고, 작업을 바꿔도 비운다', (t) => {
   const { type, painted } = setup(t, ['one model'], { ko: ['한 모델'] });
   type('model');

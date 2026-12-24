@@ -517,8 +517,10 @@ _LINE_DENSITY = (0.06, 0.60)
 _LINE_MIN_WIDTH = 0.5     # 줄 조각이 띠의 폭을 채우는 최소 비율
 _LINE_MIN_STRIPS = 3      # 이만큼 옆으로 이어져야 줄이다 — 사진의 무늬·얼룩은 이어지지 않는다
 _BLOCK_PAD = 8            # 블록 상자의 오차(0~999)
-# 덮이지 않은 조각이 이만큼은 돼야 유실로 본다 — 모델이 뺀 머리글·쪽번호는 걸리지 않는다
-_MISSING_MIN_PIECES = 16
+# 위아래 가장자리(페이지 높이 대비)의 줄은 세지 않는다 — 모델은 머리글·바닥글을 흔히 뺀다
+_RUNNING_BAND = 0.07
+# 덮이지 않은 조각이 이만큼은 돼야 유실로 본다 — 페이지 폭을 채운 한 줄이 10~14개다
+_MISSING_MIN_PIECES = 12
 _MISSING_MIN_SHARE = 0.25
 # 결과가 빈 페이지에 내용이 분명히 있다고 볼 잉크 비율 — 잡티 낀 빈 스캔은 0.0004,
 # 제목 한 줄만 있는 페이지는 0.002다.
@@ -616,6 +618,8 @@ def ink_coverage(image_path, blocks: list) -> InkCoverage | None:
         steps = np.diff(inked)
         for top, bottom in zip(np.flatnonzero(steps == 1), np.flatnonzero(steps == -1)):
             if not _LINE_MIN_ROWS <= bottom - top <= _LINE_MAX_HEIGHT * height:
+                continue
+            if bottom <= _RUNNING_BAND * height or top >= (1 - _RUNNING_BAND) * height:
                 continue
             piece = strip[top:bottom]
             if not _LINE_DENSITY[0] <= piece.mean() <= _LINE_DENSITY[1]:

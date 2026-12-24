@@ -21,7 +21,7 @@ from dataclasses import dataclass
 
 from markdown_it import MarkdownIt
 
-from .masking import has_source_date, is_citation, may_be_citation
+from .masking import has_source_date, is_citation, may_be_citation, names_source, starts_citation
 
 # 세그먼트 전용 파서 — commonmark + table (render.py와 별개 인스턴스, dollarmath 불필요:
 # 수식은 마스킹이 처리하고 여기선 블록 줄 범위만 필요).
@@ -748,6 +748,19 @@ def settle_references(md_units: list[Unit], lay_units: list[Unit]) -> None:
             unit.skip_reason = "references"
 
 
+def _entries(unit: Unit) -> list[str]:
+    """유닛 → 항목들. 이어진 번호 목록은 유닛 하나라, 한 글로 보면 제목들의 낱말이 쌓여 본문처럼 읽힌다."""
+    text = re.sub(r"(?m)^[ \t]*>[ \t]?", "", unit.src).strip("\n")
+    lines = text.split("\n")
+    if unit.kind == "paragraph":
+        # 줄이 저자·번호로 시작하지 않으면(제목부터 적은 항목) 한 줄을 한 항목으로 본다
+        starts = [n for n, line in enumerate(lines) if starts_citation(line)] or list(range(len(lines)))
+    else:
+        starts = _item_lines(text)
+    starts = sorted({0, *starts})
+    return ["\n".join(lines[a:b]) for a, b in zip(starts, [*starts[1:], len(lines)])]
+
+
 def _bibliography_units(md_units: list[Unit]) -> set[str]:
     """참고문헌 제목 아래에서 내용이 서지인 유닛 id — 제목으로 나뉜 구간마다 판정한다."""
     sections: list[list[Unit]] = []
@@ -762,11 +775,26 @@ def _bibliography_units(md_units: list[Unit]) -> set[str]:
             sections[-1].append(unit)
     found: set[str] = set()
     for units in sections:
-        cited = {unit.id for unit in units if is_citation(unit.src)}
-        dated = {unit.id for unit in units if has_source_date(unit.src)}
+        cited: set[str] = set()
+        dated: set[str] = set()
+        total = 0
+        for unit in units:
+            entries = _entries(unit)
+            whole = "\n".join(entries)
+            hits = [is_citation(entry) for entry in entries]
+            dates = [hit or has_source_date(entry) for hit, entry in zip(hits, entries)]
+            total += sum(dates)
+            if 2 * sum(hits) >= len(entries) or is_citation(whole):
+                cited.add(unit.id)
+            elif 2 * sum(dates) >= len(entries) or has_source_date(whole):
+                dated.add(unit.id)
         # 저자 꼴을 못 알아본 목록도 연도가 거의 모든 항목에 있으면 서지다
-        if (cited or len(dated) >= 3) and 2 * len(cited | dated) >= len(units):
-            cited |= {unit.id for unit in units if may_be_citation(unit.src)}
+        if (cited or total >= 3) and 2 * len(cited | dated) >= len(units):
+            last = max(n for n, unit in enumerate(units) if unit.id in cited | dated)
+            cited |= {
+                unit.id for n, unit in enumerate(units)
+                if may_be_citation(unit.src) or (n < last and names_source(unit.src))
+            }
         found |= cited
     return found
 

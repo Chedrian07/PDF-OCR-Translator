@@ -324,6 +324,8 @@ def process_image_with_refs(image, ref_texts, output_path, image_prefix=""):
 _DEFAULT_HEADING = 2
 _TITLE_LABEL = re.compile(r"title(?:#([1-6]))?", re.IGNORECASE)
 _HEADING_MARK = re.compile(r"#{1,6}(?:\s|$)")
+# 공백 뒤에서 제목을 끝내는 `#`은 ATX 닫는 표시로 읽혀 화면에서 사라진다("Programming in C #")
+_CLOSING_MARK = re.compile(r"(?<= )#+$")
 # 한 줄 제목으로 만들면 깨지는 내용 — 디스플레이 수식·표·코드펜스
 _NOT_HEADING = re.compile(r"\$\$|\\\[|<table\b|^(?:```|~~~)", re.IGNORECASE | re.MULTILINE)
 _BLANK_LINE = re.compile(r"\n[ \t]*\n")
@@ -336,7 +338,8 @@ def _heading(text: str, level: int) -> str:
     if not text or _HEADING_MARK.match(text) or _NOT_HEADING.search(text):
         return text
     first, *rest = _BLANK_LINE.split(text, maxsplit=1)
-    return "\n\n".join([f"{'#' * level} {' '.join(first.split())}", *rest])
+    title = _CLOSING_MARK.sub(r"\\\g<0>", " ".join(first.split()))
+    return "\n\n".join([f"{'#' * level} {title}", *rest])
 
 
 def _list_kind(label: str, text: str) -> tuple | None:

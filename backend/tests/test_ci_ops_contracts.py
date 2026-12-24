@@ -449,6 +449,35 @@ def test_backend_jobs_run_the_whole_suite_in_parallel(ci, name):
     assert "pytest-xdist" in script
 
 
+def test_recorded_model_output_is_replayed_on_every_push_and_pull_request(ci, monkeypatch):
+    """실모델이 낸 출력을 제품에 다시 통과시키는 검사가 CI와 make에 걸려 있는가.
+
+    FakeEngine·손으로 쓴 픽스처만 돌면 후처리·병합·내보내기가 실제 v2 출력을 바꿔도 통과한다.
+    """
+    triggers = ci.get("on", ci.get(True))
+    assert {"push", "pull_request"} <= set(triggers)
+    command = "replay_unlimited2.py --check"
+    found = [(job, i) for job in ci["jobs"].values()
+             for i, step in enumerate(job["steps"]) if command in str(step.get("run", ""))]
+    assert len(found) == 1, "재생 검사 단계가 CI에 없다"
+    job, index = found[0]
+    step = job["steps"][index]
+    assert "if" not in job
+    assert step["if"] == "${{ !cancelled() }}", "pytest가 실패해도 재생 결과가 보여야 한다"
+    assert step["timeout-minutes"] <= 15
+    # PDF 단계는 한글 폰트가 있어야 하고, 앞에서 설치한다
+    assert any("fonts-noto-cjk" in str(s.get("run", "")) for s in job["steps"][:index])
+    assert "uv sync --locked --extra cpu" in _job_script(job)
+    makefile = (REPO / "Makefile").read_text(encoding="utf-8")
+    assert re.search(r"^replay:.*\n\tcd backend && " + re.escape(step["run"]) + "$", makefile, re.M)
+    assert re.search(r"^\.PHONY:(?:.*\\\n)*.*\breplay\b", makefile, re.M)
+    baseline = json.loads(
+        (REPO / "benchmark_docs/unlimited2/replay/baseline.json").read_text(encoding="utf-8"))
+    monkeypatch.syspath_prepend(str(SCRIPTS))  # 재생 스크립트는 같은 폴더의 mock·채점 모듈을 쓴다
+    documents = set(_load("replay_unlimited2").DOCUMENTS)
+    assert set(baseline["expected"]) == set(baseline["minimums"]) == documents
+
+
 # ─────────────────── 하네스 작업 디렉터리 격리 ───────────────────
 
 def test_work_lock_blocks_a_concurrent_run(tmp_path):

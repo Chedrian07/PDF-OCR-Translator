@@ -153,7 +153,7 @@ function healthBadgeSpecs(d, status) {
     });
   }
 
-  // 여유 공간이 하한 아래면 새 업로드와 다시 시도가 거절된다(507) — 막히기 전에 알린다.
+  // 여유 공간이 하한 아래면 새 업로드와 다시 시도가 거절된다(507) — 이 배지가 보이면 이미 막혀 있다.
   const storage = d.storage;
   if (storage && storage.low === true) {
     const free = storage.free_bytes;
@@ -162,7 +162,7 @@ function healthBadgeSpecs(d, status) {
       key: 'storage', cls: 'badge badge-warn', lead: '',
       text: `저장 공간 부족${known ? ` · ${roughFreeSpace(free)} 남음` : ''}`,
       title: `${known ? `서버의 남은 저장 공간이 ${fmtBytes(free)}입니다. ` : ''}`
-        + '더 줄면 새 작업을 받을 수 없습니다. 오래된 작업을 삭제해 공간을 비워 주세요.',
+        + '지금은 새 작업과 다시 시도를 받지 않습니다. 오래된 작업을 삭제해 공간을 비워 주세요.',
     });
   }
 

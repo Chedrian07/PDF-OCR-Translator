@@ -776,3 +776,13 @@ def test_alignment_that_confirms_the_positions_leaves_no_warning(tmp_path, monke
     assert reads == [2]  # 정합은 했다
     assert m.warnings == []
     assert m.pages_md[0].startswith("ALPHA") and m.pages_md[1].startswith("BRAVO")
+
+
+def test_lone_carriage_returns_become_newlines(tmp_path):
+    """홀로 있는 CR은 줄바꿈으로 고치고 CRLF는 그대로 둔다 — CR로 가려진 구분선도 무해화된다."""
+    m = IncrementalMerger(tmp_path, SEP)
+    c = _mk_multi_chunk(tmp_path, "chunk_00", 1)
+    m.add_chunk(ChunkResult(c, 1, 1, "<PAGE>\none\rtwo\r\nthree\r\r---\r\rfour"))
+    out = m.finalize()
+    assert out.rstrip("\n") == "one\ntwo\r\nthree\n\n***\n\nfour"
+    assert (tmp_path / "result.md").read_bytes().decode() == out

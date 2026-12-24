@@ -538,6 +538,21 @@ def _assemble_one(source: str, translated: str) -> tuple[str, set[str]]:
     ("- Pages with > 100 words\n- Two\n", "- > 100단어인 쪽\n- 둘", "- \\> 100단어인 쪽\n- 둘\n"),
     ("-\n  The value x > y\n", "-\n  값은 x보다 작다", "-\n  값은 x보다 작다\n"),
     ("> One sentence.\n", "> > 한 문장.", "> 한 문장.\n"),
+    # 문장 첫머리로 온 날짜·번호는 항목 번호가 아니다
+    ("- Published on May 5, 2021.\n- Two\n", "- 2021. 5. 5. 발표.\n- 둘", "- 2021\\. 5. 5. 발표.\n- 둘\n"),
+    ("- Published on May 5, 2021.\n- Two\n", "2021. 5. 5. 발표.\n둘", "- 2021\\. 5. 5. 발표.\n- 둘\n"),
+    ("- See step 2.\n- Option 3) wins.\n", "- 2. 단계를 본다.\n- 3) 안이 낫다.", "- 2\\. 단계를 본다.\n- 3\\) 안이 낫다.\n"),
+    ("3. Published on May 5, 2021.\n4. Two\n", "1. 2021. 5. 5. 발표.\n2. 둘", "3. 2021\\. 5. 5. 발표.\n4. 둘\n"),
+    ("1. Published on May 5, 2021.\n", "2021. 5. 5. 발표.", "1. 2021\\. 5. 5. 발표.\n"),
+    ("1. Held on January 5.\n", "1. 1. 5. 개최.", "1. 1\\. 5. 개최.\n"),
+    ("- 2. See step 3.\n", "- 2. 3. 단계를 본다.", "- 2. 3\\. 단계를 본다.\n"),
+    ("> Published on May 5, 2021.\n", "> 2021. 5. 5. 발표.", "> 2021\\. 5. 5. 발표.\n"),
+    ("> Published on May 5, 2021\n> in the journal.\n", "2021. 5. 5. 학술지에 발표.",
+     "> 2021\\. 5. 5. 학술지에 발표.\n"),
+    # 모델이 바꾼 항목 표시는 본문이 아니다
+    ("- One item\n- Two items\n", "1. 항목 하나\n2. 항목 둘", "- 항목 하나\n- 항목 둘\n"),
+    ("1. One item\n2. Two items\n", "- 1. 항목 하나\n- 2. 항목 둘", "1. 항목 하나\n2. 항목 둘\n"),
+    ("2021. One item\n2022. Two items\n", "2021. 항목 하나\n2022. 항목 둘", "2021. 항목 하나\n2022. 항목 둘\n"),
     # 문단 사이의 `>`를 빈 줄로 쓴 번역
     ("> First one.\n>\n> Second one.\n", "> 첫 문단.\n\n> 둘째 문단.", "> 첫 문단.\n>\n> 둘째 문단.\n"),
     ("> First one.\n>\n> Second one.\n", "첫 문단.\n\n둘째 문단.", "> 첫 문단.\n>\n> 둘째 문단.\n"),
@@ -546,6 +561,8 @@ def _assemble_one(source: str, translated: str) -> tuple[str, set[str]]:
 ])
 def test_이어지는_줄을_합쳐도_항목이_맞으면_번역을_쓴다(source, translated, expected):
     assert _assemble_one(source, translated) == (expected, set())
+    # 나눠 번역한 조각은 이어 붙이기 전에 한 번, 조립에서 또 한 번 되살린다
+    assert _assemble_one(source, expected) == (expected, set())
 
 
 @pytest.mark.parametrize(("source", "translated"), [

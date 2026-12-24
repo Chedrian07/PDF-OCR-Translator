@@ -32,7 +32,7 @@ import {
   onPageImgError, onPageImgLoad, onPreviewScroll, onStreamScroll, pageNav, updateLeftPane,
 } from './js/live.js';
 import {
-  armDelete, deleteJob, loadMoreJobs, openJob, pollJobs, refreshJobs, requestCancel, retryJob,
+  armDelete, clearJobSearch, deleteJob, loadMoreJobs, onJobSearchInput, onJobSearchKey, openJob, pollJobs, refreshJobs, requestCancel, retryJob,
   showEmptyState, toggleJobWarnings,
 } from './js/jobs.js';
 import { downloadArtifact } from './js/downloads.js';
@@ -90,6 +90,10 @@ function init() {
   setupTabs();
 
   el.uploadBtn.addEventListener('click', handleUpload);
+  el.jobSearch.addEventListener('input', onJobSearchInput);
+  el.jobSearch.addEventListener('keydown', onJobSearchKey);
+  el.jobSearchClear.innerHTML = ICON.x;
+  el.jobSearchClear.addEventListener('click', clearJobSearch);
   el.jobListMore.addEventListener('click', loadMoreJobs); // 최신 50건 뒤의 기록을 한 쪽씩 더
   el.streamPane.addEventListener('scroll', onStreamScroll, { passive: true });
   el.livePreview.addEventListener('scroll', onPreviewScroll, { passive: true });

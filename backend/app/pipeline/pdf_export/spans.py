@@ -7,12 +7,13 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Callable
 from dataclasses import replace
 from statistics import median
 
 from ..pdf import quiet_fitz
 from .geometry import _rect_overlap_area
-from .models import _LineSegment, _SourceSpan
+from .models import _LineSegment, _SourceSpan, _TextPaint
 from .text import _plain_text
 
 
@@ -79,8 +80,86 @@ def _source_span_records(fitz, page) -> list[_SourceSpan]:
                         _span_is_visible(span),
                         _span_metrics(span),
                         _char_origin_stack(chars, direction, size, origin),
+                        paint=_span_paint(span),
+                        anchor=_first_glyph_origin(chars),
                     ))
     return out
+
+
+def _span_paint(span: dict) -> _TextPaint:
+    """span의 글자색(sRGB 정수)과 알파. 읽을 수 없으면 불투명한 검정."""
+    try:
+        color, alpha = int(span.get("color") or 0), int(span.get("alpha", 255))
+    except (TypeError, ValueError):
+        return _TextPaint()
+    return _TextPaint(
+        ((color >> 16 & 255) / 255, (color >> 8 & 255) / 255, (color & 255) / 255),
+        min(255, max(0, alpha)) / 255,
+    )
+
+
+def _dominant_paint(spans) -> _TextPaint | None:
+    """보이는 글자 수가 가장 많은 색(같으면 나중 것). 보이는 글자가 없으면 None.
+
+    투명 OCR 레이어·이미지에 가려진 글자의 색은 화면에 없던 색이라 세지 않는다.
+    """
+    counts: dict[_TextPaint, int] = {}
+    for span in spans:
+        if span.visible:
+            size = len(span.text.strip(_BLANK_SPAN_CHARS))
+            counts[span.paint] = counts.pop(span.paint, 0) + size
+    return max(reversed(counts), key=counts.__getitem__) if counts else None
+
+
+def _first_glyph_origin(chars) -> tuple[float, float] | None:
+    if not isinstance(chars, list):
+        return None
+    for char in chars:
+        if str(char.get("c") or "").strip(_BLANK_SPAN_CHARS):
+            try:
+                x, y = char["origin"]
+                return float(x), float(y)
+            except (KeyError, TypeError, ValueError):
+                return None
+    return None
+
+
+# rawdict와 texttrace의 같은 글자 원점 오차(pt) — 두 추출의 부동소수 반올림만 다르다.
+_ANCHOR_TOLERANCE_PT = 0.05
+
+
+def _span_paint_order(page) -> "Callable[[_SourceSpan], int | None]":
+    """span을 그린 순번(get_drawings의 seqno와 같은 번호)을 찾는 함수.
+
+    같은 자리에 여러 번 그린 글자는 맨 위(나중) 것을 보되, 보이는 span의 순서를 겹쳐 얹은 투명
+    레이어(렌더 모드 3)로 정하지 않는다. 기록을 읽지 못했거나 같은 글자를
+    찾지 못하면 None — 호출부는 순서를 모르는 것으로 다뤄야 한다.
+    """
+    cells: dict[tuple[int, int], list[tuple[float, float, int, bool]]] = {}
+    try:
+        for run in page.get_texttrace():
+            for char in run["chars"]:
+                x, y = char[2]
+                cells.setdefault((round(x), round(y)), []).append(
+                    (x, y, run["seqno"], run["type"] == 3),
+                )
+    except Exception:  # noqa: BLE001 — 순서를 모르면 도형은 예전처럼 장애물이다
+        cells = {}
+
+    def order(span: _SourceSpan) -> int | None:
+        if span.anchor is None:
+            return None
+        ax, ay = span.anchor
+        return max((
+            seqno
+            for dx in (-1, 0, 1)
+            for dy in (-1, 0, 1)
+            for x, y, seqno, hidden in cells.get((round(ax) + dx, round(ay) + dy), ())
+            if not (hidden and span.visible)
+            and math.hypot(x - ax, y - ay) <= _ANCHOR_TOLERANCE_PT
+        ), default=None)
+
+    return order
 
 
 def _char_origin_stack(

@@ -299,6 +299,10 @@ class JobStore:
         self._jobs: dict[str, Job] = {}
         self._submit_seq = 0
         self._last_submit_order = 0
+        # jobs/.recovery에 있는 작업 디렉터리 수(접수 중 중단된 업로드 포함)와, 이번 시작에서
+        # 읽지 못해 제자리에 두고 건너뛴 작업 수 — 둘 다 목록에 보이지 않는 작업이다.
+        self.quarantined_jobs = 0
+        self._skipped: set[str] = set()
         self._lock = threading.RLock()
 
     def create(
@@ -635,9 +639,19 @@ class JobStore:
             if target.exists():
                 target = recovery / f"{path.name}-{uuid.uuid4().hex}"
             path.rename(target)
+            self.quarantined_jobs += target.is_dir()
             logger.warning("복구가 필요한 작업을 격리했습니다: %s", target)
         except OSError:
             logger.exception("작업 격리 실패, 원위치에서 보존합니다: %s", path)
+
+    @property
+    def skipped_jobs(self) -> int:
+        return len(self._skipped)
+
+    def _skip(self, path: Path, exc: OSError) -> None:
+        """읽지 못한 작업은 손상됐다고 볼 수 없다 — 옮기지 않고 다음 시작에 다시 읽는다."""
+        self._skipped.add(path.name)
+        logger.error("작업을 읽지 못해 이번 시작에서 건너뜁니다(파일은 그대로 둡니다): %s — %s", path, exc)
 
     def _recover_deletions(self) -> None:
         for guard in self.jobs_dir.glob(f"{_DELETE_PENDING}j_*"):
@@ -662,7 +676,11 @@ class JobStore:
                     raise ValueError("미확정 또는 손상된 삭제 기록입니다")
             except FileNotFoundError:
                 continue
-            except (OSError, ValueError, RecursionError):
+            except OSError as exc:
+                if path.is_dir():
+                    self._skip(path, exc)
+                continue
+            except (ValueError, RecursionError):
                 logger.exception("삭제 기록 확인 실패, 원본 보존: %s", name)
                 if path.is_dir():
                     self._quarantine(path)
@@ -732,23 +750,34 @@ class JobStore:
         restored: list[Job] = []
         if not self.jobs_dir.is_dir():
             return restored
+        self._skipped.clear()
+        with contextlib.suppress(OSError):
+            self.quarantined_jobs = sum(p.is_dir() for p in (self.jobs_dir / ".recovery").iterdir())
         self._recover_deletions()
         for d in sorted(self.jobs_dir.iterdir()):
-            if not d.is_dir() or d.is_symlink():
-                continue
-            if d.name.startswith(".incoming-") and _JOB_DIR_NAME.fullmatch(d.name[10:]):
-                self._quarantine(d)
-                continue
-            if not _JOB_DIR_NAME.fullmatch(d.name):
-                continue
-            if self._delete_guard(d.name).exists() or (d / _UNCERTAIN_DELETE).exists():
-                self._quarantine(d)
-                continue
-            if self._tombstone(d.name).exists():
-                continue
             meta_path = d / _META_NAME
             try:
-                m = json.loads(meta_path.read_text(encoding="utf-8"))
+                if not d.is_dir() or d.is_symlink():
+                    continue
+                if d.name.startswith(".incoming-") and _JOB_DIR_NAME.fullmatch(d.name[10:]):
+                    self._quarantine(d)
+                    continue
+                if not _JOB_DIR_NAME.fullmatch(d.name):
+                    continue
+                if self._delete_guard(d.name).exists() or (d / _UNCERTAIN_DELETE).exists():
+                    self._quarantine(d)
+                    continue
+                if self._tombstone(d.name).exists():
+                    continue
+                try:
+                    raw = meta_path.read_text(encoding="utf-8")
+                except FileNotFoundError:
+                    if self._deleted_in_place(d):
+                        self._purge(d)
+                    else:
+                        self._quarantine(d)
+                    continue
+                m = json.loads(raw)
                 if (not isinstance(m, dict) or m.get("id") != d.name
                         or not isinstance(m.get("filename"), str)
                         or not isinstance(m.get("created_at", ""), str)
@@ -783,17 +812,18 @@ class JobStore:
                     started_at=m.get("started_at"), finished_at=m.get("finished_at"),
                     legacy_warnings=legacy_warnings,
                 )
-            except (OSError, ValueError, KeyError, TypeError, OverflowError) as exc:
-                if isinstance(exc, FileNotFoundError) and self._deleted_in_place(d):
-                    self._purge(d)
-                else:
-                    self._quarantine(d)
+                resumable = job.status == "queued" and job.submitted and _source_intact(d)
+            except (IsADirectoryError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
+                self._quarantine(d)
+                continue
+            except OSError as exc:
+                self._skip(d, exc)
                 continue
             try:
                 if job.page_separator is None and default_page_separator is not None:
                     job.page_separator = default_page_separator
                     self._save_preserving_mtime(job, meta_path)
-                if job.status == "queued" and job.submitted and _source_intact(d):
+                if resumable:
                     with self._lock:
                         self._jobs[job.id] = job
                     restored.append(job)
@@ -841,11 +871,12 @@ def _source_intact(job_dir: Path) -> bool:
     """제출된 잡의 원본이 아직 PDF로 보이는가 — 다시 제출해도 될 최소 확인.
 
     원본은 업로드 때 probe를 통과한 뒤로 바뀌지 않는다. 그 사이 사라졌거나(외부 정리)
-    잘렸다면(디스크 장애) 재실행하지 않고 예전처럼 오류로 마감한다."""
+    잘렸다면(디스크 장애) 재실행하지 않고 예전처럼 오류로 마감한다. 읽기 오류는 판단하지
+    않고 그대로 올린다."""
     try:
         with (job_dir / "source.pdf").open("rb") as f:
             return f.read(5) == b"%PDF-"
-    except OSError:
+    except (FileNotFoundError, IsADirectoryError):
         return False
 
 

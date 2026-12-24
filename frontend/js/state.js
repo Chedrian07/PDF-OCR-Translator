@@ -18,6 +18,7 @@ export const state = {
   queuePos: null, // 열린 잡의 마지막 대기열 위치 — queued가 아니게 되면 해제
   jobWarningsOpen: false, // 잡 품질 경고 목록 펼침 여부 — 잡을 바꾸면 접는다
   selectedFiles: [], // 다중 선택 지원 — 검증을 통과한 파일들만 담긴다
+  retryPending: false, // 작업 다시 시도 요청 중 — 연타로 두 번 보내지 않게
   uploading: false, // 업로드 루프 재진입 가드 — 진행 중 새 선택이 버튼을 되살리지 않게
   // /api/health 스냅샷 — 필드 부재·미수신 시 undefined (검증·비활성은 fail-open)
   maxUploadMb: undefined,
@@ -245,6 +246,10 @@ export const EL_IDS = {
   errorTitle: 'error-title',
   errorMessage: 'error-message',
   errorHint: 'error-hint',
+  jobRetry: 'job-retry',
+  jobFailedPages: 'job-failed-pages',
+  jobFailedPagesText: 'job-failed-pages-text',
+  jobRetryPages: 'job-retry-pages',
   resultSection: 'result-section',
   dlMd: 'dl-md',
   dlZip: 'dl-zip',

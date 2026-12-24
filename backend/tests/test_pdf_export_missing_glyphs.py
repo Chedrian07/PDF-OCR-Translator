@@ -52,8 +52,12 @@ def test_missing_characters_are_named_once_with_their_page_count(tmp_path):
     assert (result.replaced, result.kept) == (3, 0)
     [warning] = result.warnings
     assert warning.count(first) == warning.count(second) == 1
-    assert "2종" in warning and "2쪽" in warning
+    assert "2종" in warning and "2개 페이지" in warning
     assert result.report()["warnings"] == [warning]
+    page = fitz.open(result.path)[0]
+    text = page.get_text().replace("\xa0", " ")
+    assert "기계 학습" in text and "Machine" not in text
+    assert min(page.get_pixmap(clip=(60, 45, 535, 90)).samples) < 80      # 글자가 실제로 보인다
 
 
 def test_only_a_handful_of_missing_characters_is_shown(tmp_path):
@@ -61,7 +65,7 @@ def test_only_a_handful_of_missing_characters_is_shown(tmp_path):
 
     [warning] = result.warnings
     assert sum(char in warning for char in MISSING) == 5
-    assert f"{len(MISSING)}종" in warning and "1쪽" in warning
+    assert f"{len(MISSING)}종" in warning and "1개 페이지" in warning
 
 
 def test_replaceable_and_invisible_characters_are_not_reported(tmp_path, fontfile):
@@ -92,4 +96,11 @@ def test_missing_glyph_warning_is_within_the_report_sample(tmp_path):
     report = result.report()
     assert report["warning_count"] == 61
     assert MISSING[0] in report["warnings"][0] and "U+E000" in report["warnings"][0]
-    assert "2종" in report["warnings"][0] and "2쪽" in report["warnings"][0]
+    assert "2종" in report["warnings"][0] and "2개 페이지" in report["warnings"][0]
+
+
+def test_warning_comes_back_from_the_worker_process(pdf_worker_processes, tmp_path):
+    result = _export(tmp_path, [f"{KO} {MISSING[0]}"])
+
+    [warning] = result.warnings
+    assert MISSING[0] in warning and result.missing_glyphs == {MISSING[0]: {1}}

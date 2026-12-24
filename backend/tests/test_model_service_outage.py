@@ -175,7 +175,7 @@ def _settings(tmp_path, fake, **overrides):
     return Settings(**values)
 
 
-def _run(tmp_path, fake, *, pages=40, text=None, cancel=None, on_event=None, mode="multi",
+def _run(tmp_path, fake, *, pages=40, text=None, pdf=None, cancel=None, on_event=None, mode="multi",
          **overrides):
     settings = _settings(tmp_path, fake, **overrides)
     store = JobStore(tmp_path / "jobs")
@@ -191,7 +191,7 @@ def _run(tmp_path, fake, *, pages=40, text=None, cancel=None, on_event=None, mod
 
     broker.publish = record
     job = store.create("doc.pdf", mode, dpi=72)
-    (job.dir / "source.pdf").write_bytes(_pdf(pages, text))
+    (job.dir / "source.pdf").write_bytes(pdf or _pdf(pages, text))
     engine = SGLangEngine(settings)
     engine.load()
     execute_job(job, store, broker, engine, settings, cancel or threading.Event())
@@ -476,6 +476,47 @@ def test_a_loop_keeps_the_pages_that_were_already_complete(tmp_path, fake_servic
     assert all(f"page {n} body" in live[n] for n in range(1, 9))
 
 
+@pytest.mark.parametrize("skipped, reread", [(None, [6]), (3, [3, 4, 5, 6])])
+def test_a_loop_in_a_document_with_a_text_layer_keeps_the_confirmed_pages(
+    tmp_path, fake_service, skipped, reread,
+):
+    """원본 본문과 대조해 앞 페이지를 정한다 — 모델이 건너뛴 쪽이 있으면 거기부터 다시 읽는다."""
+    words = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"]
+
+    def source(page):
+        word = words[page - 1]
+        return "\n".join(f"{word} sentence {i} about {word}{i}" for i in range(20))
+
+    def spoken(page):
+        return "<PAGE><BLOCK>text[10, 10, 900, 900]<FORK>" + source(page)
+
+    def behave(pages, single, handler):
+        if single:
+            return [spoken(p) for p in pages]
+        return [spoken(p) for p in pages if p != skipped] + [_LOOP] * 200
+
+    import fitz
+
+    doc = fitz.open()
+    for page in range(1, 7):
+        doc.new_page(width=_BASE_WIDTH + _STEP * page, height=300).insert_textbox(
+            fitz.Rect(10, 10, 200, 290), source(page), fontsize=7,
+        )
+    data = doc.tobytes()
+    doc.close()
+    fake = fake_service(behave)
+    job, _engine, _events = _run(tmp_path, fake, pdf=data)
+
+    assert job.status == "done", job.error
+    assert fake.requests == [[1, 2, 3, 4, 5, 6]] + [[p] for p in reread]
+    segments = _segments(job)
+    assert len(segments) == 6
+    for word, segment in zip(words, segments, strict=True):
+        assert f"{word}19" in segment and not any(f"{o}3" in segment for o in words if o != word)
+    layout = json.loads((job.dir / "layout.json").read_text(encoding="utf-8"))
+    assert [p["page"] for p in layout] == list(range(1, 7))
+
+
 @pytest.mark.parametrize("before", [
     pytest.param([_page_text(1), _page_text(2), _page_text(2)], id="repeated-page"),
     pytest.param([_page_text(1), "<PAGE>", _page_text(2)], id="empty-page"),
@@ -597,8 +638,7 @@ def test_a_job_waiting_for_the_first_start_can_be_canceled(fake_service, worker_
 def test_queued_jobs_share_one_wait_when_the_service_went_away(fake_service, worker_queue):
     """준비된 적 있는 서비스가 상한 안에 안 돌아오면 밀린 잡은 상한 하나로 함께 끝난다."""
     fake = fake_service()
-    wait_s = 1.5
-    q = worker_queue(fake, sidecar_model_wait_s=wait_s)
+    q = worker_queue(fake, sidecar_model_wait_s=0.5)
     q.engine.load()
     fake.down.set()
     q.engine._mark_unavailable()
@@ -608,16 +648,16 @@ def test_queued_jobs_share_one_wait_when_the_service_went_away(fake_service, wor
 
     def record(job, *args, **kwargs):
         finish(job, *args, **kwargs)
-        ended[job.id] = time.monotonic()
+        ended[job.id] = fake.probes
 
     q.store.finish = record
-    started = time.monotonic()
     q.worker.start()
     _wait_for(lambda: len(ended) == 3, "밀린 잡이 끝나지 않는다")
     assert [j.status for j in jobs] == ["error"] * 3
     assert all("모델 서비스가 돌아오지 않아" in j.error for j in jobs)
-    assert ended[jobs[0].id] - started >= wait_s
-    assert ended[jobs[2].id] - ended[jobs[0].id] < wait_s  # 예전에는 잡마다 상한을 다시 썼다
+    # 첫 잡이 상한을 쓴 뒤의 잡은 한 번씩만 확인한다 — 예전에는 잡마다 상한을 다시 썼다
+    first, second, third = (ended[j.id] for j in jobs)
+    assert first > 1 and (second - first, third - second) == (1, 1)
 
     # 대기열이 빈 뒤에 올린 잡은 새 상한을 쓴다 — 돌아오는 중인 서비스를 기다릴 수 있다
     fake.recover_after = 5

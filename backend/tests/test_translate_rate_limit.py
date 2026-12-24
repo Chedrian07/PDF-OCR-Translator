@@ -360,6 +360,7 @@ def _window(limit: int, seconds: float):
     pytest.param(8, 10, lambda: _bucket(1 / 6, 1), 60, id="10-per-minute"),
     pytest.param(8, 3, lambda: _window(10, 60), 100, id="10-per-minute-window"),
     pytest.param(4, 3, lambda: _window(3, 60), 30, id="3-per-minute-window"),
+    pytest.param(8, 3, lambda: _window(3, 120), 60, id="3-per-two-minutes-window"),
     pytest.param(2, 4, lambda: _bucket(0.5, 1), 60, id="30-per-minute-two-workers"),
 ])
 def test_응답이_느려도_요청을_계속_받아_주는_한_끝까지_번역한다(
@@ -385,24 +386,6 @@ def test_한_원문만_계속_429를_받으면_그_유닛만_거부하고_나머
     assert results == {i: f"u{i}" for i in range(units) if i != 7}
     assert server.sent["u7"] <= 30
     assert event_clock.now - 1_000 < 300
-
-
-def test_한_원문만_계속_429를_받아도_번역_잡은_끝난다(tmp_path, clock):
-    md = "\n\n".join(
-        f"Paragraph {i} explains the training procedure of the model in detail." for i in range(150)
-    )
-    (tmp_path / "result.md").write_text(md, encoding="utf-8")
-    cfg = _cfg(concurrency=4)
-    client = OpenAICompatClient(cfg)
-
-    def post(path, payload):
-        if re.findall(r"Paragraph (\d+) explains", payload["messages"][-1]["content"]) == ["7"]:
-            return 429, {"error": {"message": "Request too large"}}, {}
-        return _ok(_translate(payload))
-
-    client._post = post
-    result = run_translation(tmp_path, "ko", cfg, client=client)
-    assert (result.status, result.translated, len(result.kept_original)) == ("done", 149, 1)
 
 
 def test_번역_도중_한도가_풀리지_않게_되면_원문으로_채우지_않고_실패한다(event_clock):

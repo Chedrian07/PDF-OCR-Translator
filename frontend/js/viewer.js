@@ -1,7 +1,8 @@
 import { captureView, currentView } from './document.js';
 import { requestSignal, POLL_TIMEOUT_MS } from './api.js';
 import {
-  buildViewerSearch, clampReaderPage, readerImageUrl, viewerThumbnailWindow, withLangUrl,
+  buildViewerSearch, clampReaderPage, readableTranslation, readerImageUrl, viewerThumbnailWindow,
+  withLangUrl,
 } from './core.js';
 import { el, state } from './state.js';
 import { h } from './ui.js';
@@ -187,7 +188,7 @@ export function openViewer(options = {}) {
   applyViewerPanelState();
   renderViewerThumbnails();
   loadViewerManifest();
-  if (intent.lang === 'ko' && state.translateState === 'done') setLang('ko');
+  if (intent.lang === 'ko' && readableTranslation(state) === 'done') setLang('ko');
   syncViewerSearch();
   // 레이아웃이 3열 전체 화면으로 바뀌면 페이지 높이가 달라진다 — 다시 재고
   // 현재 페이지로 정렬한 뒤 스크롤 면에 포커스를 준다(Space/PageDown 즉시 동작).

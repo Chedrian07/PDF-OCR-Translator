@@ -958,7 +958,7 @@ button.chip { appearance: none; font-family: inherit; cursor: pointer; }
 
 /* ---- 번역 컨트롤 (다운로드 툴바 우측) ----------------------------------- */
 /* 버튼 → 진행 → 언어 토글 순으로 JS가 교체 노출. 기존 버튼/진행바 토큰 재사용. */
-.translate-controls { display: inline-flex; align-items: center; gap: 8px; margin-left: auto; }
+.translate-controls { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-left: auto; }
 
 .btn-translate .svg, .btn-translate svg { flex: 0 0 auto; }
 
@@ -1045,6 +1045,22 @@ button.chip { appearance: none; font-family: inherit; cursor: pointer; }
 }
 .translate-summary:hover { color: var(--text); }
 .translate-summary.is-warn { color: var(--warn); border-color: var(--warn); background: var(--warn-weak); }
+
+/* 전체 다시 번역 확인 — 비용이 드는 동작이라 툴바 바로 아래에서 한 번 더 묻는다 */
+.translate-confirm {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding: 11px 13px;
+  border: 1px solid color-mix(in srgb, var(--warn) 40%, var(--border));
+  border-radius: var(--radius);
+  background: var(--warn-weak);
+}
+.translate-confirm-body { flex: 1 1 300px; min-width: 0; font-size: 12.5px; line-height: 1.55; color: var(--text); }
+.translate-confirm-body strong { font-size: 13px; }
+.translate-confirm-actions { display: flex; gap: 8px; margin-left: auto; }
+.btn-confirm, .btn-confirm:hover { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
 
 /* ---- Markdown preview --------------------------------------------------- */
 .markdown-body { font-size: 14px; line-height: 1.7; color: var(--text); word-wrap: break-word; }

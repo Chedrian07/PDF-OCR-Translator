@@ -18,7 +18,8 @@ services:
       dockerfile: backend/Dockerfile
       args:
         TORCH_VARIANT: cpu
-    image: unlimited-ocr-web:cpu
+    # 이미지 이름은 .env로 바꿀 수 있다(배포된 이미지 사용 — .env.example의 OCR_WEB_IMAGE).
+    image: ${OCR_WEB_IMAGE:-unlimited-ocr-web:cpu}
     ports:
       # 기본 외부 노출(0.0.0.0) — ⚠ 이 서비스는 인증이 없다 (README §보안).
       # 신뢰 네트워크(VPN/Tailscale/방화벽 뒤)에서만 쓰고, 공개망 노출 시 반드시
@@ -50,6 +51,7 @@ services:
       ALLOWED_HOSTS: ${ALLOWED_HOSTS:-*}
       JOB_TTL_DAYS: ${JOB_TTL_DAYS:-0}    # 0 = 잡 자동 삭제 비활성 (opt-in)
       HF_TOKEN: ${HF_TOKEN:-}
+      HF_HUB_OFFLINE: ${HF_HUB_OFFLINE:-0}   # 1 = 캐시에 받아 둔 모델만 쓴다
       OCR_CPU_THREADS: ${OCR_CPU_THREADS:-0}
       # ── 한국어 번역 (OpenAI 호환 API) — 미설정 시 번역 기능만 비활성 ──
       OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
@@ -167,7 +169,7 @@ services:
       dockerfile: backend/Dockerfile
       args:
         TORCH_VARIANT: cpu
-    image: unlimited-ocr-web:cuda
+    image: ${OCR_CUDA_WEB_IMAGE:-unlimited-ocr-web:cuda}
     profiles: ["cuda"]
     depends_on: [unlimited-ocr2]
     ports:
@@ -203,6 +205,7 @@ services:
       ALLOWED_HOSTS: ${ALLOWED_HOSTS:-*}
       JOB_TTL_DAYS: ${JOB_TTL_DAYS:-0}    # 0 = 잡 자동 삭제 비활성 (opt-in)
       HF_TOKEN: ${HF_TOKEN:-}
+      HF_HUB_OFFLINE: ${HF_HUB_OFFLINE:-0}   # 1 = 캐시에 받아 둔 모델만 쓴다
       # ── 한국어 번역 (OpenAI 호환 API) — 미설정 시 번역 기능만 비활성 ──
       OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
@@ -271,9 +274,12 @@ services:
       - "host.docker.internal:host-gateway"
     security_opt:
       - no-new-privileges:true
-    # 하드닝 — 설명은 ocr-cpu 참조. read_only는 CUDA 경로(드라이버 JIT 캐시 등)를 GPU
-    # 호스트에서 검증하기 전까지 걸지 않는다.
+    # 하드닝 — 설명은 ocr-cpu 참조. 같은 이미지·볼륨이고 GPU를 직접 쓰지 않는다: 추론은
+    # HTTP로 unlimited-ocr2에 맡겨 드라이버 JIT 캐시 같은 추가 쓰기 경로가 없다.
     cap_drop: [ALL]
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=2g
     logging: *default-logging
     # 메모리 상한 — 설명은 ocr-cpu 참조 (가중치는 VRAM, 여기 RAM은 렌더·조판용)
     deploy:
@@ -288,7 +294,7 @@ services:
     build:
       context: .
       dockerfile: services/unlimited_ocr2/Dockerfile
-    image: unlimited-ocr2-sglang:0.5.20.dev13-g75b9b06b02-ocr1
+    image: ${OCR_SGLANG_IMAGE:-unlimited-ocr2-sglang:0.5.20.dev13-g75b9b06b02-ocr1}
     profiles: ["cuda"]
     gpus: all
     environment:
@@ -297,14 +303,38 @@ services:
       CUDA_VISIBLE_DEVICES: ${GPU_DEVICE:-0}
       CUDA_LAUNCH_BLOCKING: ${CUDA_LAUNCH_BLOCKING:-}
       HF_TOKEN: ${HF_TOKEN:-}
+      HF_HUB_OFFLINE: ${HF_HUB_OFFLINE:-0}   # 1 = 캐시에 받아 둔 모델만 쓴다
       SGLANG_MEM_FRACTION: ${SGLANG_MEM_FRACTION:-0.65}
       SGLANG_CONCURRENCY: ${SGLANG_CONCURRENCY:-1}
     volumes:
       - hf-cache-v2:/data/hf
     shm_size: 4g
+    # 모델 다운로드·로드·그래프 캡처가 끝나야 /ready가 200이다 — `docker compose ps`가 실제
+    # 상태를 보인다(이미지에 curl이 없어 Python으로 묻는다). /health는 추론을 한 번 돌리므로 쓰지
+    # 않는다. 웹은 준비를 스스로 기다리므로 depends_on을 healthy에 묶지 않는다.
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import urllib.request as r;
+          r.build_opener(r.ProxyHandler({})).open('http://127.0.0.1:10000/ready', timeout=5)
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30m
+    # read_only는 드라이버 JIT·컴파일 캐시 쓰기를 GPU 호스트에서 확인하기 전까지 걸지 않는다.
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     logging: *default-logging
+    # 0 = 상한 없음. 필요한 메모리를 아직 재지 않아 기본값으로 막지 않는다 — shm_size로 쓰는
+    # 공유 메모리도 이 상한에 포함되므로 작게 잡으면 모델 로드가 죽는다.
+    deploy:
+      resources:
+        limits:
+          memory: ${OCR_SGLANG_MEM_LIMIT:-0}
+          pids: ${OCR_SGLANG_PIDS_LIMIT:-0}
     restart: unless-stopped
 
 volumes:

@@ -1043,6 +1043,8 @@ _NOT_ENTRY_RE = re.compile(
 )
 # 연도 없이 기관·표준 이름부터 적은 항목 — `ISO 4301-1:2016. Cranes: …`, `OpenAI. ChatGPT. https://…`
 _SOURCE_NAME_RE = re.compile(r"[A-Z][\w'’:/&.-]*(?:\s[A-Z\d][\w'’:/&.-]*){0,6}\.\s+\S")
+# 제목·저자·출처로 나뉜 글 — `The station complies with the Water Act, 2014.`처럼 한 문장이면 서지가 아니다
+_SOURCE_PARTS_RE = re.compile(r"[.!?]\s+\S|[\"“]|://")
 # 항목이 끝나는 꼴의 마지막 낱말 — 마침표·닫는 괄호·숫자·주소
 _CITATION_END_RE = re.compile(r"[.!?)\]>/\d][\"'”’*_`]*\Z|://|\bwww\.|\bdoi\b", re.IGNORECASE)
 
@@ -1080,7 +1082,11 @@ def is_citation(text: str) -> bool:
 
 def has_source_date(text: str) -> bool:
     """서지 꼴의 연도·식별자가 있고 문장의 동사·대명사는 없는 글 — 제목부터 적은 서지 항목."""
-    return bool(_SOURCE_DATE_RE.search(_entry_body(text))) and not _STATEMENT_RE.search(text)
+    body = _entry_body(text)
+    return (
+        bool(_SOURCE_DATE_RE.search(body)) and bool(_SOURCE_PARTS_RE.search(body))
+        and not _STATEMENT_RE.search(text)
+    )
 
 
 def may_be_citation(text: str) -> bool:

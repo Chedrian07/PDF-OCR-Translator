@@ -412,6 +412,35 @@ def test_문장_첫머리로_온_부등호는_본문에_남는다(tmp_path, cfg)
     assert result.kept_original == [] and out == "> \\>100쪽인 문서만 평가 집합에 넣는다.\n"
 
 
+DATED = "Published on May 5, 2021 by the authors of the paper."
+
+
+def _date_first(src: str) -> str:
+    """날짜를 문장 첫머리에 쓰는 모델."""
+    return koreanize(src.replace(DATED, "2021. 5. 5. 논문의 저자들이 발표하였다."))
+
+
+@pytest.mark.parametrize("mark", ["- ", "3. ", "> ", "> - "])
+def test_문장_첫머리로_온_날짜는_본문에_남는다(tmp_path, cfg, mark):
+    source = f"{mark}{DATED}\n"
+    expected = f"{mark}2021\\. 5. 5. 논문의 저자들이 발표하였다.\n"
+    result, _, out = _run_md(tmp_path, cfg, source, FunctionClient(_date_first))
+    assert result.kept_original == [] and out == expected
+    again = FunctionClient(_date_first)
+    _, report, out = _run_md(tmp_path, cfg, source, again)
+    assert again.unit_calls == 0 and report["cache_rejected"] == 0 and out == expected
+
+
+def test_나눠_번역한_목록에도_첫머리로_온_날짜가_남는다(tmp_path, cfg):
+    md = f"- {DATED}\n- The second item describes the method.\n"
+    client = FunctionClient(lambda src: _date_first(src).replace("\n", " "))
+    result, _, out = _run_md(tmp_path, cfg, md, client)
+    assert result.kept_original == [] and client.unit_calls > 1
+    first, second = out.splitlines()
+    assert first == "- 2021\\. 5. 5. 논문의 저자들이 발표하였다."
+    assert second == koreanize(md).splitlines()[1]
+
+
 def test_이전_실행이_남긴_줄_합친_인용문은_다시_번역한다(tmp_path, cfg):
     _run_md(tmp_path, cfg, SIGNED[1], FunctionClient(koreanize))
     units = tmp_path / "translations/ko/units.json"

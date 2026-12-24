@@ -259,7 +259,7 @@ let sentFrom = null; // 질문을 보낼 때 포커스가 있던 입력창·버�
 
 export function setQaBusyUI(on) {
   // 비활성·숨김이 되는 자리에 있던 키보드 포커스는 [질문 취소]가 맡았다가 끝나면 돌려준다
-  const focused = document.activeElement;
+  const focused = globalThis.document?.activeElement;
   if (on && [el.qaInput, el.qaSend].includes(focused)) sentFrom = focused;
   const back = !on && focused === el.qaCancel ? sentFrom : null;
   el.qaInput.disabled = on;
@@ -272,7 +272,7 @@ export function setQaBusyUI(on) {
   for (const b of el.qaSuggestions) b.disabled = on;
   // 전송 종료로 폼을 되살릴 때도 직전 429 잠금이 남아 있으면 비활성을 유지한다.
   if (!on) applyRetryLock(retryLockRemaining('qaRetryAt'), [el.qaSend, ...el.qaSuggestions]);
-  if (on && focused === sentFrom) el.qaCancel?.focus({ preventScroll: true });
+  if (on && focused && focused === sentFrom) el.qaCancel?.focus({ preventScroll: true });
   if (back) (back.disabled ? el.qaInput : back).focus({ preventScroll: true });
 }
 

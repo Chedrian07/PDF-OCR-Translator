@@ -369,7 +369,8 @@ export async function submitQaQuestion() {
   }
 
   drafts.delete(id);
-  const item = { ...data, question, page };
+  // 되살릴 때는 공급자 목록이 아직 없을 수 있다 — 이름을 함께 남긴다.
+  const item = { ...data, question, page, provider: qaProviderLabel(data.provider || body.provider) };
   recordQaAnswer(id, item);
   renderQaAnswer(loading, item);
 }

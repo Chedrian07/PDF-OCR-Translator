@@ -63,6 +63,9 @@ _MAX_JOB_NOTICES = 200
 # 갈아끼우면 라이브 뷰만 흔들리고 얻는 것이 없다. 실측 회수 사례는 전부
 # 0.45→0.97처럼 큰 폭이라 0.05는 넉넉히 통과한다.
 _FIDELITY_ACCEPT_MARGIN = 0.05
+# 본문 조각이 그 쪽의 것이면 분량의 이만큼은 그 쪽의 원본 글자에 있다. 실측(논문 2편): 제 조각은
+# 글자의 5%가 틀려도 0.63 이상, 남의 조각은 그 쪽이 글자를 5% 잃었을 때 95%가 0.46 이하다
+_PIECE_MIN_FOUND_SHARE = 0.6
 # 단독 재처리 점수가 이 이내로만 움직이면 전사가 아니라 지표의 한계다(같은 출력을
 # 다시 낸 것). 경고를 '측정 한계'로 써서 품질 문제로 오해되지 않게 한다.
 _FIDELITY_SAME_SCORE = 0.01
@@ -171,6 +174,21 @@ def _retry_fidelity(
     (원래 결과를 지킨다). should_cancel이 참이 되면 JobCanceled(판정 워커를 끝낸다)."""
     raw = _retry_raw(page_dir)
     return None if raw is None else evaluate_raw_page(source_pdf, raw, page, should_cancel)
+
+
+def _piece_is_foreign(
+    source_pdf: Path, page: int, rest: list[str], piece: str,
+    should_cancel: Callable[[], bool],
+) -> bool:
+    """page의 조각들(rest)에 이어 붙인 piece가 그 쪽의 원본에 없는 글인가(못 재면 False).
+
+    점수가 올랐는지만 보면 안 된다 — page가 글자를 잃었으면 아무 글이나 붙여도 조금 오른다."""
+    without = evaluate_raw_page(source_pdf, "\n".join(rest), page, should_cancel)
+    together = evaluate_raw_page(source_pdf, "\n".join([*rest, piece]), page, should_cancel)
+    if not (without.measurable and together.measurable):
+        return False
+    found = (together.score - without.score) * together.truth_chars
+    return found <= (together.ocr_chars - without.ocr_chars) * _PIECE_MIN_FOUND_SHARE
 
 
 def _page_from_slots(
@@ -1234,6 +1252,21 @@ def execute_job(
                     for slot in range(count)
                 }
                 source_pdf = job.dir / "source.pdf"
+                # 글자 레이어가 없는 쪽은 대조되지 않아 이웃 쪽의 조각으로 묶이기도 한다 — 그
+                # 본문이 이미 제자리이고 이웃 쪽의 글이 아니면 그대로 둔다(옮기면 그 쪽이 빈다)
+                for slot, held in sources.items():
+                    for k in [k for k in held if k != slot]:
+                        # 배치는 순서를 지킨다 — k보다 바깥쪽의 조각은 이웃 쪽의 근거가 못 된다
+                        rest = [j for j in held if (j < k if k > slot else j > k)]
+                        if (
+                            rest and not sources[k] and not scored[start_page + k].measured
+                            and _piece_is_foreign(
+                                source_pdf, start_page + slot, [raws[j] for j in rest], raws[k],
+                                cancel.is_set,
+                            )
+                        ):
+                            held.remove(k)
+                            sources[k] = [k]
                 after: dict[int, _PageCheck] = {}
                 gains: list[float] = []
                 for slot, held in sources.items():

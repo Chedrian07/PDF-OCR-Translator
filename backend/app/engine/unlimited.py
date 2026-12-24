@@ -12,11 +12,13 @@ import os
 import subprocess
 import sys
 import threading
+import time
 
 from ..config import Settings
 from .base import (
     EngineCapabilities,
     EngineError,
+    JobCanceled,
     OCREngine,
     OutputLimitError,
     RepetitiveOutputError,
@@ -24,6 +26,7 @@ from .base import (
 from .hf_snapshot import pretrained_local_first
 from .objc_pool import autorelease_pool
 from .page_budget import PageOutputLimit, first_capped_page, through_page
+from .region_rescue import RegionOutput, rescue_files
 from .repetition import SemanticRepetitionDetector
 
 logger = logging.getLogger(__name__)
@@ -51,6 +54,16 @@ SINGLE_PROMPT = "<image>document parsing."
 NGRAM_SIZE = 35
 MULTI_NGRAM_WINDOW = 1024
 SINGLE_NGRAM_WINDOW = 128
+
+# 영역 재처리(run_single_rescue) 예산 — CPU는 한 쪽에 몇 분이 걸려 고정 시간을 줄 수 없다. 실패한
+# 단독 읽기에 걸린 시간의 배수로 주되, 빠른 장치의 하한과 한 쪽의 상한을 둔다. 작은 크롭도 이미지
+# 인코딩에 페이지와 비슷한 시간이 들어(CPU 실측: 크롭마다 25~70초) 배수가 작으면 반도 못 읽는다.
+RESCUE_MAX_CALLS = 40
+RESCUE_PAGE_TIMES = 5.0
+RESCUE_MIN_SECONDS = 240.0
+RESCUE_MAX_SECONDS = 900.0
+# 크롭 하나를 읽는 동안에도 이 간격(초)으로 진행을 알린다 — 워커 생존 신호이기도 하다
+RESCUE_PROGRESS_S = 5.0
 
 # 사용자 노출 디바이스명(OCR_DEVICE) → torch 디바이스 문자열
 _TORCH_DEVICES = {"cpu": "cpu", "cuda": "cuda", "metal": "mps"}
@@ -151,7 +164,14 @@ def _resolve_dtype(device: str, dtype_name: str):
 
 
 class UnlimitedEngine(OCREngine):
+    """torch로 돌리는 CPU·Metal(MPS) 엔진.
+
+    반복 생성으로 실패한 페이지의 영역 재처리(run_single_rescue)를 지원한다. MLX 엔진
+    (unlimited_mlx.UnlimitedMLXEngine)에는 없다 — Apple 하드웨어에서 확인하기 전까지 그런 페이지는
+    자리표시자로 남는다."""
+
     name = "unlimited2"
+    supports_region_rescue = True
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
@@ -159,6 +179,7 @@ class UnlimitedEngine(OCREngine):
         self.torch_device = torch_device_name(settings.device)
         self._model = None
         self._tokenizer = None
+        self._single_seconds = 0.0  # 직전 run_single에 걸린 시간 — 영역 재처리 예산의 기준
         self.dtype_name = ""
         if self.device == "metal" and _TORCH_LOADED_WITHOUT_MPS_FALLBACK:
             # 기본값은 모듈 임포트 때 둔다(_default_mps_fallback_env) — 그보다 먼저 torch를
@@ -291,11 +312,42 @@ class UnlimitedEngine(OCREngine):
         except Exception:  # pragma: no cover - 방어적
             pass
 
-    def _run(self, image_paths, out_dir, sink, cancel, *, single):
+    def _infer(self, image_paths, on_text, repetition, should_stop, cancel, *,
+               single, max_page_tokens):
+        """모델 호출 한 번. 멈추라는 신호를 받으면 InterruptedError다."""
         import torch
-        from PIL import Image
         from transformers import TextStreamer
-        from .base import JobCanceled
+
+        s = self._settings
+
+        class SinkStreamer(TextStreamer):
+            def on_finalized_text(self, text, stream_end=False):
+                if not repetition.feed(text, stream_end=stream_end) and text:
+                    on_text(text)
+
+        streamer = SinkStreamer(self._tokenizer, skip_prompt=False, skip_special_tokens=False)
+        # Upstream switches DASH routing on the model. Serialize requests, and
+        # always let its finally restore those switches before releasing the lock.
+        with _RUN_LOCK, autorelease_pool(self._uses_mps), torch.inference_mode():
+            if cancel.is_set():
+                raise JobCanceled()
+            return self._model.infer(
+                self._tokenizer,
+                image_file=[str(p) for p in image_paths],
+                prompt="Multi page parsing.",
+                crop_mode=single,
+                base_size=1024, image_size=640,
+                max_length=s.max_length,
+                no_repeat_ngram_size=NGRAM_SIZE,
+                ngram_window=SINGLE_NGRAM_WINDOW if single else MULTI_NGRAM_WINDOW,
+                max_page_tokens=max_page_tokens,
+                return_dict=True, eval_mode=True,
+                streamer=streamer,
+                should_stop=should_stop,
+            )
+
+    def _run(self, image_paths, out_dir, sink, cancel, *, single):
+        from PIL import Image
         from .postprocess import BlockStream, save_results_multi, save_results_single, _split_multi_pages
 
         self.load()
@@ -307,32 +359,12 @@ class UnlimitedEngine(OCREngine):
             expected_pages=len(image_paths),
         )
 
-        class SinkStreamer(TextStreamer):
-            def on_finalized_text(self, text, stream_end=False):
-                if not repetition.feed(text, stream_end=stream_end) and text:
-                    sink.on_text(text)
-
-        streamer = SinkStreamer(self._tokenizer, skip_prompt=False, skip_special_tokens=False)
         try:
-            # Upstream switches DASH routing on the model. Serialize requests, and
-            # always let its finally restore those switches before releasing the lock.
-            with _RUN_LOCK, autorelease_pool(self._uses_mps), torch.inference_mode():
-                if cancel.is_set():
-                    raise JobCanceled()
-                res = self._model.infer(
-                    self._tokenizer,
-                    image_file=[str(p) for p in image_paths],
-                    prompt="Multi page parsing.",
-                    crop_mode=single,
-                    base_size=1024, image_size=640,
-                    max_length=s.max_length,
-                    no_repeat_ngram_size=NGRAM_SIZE,
-                    ngram_window=SINGLE_NGRAM_WINDOW if single else MULTI_NGRAM_WINDOW,
-                    max_page_tokens=s.max_page_output_tokens or 20000,
-                    return_dict=True, eval_mode=True,
-                    streamer=streamer,
-                    should_stop=lambda: cancel.is_set() or repetition.detected,
-                )
+            res = self._infer(
+                image_paths, sink.on_text, repetition,
+                lambda: cancel.is_set() or repetition.detected, cancel,
+                single=single, max_page_tokens=s.max_page_output_tokens or 20000,
+            )
             sink.end()
             if cancel.is_set():
                 raise JobCanceled()
@@ -379,4 +411,79 @@ class UnlimitedEngine(OCREngine):
         return self._run(image_paths, out_dir, sink, cancel, single=False)
 
     def run_single(self, image_path, out_dir, sink, cancel):
-        return self._run([image_path], out_dir, sink, cancel, single=True)
+        started = time.monotonic()
+        try:
+            return self._run([image_path], out_dir, sink, cancel, single=True)
+        finally:
+            self._single_seconds = time.monotonic() - started
+
+    def run_single_rescue(
+        self, model_image, page_image, out_dir, sink, cancel, on_region=None, line_text=None
+    ):
+        """반복 생성으로 실패한 페이지를 영역 단위로 다시 읽는다 — 알고리즘은 region_rescue 참조.
+
+        시간 예산이 끝나면 그때까지 읽은 내용을 두고 나머지를 원본 이미지로 남긴다."""
+        if cancel.is_set():
+            raise JobCanceled()
+        self.load()
+        s = self._settings
+        deadline = time.monotonic() + min(
+            RESCUE_MAX_SECONDS, max(RESCUE_MIN_SECONDS, RESCUE_PAGE_TIMES * self._single_seconds)
+        )
+        calls = 0
+
+        def progress(count):
+            nonlocal calls
+            calls = count
+            if on_region is not None:
+                on_region(count)
+
+        def read_crop(path, cap, chars):
+            repetition = SemanticRepetitionDetector(
+                max_page_chars=chars, max_page_tokens=None, expected_pages=1
+            )
+            pieces: list[str] = []
+            now = noticed = time.monotonic()
+            # 첫 크롭(페이지 전체)이 예산을 다 쓰면 나눠 읽을 시간이 없다 — 절반까지만 준다
+            crop_deadline = deadline if calls else now + (deadline - now) / 2
+            timed_out = False
+
+            def should_stop():
+                nonlocal noticed, timed_out
+                now = time.monotonic()
+                timed_out = now >= crop_deadline
+                if on_region is not None and now - noticed >= RESCUE_PROGRESS_S:
+                    noticed = now
+                    on_region(calls + 1)
+                return cancel.is_set() or repetition.detected or timed_out
+
+            try:
+                res = self._infer(
+                    [path], pieces.append, repetition, should_stop, cancel,
+                    single=True, max_page_tokens=cap,
+                )
+            except InterruptedError:
+                if cancel.is_set():
+                    raise JobCanceled() from None
+                if not (repetition.detected or timed_out):
+                    raise
+                return RegionOutput(
+                    False, "".join(pieces), "loop" if repetition.detected else "time"
+                )
+            finally:
+                path.unlink(missing_ok=True)
+                self._release_device_cache()
+            if repetition.detected:
+                return RegionOutput(False, "".join(pieces), "loop")
+            if res["finish_reason"] == "page_limit" or first_capped_page(
+                res.get("token_ids", ()), cap
+            ):
+                return RegionOutput(False, res["text"], "cap")
+            return RegionOutput(res["finish_reason"] == "stop", res["text"], res["finish_reason"])
+
+        return rescue_files(
+            model_image, page_image, out_dir, sink, cancel, read_crop,
+            page_tokens=s.max_page_output_tokens or 20000, page_chars=s.max_page_output_chars,
+            max_calls=RESCUE_MAX_CALLS, deadline=lambda: time.monotonic() >= deadline,
+            keep_partial=True, on_region=progress, line_text=line_text,
+        )

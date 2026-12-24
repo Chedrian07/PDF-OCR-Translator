@@ -2,9 +2,9 @@ import { renderWorkflowChoice } from './workflow.js';
 import { ICON, readerPosKey } from './constants.js';
 import {
   JOB_LIST_LIMIT_MAX, JOB_LIST_PAGE, appendJobPage, armTransition, clampReaderPage, fmtFullTime,
-  fmtJobTime, groundAnnounce, jobListMoreLabel, jobListUrl, jobModelChip, jobNotices,
-  jobRowSignature, normalizeJobPage, parseViewerSearch, progressPhaseText, rateLimitNotice,
-  statusLabel, warningSegments,
+  fmtJobTime, groundAnnounce, jobListMoreLabel, jobListUrl, jobMatchesQuery, jobModelChip,
+  jobNotices, jobQueryText, jobRowSignature, normalizeJobPage, parseViewerSearch, progressPhaseText,
+  rateLimitNotice, statusLabel, warningSegments,
 } from './core.js';
 import { armTimers, el, state } from './state.js';
 import { h, isTerminal, localGet, localRemove, safeParse, showToast } from './ui.js';
@@ -34,9 +34,10 @@ import { forgetQaDraft } from './qa.js';
 // 진행 중이면 그냥 건너뛴다 — 응답이 느릴수록 요청이 쌓이지 않는다.
 let jobsRefresh = null;
 let jobsRefreshAgain = false;
-// 목록 창이 바뀔 때('더 보기') 증가 — 그 전에 출발한 창 응답이 늦게 와서 방금 이어 붙인
+// 목록 창이 바뀔 때('더 보기'·검색어) 증가 — 그 전에 출발한 창 응답이 늦게 와서 방금 이어 붙인
 // 줄을 덮지 않게 버리고, 새 창으로 한 번 더 받는다.
 let jobListGen = 0;
+let jobListRequest = null; // 진행 중인 창 요청 — 검색어가 바뀌면 끊어 새 검색을 기다리게 하지 않는다
 
 export function refreshJobs() {
   if (jobsRefresh) {
@@ -64,66 +65,132 @@ export function pollJobs() {
 
 async function refreshJobsOnce() {
   const gen = jobListGen;
-  let page;
+  let page = null;
+  jobListRequest = new AbortController();
   try {
-    page = await fetchJobWindow(state.jobListLimit);
-  } catch (_) {
-    return; // keep last known list on transient failure
-  }
-  if (gen !== jobListGen) { // 응답을 기다리는 사이 '더 보기'로 창이 넓어졌다
+    page = await fetchJobWindow(state.jobListLimit, state.jobQuery, jobListRequest.signal);
+  } catch (_) { /* keep last known list on transient failure */ }
+  if (gen !== jobListGen) { // 응답을 기다리는 사이 '더 보기'로 창이 넓어졌거나 검색어가 바뀌었다
     jobsRefreshAgain = true;
+    return;
+  }
+  if (!page) {
+    renderJobSearch(true);
     return;
   }
   state.jobs = page.jobs;
   state.jobsHasMore = page.hasMore;
   state.jobsTotal = page.total;
+  state.jobsShownQuery = state.jobQuery;
   renderJobList();
   renderJobListMore();
 
   if (state.currentJobId && !state.opening) {
     const open = state.jobs.find((j) => j.job_id === state.currentJobId);
     if (open) {
-      noteQueuePosition(open.status, open.queue_position);
-      updateHeaderChip(open.status);
-      el.jobTime.textContent = fmtJobTime(open.created_at); // 자정이 지나면 날짜가 붙는다
-      // queued 동안은 SSE progress가 없어 이 5초 목록 폴링이 유일한 대기열 위치
-      // 갱신원이다 — 진행 영역의 '대기중 · N번째' 문구도 여기서 함께 갱신한다.
-      if (open.status === 'queued' && state.displayedStatus === 'queued') {
-        updateProgress(open.progress || {}, 'queued');
-      }
-      // openJob이 해시 잡을 최초 fetch하는 동안 displayedStatus는 null이다. 이를
-      // running→terminal 전이로 오인해 syncOpenJob을 겹쳐 실행하면 같은 결과를
-      // 두 번 렌더하고 reader retry/cache를 중간 teardown한다. 실제로 한 번이라도
-      // 상태를 표시한 실행 중 잡만 목록 폴링으로 terminal 승격한다.
-      if (state.displayedStatus != null
-          && isTerminal(open.status) && !isTerminal(state.displayedStatus)) {
-        syncOpenJob();
-      } else if (isTerminal(state.displayedStatus) && !isTerminal(open.status)) {
-        followRestartedJob(); // 다른 탭에서 다시 시도했다
-      } else if (open.status === state.displayedStatus && 'retryable' in open) {
-        renderRetry(open); // 번역이 끝나는 등으로 다시 시도할 수 있게 되거나 없게 된다
-      }
+      syncOpenJobStatus(open);
     } else if (state.displayedStatus != null
-        && !page.hasMore && page.total != null) {
+        && (state.jobQuery || (!page.hasMore && page.total != null))) {
       // 목록이 전부인데 열린 잡이 없다 — 다른 탭·API가 지웠을 수 있다. 완료 잡은 SSE가 없어
       // 삭제 알림({deleted:true})을 받지 못하므로 상세를 한 번 물어 404면 화면을 닫는다.
-      confirmOpenJobGone(state.currentJobId);
+      // 검색 중이면 이름이 맞지 않아 빠졌을 뿐일 수 있다 — 같은 상세로 상태를 따라간다.
+      followUnlistedJob(state.currentJobId);
     }
   }
 }
 
-async function confirmOpenJobGone(id) {
-  const gen = state.openGen;
-  try {
-    await apiGet(`/api/jobs/${id}`, { timeoutMs: POLL_TIMEOUT_MS });
-  } catch (e) {
-    if (e && e.status === 404 && state.currentJobId === id && gen === state.openGen) closeDeletedJob(id, { remote: true });
+// 목록(또는 상세)이 알려 준 열린 잡의 상태를 화면에 맞춘다.
+function syncOpenJobStatus(open) {
+  noteQueuePosition(open.status, open.queue_position);
+  updateHeaderChip(open.status);
+  el.jobTime.textContent = fmtJobTime(open.created_at); // 자정이 지나면 날짜가 붙는다
+  // queued 동안은 SSE progress가 없어 이 5초 목록 폴링이 유일한 대기열 위치
+  // 갱신원이다 — 진행 영역의 '대기중 · N번째' 문구도 여기서 함께 갱신한다.
+  if (open.status === 'queued' && state.displayedStatus === 'queued') {
+    updateProgress(open.progress || {}, 'queued');
   }
+  // openJob이 해시 잡을 최초 fetch하는 동안 displayedStatus는 null이다. 이를
+  // running→terminal 전이로 오인해 syncOpenJob을 겹쳐 실행하면 같은 결과를
+  // 두 번 렌더하고 reader retry/cache를 중간 teardown한다. 실제로 한 번이라도
+  // 상태를 표시한 실행 중 잡만 목록 폴링으로 terminal 승격한다.
+  if (state.displayedStatus != null
+      && isTerminal(open.status) && !isTerminal(state.displayedStatus)) {
+    syncOpenJob();
+  } else if (isTerminal(state.displayedStatus) && !isTerminal(open.status)) {
+    followRestartedJob(); // 다른 탭에서 다시 시도했다
+  } else if (open.status === state.displayedStatus && 'retryable' in open) {
+    renderRetry(open); // 번역이 끝나는 등으로 다시 시도할 수 있게 되거나 없게 된다
+  }
+}
+
+async function followUnlistedJob(id) {
+  const gen = state.openGen;
+  const current = () => state.currentJobId === id && gen === state.openGen;
+  try {
+    const job = await fetchJob(id);
+    if (current() && !state.opening) syncOpenJobStatus(job);
+  } catch (e) {
+    if (e && e.status === 404 && current()) closeDeletedJob(id, { remote: true });
+  }
+}
+
+/* ============================ 기록 검색 ============================ */
+
+export const JOB_SEARCH_DELAY_MS = 250;
+let jobSearchTimer = 0;
+
+function applyJobQuery() {
+  clearTimeout(jobSearchTimer);
+  jobSearchTimer = 0;
+  const q = jobQueryText(el.jobSearch.value);
+  if (q === state.jobQuery) return;
+  state.jobQuery = q;
+  state.jobListLimit = JOB_LIST_PAGE; // 새 검색은 첫 쪽부터
+  jobListGen += 1;
+  if (jobListRequest) jobListRequest.abort();
+  renderJobSearch();
+  refreshJobs();
+}
+
+// 한글 조합 중에도 찾는다 — 마지막 글자는 다음 입력 전까지 조합 상태로 남아, 조합이 끝나길
+// 기다리면 결과가 나오지 않는다.
+export function onJobSearchInput() {
+  clearTimeout(jobSearchTimer);
+  jobSearchTimer = setTimeout(applyJobQuery, JOB_SEARCH_DELAY_MS);
+  renderJobSearch();
+}
+
+export function onJobSearchKey(ev) {
+  if (ev.isComposing) return; // 조합을 끝내거나 물리는 키
+  if (ev.key === 'Enter') applyJobQuery();
+  if (ev.key === 'Escape' && el.jobSearch.value) {
+    ev.preventDefault();
+    clearJobSearch();
+  }
+}
+
+export function clearJobSearch() {
+  el.jobSearch.value = '';
+  applyJobQuery();
+  renderJobSearch();
+  el.jobSearch.focus({ preventScroll: true });
+}
+
+// 검색 상자·지우기 버튼·결과 수. role=status라 글자가 바뀔 때만 쓴다(폴링마다 다시 읽히지 않게).
+function renderJobSearch(failed = false) {
+  if (!el.jobSearch) return;
+  el.jobSearchBox.hidden = !state.jobs.length && !state.jobQuery && !el.jobSearch.value;
+  el.jobSearchClear.hidden = !el.jobSearch.value;
+  const pending = state.jobsShownQuery !== state.jobQuery;
+  const count = state.jobsTotal ?? state.jobs.length;
+  const text = pending ? (failed ? '검색하지 못했습니다. 잠시 뒤 다시 찾습니다.' : '찾는 중…')
+    : !state.jobQuery ? '' : count ? `${count}건을 찾았습니다.` : '결과 없음';
+  if (el.jobSearchStatus.textContent !== text) el.jobSearchStatus.textContent = text;
 }
 
 // 목록 창(최신 limit개). 기본 창은 예전처럼 GET /api/jobs 한 번이다. 서버 limit 상한(500)을
 // 넘는 창은 before 커서로 이어 받고, 잇는 도중 커서 잡이 지워지면(422) 처음부터 한 번 더 받는다.
-async function fetchJobWindow(limit) {
+async function fetchJobWindow(limit, q, signal) {
   const want = Math.max(1, Math.floor(Number(limit)) || JOB_LIST_PAGE);
   for (let attempt = 0; ; attempt += 1) {
     let jobs = [];
@@ -133,8 +200,8 @@ async function fetchJobWindow(limit) {
       for (;;) {
         const before = jobs.length ? jobs[jobs.length - 1].job_id : null;
         const page = normalizeJobPage(await apiGet(
-          jobListUrl(Math.min(JOB_LIST_LIMIT_MAX, want - jobs.length), before),
-          { timeoutMs: POLL_TIMEOUT_MS },
+          jobListUrl(Math.min(JOB_LIST_LIMIT_MAX, want - jobs.length), before, q),
+          { timeoutMs: POLL_TIMEOUT_MS, signal },
         ));
         const count = jobs.length;
         jobs = appendJobPage(jobs, page.jobs);
@@ -166,18 +233,23 @@ export async function loadMoreJobs() {
   // 붙인 줄을 덮지 않는다. 이미 출발한 좁은 창 응답은 세대 번호로 버린다.
   state.jobListLimit = Math.max(state.jobListLimit, firstNew + JOB_LIST_PAGE);
   jobListGen += 1;
+  const query = state.jobQuery;
   state.jobsLoadingMore = true;
   renderJobListMore();
   let page = null;
   let failed = false;
   try {
     page = normalizeJobPage(await apiGet(
-      jobListUrl(JOB_LIST_PAGE, last.job_id), { timeoutMs: POLL_TIMEOUT_MS },
+      jobListUrl(JOB_LIST_PAGE, last.job_id, query), { timeoutMs: POLL_TIMEOUT_MS },
     ));
   } catch (e) {
     failed = !(e && e.status === 422); // 422 = 커서 잡이 지워졌다 → 아래에서 처음부터
   }
   state.jobsLoadingMore = false;
+  if (query !== state.jobQuery) { // 그사이 다른 검색을 시작했다 — 그 목록이 이미 오고 있다
+    renderJobListMore();
+    return;
+  }
   if (failed) {
     renderJobListMore();
     showToast('작업 목록을 더 불러오지 못했습니다.', 'error');
@@ -230,7 +302,8 @@ export function renderJobList() {
   const rows = state.jobs.map((job) => ({
     job, sig: jobRowSignature(job, job.job_id === state.currentJobId),
   }));
-  el.jobListEmpty.hidden = rows.length > 0;
+  el.jobListEmpty.hidden = rows.length > 0 || !!state.jobQuery;
+  renderJobSearch();
   const items = [...list.children];
   // 같은 순서·같은 서명 — 폴링 대부분은 DOM을 전혀 건드리지 않고 끝난다.
   if (items.length === rows.length && rows.every((row, i) =>
@@ -437,6 +510,7 @@ export function removeJobFromList(id) {
 }
 
 export function upsertJob(job) {
+  if (!jobMatchesQuery(job, state.jobQuery)) return; // 검색 중 — 맞지 않는 작업은 끼우지 않는다
   state.jobs = state.jobs.filter((j) => j.job_id !== job.job_id);
   state.jobs.unshift(job);
   state.jobs = state.jobs.slice(0, Math.max(JOB_LIST_PAGE, state.jobListLimit));

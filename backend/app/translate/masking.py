@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import re
 
-from .numbers import numbers_differ
+from .numbers import TOKEN, numbers_differ
 
 # ── 결합 토큰 정규식 (우선순위 = alternation 순서) ────────────────────────
 # 그룹명 첫 글자가 종류 코드다: m=수식 k=코드 g=이미지 t=태그 u=URL/DOI/이메일
@@ -983,12 +983,19 @@ def _without_tokens(out: str, mapping: dict) -> str:
     return out
 
 
+_CLOSE_BEFORE_KO_RE = re.compile(r"</[a-zA-Z][\w:-]*\s*>(?=[가-힣])")
+
+
 def numbers_changed(src: str, out: str, mapping: dict) -> bool:
-    """원문 본문의 여러 자리 수·소수 가운데 번역에서 사라지거나 바뀐 것이 있는가."""
-    return numbers_differ(
-        _PLACEHOLDER_RE.sub(" ", mask(src)[0]), _without_tokens(out, mapping),
-        repeated=is_table(src),
-    )
+    """원문 본문의 여러 자리 수·소수 가운데 번역에서 사라지거나 바뀐 것이 있는가.
+
+    토큰을 모두 공백으로 바꾸면 이웃한 칸의 `2만`과 `5천`이 한 수로, `Table 2만`의 조사가 홀로 선
+    수로 읽힌다 — HTML 태그는 줄바꿈으로, 나머지는 TOKEN으로 자리를 남긴다. `<b>Ours</b>만`의
+    조사는 앞말에 붙인다."""
+    out = _CLOSE_BEFORE_KO_RE.sub("", out)
+    for pid, original in sorted(mapping.items(), key=lambda item: len(item[1]), reverse=True):
+        out = out.replace(original, "\n" if pid[0] == "t" else TOKEN)
+    return numbers_differ(_PLACEHOLDER_RE.sub(" ", mask(src)[0]), out, repeated=is_table(src))
 
 
 # 저자·연도식 서지 항목 — `Smith, J., & Doe, A. (2020). …`, `J. Smith, A. Doe, …, 2020`,
@@ -1072,7 +1079,7 @@ def untranslated_reason(src: str, out: str, mapping: dict) -> str:
         return "repetition"
     # 표의 값은 문장과 달리 대조해 볼 단서가 없다 — 하나라도 바뀌면 받지 않는다. 산문은 표현이
     # 달라질 여지가 커서 거부하지 않고 엔진이 리포트 경고로만 알린다.
-    if is_table(src) and numbers_differ(residual, out_text, repeated=True):
+    if is_table(src) and numbers_changed(src, out, mapping):
         return "number-mismatch"
 
     src_words = [w.lower() for w in re.findall(r"[A-Za-z]{2,}", residual)]

@@ -2485,3 +2485,28 @@ def test_content_filtered_completion_is_local_to_the_paragraph(tmp_path, cfg):
     assert result.status == "done" and result.translated == 1
     assert report["kept_reasons"] == {"content-policy": 1}
     assert first in md and koreanize(second) in md and "partial" not in md
+
+
+def test_깊은_부록과_제목은_layout_번역을_따르고_호출을_더하지_않는다(tmp_path, cfg):
+    """References보다 깊은 부록도 PDF와 같게 번역하고, 제목을 Markdown용으로 다시 보내지 않는다."""
+    reference = "[1] A. Smith and B. Jones. A paper about quantization. In ICML, 2020."
+    proof = "This appendix proves the main theorem in full detail for every reader."
+    (tmp_path / "result.md").write_text(
+        f"# References\n\n{reference}\n\n## A Proof of the Main Theorem\n\n{proof}\n", encoding="utf-8")
+    (tmp_path / "layout.json").write_text(json.dumps([{"page": 1, "width": 1000, "height": 1400, "blocks": [
+        {"type": kind, "bbox": [0, n * 100, 999, n * 100 + 80], "content": content}
+        for n, (kind, content) in enumerate([
+            ("title", "References"), ("ref_text", reference),
+            ("title", "A Proof of the Main Theorem"), ("text", proof),
+        ])
+    ]}]), encoding="utf-8")
+    client = EchoClient()
+    run_translation(tmp_path, "ko", cfg, client=client)
+    blocks = json.loads((tmp_path / "layout.ko.json").read_text(encoding="utf-8"))[0]["blocks"]
+    markdown = (tmp_path / "result.ko.md").read_text(encoding="utf-8")
+    assert blocks[1]["content"] == reference
+    assert blocks[2]["content"] != "A Proof of the Main Theorem" and blocks[3]["content"] != proof
+    assert markdown.strip().split("\n\n") == [
+        "# " + blocks[0]["content"], reference, "## " + blocks[2]["content"], blocks[3]["content"],
+    ]
+    assert client.unit_calls == 3

@@ -115,11 +115,25 @@ def test_level_stays_out_of_raw_pages_and_the_live_stream(tmp_path):
     ("#1 Choice", "# #1 Choice"),
     ("Title\n\nStray paragraph.\nMore.", "# Title\n\nStray paragraph.\nMore."),
     ("The law E = mc^2", "# The law \\(E = mc^2\\)"),
+    ("Programming in C #", "# Programming in C \\#"),
+    ("Invoice ##\n\nBody #", "# Invoice \\##\n\nBody #"),
+    ("Programming in C#", "# Programming in C#"),
     ("$$\nx = 1\n$$", "$$\nx = 1\n$$"),
+    ("\\[\nx = 1\n\\]", "\\[\nx = 1\n\\]"),
+    ("<table><tr><td>a</td></tr></table>", "<table><tr><td>a</td></tr></table>"),
+    ("```\ncode\n```", "```\ncode\n```"),
     ("", ""),
 ])
 def test_title_text(tmp_path, raw, expected):
     assert page_markdown(tmp_path, block("title<LEVEL1>", raw)) == expected
+
+
+@pytest.mark.parametrize("title", ["Programming in C #", "Invoice ##"])
+def test_title_ending_in_hashes_is_shown_in_full(client, monkeypatch, title):
+    job_id = run_job(client, monkeypatch, [block("title<LEVEL2>", title)])
+    assert f"<h2>{title}</h2>" in client.get(f"/api/jobs/{job_id}/html").text
+    outline = client.get(f"/api/jobs/{job_id}/outline").json()["items"]
+    assert [item["text"] for item in outline] == [title]
 
 
 def test_only_items_of_one_list_stay_together(tmp_path):

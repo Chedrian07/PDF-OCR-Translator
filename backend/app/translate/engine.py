@@ -14,7 +14,9 @@ import concurrent.futures as cf
 import json
 import logging
 import os
+import queue
 import threading
+import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -266,6 +268,11 @@ GLOSSARY_RETRY_MARK = "glossary.incomplete"
 # 한국어를 못 쓰는 모델에 문서 전체를 두 번씩 보내고 영어 문서를 '완료'로 내던 문제.
 _ALL_REJECTED_LIMIT = 20
 
+# 번역한 유닛은 캐시가 이만큼 커질 때까지 하나마다, 그 뒤로는 간격을 두고 디스크에 남긴다 —
+# 프로세스가 죽으면 그 사이의 유닛을 다시 과금한다. 1,000유닛 캐시(0.8MB) 저장은 약 4ms다.
+_SAVE_EACH_MAX = 300
+_SAVE_INTERVAL_S = 1.0
+
 # report.json number_mismatch.units에 싣는 유닛 수 상한
 _NUMBER_UNITS_MAX = 100
 
@@ -403,6 +410,8 @@ class _TranslationRun:
     # ── 문서 상태 (execute 단계에서 채워진다) ────────────────────────────────
     run_id: str | None = None
     _started: bool = field(init=False, default=False)
+    _saved_at: float = field(init=False, default_factory=time.monotonic)  # 마지막 캐시·진행률 저장
+    _unsaved: bool = field(init=False, default=False)
     run_dir: Path = field(init=False)
     previous: dict | None = field(init=False)
     standalone: bool = field(init=False)
@@ -505,6 +514,8 @@ class _TranslationRun:
         return self.abort.is_set() or self._cancel_set()
 
     def flush_cache(self) -> None:
+        if self.korean_seen.is_set():
+            self.flights.confirm()
         snapshot = self.flights.snapshot()
         try:
             _atomic_write_json(self.upath, snapshot)
@@ -948,7 +959,12 @@ class _TranslationRun:
         try:
             result = self.translate_unit(u, precomputed)
             if result[2] == "translated":
-                self.flights.publish(result[3], result[1])  # 대기 중인 중복에게 즉시 공개
+                # 대기 중인 중복에게 즉시 공개. 한국어를 한 번도 못 낸 모델이 되돌려준 짧은 제목은
+                # 저장을 미룬다 — 실패한 실행이 남기면 모델을 고친 뒤에도 영어로 굳는다.
+                self.flights.publish(
+                    result[3], result[1],
+                    confirmed=self.korean_seen.is_set() or _shows_korean(u.src, result[1]),
+                )
             elif (
                 result[2] == "kept" and result[4]["kept_reason"] == "gate-rejected"
                 and not result[4]["name_echo"]
@@ -974,77 +990,90 @@ class _TranslationRun:
             api_mode=getattr(self.client, "api_mode_used", "") or self.cfg.api_mode,
         )
 
+    def _save_progress(self) -> None:
+        self.flush_cache()
+        # SSE 없이 state 폴링으로 보는 클라이언트(프런트 폴백)용 진행률
+        self.write_state("running", self.done, self.total)
+        self._saved_at, self._unsaved = time.monotonic(), False
+
+    def _next_finished(self, finished: queue.SimpleQueue) -> cf.Future:
+        """다음으로 끝난 유닛 — 느린 유닛을 기다리는 동안에도 저장 간격이 지나면 먼저 저장한다."""
+        while True:
+            wait = max(0.0, self._saved_at + _SAVE_INTERVAL_S - time.monotonic()) if self._unsaved else None
+            try:
+                return finished.get(timeout=wait)
+            except queue.Empty:
+                self._save_progress()
+
     def _dispatch(self, units: list) -> bool:
         """유닛 목록을 병렬 번역해 results·통계에 반영. 취소를 만나면 False.
 
         2단 패스(1차 targets → reconcile 폴백 시 deferred)가 같은 코드를 쓴다.
         """
-        stopped = False
+        finished: queue.SimpleQueue = queue.SimpleQueue()
+        futures: list[cf.Future] = []
         with cf.ThreadPoolExecutor(max_workers=max(1, self.cfg.concurrency)) as ex:
-            futures = {}
-            for u in units:
-                if self._cancel_set():
-                    stopped = True
-                    break
-                futures[ex.submit(self.translate_unit_shared, u)] = u
-
-            if not stopped:
-                for fut in cf.as_completed(futures):
+            try:
+                for u in units:
                     if self._cancel_set():
-                        stopped = True
+                        return False
+                    futures.append(ex.submit(self.translate_unit_shared, u))
+                    futures[-1].add_done_callback(finished.put)
+                for _ in futures:
+                    fut = self._next_finished(finished)
+                    # 취소됐거나, 유닛이 래더 도중 취소를 감지하고 조기 반환했다 — 결과 미반영
+                    if self._cancel_set() or fut.result()[2] == "canceled":
                         for f in futures:
                             f.cancel()
-                        break
-                    try:
-                        u, text, status, key, stats = fut.result()
-                    except BaseException:
-                        # 유닛 오류(step-0 API 오류 등) 전파 — 남은 futures를 취소하고
-                        # abort를 알린다. 이것 없이는 executor 종료(shutdown wait=True)가
-                        # 남은 큐 전체를 드레인해(죽은 엔드포인트 × 유닛별 백오프) 수 분
-                        # 뒤에야 error 상태가 기록된다. 원래 예외는 그대로 재전파.
-                        self.abort.set()
-                        for f in futures:
-                            f.cancel()
-                        raise
-                    if status == "canceled":
-                        # 유닛이 래더 도중 취소를 감지하고 조기 반환 — 결과 미반영
-                        stopped = True
-                        for f in futures:
-                            f.cancel()
-                        break
-                    self.results[u.id] = text
-                    self.outcomes[u.id] = status
-                    self.retried_n += stats["retried"]
-                    self.repaired_n += stats["repaired"]
-                    self.split_n += stats["split"]
-                    self.sanitized_n += stats["sanitized"]
-                    if status == "cached":
-                        self.cached_n += 1
-                    elif status == "translated":
-                        self.translated_n += 1
-                        if stats.get("fragments"):
-                            self.fragments[u.id] = list(stats["fragments"])
-                    elif status == "kept":
-                        self.kept_original.append(u.id)
-                        kr = stats.get("kept_reason") or "unknown"
-                        self.kept_reasons[kr] = self.kept_reasons.get(kr, 0) + 1
-                        if stats["name_echo"]:
-                            self.name_echoes.add(u.id)
-                        if kr == "timeout":
-                            self.timed_out.add(u.id)
-                        # 식별자만 기록 — 문서 원문·번역문 내용은 로그에 남기지 않는다
-                        logger.warning(
-                            "번역 유닛 원문 유지: %s (lang=%s, unit=%s, 사유=%s)",
-                            self.job_dir.name, self.lang, u.id, kr,
-                        )
-                    self.done += 1
-                    if self.progress is not None:
-                        self.progress(self.done, self.total)
-                    if self.done % 10 == 0:
-                        self.flush_cache()
-                        # SSE 없이 state 폴링으로 보는 클라이언트(프런트 폴백)용 진행률
-                        self.write_state("running", self.done, self.total)
-        return not stopped
+                        return False
+                    self._record(*fut.result())
+            except BaseException:
+                # 유닛 오류(step-0 API 오류 등)·저장 실패 전파 — 남은 futures를 취소하고
+                # abort를 알린다. 이것 없이는 executor 종료(shutdown wait=True)가
+                # 남은 큐 전체를 드레인해(죽은 엔드포인트 × 유닛별 백오프) 수 분
+                # 뒤에야 error 상태가 기록된다. 원래 예외는 그대로 재전파.
+                self.abort.set()
+                for f in futures:
+                    f.cancel()
+                raise
+        return True
+
+    def _record(self, u, text: str, status: str, _key: str, stats: dict) -> None:
+        """끝난 유닛 하나를 results·통계·진행률에 반영하고, 때가 됐으면 저장한다."""
+        self.results[u.id] = text
+        self.outcomes[u.id] = status
+        self.retried_n += stats["retried"]
+        self.repaired_n += stats["repaired"]
+        self.split_n += stats["split"]
+        self.sanitized_n += stats["sanitized"]
+        if status == "cached":
+            self.cached_n += 1
+        elif status == "translated":
+            self.translated_n += 1
+            if stats.get("fragments"):
+                self.fragments[u.id] = list(stats["fragments"])
+        elif status == "kept":
+            self.kept_original.append(u.id)
+            kr = stats.get("kept_reason") or "unknown"
+            self.kept_reasons[kr] = self.kept_reasons.get(kr, 0) + 1
+            if stats["name_echo"]:
+                self.name_echoes.add(u.id)
+            if kr == "timeout":
+                self.timed_out.add(u.id)
+            # 식별자만 기록 — 문서 원문·번역문 내용은 로그에 남기지 않는다
+            logger.warning(
+                "번역 유닛 원문 유지: %s (lang=%s, unit=%s, 사유=%s)",
+                self.job_dir.name, self.lang, u.id, kr,
+            )
+        self.done += 1
+        if self.progress is not None:
+            self.progress(self.done, self.total)
+        self._unsaved = True
+        if (
+            (status == "translated" and len(self.flights.cache) <= _SAVE_EACH_MAX)
+            or time.monotonic() - self._saved_at >= _SAVE_INTERVAL_S
+        ):
+            self._save_progress()
 
     def _verify_endpoint_health(self) -> None:
         """미뤄둔 4xx 강등을 확정하거나, 엔드포인트 고장으로 보고 잡을 실패시킨다.
@@ -1514,6 +1543,8 @@ class _TranslationRun:
 
     def _finish(self) -> TranslateResult:
         cfg = self.cfg
+        if self.flights.confirm():
+            self.flush_cache()  # 이름뿐인 문서처럼 원문 그대로가 정상인 결과
         prior_cache_n = self.flights.prior_count
         prior_hits = self.flights.prior_hits
         # 캐시 전량 무효화 안내 — PROMPT_V·모델·샘플링을 바꾸면 units.json 키가 전부
@@ -1654,7 +1685,7 @@ class _TranslationRun:
             canceled = not self._dispatch(self.targets)
         finally:
             # 정상·오류·취소 모든 경로에서 부분 캐시 보존 — 오류 전파 시에도 마지막
-            # 주기 flush(10유닛) 이후 완료된 유닛의 번역이 유실되지 않게 한다.
+            # 주기 flush 이후 완료된 유닛의 번역이 유실되지 않게 한다.
             self.flush_cache()
 
         if canceled:

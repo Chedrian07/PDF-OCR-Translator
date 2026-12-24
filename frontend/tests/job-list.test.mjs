@@ -15,10 +15,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  JOB_LIST_PAGE, appendJobPage, jobListMoreLabel, jobListUrl, jobRowSignature, normalizeJobPage,
+  JOB_LIST_PAGE, appendJobPage, fmtFullTime, fmtJobTime, jobListMoreLabel, jobListUrl, jobRowSignature, normalizeJobPage,
 } from '../js/core.js';
 import { armTimers, el, state } from '../js/state.js';
-import { loadMoreJobs, pollJobs, refreshJobs, renderJobList } from '../js/jobs.js';
+import { deleteJob, loadMoreJobs, pollJobs, refreshJobs, renderJobList } from '../js/jobs.js';
 import { assertSameNode, installFakeDom, mount } from './helpers/fake-dom.mjs';
 
 function job(id, status = 'done', extra = {}) {
@@ -190,6 +190,61 @@ test('목록 갱신은 한 번에 하나 — 진행 중 명시적 갱신은 한 
   pending[2](reply([job('new')]));
   await next;
 });
+
+/* ---------------- 시각 표시 ---------------- */
+
+// 로컬 시각으로 만든다 — 실행하는 컴퓨터의 시간대와 오늘 날짜에 기대지 않는다.
+const local = (...parts) => new Date(...parts);
+
+test('fmtJobTime: 오늘은 시각만, 다른 날은 날짜와 함께, 다른 해는 연도까지', () => {
+  const now = local(2026, 11, 24, 9, 0);
+  assert.equal(fmtJobTime(local(2026, 11, 24, 0, 5).toISOString(), now), '00:05');
+  assert.equal(fmtJobTime(local(2026, 11, 23, 23, 59).toISOString(), now), '12.23 23:59');
+  assert.equal(fmtJobTime(local(2026, 0, 3, 16, 19).toISOString(), now), '01.03 16:19');
+  assert.equal(fmtJobTime(local(2025, 11, 24, 16, 19).toISOString(), now), '2025.12.24 16:19');
+  assert.equal(fmtFullTime(local(2026, 0, 3, 16, 19, 7).toISOString()), '2026.01.03 16:19:07');
+  for (const bad of ['', null, undefined, 'nope']) {
+    assert.equal(fmtJobTime(bad, now), '');
+    assert.equal(fmtFullTime(bad), '');
+  }
+});
+
+test('이름이 같은 두 줄을 날짜로 구별하고 전체 시각을 title로 준다', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: local(2026, 11, 24, 12, 0).getTime() });
+  const today = local(2026, 11, 24, 9, 30, 5).toISOString();
+  const before = local(2026, 11, 20, 9, 30, 5).toISOString();
+  setup(t, [
+    job('a', 'done', { filename: 'paper.pdf', created_at: today }),
+    job('b', 'done', { filename: 'paper.pdf', created_at: before }),
+  ]);
+  renderJobList();
+  const times = () => rows().map((li) => li.querySelector('.ji-time'));
+  assert.deepEqual(times().map((node) => node.textContent), ['09:30', '12.20 09:30']);
+  assert.deepEqual(times().map((node) => node.getAttribute('title') || node.title),
+    ['2026.12.24 09:30:05', '2026.12.20 09:30:05']);
+  // 자정이 지나면 같은 데이터라도 어제 것이 된다 — 폴링 렌더가 그 줄을 고친다.
+  t.mock.timers.setTime(local(2026, 11, 25, 0, 1).getTime());
+  renderJobList();
+  assert.deepEqual(times().map((node) => node.textContent), ['12.24 09:30', '12.20 09:30']);
+});
+
+/* ---------------- 삭제 실패 ---------------- */
+
+for (const [name, reply, expected] of [
+  ['저장 공간', () => new Response(JSON.stringify({ detail: '저장 공간이 부족해 삭제를 기록하지 못했습니다' }), { status: 507 }),
+    /저장 공간이 부족해 삭제를 기록하지 못했습니다/],
+  ['본문 없는 오류', () => new Response('<html>', { status: 502 }), /^삭제하지 못했습니다\. \(502\)$/],
+  ['응답 없음', () => { throw new DOMException('Timed out', 'TimeoutError'); }, /삭제 응답 시간이 초과/],
+]) {
+  test(`삭제에 실패하면 이유를 보인다 (${name})`, async (t) => {
+    setup(t, [job('a')]);
+    renderJobList();
+    t.mock.method(globalThis, 'fetch', async () => reply());
+    await deleteJob('a');
+    assert.match(el.toast.textContent, expected);
+    assert.deepEqual(ids(), ['a'], '지우지 못한 작업은 목록에 남는다');
+  });
+}
 
 /* ---------------- '더 보기' 페이지 ---------------- */
 

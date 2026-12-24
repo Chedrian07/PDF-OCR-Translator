@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import re
 
+from .numbers import numbers_differ
+
 # ── 결합 토큰 정규식 (우선순위 = alternation 순서) ────────────────────────
 # 그룹명 첫 글자가 종류 코드다: m=수식 k=코드 g=이미지 t=태그 u=URL/DOI/이메일
 # c=인용 f=참조. DOTALL은 `.`에만 영향 → 펜스/디스플레이 수식만 개행을 넘는다.
@@ -939,6 +941,38 @@ def _embeds_source_run(src_words: list[str], out_words: list[str]) -> bool:
     return any(tuple(src_words[i:i + need]) in grams for i in range(len(src_words) - need + 1))
 
 
+# 표 — HTML 표(행 경계로 나눈 조각은 `<tr>`로 시작한다)와 구분 행이 있는 파이프 표
+_TABLE_RE = re.compile(r"<t[rdh]\b|^[ \t]*\|?[ \t]*:?-+:?[ \t]*\|[ \t:|-]*$", re.IGNORECASE | re.MULTILINE)
+
+
+def is_table(src: str) -> bool:
+    return _TABLE_RE.search(src) is not None
+
+
+def _without_tokens(out: str, mapping: dict) -> str:
+    """복원문에서 불변 토큰의 원문을 뺀 본문 — 긴 것부터 빼야 `Figure 2`가 `Figure 21`을 깨지 않는다."""
+    for original in sorted(mapping.values(), key=len, reverse=True):
+        out = out.replace(original, " ")
+    return out
+
+
+def numbers_changed(src: str, out: str, mapping: dict) -> bool:
+    """원문 본문의 여러 자리 수·소수 가운데 번역에서 사라지거나 바뀐 것이 있는가."""
+    return numbers_differ(
+        _PLACEHOLDER_RE.sub(" ", mask(src)[0]), _without_tokens(out, mapping),
+        repeated=is_table(src),
+    )
+
+
+def reads_like_prose(text: str) -> bool:
+    """문장이 있는 글인가 — 이름·소속·코드 조각은 원문 그대로 나와도 번역 실패가 아니다."""
+    return any(
+        _prose_line(line)
+        or (_SENTENCE_END.search(line) and not _code_line(line) and len(_WORD.findall(line)) >= 4)
+        for line in text.splitlines()
+    )
+
+
 def looks_untranslated(src: str, out: str, mapping: dict) -> bool:
     """출력 측 최소 검증 — 거부문·요약·원문 echo면 True(엔진이 래더로 보낸다).
 
@@ -985,12 +1019,14 @@ def untranslated_reason(src: str, out: str, mapping: dict) -> str:
     # 복원된 불변 토큰(수식·URL·코드)은 한글일 수 없으므로 비율 계산에서 뺀다 —
     # 넣고 세면 수식·표가 많은 정상 번역이 거부문으로 오탐된다. 반복 검사도 같은
     # 이유로 복원 토큰을 뺀 본문끼리 비교한다(같은 수식이 여러 번 나오는 정상 출력).
-    out_text = out
-    for original in mapping.values():
-        out_text = out_text.replace(original, " ")
+    out_text = _without_tokens(out, mapping)
     # 반복 루프는 원문 길이·언어와 무관하게 번역이 아니다 — 짧은 원문 면제보다 먼저 본다.
     if is_degenerate_repetition(out_text, residual):
         return "repetition"
+    # 표의 값은 문장과 달리 대조해 볼 단서가 없다 — 하나라도 바뀌면 받지 않는다. 산문은 표현이
+    # 달라질 여지가 커서 거부하지 않고 엔진이 리포트 경고로만 알린다.
+    if is_table(src) and numbers_differ(residual, out_text, repeated=True):
+        return "number-mismatch"
 
     src_words = [w.lower() for w in re.findall(r"[A-Za-z]{2,}", residual)]
     if len(src_words) <= 2 and _label_became_sentence(src, out):

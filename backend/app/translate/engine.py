@@ -47,6 +47,7 @@ from .masking import (
 from .segment import (
     apply_layout,
     assemble_pages,
+    follow_layout_references,
     join_list,
     layout_covers_unit,
     layout_line_map,
@@ -1190,6 +1191,7 @@ class _TranslationRun:
         # 유닛 분리 — md(문서 순서) + layout
         self.md_units = split_markdown(self.md_text, self.page_separator, pages=self.md_pages)
         self.lay_units = layout_units(self.layout_pages) if self.layout_pages else []
+        follow_layout_references(self.md_units, self.lay_units)
         all_units = self.md_units + self.lay_units
 
         targets = []

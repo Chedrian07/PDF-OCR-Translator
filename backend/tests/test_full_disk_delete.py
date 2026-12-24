@@ -140,6 +140,27 @@ def test_interrupted_removal_is_finished_at_the_next_start(
     assert not (store.jobs_dir / ".recovery").exists()
 
 
+def test_removal_that_loses_its_record_last_is_still_finished(tmp_path, monkeypatch):
+    """비운 디렉터리에서 안쪽 표식까지 지운 뒤 멈춰도 복구할 작업으로 옮기지 않는다."""
+    job = JobStore(tmp_path).create("a.pdf", "multi", 72)
+    (job.dir / "source.pdf").write_bytes(b"%PDF-1.4 original")
+    (job.dir / "meta.json").rename(job.dir / ".deleted")
+
+    def dying(path, *_args, **_kwargs):
+        assert [p.name for p in Path(path).iterdir()] == [".deleted"]
+        (Path(path) / ".deleted").unlink()
+        raise OSError(errno.EIO, "stopped")
+
+    with monkeypatch.context() as m:
+        m.setattr(shutil, "rmtree", dying)
+        JobStore(tmp_path).load_existing()
+    assert list(job.dir.iterdir()) == []
+    store = JobStore(tmp_path)
+    assert store.load_existing() == [] and store.list() == []
+    assert store.quarantined_jobs == 0
+    assert list(tmp_path.iterdir()) == []
+
+
 @pytest.mark.parametrize("rollback", [True, False])
 def test_unconfirmed_delete_on_a_full_disk_keeps_the_job(
     client, sample_pdf, monkeypatch, full_disk, rollback,

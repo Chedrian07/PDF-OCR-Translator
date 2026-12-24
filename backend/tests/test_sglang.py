@@ -702,5 +702,33 @@ def test_a_loop_inside_a_block_header_is_a_repetition_not_a_lost_server(
     sink = Sink()
     with pytest.raises(RepetitiveOutputError) as error:
         engine.run_single(image, tmp_path / "out", sink, threading.Event())
+    assert "블록 머리" in str(error.value)  # 반복 감지기보다 먼저 머리에서 멈춘다
     assert "12, 12" not in str(error.value)  # 메시지는 잡 경고에 남는다 — 모델 출력은 싣지 않는다
     assert engine.loaded and "first" in sink.text
+
+
+@pytest.mark.parametrize("step", [1, 7, 5000])
+def test_an_endless_header_stops_the_stream_early(step):
+    header = "<BLOCK>text[" + "12, " * 2000
+    sink, fed = Sink(), 0
+    stream = BlockStream(sink)
+    stream.on_text("<PAGE>before ")
+    with pytest.raises(RepetitiveOutputError):
+        for i in range(0, len(header), step):
+            fed = i + step
+            stream.on_text(header[i:i + step])
+    assert fed <= max(1100, step)
+    stream.end()
+    assert "before" in sink.text
+
+
+@pytest.mark.parametrize("step", [1, 7, 5000])
+def test_text_after_a_printed_block_marker_is_not_held_until_the_page_ends(step):
+    text = _LITERAL.replace("client. ", "client.\n")
+    sink = Sink()
+    stream = BlockStream(sink)
+    for i in range(0, len(text), step):
+        stream.on_text(text[i:i + step])
+    assert "The token <BLOCK> opens a block. Sentence 0 " in sink.text and "Sentence 38 " in sink.text
+    stream.end()
+    assert sink.text.endswith(text.split("<FORK>")[1])

@@ -81,4 +81,6 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=30m --retries=5 \
 # 없으면 `docker compose stop/restart`가 'Waiting for connections to close'에서 멈췄다가
 # 10초 유예 뒤 SIGKILL로 죽고 lifespan 종료(워커 정지·잡 저장소 락 해제)가 돌지 않았다.
 # 5초 뒤 남은 연결을 끊고 lifespan 종료를 마친다(Docker 기본 유예 10초 안).
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--timeout-graceful-shutdown", "5"]
+# --no-proxy-headers: X-Forwarded-For는 앱의 TRUSTED_PROXY_* 판정만 읽는다(uvicorn 기본값은
+# 루프백 피어의 헤더를 무조건 믿는다).
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--timeout-graceful-shutdown", "5", "--no-proxy-headers"]

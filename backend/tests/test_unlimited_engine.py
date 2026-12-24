@@ -129,3 +129,148 @@ def test_forced_page_boundary_uses_generated_tokens_not_streamer_latency(tmp_pat
         assert error.value.partial_output.count("<PAGE>") == page
     else:
         assert "last" in engine.run_multi(*args)
+
+# ── 영역 재처리(run_single_rescue) ───────────────────────────────────────────────
+class CropModel:
+    """answer(요청 번호)의 조각을 하나씩 내는 가짜 모델. 조각마다 가짜 시계가 step초 간다."""
+
+    def __init__(self, clock, answer, step=1.0):
+        self.clock, self.answer, self.step = clock, answer, step
+        self.caps = []
+
+    def infer(self, tokenizer, *, streamer, should_stop, max_page_tokens, **_):
+        self.caps.append(max_page_tokens)
+        pieces, finish = self.answer(len(self.caps))
+        text = ""
+        for piece in pieces:
+            if should_stop():
+                raise InterruptedError("OCR generation canceled")
+            self.clock[0] += self.step
+            text += piece
+            streamer.on_finalized_text(piece)
+        return {"text": text, "finish_reason": finish, "token_ids": [5]}
+
+
+@pytest.fixture
+def rescue(tmp_path, monkeypatch):
+    """줄 20개짜리 페이지에서 run_single_rescue를 부르는 함수와 엔진·시계."""
+    import app.engine.unlimited as mod
+    from PIL import ImageDraw
+
+    clock = [1000.0]
+    monkeypatch.setattr(mod.time, "monotonic", lambda: clock[0])
+    page = Image.new("RGB", (1000, 1400), "white")
+    draw = ImageDraw.Draw(page)
+    for i in range(20):
+        for x in range(80, 920, 12):
+            draw.rectangle((x, 100 + i * 60, x + 6, 120 + i * 60), fill="black")
+    path = tmp_path / "page.png"
+    page.save(path)
+    engine = UnlimitedEngine(Settings(device="cpu"))
+    engine._tokenizer = Tokenizer()
+
+    def run(answer, *, step=1.0, cancel=None, on_region=None):
+        engine._model = CropModel(clock, answer, step)
+        return engine.run_single_rescue(
+            path, path, tmp_path / "out", NullSink(), cancel or threading.Event(),
+            on_region=on_region,
+        )
+
+    run.engine, run.clock, run.out = engine, clock, tmp_path / "out"
+    return run
+
+
+def _lines(first, last):
+    """페이지 전체 크롭에서 first~last번째 줄의 블록들."""
+    def y(px):
+        return int(px / 1400 * 999)
+    return [
+        f"<BLOCK>text[79, {y(100 + i * 60)}, 919, {y(120 + i * 60)}]<FORK>line{i}\n"
+        for i in range(first, last)
+    ]
+
+
+def test_a_looping_page_keeps_its_finished_blocks_and_reads_on(rescue):
+    def answer(call):
+        if call == 1:
+            return ["<PAGE>", *_lines(0, 6), *["and $X$ "] * 700], "stop"
+        return [f"<PAGE><BLOCK>text[50, 100, 950, 900]<FORK>region {call}"], "stop"
+
+    result = rescue(answer)
+    assert result.calls == 3 and result.unreadable == 0
+    for text in ("line0", "line4", "region 2", "region 3"):
+        assert text in result.markdown
+    assert (rescue.out / "raw_pages.json").is_file() and not (rescue.out / "regions").exists()
+    page_cap = rescue.engine._settings.max_page_output_tokens
+    assert rescue.engine._model.caps[0] == page_cap and rescue.engine._model.caps[1] == 768
+
+
+@pytest.mark.parametrize("finish", ["page_limit", "length"])
+def test_a_region_cut_at_its_limit_is_not_taken_as_complete(rescue, finish):
+    def answer(call):
+        if call == 1:
+            return ["<PAGE><BLOCK>text[79, 70, 919, 900]<FORK>cut in the mid"], finish
+        return [f"<PAGE><BLOCK>text[50, 100, 950, 900]<FORK>half {call}"], "stop"
+
+    result = rescue(answer)
+    assert "cut in the mid" not in result.markdown
+    assert "half 2" in result.markdown and "half 3" in result.markdown
+
+
+def test_the_time_budget_stops_inside_a_crop_and_keeps_what_was_read(rescue):
+    from app.engine.region_rescue import UNREADABLE_REGION_TEXT
+
+    # 줄 하나에 20초 — 240초 예산으로 다 읽지 못한다
+    started = rescue.clock[0]
+    result = rescue(lambda call: (["<PAGE>", *_lines(0, 20)], "stop"), step=20)
+    assert "line0" in result.markdown and "line3" in result.markdown
+    assert UNREADABLE_REGION_TEXT in result.markdown and result.unreadable > 0
+    assert rescue.clock[0] - started <= 240 + 20
+
+
+@pytest.mark.parametrize("page_seconds, budget", [(10, 240), (100, 500), (4000, 900)])
+def test_the_rescue_budget_follows_the_time_of_the_failed_read(rescue, page_seconds, budget):
+    rescue.engine._single_seconds = page_seconds
+    started = rescue.clock[0]
+    # 끝나지 않는 크롭 — 첫 크롭은 예산의 절반에서 멈춘다
+    stops = []
+
+    def answer(call):
+        stops.append(rescue.clock[0] - started)
+        return ["<PAGE>", *_lines(0, 2), *(f"word{i} " for i in range(5000))], "stop"
+
+    rescue(answer)
+    assert stops[1] == pytest.approx(budget / 2, abs=2)
+    assert rescue.clock[0] - started == pytest.approx(budget, abs=5)
+
+
+def test_the_failed_read_is_timed(rescue, tmp_path):
+    from app.engine.base import RepetitiveOutputError
+
+    rescue.engine._model = CropModel(rescue.clock, lambda _: (["and $X$ "] * 700, "stop"))
+    with pytest.raises(RepetitiveOutputError):
+        rescue.engine.run_single(tmp_path / "page.png", tmp_path / "x", NullSink(), threading.Event())
+    assert rescue.engine._single_seconds > 300
+
+
+def test_progress_is_reported_while_one_crop_is_being_read(rescue):
+    seen = []
+    rescue(
+        lambda call: (["<PAGE><BLOCK>text[79, 70, 919, 900]<FORK>", *["word "] * 60], "stop"),
+        on_region=lambda calls: seen.append((calls, rescue.clock[0])),
+    )
+    times = [1000.0] + [at for _, at in seen]
+    assert {calls for calls, _ in seen} == {1}
+    assert max(b - a for a, b in zip(times, times[1:])) <= 6
+
+
+def test_cancel_stops_inside_a_crop(rescue):
+    cancel = threading.Event()
+
+    def on_region(_calls):
+        cancel.set()
+
+    with pytest.raises(JobCanceled):
+        rescue(lambda call: (["word "] * 100, "stop"), cancel=cancel, on_region=on_region)
+    assert rescue.clock[0] < 1010
+    assert not (rescue.out / "regions").exists() and not (rescue.out / "result.md").exists()

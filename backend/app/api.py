@@ -1492,7 +1492,8 @@ def _warm_export_pdf(st, job, lang: str) -> bool:
     """내보내기 PDF 캐시를 백그라운드에서 미리 만들어 둔다.
 
     캐시가 비는 순간(번역 완료·폰트 백필로 레이아웃 mtime 상승)마다 부른다.
-    실패·경합은 조용히 넘어간다 — 사용자의 클릭이 같은 경로로 다시 시도한다.
+    실패는 조용히 넘어간다 — 사용자의 클릭이 같은 경로로 다시 시도한다. 빌드 자리가 없으면
+    줄을 섰다가 자리가 나면 돈다.
     좌표 텍스트 레이아웃이 없는 잡(/pdf가 409)은 예열하지 않는다 — 빌더가 매번 실패해
     번역이 끝날 때마다 'PDF 예열 실패' 경고와 traceback만 남겼다.
     """
@@ -1512,6 +1513,7 @@ def _warm_export_pdf(st, job, lang: str) -> bool:
     try:
         return derived.warm_translated_pdf_async(
             job, lang, st.settings, build=build_translated_pdf, writers=st.writers,
+            stopping=lambda: st.shutdown.requested,
         )
     except Exception:  # noqa: BLE001 — 예열은 어떤 경우에도 본 요청을 깨지 않는다
         logger.warning("PDF 예열 시작 실패: %s/%s", job.id, lang, exc_info=True)

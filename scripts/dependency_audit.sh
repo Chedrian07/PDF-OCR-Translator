@@ -18,7 +18,7 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PIP_AUDIT="pip-audit==2.10.1"
 DEADLINE="2027-04-01"
 IGNORES=(
-  # torch 2.10.0 — 벤더 패치(PROVENANCE P11·P12·P16)가 2.10.0 동작에 맞춰 검증돼 고정
+  # torch 2.10.0 — v2 벤더 코드를 이 버전으로만 확인해 고정(backend/pyproject.toml 주석)
   PYSEC-2025-194   # CVE-2025-3000 jit.script 메모리 손상: 벤더 quick_gelu 정의만 script, 업로드 입력 미도달
   PYSEC-2026-139   # CVE-2026-4538 pt2 로딩 역직렬화: 가중치는 safetensors로만 읽는다(.pt/.pt2 없음)
   # transformers 4.57.1 — 벤더 모델 코드가 4.57.1 API에 묶여 고정. 리비전 SHA 고정·신뢰 저장소만

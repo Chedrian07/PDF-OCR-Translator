@@ -251,6 +251,17 @@ def keep_leading_pages(chunk_dir: Path, keep: int) -> None:
             raw_path.unlink(missing_ok=True)
 
 
+def load_title_levels(chunk_dir: Path) -> list[list]:
+    """title_levels.json — 페이지마다 제목 순서대로 모델이 준 깊이. 없거나 깨졌으면 빈 목록."""
+    try:
+        levels = json.loads((chunk_dir / "title_levels.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(levels, list):
+        return []
+    return [page if isinstance(page, list) else [] for page in levels]
+
+
 def _global_image_name(global_page: int, k: int | str) -> str:
     return f"p{global_page:04d}_{k}.jpg"
 
@@ -815,11 +826,12 @@ class IncrementalMerger:
         파싱하면 두 번째 페이지의 그림이 없는 파일을 가리킨다.
         """
         new_pages: list[dict] = []
+        levels = dict(enumerate(load_title_levels(chunk.chunk_dir)))
         for local in range(chunk.num_pages):
             g = chunk.start_page + (0 if chunk.single else local)
             blocks: list[dict] = []
             for k, raw in slot_raws[local] if local < len(slot_raws) else []:
-                for b in self._page_blocks(raw, g):
+                for b in self._page_blocks(raw, g, levels.get(k)):
                     if "crop_index" in b:
                         # 벤더 크롭 순서 == boxes/이미지 저장 순서 → 글로벌 이미지명 매핑
                         b["image"] = self._crop_name(chunk, placement, k, b.pop("crop_index"))
@@ -848,7 +860,7 @@ class IncrementalMerger:
             # /layout이 500을 내는 일이 없게 (result.md의 _write_partial과 동일 패턴)
             _atomic_write_json(self.out_dir / "layout.json", self.layout_pages)
 
-    def _page_blocks(self, raw, page_number: int) -> list[dict]:
+    def _page_blocks(self, raw, page_number: int, title_levels: list | None = None) -> list[dict]:
         """한 페이지 원출력 → layout 블록. 파싱 실패는 그 페이지 좌표만 비운다.
 
         모델 원출력은 신뢰할 수 없는 입력이다 — 한 페이지의 기형 grounding이 예외를 내면
@@ -860,7 +872,7 @@ class IncrementalMerger:
         if not raw:
             return []
         try:
-            return parse_page_blocks(str(raw))
+            return parse_page_blocks(str(raw), title_levels)
         except Exception as error:  # noqa: BLE001 — 페이지 단위 격리
             logger.warning("%d페이지 레이아웃 좌표 파싱 실패", page_number, exc_info=True)
             self.warnings.append(
@@ -921,13 +933,16 @@ class IncrementalMerger:
         page_md = _clean(self._rewrite_refs(page_md, chunk), self.page_separator)
         self.pages_md[index] = self._check_crops(page_md, page_number)
 
-        self._replace_layout_page(page_number, raw)
+        levels = load_title_levels(chunk.chunk_dir)
+        self._replace_layout_page(page_number, raw, levels[0] if levels else None)
         self._write_partial()
         return True
 
-    def _replace_layout_page(self, page_number: int, raw: str) -> None:
+    def _replace_layout_page(
+        self, page_number: int, raw: str, title_levels: list | None = None,
+    ) -> None:
         """layout_pages에서 해당 물리 페이지의 블록만 새 원출력으로 갈아끼운다."""
-        blocks = self._page_blocks(raw, page_number)
+        blocks = self._page_blocks(raw, page_number, title_levels)
         for b in blocks:
             if "crop_index" in b:
                 b["image"] = _global_image_name(page_number, b.pop("crop_index"))

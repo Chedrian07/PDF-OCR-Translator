@@ -107,7 +107,6 @@ TASK_MODULES = (
     "app.pipeline.pdf",
     "app.pipeline.fidelity",
     "app.pipeline.pdf_fonts",
-    "app.pipeline.reading_order",
     "app.pipeline.pdf_export.build",
     "app.pipeline.text_reference",
 )

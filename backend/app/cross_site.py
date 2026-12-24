@@ -5,6 +5,7 @@
 ALLOWED_HOSTS도 통과한다 — Host는 이 앱의 주소 그대로이기 때문이다.
 """
 
+import asyncio
 import json
 from collections.abc import Iterable
 from urllib.parse import urlsplit
@@ -14,6 +15,10 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 _GUARDED_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _DEFAULT_PORTS = {"http": 80, "https": 443}
+# 거절한 요청의 남은 본문을 받아 버리는 상한 — 양은 기본 업로드 상한(100MB)보다 조금 크게, 시간은
+# 연결 하나를 붙들 수 있는 전체 시간이다. 넘으면 그대로 끊는다.
+_DRAIN_MAX_BYTES = 128 * 1024 * 1024
+_DRAIN_MAX_SECONDS = 30.0
 _DETAIL = (
     "다른 사이트에서 보낸 요청이라 거부했습니다 — 이 앱의 주소로 직접 접속해 다시 시도하세요. "
     "리버스 프록시를 쓰면 원래 Host를 포트까지 전달하거나 TRUSTED_ORIGINS에 접속 주소를 넣으세요"
@@ -45,6 +50,20 @@ def _host_matches(host: str, origin: tuple[str, str, int]) -> bool:
     except ValueError:
         return False
     return parts.hostname == name and (host_port or _DEFAULT_PORTS[scheme]) == port
+
+
+async def _discard_body(receive: Receive) -> None:
+    """남은 본문을 저장하지 않고 상한까지만 받아 버린다."""
+    remaining = _DRAIN_MAX_BYTES
+    try:
+        async with asyncio.timeout(_DRAIN_MAX_SECONDS):
+            while remaining > 0:
+                message = await receive()
+                if message["type"] != "http.request" or not message.get("more_body", False):
+                    return
+                remaining -= len(message.get("body", b""))
+    except TimeoutError:
+        return
 
 
 class CrossSiteRequestMiddleware:
@@ -87,8 +106,11 @@ class CrossSiteRequestMiddleware:
             "headers": [
                 (b"content-type", b"application/json; charset=utf-8"),
                 (b"content-length", str(len(body)).encode()),
-                # 남은 본문을 계속 받아 버리지 않도록 연결을 닫는다
                 (b"connection", b"close"),
             ],
         })
-        await send({"type": "http.response.body", "body": body})
+        await send({"type": "http.response.body", "body": body, "more_body": True})
+        # 응답이 끝나면 서버가 연결을 닫는다. 읽지 않은 본문이 남은 채 닫으면 아직 보내던 브라우저·
+        # 프록시가 리셋을 받아 위 안내를 잃으므로, 남은 본문을 버린 뒤에 끝낸다.
+        await _discard_body(receive)
+        await send({"type": "http.response.body", "body": b""})

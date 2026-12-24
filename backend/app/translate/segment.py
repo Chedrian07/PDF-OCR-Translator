@@ -156,7 +156,8 @@ def _restore_items(source: str, translated: str, kind: str) -> str | None:
         target = [line if line.lstrip().startswith(">") else f"> {line}".rstrip() for line in target]
     starts = _item_lines(source)
     by_prefix = [n for n, line in enumerate(target) if _ITEM_PREFIX.sub("", line) != line]
-    for found in (_item_lines("\n".join(target)), by_prefix):
+    # 표시를 하나도 옮기지 않은 번역은 항목 하나로 본다 — 항목이 하나뿐인 목록이면 되살린다
+    for found in (_item_lines("\n".join(target)), by_prefix or [0]):
         if len(found) != len(starts):
             continue
         lines = list(target)

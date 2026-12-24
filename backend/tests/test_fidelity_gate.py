@@ -15,7 +15,9 @@ import json
 import queue
 import threading
 
+import pymupdf
 import pytest
+from PIL import Image
 
 from app.config import Settings
 from app.engine.fake import FakeEngine
@@ -119,11 +121,11 @@ class PageDroppingEngine(FakeEngine):
         return md
 
 
-def run_job(tmp_path, engine, *, pages=4, pages_per_chunk=4, **overrides):
+def run_job(tmp_path, engine, *, pages=4, pages_per_chunk=4, pdf=None, **overrides):
     store = JobStore(tmp_path / "jobs")
     broker = EventBroker()
     job = store.create("doc.pdf", "multi", dpi=72)
-    (job.dir / "source.pdf").write_bytes(make_texty_pdf(pages))
+    (job.dir / "source.pdf").write_bytes(pdf or make_texty_pdf(pages))
     settings = Settings(
         engine="fake", device="cpu", data_dir=tmp_path / "data",
         preload_model=False, fake_delay=0.0, pages_per_chunk=pages_per_chunk,
@@ -1277,3 +1279,139 @@ def test_skipped_pages_are_named_when_the_job_ends_early(tmp_path):
 
     assert job.status == "canceled"
     assert any("건너뛴 페이지: 3 (0.4" in w for w in job.warnings), job.warnings
+
+
+# ── 마커 수는 맞지만 본문이 한 쪽씩 밀린 청크 ────────────────────────────────
+
+
+def _distinct_text(page: int) -> str:
+    """쪽마다 다른 본문 — 어느 쪽의 글인지 원본과 대조할 수 있다."""
+    return " ".join(f"p{page}w{i}x{(page * 37 + i * 11) % 97}" for i in range(110))
+
+
+def _distinct_pdf(pages: int) -> bytes:
+    doc = pymupdf.open()
+    for number in range(1, pages + 1):
+        page = doc.new_page(width=595, height=842)
+        # 그림 자리의 색으로 어느 쪽의 이미지에서 잘랐는지 알 수 있다
+        page.draw_rect(pymupdf.Rect(60, 650, 240, 780), fill=(min(number, 10) / 10, 0, 0), color=None)
+        assert page.insert_textbox(
+            pymupdf.Rect(50, 60, 545, 600), _distinct_text(number), fontsize=11
+        ) >= 0
+    data = doc.tobytes()
+    doc.close()
+    return data
+
+
+class ShiftingEngine(PageDroppingEngine):
+    """첫 청크에서 2쪽을 건너뛰고 7쪽을 둘로 나눈다. figure=True면 쪽마다 그림이 하나 있다."""
+
+    def __init__(self, *, figure=False, keep=None, **kwargs):
+        super().__init__(**kwargs)
+        self.figure, self.keep = figure, keep
+
+    def _emit(self, out_dir, body, name, box=(100, 770, 403, 926)):
+        raw = f"<|det|>text [60, 60, 930, 700]<|/det|>{body}"
+        if not self.figure:
+            return body, raw
+        (out_dir / "images").mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (40, 40), "blue").save(out_dir / "images" / name)
+        return (
+            f"{body}\n\n![](images/{name})", raw + f"\n<|det|>image {list(box)}<|/det|>",
+        )
+
+    def run_multi(self, image_paths, out_dir, sink, cancel):
+        (out_dir / "images").mkdir(parents=True, exist_ok=True)
+        texts = [_distinct_text(self._page_of(p)) for p in image_paths]
+        if self.keep is not None:
+            texts = [t[: int(len(t) * self.keep.get(n, 1.0))] for n, t in enumerate(texts, 1)]
+        elif self._page_of(image_paths[0]) == 1:
+            half = len(texts[6]) // 2
+            texts = [texts[0], *texts[2:6], texts[6][:half], texts[6][half:], texts[7]]
+        parts = [
+            self._emit(out_dir, text, f"page_{k}_0.jpg") for k, text in enumerate(texts)
+        ]
+        for _md, raw in parts:
+            sink.on_text(PAGE_MARKER + "\n" + raw)
+        self._write_raw_pages(out_dir, [raw for _md, raw in parts])
+        return PAGE_MARKER + "\n" + f"\n{PAGE_MARKER}\n".join(md for md, _raw in parts)
+
+    def run_single(self, image_path, out_dir, sink, cancel):
+        page = self._page_of(image_path)
+        self.single_calls.append(page)
+        if page in self.single_raises:
+            raise RuntimeError("모의 단독 재처리 실패")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        md, raw = self._emit(out_dir, _distinct_text(page), "0.jpg")
+        self._write_raw_pages(out_dir, [raw])
+        sink.on_text(raw)
+        return md
+
+
+def _shifted(tmp_path, engine, pages):
+    job, events = run_job(
+        tmp_path, engine, pages=pages, pages_per_chunk=8, pdf=_distinct_pdf(pages),
+    )
+    layout = json.loads((job.dir / "layout.json").read_text(encoding="utf-8"))
+    held = [
+        "".join(b["content"] for b in entry["blocks"] if b["type"] == "text").replace(" ", "")
+        for entry in layout
+    ]
+    assert [entry["page"] for entry in layout] == list(range(1, pages + 1))
+    return job, events, held
+
+
+@pytest.mark.parametrize("pages", [8, 16])
+def test_shifted_pages_go_back_to_their_place_without_rereading_them(tmp_path, pages):
+    engine = ShiftingEngine()
+    job, events, held = _shifted(tmp_path, engine, pages)
+
+    assert held == [_distinct_text(n).replace(" ", "") for n in range(1, pages + 1)]
+    assert engine.single_calls == [2]  # 모델이 건너뛴 쪽만 다시 읽는다
+    assert job.warnings == []
+    assert "2–7페이지: 본문이 이웃 쪽의 자리에" in job.notices[0], job.notices
+    markdown = (job.dir / "result.md").read_text(encoding="utf-8").split("\n\n---\n\n")
+    segments = client_view(events).split(PAGE_MARKER)[1:]
+    assert len(markdown) == len(segments) == pages
+    for number, (body, live) in enumerate(zip(markdown, segments), 1):
+        words = _distinct_text(number).split()
+        assert words[0] in body and words[-1] in body, number
+        assert words[0] in live and words[-1] in live, number
+
+
+def test_figures_of_shifted_pages_are_cut_from_the_right_page(tmp_path):
+    job, _events, _held = _shifted(tmp_path, ShiftingEngine(figure=True), 8)
+
+    markdown = (job.dir / "result.md").read_text(encoding="utf-8").split("\n\n---\n\n")
+    layout = json.loads((job.dir / "layout.json").read_text(encoding="utf-8"))
+    boxes = json.loads((job.dir / "images" / "boxes.json").read_text(encoding="utf-8"))
+    for number in range(3, 7):
+        name = f"p{number:04d}_0.jpg"
+        assert markdown[number - 1].count("![](") == 1 and f"images/{name}" in markdown[number - 1]
+        assert [b["image"] for b in layout[number - 1]["blocks"] if "image" in b] == [name]
+        with Image.open(job.dir / "images" / name) as crop:
+            red, _green, blue = crop.convert("RGB").getpixel((crop.width // 2, crop.height // 2))
+        assert abs(red - 25.5 * number) < 12 and blue < 20, (number, red, blue)
+    # 둘로 나뉜 쪽은 양쪽 절반의 그림을 모두 갖는다
+    assert "p0007_0.jpg" in markdown[6] and "p0007_1.jpg" in markdown[6]
+    # 가짜 엔진은 상자 파일을 쓰지 않는다 — 다시 자른 그림의 상자만 있다
+    assert set(boxes) == {f"p{n:04d}_0.jpg" for n in range(3, 8)} | {"p0007_1.jpg"}
+    assert len(list((job.dir / "images").glob("*.jpg"))) == 9
+    assert job.warnings == []
+
+
+def test_a_skipped_page_that_cannot_be_reread_is_reported(tmp_path):
+    engine = ShiftingEngine(single_raises={2})
+    job, _events, held = _shifted(tmp_path, engine, 8)
+
+    assert held[1] == "" and held[2] == _distinct_text(3).replace(" ", "")
+    assert job.warnings[0] == "2페이지: 재처리 실패(RuntimeError) — 원래 결과 유지"
+    assert any(w.startswith("2페이지에 내용이 있지만") for w in job.warnings[1:]), job.warnings
+
+
+def test_pages_that_lost_text_in_place_are_not_moved(tmp_path):
+    engine = ShiftingEngine(keep={2: 0.4, 3: 0.0, 5: 0.5, 6: 0.05})
+    job, _events, _held = _shifted(tmp_path, engine, 8)
+
+    assert engine.single_calls == [3, 6]  # 예산 2쪽은 통째로 잃은 쪽에 쓴다
+    assert not any("제자리로 옮겼습니다" in n for n in job.notices), job.notices

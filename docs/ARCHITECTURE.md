@@ -552,6 +552,16 @@ layout/page_0001.jpg ...    # 레이아웃 박스 오버레이
 
 모든 경로는 `/api` 프리픽스. 프론트엔드는 같은 오리진에서 서빙되므로 CORS 불필요.
 
+번역·Q&A 라우트의 요청·응답은 해당 절에서 설명한다.
+
+| 라우트 | 설명 |
+|---|---|
+| `POST /api/jobs/{id}/translate` | 번역 시작 — §13.4 |
+| `GET /api/jobs/{id}/translate/state` · `GET /api/jobs/{id}/translate/report` | 번역 상태·수치 / 유닛별 리포트 — §13.4 |
+| `POST /api/jobs/{id}/translate/cancel` | 번역 취소 — §13.4 |
+| `GET /api/jobs/{id}/translate/events` | 번역 SSE — §13.4 |
+| `POST /api/jobs/{id}/qa` · `GET /api/providers` | 페이지 Q&A와 공급자 목록 — §17 |
+
 - **HEAD**: GET 라우트는 같은 상태·헤더(Content-Type·Content-Length)의 HEAD를 받는다(본문 없음,
   스키마에서 뺀 짝 라우트 — `api._answer_head_on_get_routes`). 끝나지 않는 이벤트 스트림(SSE)은
   GET만 받는다.
@@ -566,17 +576,19 @@ layout/page_0001.jpg ...    # 레이아웃 박스 오버레이
 
 | 응답 | 뜻 | 클라이언트 |
 |---|---|---|
-| **503 + `Retry-After`** | 일시적 과부하 — 빌드 대기열 초과·예열 대기 초과, SSE 구독 상한, 번역 시작의 자원 부족, 업로드 검증 워커 포화 | 기다렸다 다시 시도 (프런트는 1–60초로 묶어 최대 4번) |
-| **503 (Retry-After 없음)** | 설정 문제 — 번역·Q&A 프로바이더 미설정 등 | 재시도 무의미 |
+| **503 + `Retry-After`** | 일시적 과부하 — 빌드 대기열 초과·예열 대기 초과, SSE 구독 상한, 번역 시작의 자원 부족, 업로드 검증 워커 포화, 변환 대기열 가득 참 | 기다렸다 다시 시도 (프런트는 1–60초로 묶어 최대 4번) |
+| **503 (Retry-After 없음)** | 설정 문제 — 번역·Q&A 프로바이더 미설정 등 — 이거나 서버가 종료 중 | 재시도 무의미 |
+| **507** | 디스크 여유가 `MIN_FREE_DISK_MB`보다 적거나, 업로드·취소·삭제를 디스크에 기록하지 못함 | 공간을 비운 뒤 다시 |
+| **403** | 다른 사이트에서 온 상태 변경 요청 (§14) | — |
 | **404 / 409** | 없음 / 지금 상태로는 불가 — 번역본 없음, 좌표 레이아웃 없음, 미완료 잡, 내보내기 불가(입력 손상·빌드 시간 상한 초과) | 대체 경로(원문 보기·HTML 내보내기) |
 | **429 + `Retry-After`** | 레이트리밋·동시 상한 (아래) | 남은 시간 뒤 |
 | **500** | 서버 설정 문제 — 업로드 검증 워커가 빈 자기 점검조차 못 함(예: x86_64 이미지를 에뮬레이션으로 돌리며 `PDF_WORKER_MEM_LIMIT_MB` 설정, §18.3) | 재시도 무의미 — 운영자가 설정을 고친다 |
 
-### 남용 방어 — 429 + Retry-After (QA·translate)
+### 남용 방어 — 429 + Retry-After (QA·translate·업로드)
 
 이 서비스는 인증이 없고 compose 기본 바인딩이 `0.0.0.0`이다(§8·§14). 같은 네트워크의
 누구나 `POST /qa`로 운영자의 유료 LLM 키를 소진하거나 200페이지 번역을 반복 트리거할 수
-있으므로, 인증을 새로 만드는 대신 **비용이 드는 두 라우트에만** 프로세스 내
+있으므로, 인증을 새로 만드는 대신 **비용이 드는 라우트에만** 프로세스 내
 슬라이딩 윈도우(60초) 레이트리밋 + 동시 실행 상한을 둔다 (`api.py::_AbuseGuard`).
 
 | 라우트 | 레이트리밋 키 | 상한 초과 응답 |
@@ -585,9 +597,15 @@ layout/page_0001.jpg ...    # 레이아웃 박스 오버레이
 | `POST /jobs/{id}/qa` (동시 실행) | 전역 슬롯 | 429 + `Retry-After: 5` |
 | `POST /jobs/{id}/translate` | `translate:job:{id}` · `translate:ip:{client}` | 429 + `Retry-After`(남은 윈도우 초, 올림) |
 | `POST /jobs/{id}/translate` (동시 번역 수) | 실행 중 번역 태스크 수 | 429 + `Retry-After: 30` |
+| `POST /jobs` · `POST /jobs/{id}/retry` | `upload:ip:{client}` | 429 + `Retry-After`(남은 윈도우 초, 올림) |
+| `POST /jobs` · `POST /jobs/{id}/retry` (대기열) | 대기 중인 잡 수 | 503 + `Retry-After: 30` |
+| `POST /jobs` · `POST /jobs/{id}/retry` (디스크) | 데이터 볼륨 여유 | 507 |
 
+- 업로드와 다시 시도는 디스크 → 대기열 → 레이트리밋 순서로 확인하고, 앞에서 거절된 요청은
+  레이트리밋에 세지 않는다. 업로드는 본문을 받은 뒤 등록 직전에 디스크와 대기열을 한 번 더 본다.
 - 조정 변수(§7): `QA_RATE_LIMIT_PER_MIN`(30)·`QA_MAX_CONCURRENT`(4)·
-  `TRANSLATE_RATE_LIMIT_PER_MIN`(12)·`TRANSLATE_MAX_ACTIVE`(4). **0 이하면 해당 상한 비활성**이며,
+  `TRANSLATE_RATE_LIMIT_PER_MIN`(12)·`TRANSLATE_MAX_ACTIVE`(4)·`UPLOAD_RATE_LIMIT_PER_MIN`(60)·
+  `MAX_QUEUED_JOBS`(100)·`MIN_FREE_DISK_MB`(1024). **0 이하면 해당 상한 비활성**이며,
   정수가 아닌 값은 500 대신 기본값으로 강등하고 경고 로그만 남긴다.
 - 가드는 앱 상태에 지연 생성되고 상한은 프로세스 단위다(외부 저장소·인증 없음).
   기본값은 1인 로컬 사용을 방해하지 않는 수준으로 잡혀 있다.
@@ -609,11 +627,12 @@ layout/page_0001.jpg ...    # 레이아웃 박스 오버레이
 ```json
 {
   "status": "ok",
-  "engine": "unlimited",            // unlimited | fake | textlayer | ovisocr2 | paddleocr_vl
+  "engine": "unlimited2",           // unlimited2 | fake(테스트 전용)
   "device": "cuda",                 // cpu | cuda | metal | mlx — auto를 푼 실제 디바이스
   "dtype": "bfloat16",              // MLX 8비트면 "bfloat16+q8"
-  "model_id": "baidu/Unlimited-OCR",
+  "model_id": "baidu/Unlimited-OCR-2",
   "model_loaded": true,             // false면 첫 잡에서 로딩
+  "preload_model": true,            // PRELOAD_MODEL — 기동할 때 로딩을 시작했는가
   "model_load_error": null,         // model_loaded=false일 때만 마지막 로드 실패 사유
                                     //  (프리로드든 워커의 잡 시작 로드든 — 재시도 성공 시 지움)
   "gpu_name": "NVIDIA GeForce RTX 5070 Ti",  // cpu면 null, Apple GPU는 칩 이름("Apple M4 Max")
@@ -637,37 +656,48 @@ layout/page_0001.jpg ...    # 레이아웃 박스 오버레이
                                     //  ollama  : 동기 조회가 불가해 true, 실시간 가용성은 /api/providers
   "llm_default_provider": "openai-responses",  // 기본 LLM 공급자 (LLM_PROVIDER)
   // ── 멀티 엔진 확장 필드 (추가만 — 기존 필드 의미 불변) ──
-  "model_revision": "ee63731b…",    // 엔진이 모르는 경우 null
-  "provider": "in-process",         // in-process | sglang(CUDA Unlimited-OCR-2 sidecar)
+  "model_revision": "c14071b5…",    // 엔진이 모르는 경우 null
+  "provider": "sglang",             // in-process(cpu·metal·mlx) | sglang(cuda)
+  "runtime": "sglang-0.5.20.dev13+g75b9b06b02",  // torch | mlx | sglang-<버전>
   "capabilities": {
-    "multi_page_context": true,     // 페이지 단위 엔진(ovis/paddle)은 false
+    "multi_page_context": true,     // 여러 쪽을 한 문맥으로 읽는가
     "stream_granularity": "token",  // token | page — 프론트 라이브 뷰 안내에 사용
-    "layout": "full",               // full | figure_only | none — 레이아웃 탭 안내
+    "layout": "full",               // 세 엔진 모두 full
     "figures": true
   },
-  "provider_health": null,          // sidecar 엔진만. sglang: {status, model_revision?, error?}
+  "provider_health": {"status": "ready", "model_revision": "c14071b5…"},
+                                    //  cuda만(그 밖은 null). {status, model_revision?, error?}
                                     //  status = ready | starting(한 번도 준비된 적 없는 정상
                                     //  기동 — 웹은 '모델 로딩 중…') | unavailable(준비된 뒤
                                     //  끊김·불일치 — 웹은 '엔진 서버 연결 안 됨'과 사유).
-                                    //  sidecar가 죽어도 health 자체는 200. 확인은 백그라운드
+                                    //  모델 서비스가 죽어도 health 자체는 200. 확인은 백그라운드
                                     //  1개만 돌고 health는 최대 1초 기다린다 — 늦으면 직전
-                                    //  결과라 상태가 확인 한 번만큼 늦을 수 있다(정지된 sidecar의
+                                    //  결과라 상태가 확인 한 번만큼 늦을 수 있다(정지된 컨테이너의
                                     //  이름 조회 10초가 health를 붙잡지 않게)
-  "config_warnings": []             // 앱이 직접 읽은 .env(로컬 uv 실행)에서 이 앱이 읽지 않는
-                                    //  키의 짧은 안내(키 이름·오타 후보만, 값 없음 — §7).
-                                    //  컨테이너에는 .env가 없어 Docker에서는 늘 빈 목록
+  "config_warnings": [],            // 앱이 직접 읽은 .env(로컬 uv 실행)에서 이 앱이 읽지 않는
+                                    //  키와, 뒤의 빈 줄이 앞 값을 지운 키의 짧은 안내(키
+                                    //  이름·오타 후보만, 값 없음 — §7). 컨테이너에는 .env가 없다
+  "storage": {                      // 데이터 볼륨. 1초 안에 답이 없으면 null
+    "free_bytes": 52613349376, "total_bytes": 269490393088,
+    "min_free_bytes": 1073741824,   // MIN_FREE_DISK_MB
+    "low": false                    // true면 업로드·다시 시도가 507
+  },
+  "quarantined_jobs": 0,            // 삭제 결과가 불확실해 따로 둔 작업 수
+  "skipped_jobs": 0                 // 기동할 때 읽지 못해 목록에서 뺀 작업 수
 }
 ```
 
 ### POST /api/jobs — PDF 업로드
 - `multipart/form-data`: `file`(필수, PDF), `mode`(`multi`|`per_page`, 기본 `multi`),
-  `dpi`(72–400, 기본 200), `workflow`(`reader`|`markdown_zip`, 기본 `reader`).
+  `dpi`(`RENDER_DPI_MIN`–`RENDER_DPI_MAX`, 기본 72–400, 생략하면 `RENDER_DPI`), `workflow`(`reader`|`markdown_zip`, 기본 `reader`).
   `workflow`는 화면의 서비스 종류이며 OCR 처리 `mode`와 독립적이다. 작업 메타·목록·상세에
   저장하고, 필드가 없는 이전 작업은 `reader`로 복원한다. 두 종류 모두 번역 없이 OCR을 완료한다.
   페이지 상한은 서버의 `MAX_PAGES`로 일괄 적용한다.
 - 202 → `{"job_id": "j_1a2b3c4d5e6f", "status": "queued"}`
 - 400(비PDF/손상/복잡도 게이트 초과), 413(MAX_UPLOAD_MB 초과),
   **503 + `Retry-After: 5`**(업로드 검증 워커가 모두 다른 업로드를 검사 중 — 파일 문제가 아니다),
+  **503 + `Retry-After: 30`**(대기열이 `MAX_QUEUED_JOBS`만큼 참), 429(업로드 레이트리밋),
+  **507**(디스크 여유 부족 또는 업로드 저장 실패), 503(서버 종료 중),
   500(서버 설정 문제 — PDF 워커가 빈 자기 점검조차 못 함, `PdfWorkerUnavailable`, §18.3).
   검증 중이거나 워커를 기다리는 업로드는 동시에 4건까지이고, 넘으면 곧바로 503이다. 빈 워커는
   min(`PDF_PAGE_TIMEOUT_S`, 5초)까지만 기다린다 — 예전에는 넘친 업로드가 공유 스레드를 60초씩
@@ -681,19 +711,22 @@ layout/page_0001.jpg ...    # 레이아웃 박스 오버레이
 - **본문 상한은 라우트 진입 전(ASGI)에서 끊는다** — `UploadBodyLimitMiddleware`가
   본문을 가질 수 있는 메서드(POST/PUT/PATCH)를 (경로 패턴 → 상한) 표로 판정한다:
   `/api/jobs` = `MAX_UPLOAD_MB` + 64KiB(멀티파트 봉투 여유),
-  `/api/jobs/{id}/render-preview` = 256KiB(라우트 내부 상한과 동일 값),
+  `/api/jobs/{id}/render-preview` = 96KiB(라우트 내부 상한과 동일 값),
   **그 외 = 64KiB 기본**. 표에 없는 새 POST 라우트도 기본 상한으로 자동 보호된다 —
   예전처럼 `/api/jobs`만 검사하면 `POST /jobs/{id}/qa`가 잡 존재 확인 이전에 무제한
   본문을 메모리에 적재한다(실측 uvicorn: 80MB 본문 1건에 RSS +422MB·동시 4건 +1.4GB,
   422 응답이 80MB 원문 반향 → 상한 적용 후 RSS +0MB·62바이트 413).
 
-### GET /api/jobs?limit=50&before=<job_id> — 잡 목록 (최신순)
+### GET /api/jobs?limit=50&before=<job_id>&q=<검색어> — 잡 목록 (최신순)
 ```json
 {"jobs": [ { …GET /api/jobs/{id}와 동일 키… } ], "has_more": true, "total": 132}
 ```
 - 선택 쿼리: `limit`(1–500, 기본 50), `before`=<잡 ID>(그 잡 다음부터 — '더 보기' 커서).
   기본 응답은 예전과 같은 최신 50건이고 `has_more`(뒤에 더 있는가)·`total`(전체 잡 수)이
   덧붙는다. 범위 밖 `limit`, 없는 커서 잡(삭제됨)은 422 — 프런트는 처음부터 다시 받는다.
+- `q`(200자까지)는 파일 이름에 그 글자가 든 잡만 고른다. 대소문자와 유니코드 조합 방식(NFC/NFD)을
+  구분하지 않고, `total`과 `has_more`도 맞는 잡만 센다.
+- 순서는 만든 시각의 역순이고, 다시 시도한 잡은 다시 시도한 시각으로 놓는다.
 - **주의**: 목록은 `include_files=False`로 직렬화한다 — `result`의
   `images`/`layouts`/`pages` 배열은 **항상 빈 배열**이다(키는 유지). 폴링마다
   잡×디렉터리를 전수 스캔하던 비용을 없앤 것으로, 실제 파일 URL이 필요하면
@@ -711,7 +744,7 @@ layout/page_0001.jpg ...    # 레이아웃 박스 오버레이
   "created_at": "2026-07-06T10:00:00+00:00",
   "queue_position": 2,              // 선택 — status=queued일 때만: 대기열 위치(1-base, 워커 큐 제출 순서 — 아래 설명)
   "progress": {
-    "phase": "ocr",                 // loading|render|ocr|merge (loading=sidecar 모델 준비 대기)
+    "phase": "ocr",                 // loading|render|ocr|merge (loading=모델 서비스 준비 대기)
     "current_page": 3,              // 1-based, 처리 중/완료된 페이지
     "total_pages": 12,
     "chunk": 1, "total_chunks": 2
@@ -720,12 +753,15 @@ layout/page_0001.jpg ...    # 레이아웃 박스 오버레이
   "warnings": [],                   // 실제 품질 저하 (§4 잡 메시지)
   "notices": [],                    // 정보성 처리 경위 (옛 meta는 문구로 갈라 읽는다)
   "started_at": "2026-07-06T10:00:03+00:00",   // 실행 시작 (대기 중 취소·옛 잡은 null)
-  "finished_at": null,              // 종료 (실행 중·재시작으로 중단·옛 잡은 null)
+  "finished_at": null,              // 종료 (실행 중·프로세스가 갑자기 죽은 잡·옛 잡은 null)
+  "failed_pages": [],               // 자리표시자만 남은 쪽 번호
+  "retryable": false,               // 지금 POST …/retry를 받을 수 있는가
   // ── 엔진/모델 메타 (추가 필드 — 실행 시작 시 확정, 구버전 잡은 null) ──
-  "engine": "unlimited",
-  "model_id": "baidu/Unlimited-OCR",
-  "model_revision": "ee63731b…",
-  "provider": "in-process",
+  "engine": "unlimited2",
+  "model_id": "baidu/Unlimited-OCR-2",
+  "model_revision": "c14071b5…",
+  "provider": "sglang",
+  "runtime": "sglang-0.5.20.dev13+g75b9b06b02",
   "result": {                       // status=done일 때만
     "markdown_url": "/api/jobs/{id}/markdown",
     "html_url": "/api/jobs/{id}/html",
@@ -743,6 +779,17 @@ layout/page_0001.jpg ...    # 레이아웃 박스 오버레이
 - `queue_position`은 **워커 큐 제출 순번(submit_seq)** 기준이다. 제출은 업로드 본문
   수신 완료 직후라 생성 순서와 어긋날 수 있어(큰 파일을 먼저 올려도 작은 파일이 먼저
   제출된다) 생성 순서 대신 실제 처리 순서를 반영한다.
+
+### POST /api/jobs/{id}/retry — 같은 잡 다시 변환
+- 새 잡을 만들지 않고 같은 `job_id`를 대기열에 다시 넣는다. 본문은 없다. `retryable`이 참일 때만
+  받는다: `error`·`canceled`로 끝났고 원본 PDF가 남아 있거나, `done`인데 `failed_pages`가 있다.
+- `error`·`canceled`는 끝낸 청크 다음부터 잇는다. 끝낸 페이지의 기록(`resume.json`)이 지금의
+  모델·리비전·DPI·구분자 설정이나 남은 파일과 맞지 않으면 1쪽부터 다시 읽는다(§4).
+- `done`은 실패한 페이지만 다시 읽어 그 자리에 넣는다. 이 실행이 실패·취소·재시작으로 끝나도 잡은
+  전의 결과로 `done`에 돌아온다.
+- 202 → `GET /api/jobs/{id}`와 같은 JSON. 404 없는 잡, 409 다시 시도할 수 없는 상태이거나 이 잡의
+  번역이 실행 중. 업로드와 같은 디스크·대기열·레이트리밋 상한을 받고, 앞 실행이 아직 정리 중이면
+  최대 10초 기다린 뒤 503 + `Retry-After: 5`, 접수를 기록하지 못하면 507이다.
 
 ### GET /api/jobs/{id}/events — SSE
 - `Content-Type: text/event-stream`, `retry: 3000`, 15초마다 `: ping` 주석
@@ -763,11 +810,11 @@ layout/page_0001.jpg ...    # 레이아웃 박스 오버레이
 - 잡 디렉터리가 사라지면(삭제) 루프가 끝난다.
 - 이벤트:
   - `event: progress` `data: {"phase":"ocr","current_page":3,"total_pages":12,"chunk":1,"total_chunks":2,"status":"running"}`
-    — `current_page`의 의미는 phase에 따라 다름: `loading`=sidecar 모델 준비 대기
+    — `current_page`의 의미는 phase에 따라 다름: `loading`=모델 서비스 준비 대기
     (페이지 미정, `note` 필드에 안내 문구), `render`=래스터화된 페이지 수,
     `ocr`=파싱 중 페이지(청크 시작 시 점프, `<PAGE>` 마커마다 증가), `merge`=총 페이지.
     **레이아웃 박스의 페이지 추적은 반드시 `phase==="ocr"`인 이벤트만 사용할 것**
-    - `phase==="loading"`(sidecar 엔진만): 최초 기동의 모델 로딩을 기다리는 동안
+    - `phase==="loading"`(`cuda`만): 최초 기동의 모델 로딩을 기다리는 동안
       `{"phase":"loading","status":"queued","note":"모델 로딩 대기 중…"}`를 주기 발행.
       잡은 실패하지 않고 대기하며, 준비되면 자동으로 render/ocr로 진행한다.
   - `event: token`    `data: {"text":"델타 텍스트"}`   ← 모델 생성 토큰 실시간 (GIF 스타일)
@@ -776,7 +823,7 @@ layout/page_0001.jpg ...    # 레이아웃 박스 오버레이
     "current_page":3, "total_pages":12}` ← 업로드 응답과 최초 EventSource 연결 사이,
     또는 브라우저 자동 재연결 동안 생성된 토큰 복구. 구독 등록과 히스토리 스냅샷은
     브로커 락에서 원자적으로 수행돼 경계 토큰이 replay/신규 token 중 정확히 한 번
-    전달된다. 실행 중 잡별 최대 8MiB를 보관하고 done/error 시 즉시 폐기하며,
+    전달된다. 실행 중 잡별 최대 8M자를 보관하고 done/error 시 즉시 폐기하며,
     상한 초과 시 `truncated:true`로 전체 재구축을 생략한다(완료 산출물은 영향 없음).
 
     유실 대비: 느린 구독자에게서 token을 버려야 했다면 그 연결에 표식을 남기고,
@@ -792,7 +839,7 @@ layout/page_0001.jpg ...    # 레이아웃 박스 오버레이
       채운다 (merge의 result.md 보정 — 초과분 병합·부족분 빈 페이지 — 과 같은 기준).
     - single(`run_single`: per_page 모드·재처리 폴백): 모델은 마커를 내지 않는다 →
       서버가 페이지 시작에 하나 주입하고 모델이 흘린 마커는 제거한다.
-    - 합성 페이지(텍스트 레이어 복구·실패 플레이스홀더): `BrokerSink.emit_page`가
+    - 합성 페이지(실패 플레이스홀더): `BrokerSink.emit_page`가
       같은 프레이밍으로 스트림에 넣는다 (건너뛰면 이후 전 페이지가 한 칸씩 밀린다).
 
     `청크k 스트림 = <PAGE> + page(start_k) 내용 + <PAGE> + page(start_k+1) 내용 + …`
@@ -807,12 +854,12 @@ layout/page_0001.jpg ...    # 레이아웃 박스 오버레이
     ← **서버가 이미 보낸 출력을 폐기하고 `from_page`부터 다시 처리한다.** 클라이언트는
     누적 원문을 `from_page` 마커 지점까지 잘라내고(`truncateRawToPage`) 페이지 상태머신·
     박스·확정 프리뷰 캐시·RAW 패널을 그 지점으로 되돌린다(`live.js applyStreamReset`).
-    발생 경로: 반복/출력 상한 감지 후 페이지별 재처리, 엔진 1회 재시도,
-    PDF 텍스트 레이어 복구, 실패 플레이스홀더 삽입. 진행률(`current_page`)도 함께
+    발생 경로: 반복/출력 상한 감지 후 페이지별 재처리, 엔진 1회 재시도, 영역 재처리,
+    모델 서비스 중단 뒤 재전송, 실패 플레이스홀더 삽입. 진행률(`current_page`)도 함께
     `from_page - 1`로 되돌아간다 — 실제로 그 페이지들을 다시 처리하기 때문이다.
     재연결 히스토리도 같은 지점까지 잘리므로 replay가 폐기분을 다시 싣지 않는다.
     클라이언트가 그 마커를 받은 적이 없으면(늦은 접속) 원문을 자르지 않고 안내만 남긴다.
-  - `event: done`     `data: {"markdown_url":"...","archive_url":"..."}`
+  - `event: done`     `data: {"markdown_url":"...","archive_url":"...","original_archive_url":"..."}`
   - `event: error`    `data: {"message":"..."}`  (취소 시 `"canceled": true` 포함 — 대기 중 잡의
     취소는 POST /cancel 응답과 함께 즉시 발행된다). **삭제**는 실행 중·대기 중 모두
     `{"message":"삭제된 작업입니다","canceled":true,"deleted":true}`로 끝난다 — 프런트는
@@ -833,7 +880,7 @@ layout/page_0001.jpg ...    # 레이아웃 박스 오버레이
   사용하되, 화면은 원본/번역 PDF 페이지 이미지를 기준면으로 표시한다. OCR
   블록은 같은 좌표의 투명 텍스트 레이어로 남아 검색·선택·복사가 가능하다.
   페이지 이미지를 만들 수 없을 때만 좌표 텍스트 재조판으로 폴백한다.
-  layout.json이 없거나 **텍스트 블록이 없으면**(image 블록뿐인 옛 figure_only 잡·전면 스캔)
+  layout.json이 없거나 **텍스트 블록이 없으면**(image 블록뿐인 옛 잡·글자 없는 문서)
   404 `이 잡에는 좌표 텍스트 레이아웃이 없습니다 (그림 전용 엔진·스캔 문서) — 텍스트
   보기(/html)를 사용하세요` (프론트는 탭에서 안내 문구 표시). `/alignment`·`/outline`·
   `/viewer/pages`도 같은 판정(`artifacts.has_usable_layout`)과 같은 404를 쓴다.
@@ -849,18 +896,23 @@ layout/page_0001.jpg ...    # 레이아웃 박스 오버레이
   디스크에서 열어도 정상 렌더되고, OCR 텍스트 속 추적·LAN 이미지를 포함한 어떤 외부 요청도
   나가지 않는다(Chromium은 img-src 위반만 기록). KaTeX 옵션은 앱과 같다(maxSize 10,
   maxExpand 1000, strict 'ignore', trust false — `test_layout`이 `constants.js`와 동기화를 고정).
-- 인라인 상한: facsimile은 페이지 PNG 원본 합이 64MB를 넘으면 좌표 텍스트 렌더로 폴백하고,
-  의미 기반은 크롭 인라인 원본 합을 64MB까지만 채운다(`_DOCUMENT_MAX_INLINE_BYTES`) — 그림
-  참조는 비신뢰 마크다운(`![](images/…)`)에서 와 같은 크롭을 수천 번 가리킬 수 있으므로, 상한을
-  넘는 참조는 결측 크롭과 같은 빈 이미지(`data:,`)가 되고 경고 로그가 남는다. 예전에는 참조마다
-  base64 사본을 붙여 1MB 크롭 100번이 140MB 문서·서버 피크 약 500MB였다.
-- 레거시 `/layout.html`은 이 경로로 307 리다이렉트한다.
+- 인라인 상한: 페이지 이미지와 크롭을 합쳐 원본 64MB까지 담는다. facsimile은 페이지 PNG 합이
+  상한을 넘으면 큰 페이지부터 JPEG로 다시 인코딩하고(해상도·품질을 단계로 낮춘다) 작은 페이지는
+  그대로 둔다. 넣지 못한 이미지가 있으면 문서 맨 위에 개수를 적는다. 의미 기반 HTML은 크롭 원본
+  합을 64MB까지만 채운다(`_DOCUMENT_MAX_INLINE_BYTES`) — 그림 참조는 비신뢰 마크다운
+  (`![](images/…)`)에서 와 같은 크롭을 수천 번 가리킬 수 있으므로, 상한을 넘는 참조는 결측 크롭과
+  같은 빈 이미지(`data:,`)가 되고 같은 안내가 붙는다.
+- 크기 상한이나 렌더 실패로 이미지를 뺀 문서에는 `X-Html-Fallback: 1` 헤더를 붙인다.
+
+### GET /api/jobs/{id}/layout.html
+- 옛 주소다. 쿼리(`lang`)를 그대로 두고 `/document.html`로 307 리다이렉트한다.
 
 ### GET /api/jobs/{id}/page/{page}?lang=ko
-- 리더용 최종 페이지 PNG. 원문은 `pages/`, 번역은 `export.{lang}.pdf`를 잡 DPI로
+- 리더용 최종 페이지 PNG. 원문은 `pages/`(지워졌으면 `source.pdf`에서 다시 그린다), 번역은
+  `export.{lang}.pdf`를 잡 DPI로
   렌더한 `rendered/{lang}/` 캐시를 반환한다(캐시 마커는 PDF 크기·mtime·DPI·페이지 수).
 - 상태코드: **400** 미지원 lang · **404** 번역본 없음/페이지 번호가 layout에 없음/
-  이미지 파일 없음 · **409** 내보내기 불가(`PdfExportError` — 입력 누락·손상·빌드 시간 상한
+  이미지 파일 없음 · **409** 원본 페이지를 그리지 못함, 내보내기 불가(`PdfExportError` — 입력 누락·손상·빌드 시간 상한
   초과·빌드 워커 비정상 종료) · **503** 전역 빌드 대기열 초과(`Retry-After` 동반 — §5 `/pdf`의
   전역 빌드 상한). 요청한 쪽의 layout(원문은 `layout.json`, 번역은 `layout.{lang}.json`)에 텍스트
   블록이 없으면 원본 `pages/` PNG로 폴백한다. 번역 페이지 raster는 export 워커 풀에서 만든다(§18).
@@ -870,7 +922,7 @@ layout/page_0001.jpg ...    # 레이아웃 박스 오버레이
 
 ### GET /api/jobs/{id}/alignment?page=N&lang=ko
 - 원문 bbox와 같은 인덱스의 원문/번역 블록을 연결한다. 번역 페이지·블록 수,
-  type, bbox 대응이 어긋나면 잘못된 매핑을 내보내지 않고 409를 반환한다. 쓸 수 있는
+  type, bbox 대응이 어긋나면 잘못된 매핑을 내보내지 않고 409를 반환한다. 1보다 작은 `page`는 422다. 쓸 수 있는
   layout이 없으면 404.
 
 ### GET /api/jobs/{id}/viewer-manifest?lang=ko
@@ -900,12 +952,13 @@ layout/page_0001.jpg ...    # 레이아웃 박스 오버레이
   allowlist와 비교하면 `pages/../source.pdf`처럼 잡 디렉터리 안의 임의 파일(원본 업로드
   PDF·meta.json·translations/**)이 서빙되므로, 검사 순서 자체가 계약이다.
 - 허용 밖 경로·존재하지 않는 파일·디렉터리는 모두 404(존재 여부를 구분해 흘리지 않는다).
+- `?run_id=`를 주면 그 번역 실행의 페이지 이미지를 준다. 그리지 못한 페이지는 409다.
 
 ### GET /api/jobs/{id}/archive
 - 선택 쿼리 `scope=all|original` (기본 `all`). `original`은 원문 `result.md`, 이미지 파일만
   담은 `images/`, 모든 원본 렌더 페이지 `pages/page_NNNN.png`를 제공한다. 번역본·원본 PDF·
   내부 메타는 제외한다. `archive.original.zip`으로 별도 캐시하며 번역 결과에 영향받지 않는다.
-  필수 Markdown·페이지 PNG가 없으면 409, 잡이 삭제됐으면 404다. 결과·SSE 완료 이벤트의
+  필수 Markdown·페이지 PNG가 없으면 409, 잡이 삭제됐으면 404, 다른 `scope`는 400이다. 결과·SSE 완료 이벤트의
   `original_archive_url`이 이 주소를 가리킨다.
 - `result.md` + `meta.json` + `result.*.md`(번역본) + `images/`를 담은 zip. 미완료 시 409
 - 다운로드 파일명은 **`{원본이름}.markdown.zip`**(`Path(job.filename).stem` 기준,
@@ -939,7 +992,16 @@ layout/page_0001.jpg ...    # 레이아웃 박스 오버레이
   잉크 폭/글자 수 검사), 바뀐 셀의 글자 잉크 상자만 괘선 안쪽으로 덮은 뒤 원문 baseline에
   번역을 넣는다(회전 페이지 포함). 확정하지 못하면 덮지 않고
   `p{n}: 스캔 표의 열·행 경계를 픽셀에서 확정하지 못함 — 원문 표 보존`(사유
-  `table_grid_untrusted`)을 남긴다.
+  `table_grid_untrusted`)을 남긴다. 3도까지 기운 스캔의 괘선 표도 같은 방법으로 처리한다 — 괘선의
+  기울기를 재서 격자를 세우고, 셀 글자는 글줄을 따라 기운 좁은 조각으로 덮는다.
+- **양식 필드**: 번역문을 필드 위에 놓지 않는다. 필드의 값인 블록·표 칸과, 필드가 글 사이에 끼어
+  라벨을 제자리에 놓을 수 없는 줄은 원문을 남긴다(사유 `form_field`). 그 밖의 라벨은 번역한다. 체크
+  상자가 여럿인 블록은 라벨을 나눌 수 있을 때만 제 상자 옆에 놓는다. 단일판에서 필드는 그대로
+  입력할 수 있다.
+- **지울 수 없는 원문**: 글자가 윤곽선·그림으로 그려진 블록(`outlined_text`)과 `/UserUnit`이 1이 아닌
+  페이지(`page_user_unit`)는 원문을 남긴다. 양식·윤곽선 보존은 쪽마다 경고 한 줄로 모은다.
+- **글꼴에 없는 글자**: 대체할 글자가 없으면 빈칸이나 네모로 찍힌다. 리포트의 첫 경고가 글자(5종까지
+  표시)와 페이지 수를 알린다. 다른 글꼴은 `PDF_EXPORT_FONT`로 지정한다.
 - **무손실 가드**: 원문/번역 레이아웃의 페이지·블록 수와 각 블록의
   `type`/`bbox`/`image` 대응을 문서 수정 전에 전부 검증한다. 번역 텍스트는
   PyMuPDF `Shape`로 축소 조판을 dry-run한 뒤 들어가는 블록만 리댁션하며, 최소
@@ -1051,7 +1113,7 @@ layout/page_0001.jpg ...    # 레이아웃 박스 오버레이
   EmbeddedFiles·`/AcroForm`의 XFA·첨부 파일 주석의 파일과, JavaScript·Launch·SubmitForm·
   ImportData·GoToR·GoToE·Rendition·RichMediaExecute 동작(`/Next` 사슬 포함)을 단 링크·목차
   동작을 지운다 — 예전에는 그대로 실려 번역 PDF를 연 다른 사용자에게 원본 작성자의 스크립트·
-  폼 전송 비컨·실행 유도가 동작했다(감사 security-3). 내부 이동·URI 링크·목차·목적지
+  폼 전송 비컨·실행 유도가 동작했다. 내부 이동·URI 링크·목차·목적지
   `/OpenAction`은 그대로다. 대조판은 새 문서라 처음부터 없다(포맷 버전 17).
 - **링크 되살리기**(`build._restore_redacted_links`): MuPDF 리댁션은 지우는 영역과 겹친 링크
   annotation을 페이지 `/Annots`에서 뺀다(객체는 남는다) — 예전에는 번역한 블록 위의 인용·절·URL
@@ -1088,7 +1150,7 @@ layout/page_0001.jpg ...    # 레이아웃 박스 오버레이
   100쪽 빌드의 최대 메모리가 379MB → 718MB로 늘었다(고친 뒤 393MB, 출력 동일).
 - 상태코드: 400 미지원 lang **또는 미지원 `view`**(single|dual 외) · 404 번역본 없음 ·
   409 미완료 잡, 좌표 레이아웃을 쓸 수 없음(원문·번역 layout에 텍스트 블록이 없음 —
-  figure_only 엔진 등, document.html 사용 안내), 내보내기 불가(`PdfExportError` — 입력 누락·
+  document.html 사용 안내), 내보내기 불가(`PdfExportError` — 입력 누락·
   손상·layout 블록 불일치·MuPDF 오류·빌드 시간 상한 초과·빌드 워커 비정상 종료·삭제된 잡) ·
   **503 빌드 대기열 초과**(`PdfExportBusyError`, `Retry-After` 동반 — 아래 전역 상한).
   예전에는 `PdfExportError`가 500이라 프록시가 본문을 가로채 사용자가 원인 문구를 잃었다.
@@ -1111,6 +1173,8 @@ layout/page_0001.jpg ...    # 레이아웃 박스 오버레이
   **실제로 병렬**이다 — 예전 스레드 빌드는 GIL 때문에 코어 하나를 나눠 썼다(가속비 1.00).
   같은 슬롯을 쓰는 라우트는 이 `/pdf` 외에 `/document.html`·`/layout`·`/page/{n}`
   (번역 페이지 raster가 export를 유발한다)까지 넷이며, 모두 같은 503을 낼 수 있다.
+  빌드 중이거나 기다리는 요청의 수도 묶는다: 동시 빌드 수(최대 8) + 8건을 넘으면 기다리지 않고 바로
+  503이다. 기다리는 요청이 서버 스레드를 모두 차지해 health까지 멈추지 않게 하기 위해서다.
   다만 **같은 (job, lang)의 예열 빌드가 도는 중**이라면 그 기다림은 줄서기가 아니라
   사용자가 원하는 바로 그 PDF가 만들어지는 시간이다. 이 경우에만 대기 상한을
   `PDF_EXPORT_WARM_WAIT_S`(기본 **180초**)로 바꾼다 — 30초로 묶으면 46쪽 문서
@@ -1122,13 +1186,15 @@ layout/page_0001.jpg ...    # 레이아웃 박스 오버레이
 - **예열(prewarm)**: 번역 완료 직후 PDF를 미리 빌드한다. 예열은 `N-1`개 크기의 예열 전용
   슬롯을 비차단으로 먼저 잡아야 해서 사용자 클릭용 빌드 슬롯이 늘 하나 남는다 —
   `PDF_EXPORT_MAX_CONCURRENT=1`이면 예열하지 않는다(첫 클릭이 빌드). 예열 중에 다시 들어온
-  예열 요청은 dirty 표시로 같은 스레드가 다시 돈다(최대 4회).
-- 응답 헤더: `X-UOCR-PDF-Replaced`, `-Preserved`, `-Relocated`, `-Table-Cells`,
-  `-Specialist-Preserved`, `-Warnings`. 모두 숫자만 담아 원문·경고 본문이 프록시
+  예열 요청은 dirty 표시로 같은 스레드가 다시 돈다(최대 4회). 슬롯을 얻지 못한 예열은 잡·언어마다
+  하나씩 줄을 서고, 도는 예열이 끝나면 이어진다.
+- 응답 헤더: 번역 실행 ID `X-UOCR-Run-ID`와 `X-UOCR-PDF-Replaced`, `-Preserved`, `-Relocated`, `-Table-Cells`,
+  `-Specialist-Preserved`, `-Warnings`. `X-UOCR-PDF-*`는 숫자만 담아 원문·경고 본문이 프록시
   메타데이터로 새지 않으며, 프런트 다운로드 토스트가 이를 요약한다. 보존 사유·주의 문장은
   아래 `/pdf/report`로만 나간다.
-- 캐시: 단일판 `job.dir/export.{lang}.pdf` + `export.{lang}.report.json`, 대조판
-  `export.{lang}.dual.pdf`. 단일판의 유효 조건은 **빌드 스탬프 == 현재값**이다 —
+- 캐시: 단일판 `export.{lang}.pdf` + `export.{lang}.report.json`, 대조판 `export.{lang}.dual.pdf`.
+  번역 실행의 디렉터리(`translations/{lang}/runs/<run_id>/`)에 두고, 0.1.0에서 만든 번역이면 잡
+  디렉터리에 둔다. 새 번역이 공개되면 앞 실행의 PDF만 지운다(다시 만들 수 있다). 단일판의 유효 조건은 **빌드 스탬프 == 현재값**이다 —
   `export.{lang}.font.txt`에 JSON `{"v":2,"font":<폰트 id>,"inputs":{파일:[inode,크기,
   mtime_ns]}}`(source.pdf·layout.json·layout.{lang}.json)를 빌드 **전에** 잰 값으로 남긴다.
   빌드 도중 입력이 바뀌면 그 결과는 유효로 인정되지 않고 다시 예열된다(facsimile 경로처럼 같은
@@ -1157,13 +1223,23 @@ layout/page_0001.jpg ...    # 레이아웃 박스 오버레이
 
 ### GET /api/jobs/{id}/pdf/report?lang=ko
 - 마지막 번역 PDF 빌드의 생성 리포트(`export.{lang}.report.json`)를
-  `{"job_id","lang", …report}`로 반환한다 — `format_version`, `replaced`, `kept`, `relocated`,
+  `{"job_id","lang","run_id", …report}`로 반환한다 — `format_version`, `replaced`, `kept`, `relocated`,
   `table_cells_replaced`, `listing_lines_replaced`, `raster_blocks_erased`, `specialist_kept`,
   `kept_reasons`, `kept_pages`(`[[페이지, 보존 블록 수], …]` — 자르지 않음), `warning_pages`(경고가
   있는 페이지 전부), `warning_count`, `warnings`(앞 50건 표본). 경로·문서 본문은 없다.
   `verify_e2e`는 '사유 없이 번역이 사라진 페이지' 판정에 `kept_pages`를 쓴다 — 경고 표본으로
   읽으면 51번째 이후 경고의 페이지가 무성 유실로 보였고, 무관한 경고 하나가 그 페이지의 유실을
   모두 설명된 것으로 만들었다.
+- `kept_reasons`의 값을 더하면 `kept`다. 키:
+
+  | 키 | 원문을 남긴 이유 |
+  |---|---|
+  | `unchanged` · `no_rect` · `ambiguous_source` | 번역문이 원문과 같음 · 좌표 없음 · 지울 원문 위치가 모호함 |
+  | `no_fit` · `flattened_no_fit` · `table_cell_no_fit` · `listing_line_no_fit` | 공간 부족 — 문단 · 평탄화한 블록 · 표 칸 · 목록·코드 줄 |
+  | `listing_line_unaligned` · `table_grid_untrusted` | 줄 위치를 맞추지 못함(그 줄만) · 표 격자를 믿을 수 없음 |
+  | `figure_text` · `vertical` · `outlined_text` · `form_field` | 그림 위 글자 · 세로쓰기 · 윤곽선·그림 글자 · 양식 필드 |
+  | `page_source_mismatch` · `page_user_unit` | 페이지째 건너뜀 — 다른 쪽 내용과 겹침 · `/UserUnit` 배율 |
+  | `preserve_type:<유형>` · `preserved:<사유>` | 번역하지 않는 블록 유형 · 번역 단계가 남긴 블록 |
 - 단일·대조 PDF는 같은 번역 PDF 빌드에서 나오므로 리포트는 하나다. 프런트는 다운로드 뒤 이
   JSON으로 '스캔 원문 N개 블록 지움'을 포함한 토스트와 'PDF 생성 리포트 · 주의 N건' 목록을
   그린다.
@@ -1182,17 +1258,20 @@ layout/page_0001.jpg ...    # 레이아웃 박스 오버레이
   - 실행 중(모델 로딩 대기 포함) 잡은 `{"status":"canceling"}` — 워커가 다음 확인 지점에서
     마감한다. 렌더 중이면 그 페이지를 그리던 워커 프로세스를 바로 끝낸다(§18).
   - 이미 종료된 잡이면 현재 status를 그대로 반환한다.
+- 507: 취소를 디스크에 기록하지 못했다. 잡의 상태는 바꾸지 않는다.
 
 ### POST /api/jobs/{id}/render-preview
-- 요청 본문(text/plain, **≤256KiB**)의 마크다운을 /html과 동일한 안전 렌더러로
+- 요청 본문(text/plain, **≤96KiB**)의 마크다운을 /html과 동일한 안전 렌더러로
   HTML 프래그먼트 렌더 (라이브 미리보기용 — 프론트가 정리한 스트림 텍스트를 debounce 전송).
   예전 2MB 상한은 인증 없는 요청 한 건에 수십 초짜리 렌더를 허용했다 — 렌더러의 수식·코드
   스캔은 이제 선형 시간이다(§14).
-- 413(256KiB 초과) · 429 + `Retry-After`(크기 가중 레이트리밋·동시 4건 — §5 남용 방어).
+- 413(96KiB 초과) · 429 + `Retry-After`(크기 가중 레이트리밋·동시 4건 — §5 남용 방어).
   프런트는 429를 실패로 세지 않고 `Retry-After`(1–300초, 없으면 30초)만큼 쉰다.
 
 ### DELETE /api/jobs/{id}
 - 실행 중이면 취소(cancel) 후 삭제, 완료면 디렉터리 삭제. 204
+- 507: 삭제를 기록하지 못해 지우지 않았거나, 기록 결과가 불확실해 작업을 열리지 않게 따로 두었다.
+  뒤의 경우는 운영자가 확인한다([서비스 구조](SERVICE_ARCHITECTURE.md#삭제-결과-확인)).
 - 구독자에게 `error {"message":"삭제된 작업입니다","canceled":true,"deleted":true}`를
   발행한다(실행 중 잡은 runner가, 그 밖은 삭제 전에 API가). TTL GC도 같은 경로
   (`JobStore.delete_dir`)라 삭제 요청 표시를 세운다.

@@ -8,7 +8,9 @@ from app.translate.segment import (
     apply_layout,
     assemble_markdown,
     assemble_pages,
+    follow_layout_references,
     join_list,
+    layout_covers_unit,
     layout_line_map,
     layout_line_sources,
     layout_units,
@@ -611,3 +613,38 @@ def test_layout_블록의_CR도_md_줄과_같은_기준으로_읽는다():
     pages = [{"page": 1, "blocks": [{"type": "text", "content": "x line\ry line"}]}]
     assert [u.src for u in layout_units(pages)] == ["x line\ny line"]
     assert layout_line_sources(pages, multiline=True) == {"x line\ny line"}
+
+
+def _reference_layout(kind: str = "ref_text") -> list:
+    return [{"page": 1, "blocks": [
+        {"type": "title", "content": "References"},
+        {"type": kind, "content": "[1] A. Author. A paper title. 2020."},
+        {"type": "title", "content": "A Proof of the\nMain Theorem"},
+        {"type": "text", "content": "Two steps follow:\n- the first step\n- the second step"},
+        {"type": "text", "content": "The same sentence."},
+        {"type": "text", "content": "The same sentence."},
+    ]}]
+
+
+_REFERENCE_MD = (
+    "# References\n\n[1] A. Author. A paper title. 2020.\n\n## A Proof of the Main Theorem\n\n"
+    "Two steps follow:\n- the first step\n- the second step\n\nThe same sentence.\n\nThe same sentence.\n"
+)
+
+
+def test_references보다_깊은_부록은_layout이_본문으로_보면_번역한다():
+    md = split_markdown(_REFERENCE_MD, SEP)
+    assert {u.skip_reason for u in md} == {"references"}
+    follow_layout_references(md, layout_units(_reference_layout()))
+    assert [u.src for u in md if u.skip_reason] == ["[1] A. Author. A paper title. 2020."]
+
+
+def test_layout이_서지를_구분하지_않으면_heading_스윕을_그대로_쓴다():
+    md = split_markdown(_REFERENCE_MD, SEP)
+    follow_layout_references(md, layout_units(_reference_layout("text")))
+    assert {u.skip_reason for u in md} == {"references"}
+
+
+def test_제목_표시가_있는_줄도_layout_제목_번역을_쓴다():
+    assert layout_covers_unit("## 1 Intro", {"1 Intro"})
+    assert map_unit_lines("## 1 Intro", {"1 Intro": "1 서론"}) == "1 서론"

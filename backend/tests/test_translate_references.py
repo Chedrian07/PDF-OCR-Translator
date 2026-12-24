@@ -203,6 +203,10 @@ WRAPPED = {
     "standards": "The controller conforms to EN 60204-32 (2008), EN 13001-1 (2015), and ISO 12100 (2010)."
                  " Electromagnetic compatibility follows EN 61000-6-2 (2019) and EN 61000-6-4 (2019). Functional"
                  " safety follows ISO 13849-1 (2015), performance level d.",
+    # 폭 70에서는 이니셜 `J.`에서 줄이 바뀌고, 나머지 줄은 문장과 함께 끝난다
+    "grants": "T. Brown acknowledges support from the Harbor Trust, Leeds (2019). J. Smith acknowledges a"
+              " fellowship of the Royal Harbor Society (2020). Computing time came from the Basin Center,"
+              " Lyon (2021).",
 }
 
 
@@ -216,15 +220,15 @@ def test_line_breaks_do_not_turn_body_text_into_entries(tmp_path, cfg, width, la
         [("#", "Harbor Logistics"), ("", INTRO), ("##", "Acknowledgments"), ("", texts["funding"])],
         [("##", "References"), *(("", entry) for entry in entries),
          ("###", "A Related Work"), ("", texts["related work"]), ("", texts["cited authors"]),
-         ("###", "B Conformity"), ("", texts["standards"])],
+         ("###", "B Conformity"), ("", texts["standards"]), ("###", "C Funding"), ("", texts["grants"])],
     ], layout=layout)
     markdown, blocks, report, client = _run(tmp_path, cfg)
     assert [name for name, text in texts.items() if text in markdown or text in blocks] == []
     assert all(entry in markdown for entry in entries)
     assert all(entry in blocks for entry in entries) or not layout
     assert report["reference_rule"]["md_only"] == report["reference_rule"]["layout_only"] == 0
-    # 제목 넷·본문 다섯, layout은 References 제목도 옮긴다
-    assert client.unit_calls == (10 if layout else 9)
+    # 제목 다섯·본문 여섯, layout은 References 제목도 옮긴다
+    assert client.unit_calls == (12 if layout else 11)
 
 
 def test_undated_entries_between_others_keep_the_source(tmp_path, cfg):  # noqa: F811
@@ -247,8 +251,8 @@ def test_short_lists_and_wrapped_entries_keep_the_source(tmp_path, cfg):  # noqa
         "Rope wear in small\nand large ports. M. Poe. Journal\nof Cranes, 14(2), 2021.",
         "Yard planning for small\nand large ports. R. Roe. Journal\nof Cranes, 15(2), 2022.",
         # 문단 하나에 이은 항목들 — 주소로 끝나도 항목의 끝이다
-        "Kim JH, Lee SY. Is it safe\nto lift? BMJ. 2016;352:157.\nZhou L, Wu Q. What it was. https://harbor.org/wear"
-        "\nPark S, Choi M. How we have\nchanged the yard. Lancet. 2018;101:12-20.",
+        "Kim JH, Lee SY. Is it safe\nto lift? 2016. https://harbor.org/safe\nZhou L, Wu Q. What it was. 2017."
+        " https://harbor.org/wear\nPark S, Choi M. How we have\nchanged the yard. Lancet. 2018;101:12-20.",
     ]
     for n, listed in enumerate([entries[:1], entries[1:2], entries[1:4], entries[4:]]):
         job = tmp_path / str(n)

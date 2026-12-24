@@ -150,3 +150,5 @@ class _SourceSpan:
     # 공백이 아닌 첫 글자의 원점. get_texttrace의 같은 글자를 찾아 그린 순서를 읽는 열쇠다 —
     # MuPDF가 줄 안에 끼워 넣은 공백은 그 기록에 없어 `origin`으로는 못 찾는다.
     anchor: tuple[float, float] | None = None
+    # 양식 필드(annotation)가 그린 글자 — 텍스트 리댁션으로 지워지지 않고 사용자가 고칠 수 있다.
+    field: bool = False

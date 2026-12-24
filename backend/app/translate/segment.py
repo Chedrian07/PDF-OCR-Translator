@@ -21,7 +21,7 @@ from dataclasses import dataclass
 
 from markdown_it import MarkdownIt
 
-from .masking import has_source_date, is_citation, may_be_citation, names_source, starts_citation
+from .masking import ends_citation, has_source_date, is_citation, may_be_citation, names_source, starts_citation
 
 # 세그먼트 전용 파서 — commonmark + table (render.py와 별개 인스턴스, dollarmath 불필요:
 # 수식은 마스킹이 처리하고 여기선 블록 줄 범위만 필요).
@@ -753,8 +753,12 @@ def _entries(unit: Unit) -> list[str]:
     text = re.sub(r"(?m)^[ \t]*>[ \t]?", "", unit.src).strip("\n")
     lines = text.split("\n")
     if unit.kind == "paragraph":
-        # 줄이 저자·번호로 시작하지 않으면(제목부터 적은 항목) 한 줄을 한 항목으로 본다
-        starts = [n for n, line in enumerate(lines) if starts_citation(line)] or list(range(len(lines)))
+        # 줄바꿈은 대개 글이 접힌 자리다 — 앞줄이 항목으로 끝나고 뒷줄이 저자·번호로 시작해야 가른다.
+        # 모든 줄이 항목으로 끝나면(제목부터 적은 항목) 한 줄을 한 항목으로 본다
+        breaks = [n for n in range(1, len(lines)) if ends_citation(lines[n - 1])]
+        starts = [n for n in breaks if starts_citation(lines[n])]
+        if not starts and len(breaks) == len(lines) - 1:
+            starts = breaks
     else:
         starts = _item_lines(text)
     starts = sorted({0, *starts})

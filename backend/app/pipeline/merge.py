@@ -373,6 +373,8 @@ def _neutralize_separator(page_md: str, page_separator: str) -> str:
 
 def _clean(page_md: str, page_separator: str = "") -> str:
     page_md = _SPECIAL_TOKEN.sub("", page_md).strip()
+    # 홀로 있는 CR은 Markdown 파서만 줄바꿈으로 센다 — 번역 조립의 줄 범위가 밀린다
+    page_md = re.sub(r"\r(?!\n)", "\n", page_md)
     if page_separator:
         page_md = _neutralize_separator(page_md, page_separator)
     return page_md

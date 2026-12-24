@@ -7,18 +7,31 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pymupdf
 import pytest
+
+from app.engine.region_rescue import UNREADABLE_FILLED
+from app.pipeline.runner import _FAILED_PAGE_MD
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
-@pytest.fixture
-def metric(monkeypatch):
+def _script(monkeypatch, name):
     monkeypatch.syspath_prepend(str(ROOT / "scripts"))
-    spec = importlib.util.spec_from_file_location("_score_unlimited2", ROOT / "scripts/score_unlimited2.py")
+    spec = importlib.util.spec_from_file_location(f"_{name}", ROOT / f"scripts/{name}.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.fixture
+def metric(monkeypatch):
+    return _script(monkeypatch, "score_unlimited2")
+
+
+@pytest.fixture
+def maker(monkeypatch):
+    return _script(monkeypatch, "make_unlimited2_eval")
 
 
 @pytest.mark.parametrize("source", [
@@ -87,6 +100,44 @@ def test_cells_normalize_formatting_while_preserving_numeric_punctuation(metric)
     assert missing_comma["correct_cells"] == 3
 
 
+@pytest.mark.parametrize(("cell", "exact"), [
+    ("1,234", 1), (" 1,234 ", 1), (r"\(1,234\)", 1), ("1, 2 3 4", 0), ("1 ,234", 0), ("1,235", 0), ("", 0),
+])
+def test_numeric_cells_must_keep_the_digits_together(metric, cell, exact):
+    result = metric.annotated_quality(_document(last_cell=cell), _annotations())
+    assert result["expected_numeric_cells"] == 1  # "Value" and "base_size" are not numbers
+    assert result["exact_numeric_cells"] == result["numeric_cell_accuracy"] == exact
+
+
+def test_recorded_korean_results_differ_only_in_the_numeric_cell_score(metric):
+    folder = ROOT / "benchmark_docs/unlimited2"
+    annotations = json.loads((folder / "ko-report.eval-v1.json").read_text())
+    for result, exact in (("results/ko-report/baseline", 6), ("results/2026-10-31/ko-report/candidate", 0)):
+        quality = metric.annotated_quality(metric.output_text(folder / result), annotations)
+        assert (quality["correct_cells"], quality["expected_cells"]) == (12, 12)
+        assert (quality["exact_numeric_cells"], quality["expected_numeric_cells"]) == (exact, 6)
+
+
+def test_korean_table_fixture_embeds_a_font_with_narrow_digits(maker, tmp_path):
+    folder = ROOT / "benchmark_docs/unlimited2"
+    with pymupdf.open(folder / "ko-table.pdf") as doc:
+        fonts = doc.get_page_fonts(0)
+        assert [font[1] for font in fonts] == ["ttf"]  # "n/a" means that the font is not embedded
+        assert doc.extract_font(fonts[0][0])[3]
+        spans = [span for block in doc[0].get_text("rawdict")["blocks"] if "lines" in block
+                 for line in block["lines"] for span in line["spans"]]
+        digits = [(char["bbox"][2] - char["bbox"][0]) / span["size"]
+                  for span in spans for char in span["chars"] if char["c"].isdigit()]
+        assert digits and max(digits) < 0.6
+        words = {word[4] for word in doc[0].get_text("words")}
+    sidecar = json.loads((folder / "ko-table.eval-v1.json").read_text())
+    tables = [table["cells"] for table in sidecar["pages"][0]["tables"]]
+    assert tables == [rows for _, _, rows in maker.KOREAN_TABLES]
+    assert {word for table in tables for row in table for cell in row for word in cell.split()} <= words
+    maker.make_korean_table_pdf(tmp_path / "ko-table.pdf")  # the generator still draws this page
+    assert maker.pdf_page_texts(tmp_path / "ko-table.pdf") == maker.pdf_page_texts(folder / "ko-table.pdf")
+
+
 @pytest.mark.parametrize("source", [
     _document(extra_cell="<td>extra</td>"),
     _document(row_attributes='colspan="2"'),
@@ -108,7 +159,7 @@ def test_page_alignment_prevents_duplicate_page_credit(metric):
 
 
 def test_annotations_are_independent_and_bound_to_frozen_pdfs():
-    for stem in ("en-mixed", "ko-report", "scan", "long-32", "columns"):
+    for stem in ("en-mixed", "ko-report", "ko-table", "scan", "long-32", "columns"):
         folder = ROOT / "benchmark_docs/unlimited2"
         sidecar = json.loads((folder / f"{stem}.eval-v1.json").read_text())
         assert sidecar["schema_version"] == 1
@@ -145,3 +196,78 @@ def test_annotation_cli_writes_supplemental_metrics_without_replacing_legacy_sco
     assert result["candidate"]["normalized_alphanumeric_cer"] == 0.071111
     assert result["candidate"]["annotated_quality"]["correct_cells"] == 12
     assert result["candidate"]["annotated_quality"]["matched_equations"] == 0
+    assert (result["document_pages"], result["unique_pages"]) == (1, 1)
+
+
+def _page(topic):
+    names = ("alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet")
+    return " ".join(f"{topic}{name}" for name in names)
+
+
+@pytest.mark.parametrize("separator", ["<PAGE>\n", "\n\n---\n\n"], ids=["model-output", "app-markdown"])
+def test_text_layer_score_finds_lost_looped_and_failed_pages(metric, separator):
+    references = [_page(topic) for topic in ("red", "green", "blue", "white", "black")]
+    pages = [
+        references[0].replace("redalpha", "**redalpha**"),
+        " ".join(references[1].split()[:4]) + "\n" + UNREADABLE_FILLED + references[1],  # not read by the model
+        references[2] + "\n" + "the same sentence is written again here\n" * 5,
+        _FAILED_PAGE_MD,
+        "",
+    ]
+    text = ("" if separator.startswith("\n") else separator) + separator.join(pages)
+    result = metric.text_layer_quality(text, references)
+    assert result["page_count_match"]
+    assert [page["word_recall"] for page in result["pages"]] == [1.0, 0.4, 1.0, 0.0, 0.0]
+    assert (result["mean_page_recall"], result["min_page_recall"]) == (0.48, 0.0)
+    assert (result["loop_pages"], result["placeholder_pages"], result["empty_pages"]) == ([3], [4], [5])
+    assert result["pages"][2]["word_ratio"] > 1
+
+
+def test_text_layer_score_does_not_blame_the_document(metric):
+    header = "this running header belongs to the original page\n" * 6
+    result = metric.text_layer_quality("<PAGE>" + header + "<PAGE>scanned page", [header, ""])
+    assert result["loop_pages"] == []  # the repetition is in the PDF as well
+    assert result["pages_without_text_layer"] == 1
+    assert result["mean_page_recall"] == 1.0
+    swapped = metric.text_layer_quality("<PAGE>" + _page("two") + "<PAGE>" + _page("one"), [_page("one"), _page("two")])
+    assert swapped["mean_page_recall"] == 0.0
+    assert not metric.text_layer_quality("<PAGE>only one", ["only one", "second"])["page_count_match"]
+
+
+def test_repeated_pages_do_not_count_as_unique(metric):
+    truth = json.loads((ROOT / "benchmark_docs/unlimited2/long-32.truth.json").read_text())
+    assert len(truth["reference_text"]) == 32
+    assert metric.unique_page_count(truth["reference_text"]) == 2
+    for name, pages in (("2504.19874v1", 25), ("unlimited-ocr-paper", 14)):
+        texts = metric.pdf_page_texts(ROOT / f"sample/{name}.pdf")
+        assert len(texts) == metric.unique_page_count(texts) == pages
+
+
+def test_paper_pages_can_be_selected_and_scored_without_manual_truth(metric, tmp_path):
+    paper = ROOT / "sample/2504.19874v1.pdf"
+    subprocess.run([
+        sys.executable, str(ROOT / "scripts/make_unlimited2_eval.py"),
+        "--pdf", str(paper), "--pages", "3,1-2,3", "--out", str(tmp_path),
+    ], check=True)
+    subset = tmp_path / "2504.19874v1-p3_1-2_3.pdf"
+    texts = metric.pdf_page_texts(subset)
+    assert texts == metric.pdf_page_texts(paper)[:3]
+    recognized = tmp_path / "recognized.md"
+    recognized.write_text("\n\n---\n\n".join([texts[0], "", texts[2]]))
+    output = tmp_path / "quality.json"
+    command = [sys.executable, str(ROOT / "scripts/score_unlimited2.py"),
+               "--candidate", str(recognized), "--out", str(output)]
+    subprocess.run([*command, "--pdf", str(subset)], check=True)
+    result = json.loads(output.read_text())
+    assert (result["document_pages"], result["unique_pages"]) == (3, 3)
+    assert "baseline" not in result
+    assert [page["word_recall"] for page in result["candidate"]["pages"]] == [1.0, 0.0, 1.0]
+    assert result["candidate"]["empty_pages"] == [2]
+    truth = ROOT / "benchmark_docs/unlimited2/scan.truth.json"
+    assert subprocess.run([*command, "--truth", str(truth)], capture_output=True).returncode == 2
+
+
+@pytest.mark.parametrize("spec", ["0", "4", "2-9", "3-1"])
+def test_page_selection_outside_the_document_is_rejected(maker, spec):
+    with pytest.raises(ValueError, match="1-3"):
+        maker.page_numbers(spec, 3)

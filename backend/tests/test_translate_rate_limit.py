@@ -1,6 +1,8 @@
 """요청 한도(429)·일시 서버 오류 — 번역 잡이 한도 창이 풀릴 때까지 함께 기다리는가."""
 
+import heapq
 import logging
+import random
 import re
 import threading
 import time as real_time
@@ -42,6 +44,84 @@ class _Clock:
 def clock(monkeypatch):
     clock = _Clock()
     monkeypatch.setattr(client_mod, "time", clock)
+    return clock
+
+
+class _EventClock:
+    """worker가 모두 잠들면 가장 먼저 깰 하나만 깨우는 가상 시계.
+
+    응답에 걸리는 시간도 sleep으로 흉내 낼 수 있고, 한 번에 하나만 달려 실제 속도와 무관하다.
+    """
+
+    def __init__(self) -> None:
+        self.now = 1_000.0
+        self._cond = threading.Condition()
+        self._running = 0
+        self._order = 0
+        self._sleeping: list[tuple[float, int]] = []
+        self._awake: set[int] = set()
+
+    def monotonic(self) -> float:
+        with self._cond:
+            return self.now
+
+    def time(self) -> float:
+        return 1_800_000_000.0 + self.monotonic()
+
+    def sleep(self, seconds: float) -> None:
+        with self._cond:
+            self._order += 1
+            me = self._order
+            heapq.heappush(self._sleeping, (self.now + max(0.0, seconds), me))
+            self._pause_one()
+            assert self._cond.wait_for(lambda: me in self._awake, timeout=30)
+            self._awake.remove(me)
+
+    def _pause_one(self) -> None:
+        self._running -= 1
+        if self._running == 0 and self._sleeping:
+            wake, order = heapq.heappop(self._sleeping)
+            self.now = max(self.now, wake)
+            self._awake.add(order)
+            self._running = 1
+            self._cond.notify_all()
+
+    def translate(self, client, units: int, workers: int) -> dict[int, str | Exception]:
+        """units개를 worker들이 나눠 요청한다. 유닛 거부가 아닌 오류는 엔진처럼 모두 멈춘다."""
+        results: dict[int, str | Exception] = {}
+        todo = iter(range(units))
+        stop = threading.Event()
+        self._running = workers
+
+        def work() -> None:
+            try:
+                self.sleep(0)
+                while not stop.is_set() and (i := next(todo, None)) is not None:
+                    try:
+                        results[i] = client.complete("s", f"u{i}", max_tokens=10)
+                    except TranslateUnitRejected as exc:
+                        results[i] = exc
+                    except TranslateAPIError as exc:
+                        results[i] = exc
+                        stop.set()
+            finally:
+                with self._cond:
+                    self._pause_one()
+
+        threads = [threading.Thread(target=work, daemon=True) for _ in range(workers)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(60)
+        assert not any(thread.is_alive() for thread in threads)
+        return results
+
+
+@pytest.fixture
+def event_clock(monkeypatch):
+    clock = _EventClock()
+    monkeypatch.setattr(client_mod, "time", clock)
+    monkeypatch.setattr(client_mod, "random", random.Random(7))
     return clock
 
 
@@ -186,31 +266,174 @@ def test_성공하면_다음_한도의_대기_예산을_새로_센다(clock):
     assert server.rejected >= 7
 
 
-def test_동시에_받은_429는_대기_예산을_한_번만_쓴다(clock):
+def test_동시에_받은_429는_대기를_한_번만_시작한다(clock, caplog):
     """같은 창에서 함께 거부된 worker들이 저마다 지수 대기를 키우면 예산이 순식간에 바닥난다."""
     import concurrent.futures as cf
 
     workers = 8
     barrier = threading.Barrier(workers, timeout=10)
     lock = threading.Lock()
-    seen: dict[str, int] = {}
+    seen: set[str] = set()
+    waits: list[float] = []
 
     def post(path, payload):
         user = payload["messages"][-1]["content"]
         with lock:
-            seen[user] = seen.get(user, 0) + 1
-            first = seen[user] == 1
+            first = user not in seen
+            seen.add(user)
         if first:
             barrier.wait()  # 여덟 요청이 모두 떠난 뒤에 함께 거부한다
-            return 429, "limit", {"Retry-After": "100"}
+            return 429, "limit", {}
         return _ok(user)
 
     client = OpenAICompatClient(_cfg(concurrency=workers))
     client._post = post
-    client._wait_or_cancel = lambda seconds: None  # 시계를 멈춰 두고 예산만 본다
-    with cf.ThreadPoolExecutor(workers) as pool:
+    client._wait_or_cancel = waits.append  # 시계를 멈춰 두고 예약된 대기 시간만 본다
+    with (
+        caplog.at_level(logging.WARNING, logger="app.translate.client"),
+        cf.ThreadPoolExecutor(workers) as pool,
+    ):
         got = list(pool.map(lambda i: client.complete("s", f"u{i}", max_tokens=10), range(workers)))
     assert got == [f"u{i}" for i in range(workers)]
+    assert len(caplog.records) == 1  # 저마다 세면 1·3·9·27초로 여덟 번 시작한다
+    assert 1.0 <= min(waits) < 1.1
+
+
+class _SlowServer:
+    """응답 생성에 latency초가 걸리고, 429는 곧바로 주는 공급자."""
+
+    def __init__(self, clock, latency: float, admit) -> None:
+        self.clock, self.latency, self.admit = clock, latency, admit
+        self.active = 0
+        self.sent: dict[str, int] = {}
+
+    def __call__(self, path, payload):
+        user = payload["messages"][-1]["content"]
+        self.sent[user] = self.sent.get(user, 0) + 1
+        ok, headers = self.admit(self, user)
+        if not ok:
+            return 429, {"error": {"message": f"Limit reached for {user}"}}, headers
+        self.active += 1
+        self.clock.sleep(self.latency)
+        self.active -= 1
+        return _ok(user)
+
+
+def _in_flight(limit: int):
+    return lambda server, user: (server.active < limit, {})
+
+
+def _bucket(rate: float, burst: int, *, header: bool = False):
+    state = {"tokens": float(burst), "at": None}
+
+    def admit(server, user):
+        now = server.clock.monotonic()
+        if state["at"] is not None:
+            state["tokens"] = min(burst, state["tokens"] + (now - state["at"]) * rate)
+        state["at"] = now
+        if state["tokens"] >= 1:
+            state["tokens"] -= 1
+            return True, {}
+        wait = (1 - state["tokens"]) / rate
+        return False, {"Retry-After": f"{wait:.3f}"} if header else {}
+
+    return admit
+
+
+def _window(limit: int, seconds: float):
+    state = {"start": float("-inf"), "used": 0}
+
+    def admit(server, user):
+        now = server.clock.monotonic()
+        if now - state["start"] >= seconds:
+            state["start"], state["used"] = now, 0
+        state["used"] += 1
+        return state["used"] <= limit, {}
+
+    return admit
+
+
+@pytest.mark.parametrize(("workers", "latency", "admit", "units"), [
+    pytest.param(8, 4, lambda: _in_flight(2), 90, id="two-in-flight"),
+    pytest.param(8, 100, lambda: _in_flight(1), 60, id="one-long-request-in-flight"),
+    pytest.param(8, 10, lambda: _bucket(1 / 6, 10, header=True), 60, id="10-per-minute-with-header"),
+    pytest.param(8, 10, lambda: _bucket(1 / 6, 1), 60, id="10-per-minute"),
+    pytest.param(8, 3, lambda: _window(10, 60), 100, id="10-per-minute-window"),
+    pytest.param(4, 3, lambda: _window(3, 60), 30, id="3-per-minute-window"),
+    pytest.param(2, 4, lambda: _bucket(0.5, 1), 60, id="30-per-minute-two-workers"),
+])
+def test_응답이_느려도_요청을_계속_받아_주는_한_끝까지_번역한다(
+    event_clock, workers, latency, admit, units,
+):
+    """429는 곧바로 오고 성공은 몇 초 뒤에 온다 — 늦게 도착한 성공도 한도가 풀렸다는 증거다."""
+    client = OpenAICompatClient(_cfg(concurrency=workers))
+    client._post = _SlowServer(event_clock, latency, admit())
+    results = event_clock.translate(client, units, workers)
+    assert results == {i: f"u{i}" for i in range(units)}
+    assert event_clock.now - 1_000 > 180  # 대기 예산 하나로는 끝나지 않는 길이다
+
+
+@pytest.mark.parametrize("units", [200, 15])
+def test_한_원문만_계속_429를_받으면_그_유닛만_거부하고_나머지는_나아간다(event_clock, units):
+    """분당 토큰 한도보다 큰 요청은 기다려도 통과하지 못한다."""
+    client = OpenAICompatClient(_cfg(concurrency=8))
+    client._post = server = _SlowServer(event_clock, 2, lambda server, user: (user != "u7", {}))
+    results = event_clock.translate(client, units, 8)
+    rejected = results.pop(7)
+    assert isinstance(rejected, TranslateUnitRejected)
+    assert "HTTP 429" in str(rejected) and "Limit reached for u7" in str(rejected)
+    assert results == {i: f"u{i}" for i in range(units) if i != 7}
+    assert server.sent["u7"] <= 30
+    assert event_clock.now - 1_000 < 300
+
+
+def test_한_원문만_계속_429를_받아도_번역_잡은_끝난다(tmp_path, clock):
+    md = "\n\n".join(
+        f"Paragraph {i} explains the training procedure of the model in detail." for i in range(150)
+    )
+    (tmp_path / "result.md").write_text(md, encoding="utf-8")
+    cfg = _cfg(concurrency=4)
+    client = OpenAICompatClient(cfg)
+
+    def post(path, payload):
+        if re.findall(r"Paragraph (\d+) explains", payload["messages"][-1]["content"]) == ["7"]:
+            return 429, {"error": {"message": "Request too large"}}, {}
+        return _ok(_translate(payload))
+
+    client._post = post
+    result = run_translation(tmp_path, "ko", cfg, client=client)
+    assert (result.status, result.translated, len(result.kept_original)) == ("done", 149, 1)
+
+
+def test_번역_도중_한도가_풀리지_않게_되면_원문으로_채우지_않고_실패한다(event_clock):
+    """일부가 성공한 뒤의 전면 거절은 원문의 문제가 아니다."""
+    client = OpenAICompatClient(_cfg(concurrency=8))
+    done = []
+
+    def admit(server, user):
+        done.append(user)
+        return len(done) <= 100, {}
+
+    client._post = _SlowServer(event_clock, 2, admit)
+    results = event_clock.translate(client, 200, 8)
+    failed = [r for r in results.values() if isinstance(r, Exception)]
+    assert failed and not any(isinstance(r, TranslateUnitRejected) for r in failed)
+    assert "3분" in str(failed[0]) and "Limit reached" in str(failed[0])
+    assert 170 <= event_clock.now - 1_000 <= 400
+
+
+@pytest.mark.parametrize(("status", "asked", "shown"), [(429, "45", "45초"), (503, "120", "2분")])
+def test_짧은_Retry_After가_되풀이돼_포기할_때는_한도가_풀리지_않았다고_알린다(
+    clock, status, asked, shown,
+):
+    """요청받은 한 번의 대기는 자동 대기 시간보다 짧다 — 그보다 길다고 말하면 틀린다."""
+    client = OpenAICompatClient(_cfg())
+    client._post = lambda path, payload: (status, "still busy", {"Retry-After": asked})
+    with pytest.raises(TranslateAPIError, match="풀리지 않았습니다") as exc:
+        client.complete("s", "u", max_tokens=10)
+    message = str(exc.value)
+    assert f"HTTP {status}" in message and "3분" in message and "still busy" in message
+    assert f"마지막으로 요청한 대기: {shown}" in message and "넘으므로" not in message
 
 
 def test_대기가_끝나면_요청을_나눠서_재개한다(clock):

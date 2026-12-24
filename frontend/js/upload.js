@@ -1,7 +1,7 @@
 import { readWorkflow, renderWorkflowChoice } from './workflow.js';
 export { readWorkflow } from './workflow.js';
 import { ICON } from './constants.js';
-import { classifyFiles, fileSizeError, selectionSummary, summarizeIssues } from './core.js';
+import { classifyFiles, fileSizeError, parseRetryAfter, selectionSummary, summarizeIssues } from './core.js';
 import { el, state } from './state.js';
 import { safeParse, showToast } from './ui.js';
 import { uploadWithProgress } from './api.js';
@@ -116,7 +116,50 @@ export function uploadFailureMessage(status, data) {
       : '파일이 너무 커서 서버 업로드 상한을 초과했습니다. 더 작은 PDF를 업로드해 주세요.';
   }
   if (status === 400) return '유효하지 않은 PDF 파일입니다.';
+  if (status === 429 || status === 503) return '서버가 지금은 업로드를 받지 않습니다.';
+  if (status === 507) return '서버의 저장 공간이 부족합니다. 오래된 작업을 삭제한 뒤 다시 시도해 주세요.';
   return `업로드에 실패했습니다. (${status})`;
+}
+
+// 서버가 지금만 받지 않는 응답이면 기다릴 초, 아니면 0. 429는 요청·대기열 상한이고, 503은
+// Retry-After가 있을 때만 재시도 대상이다(없으면 기다려도 낫지 않는 서버 설정 문제).
+function uploadRetryDelay({ status, retryAfter }) {
+  return status === 429 || (status === 503 && retryAfter) ? parseRetryAfter(retryAfter) : 0;
+}
+
+// 기다리는 동안 남은 초를 보인다. 취소하면 바로 끝난다. 백그라운드 탭에서는 타이머가 늦게 깨므로
+// 깨어난 횟수가 아니라 시각으로 센다.
+function waitToRetry(seconds, signal, onRemaining) {
+  return new Promise((resolve) => {
+    const until = Date.now() + seconds * 1000;
+    let timer = 0;
+    const finish = () => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', finish);
+      resolve();
+    };
+    const tick = () => {
+      const remaining = Math.min(seconds, Math.ceil((until - Date.now()) / 1000));
+      if (remaining <= 0) { finish(); return; }
+      onRemaining(remaining);
+      timer = setTimeout(tick, 1000);
+    };
+    signal.addEventListener('abort', finish);
+    tick();
+  });
+}
+
+// 같은 파일을 다시 보낼 때까지 기다린다. 사유는 한 번만 알리고 남은 초는 버튼에 보인다.
+async function waitForServer(file, reason, seconds, position, signal) {
+  hideUploadProgress();
+  el.uploadWait.textContent = `${file.name} — ${reason.replace(/[.\s]+$/, '')}. `
+    + '잠시 뒤 자동으로 다시 보냅니다. 기다리지 않으려면 [업로드 취소]를 누르세요.';
+  el.uploadWait.hidden = false;
+  await waitToRetry(seconds, signal, (remaining) => {
+    el.uploadBtn.textContent = `대기 중… ${remaining}초 후 다시 보냄${position}`;
+  });
+  el.uploadWait.hidden = true;
+  el.uploadWait.textContent = '';
 }
 
 // 순차 다중 업로드 — 파일별로 기존 XHR 경로(uploadWithProgress)를 재사용하고
@@ -143,6 +186,7 @@ export async function handleUpload() {
   const unsent = [];
   let successCount = 0;
   let firstJobId = null;
+  let unsentLabel = '전송 전 취소';
 
   const controller = new AbortController();
   if (el.uploadCancel) el.uploadCancel.onclick = () => controller.abort();
@@ -154,7 +198,8 @@ export async function handleUpload() {
       break;
     }
     const file = valid[i];
-    if (valid.length > 1) el.uploadBtn.textContent = `업로드 중… (${i + 1}/${valid.length})`;
+    const position = valid.length > 1 ? ` (${i + 1}/${valid.length})` : '';
+    el.uploadBtn.textContent = `업로드 중…${position}`;
     showUploadProgress(0); // 파일 단위 리셋
 
     const form = new FormData();
@@ -180,7 +225,19 @@ export async function handleUpload() {
       continue;
     }
     if (!(res.status >= 200 && res.status < 300)) {
-      failures.push({ file, name: file.name, reason: uploadFailureMessage(res.status, data) });
+      const reason = uploadFailureMessage(res.status, data);
+      const seconds = uploadRetryDelay(res);
+      if (seconds) {
+        await waitForServer(file, reason, seconds, position, controller.signal);
+        i -= 1; // 같은 파일부터 — 기다리는 동안 취소했으면 이 파일과 나머지가 선택에 남는다
+        continue;
+      }
+      failures.push({ file, name: file.name, reason });
+      if (res.status === 507) { // 저장 공간 부족 — 나머지도 같은 이유로 거절된다
+        unsent.push(...valid.slice(i + 1));
+        unsentLabel = '보내지 않음';
+        break;
+      }
       continue;
     }
     const jobId = data && data.job_id;
@@ -224,12 +281,12 @@ export async function handleUpload() {
       summary.push(summarizeIssues('접수 여부 미확인', unknown), '다시 올리기 전에 작업 목록을 확인하세요.');
     }
     if (unsent.length) {
-      summary.push(`전송 전 취소 · ${unsent[0].name}${unsent.length > 1 ? ' 외 ' + (unsent.length - 1) + '건' : ''}`);
+      summary.push(`${unsentLabel} · ${unsent[0].name}${unsent.length > 1 ? ' 외 ' + (unsent.length - 1) + '건' : ''}`);
     }
     showUploadError(summary.filter(Boolean).join(' '));
     const counts = [
       `성공 ${successCount}`, failures.length && `실패 ${failures.length}`,
-      unknown.length && `접수 여부 미확인 ${unknown.length}`, unsent.length && `전송 전 취소 ${unsent.length}`,
+      unknown.length && `접수 여부 미확인 ${unknown.length}`, unsent.length && `${unsentLabel} ${unsent.length}`,
     ];
     showToast(`업로드 요약 — ${counts.filter(Boolean).join(' · ')}`, successCount || unknown.length ? 'warn' : 'error');
   } else if (valid.length > 1) {

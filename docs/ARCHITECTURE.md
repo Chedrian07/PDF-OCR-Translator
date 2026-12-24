@@ -1533,15 +1533,12 @@ auto·cpu·cuda·metal·mlx)과 엔진 이름(`unlimited2`, 테스트 전용 `fa
 ## 8. docker-compose
 
 - `ocr-cpu`: 프로필 없음(기본), 포트 **8000**, `OCR_DEVICE=cpu`
-- `ocr-cuda`: 프로필 `cuda`, 포트 **8001**, `OCR_DEVICE=cuda`, `gpus: all`
-- `ocr-ovis`+`ovisocr2`: 프로필 `ovis`, backend 포트 **8002**(GPU 미사용) +
-  OvisOCR2 sidecar(GPU, 내부 expose 8080만) — `services/ovisocr2/`
-- `ocr-paddle`+`paddleocr-vl`: 프로필 `paddle`, backend 포트 **8003** +
-  PaddleOCR-VL sidecar(GPU) — `services/paddleocr_vl/`
-- **단일 GPU 원칙**: cuda/ovis/paddle 스택은 동시 기동 금지 (16GB VRAM 경쟁).
-  sidecar **모델 캐시** 볼륨은 런타임(vLLM/PaddleX)이 달라 스택별로 분리 유지
-  (`ovis-hf-cache`, `paddle-hf-cache`, `paddle-x-cache`)
-- ⚠ **포트는 기본적으로 `0.0.0.0`에 바인딩된다** — 전 backend 서비스가
+- `ocr-cuda`: 프로필 `cuda`, 포트 **8001**, `OCR_DEVICE=cuda`. ocr-cpu와 같은 CPU torch 이미지이고 GPU를
+  쓰지 않는다. `OCR_SIDECAR_URL=http://unlimited-ocr2:10000`으로 모델 서비스에 연결한다
+- `unlimited-ocr2`: 프로필 `cuda`, `gpus: all`. 고정한 SGLang 모델 서비스(`services/unlimited_ocr2/`)이며
+  포트 10000은 내부에만 연다. 쓸 GPU는 `GPU_DEVICE`가 PCI 버스 순서로 고른다. healthcheck는 `/ready`이고
+  첫 실행의 모델 다운로드와 CUDA 그래프 준비를 위해 `start_period`가 30분이다
+- ⚠ **포트는 기본적으로 `0.0.0.0`에 바인딩된다** — 두 웹 서비스가
   `"${BIND_HOST:-0.0.0.0}:<호스트포트>:8000"`이고 `ALLOWED_HOSTS` 기본도 `*`다.
   즉 **무인증 서비스가 기본값에서 LAN/네트워크에 노출**된다. 신뢰 네트워크
   (VPN/Tailscale, 방화벽 뒤 홈랩)를 전제로 한 기본값이며, 루프백 전용으로 되돌리려면
@@ -1551,78 +1548,51 @@ auto·cpu·cuda·metal·mlx)과 엔진 이름(`unlimited2`, 테스트 전용 `fa
   (Docker가 자체 포워딩 규칙을 그 앞에 넣는다) — '방화벽 뒤'는 네트워크 방화벽, `DOCKER-USER`
   체인 규칙, 또는 밖에서 닿지 않는 `BIND_HOST`(루프백·VPN 인터페이스 주소)를 뜻한다.
   이 기본값(0.0.0.0·`ALLOWED_HOSTS=*`)은 의도된 결정이며 `test_ci_ops_contracts`가 고정한다.
-  CSRF 방어도 두지 않는다(인증 없는 서비스와 같은 신뢰 네트워크 전제).
-- **공유 볼륨**: `hf-cache`(모델 가중치 ~6.7GB, 최초 1회 다운로드)와
-  `ocr-data`(잡 결과)를 **네 backend 서비스가 모두 공유**한다 — 엔진(스택)을 바꿔도
-  잡 이력이 남는다. ⚠ 그래서 backend는 **한 번에 하나만** 뜬다: 두 번째 backend는
+  다른 웹사이트가 사용자의 브라우저를 시켜 보낸 변경 요청은 이 기본값에서도 거절한다(§14).
+- **공유 볼륨**: `hf-cache-v2`(모델 가중치, 최초 1회 다운로드)와 `ocr-data`(잡 결과)를 두 웹 서비스가
+  공유한다 — 장치를 바꿔도 잡 이력이 남는다. ⚠ 그래서 웹은 **한 번에 하나만** 뜬다: 두 번째는
   잡 저장소 단일 소유자 락(§4)에 막혀 기동을 거부하고(`다른 백엔드가 이미 이 잡
-  디렉터리를 사용 중입니다`), `restart: unless-stopped`로 재시작을 반복한다. 스택을
-  바꿀 때는 먼저 떠 있는 backend를 `docker compose stop ocr-cpu`처럼 멈춘다.
-  과거의 `ocr-ovis-data`/`ocr-paddle-data`는 더 이상 참조되지 않으며,
-  그 안의 잡을 살리려면 한 번만 `ocr-data`로 복사한 뒤 볼륨을 지운다(compose 주석에 절차 있음).
+  디렉터리를 사용 중입니다`), `restart: unless-stopped`로 재시작을 반복한다. 바꿀 때는 먼저 떠 있는
+  웹을 `docker compose stop ocr-cpu`처럼 멈춘다.
 - ⚠ **볼륨 명령에는 프로젝트 접두사가 필요하다**: compose 볼륨의 실제 이름은
   `<PROJECT>_ocr-data`처럼 접두사가 붙는다(PROJECT 기본값 = 이 디렉터리 이름,
   `docker compose config --format json`의 `volumes[].name`으로 확인). 접두사를 빠뜨린
   `docker run -v <없는이름>:...`은 **빈 볼륨을 새로 만들고 exit 0**을 내므로 마이그레이션이
   조용한 no-op이 된다(`--mount type=volume`도 동일하게 자동 생성한다 — 실측 확인).
-  그래서 위 절차와 Dockerfile의 `chown` 절차는 모두 (1) 이름 확인 →
+  백업과 복원은 이 확인을 대신 하는 `make backup`·`make restore`를 쓴다(§15.1). 손으로 할 때는 (1) 이름 확인 →
   (2) `docker volume inspect ... || exit 1` 존재 가드 → (3) 실행(원본은 `--mount ...,readonly`)
   순으로 돌려야 한다. 존재 가드가 유일한 안전장치다. 복사 단계는 **GNU coreutils 이미지**
   (`debian:stable-slim`)로 돌린다 — alpine의 busybox `cp -n`은 대상 디렉터리가 이미 있으면
-  트리 전체를 조용히 건너뛰고 exit 0을 낸다(실측: 0바이트 복사).
+  트리 전체를 조용히 건너뛰고 exit 0을 낸다(실측: 0바이트 복사). 볼륨 이름은 프로젝트 폴더를 옮기거나
+  이름을 바꿔도 달라진다 — `COMPOSE_PROJECT_NAME`으로 고정할 수 있다.
 - `ocr-cpu`는 프로필이 없어 `docker compose up` = CPU 서비스만 기동 (.env 불필요)
-- GPU: `docker compose up -d ocr-cuda` — 서비스명을 명시하면 cuda 프로필이 자동 활성화
+- GPU: `docker compose --profile cuda up -d ocr-cuda` — `depends_on`으로 모델 서비스가 함께 뜬다
 - **하드닝**: 전 서비스 `security_opt: no-new-privileges:true` + `cap_drop: [ALL]`(비루트라
-  쓰는 캡이 없다 — 경계 집합도 비운다). backend 4개는 `deploy.resources.limits.pids: 1024`
-  (fork 폭주 차단 — 실측 최대 PID: textlayer 8, unlimited CPU 8스레드 60). CPU 이미지 backend
-  (`ocr-cpu`·`ocr-ovis`·`ocr-paddle`)는 `read_only: true` + `tmpfs /tmp`(`rw,noexec,nosuid,nodev,
-  size=2g`)라 쓰기는 `/data` 볼륨과 `/tmp`뿐이다(docker diff 실측 — 침해된 프로세스가 컨테이너
-  레이어에 페이로드를 남기지 못한다). `/tmp`에는 업로드 스풀·폰트 서브셋·PDF 워커 임시
-  디렉터리가 생기므로 `MAX_UPLOAD_MB`를 크게 올리면 size도 함께 올린다(메모리 상한에
-  포함된다). `ocr-cuda`와 GPU sidecar는 아직 read-only가 아니다(드라이버 JIT·컴파일 캐시 쓰기를
-  GPU 호스트에서 검증한 뒤 적용). 4개 backend 서비스는 `extra_hosts:
-  host.docker.internal:host-gateway` — Linux에서도 호스트 Ollama(§17)·로컬 OpenAI 호환 서버에
-  접근할 수 있게 한다. `backend/Dockerfile`: digest 고정 베이스 + `apt-get upgrade`, 앱 코드는
-  `--chown` 없이 복사해 **root 소유·읽기 전용**(예전에는 실행 사용자가 쓸 수 있었다), 바이트코드
-  미리 컴파일, uvicorn `--timeout-graceful-shutdown 5`(열린 SSE가 `docker stop`을 10초 SIGKILL로
-  끌고 가지 않게 — 실측 10.3초/exit 137 → 6.4초/exit 0). `compose.ollama.yaml`의 Ollama는
+  쓰는 캡이 없다 — 경계 집합도 비운다). 두 웹 서비스는 `deploy.resources.limits.pids: 1024`
+  (fork 폭주 차단), `read_only: true` + `tmpfs /tmp`(`rw,noexec,nosuid,nodev,size=2g`)라 쓰기는 `/data`
+  볼륨과 `/tmp`뿐이다(docker diff 실측 — 침해된 프로세스가 컨테이너 레이어에 페이로드를 남기지
+  못한다). `/tmp`에는 업로드 스풀·폰트 서브셋·PDF 워커 임시 디렉터리가 생기므로 `MAX_UPLOAD_MB`를 크게
+  올리면 size도 함께 올린다(메모리 상한에 포함된다). 모델 서비스는 아직 read-only가 아니고(드라이버
+  JIT·컴파일 캐시 쓰기를 GPU 호스트에서 확인한 뒤 적용) 메모리·PID 상한도 기본값은 없음이다.
+  두 웹 서비스는 `extra_hosts: host.docker.internal:host-gateway` — Linux에서도 호스트 Ollama(§17)·로컬
+  OpenAI 호환 서버에 접근할 수 있게 한다. `backend/Dockerfile`: digest 고정 베이스 + `apt-get upgrade`,
+  앱 코드는 **root 소유·읽기 전용**, 바이트코드 미리 컴파일, uvicorn `--timeout-graceful-shutdown 5`(열린
+  SSE가 `docker stop`을 10초 SIGKILL로 끌고 가지 않게). `compose.ollama.yaml`의 Ollama는
   `0.35.0@digest`로 고정한다(root로 돌며 캡은 건드리지 않았다).
-  두 sidecar 이미지도 **비루트(uid 1000)로 실행**한다 — 사용자가 올린 임의 PDF의 렌더
-  이미지를 파서에 먹이는 쪽이라 신뢰 경계가 backend보다 바깥이다. PaddleX 캐시는
-  `$HOME` 기준이라 마운트 경로가 `/home/app/.paddlex`로 바뀌었고, **이미 root 소유로
-  채워진 기존 캐시 볼륨은 한 번 소유권을 바꿔야 한다** — 볼륨 이름을 추측하지 말고 compose로
-  실행한다(`cap_drop: [ALL]` 때문에 그 실행에만 캡을 돌려준다):
-  `docker compose --profile ovis run --rm --no-deps --user 0 --cap-add CHOWN --cap-add
-  DAC_OVERRIDE --entrypoint chown ovisocr2 -R 1000:1000 /data/hf` (paddle은 `--profile paddle …
-  paddleocr-vl -R 1000:1000 /data/hf /home/app/.paddlex` — OCR_ENGINE_PROTOCOL.md §운영).
 - **로그 로테이션·리소스 상한**: 전 서비스가 YAML 앵커 `x-logging`으로 json-file
   `max-size 10m × max-file 3`(서비스당 최대 30MB)을 쓴다 — `restart: unless-stopped`와
   겹쳐 장기 구동 호스트의 디스크를 조용히 채우던 문제 차단. 메모리 상한은
   `deploy.resources.limits.memory`로 서비스별로 걸고 `.env`로 조정한다(§7).
-  CPU는 상한 대신 `OCR_CPU_THREADS`로 조절한다.
+  CPU는 상한 대신 `OCR_CPU_THREADS`로 조절한다(ocr-cpu).
 - **compose 스레딩**: `.env`는 `.dockerignore`로 이미지·컨테이너 안에 없으므로,
   compose `environment`에 명시하지 않은 키는 컨테이너에서 조용히 무시된다.
-  `LLM_OPENAI_API_KEY`·`PAGE_SEPARATOR`는 backend 4개 서비스
-  (`ocr-cpu`/`ocr-cuda`/`ocr-ovis`/`ocr-paddle`) **전부**에 있다.
-  남용 방어 4종(`QA_RATE_LIMIT_PER_MIN`·`QA_MAX_CONCURRENT`·
-  `TRANSLATE_RATE_LIMIT_PER_MIN`·`TRANSLATE_MAX_ACTIVE`)과 `TRUSTED_PROXY_HOPS`·
-  `TRUSTED_PROXY_IPS`, 내보내기 전역 상한(`PDF_EXPORT_MAX_CONCURRENT`·
-  `PDF_EXPORT_QUEUE_TIMEOUT_S`·`PDF_EXPORT_WARM_WAIT_S`), PDF 워커 상한·업로드 게이트
-  (`PDF_PAGE_TIMEOUT_S`·`PDF_EXPORT_BUILD_TIMEOUT_S`·`PDF_WORKER_MEM_LIMIT_MB`·
-  `PDF_MAX_PAGE_CONTENT_MB`·`PDF_MAX_PAGE_XOBJECT_CALLS`), 번역 노브(`TRANSLATE_STREAM`·
-  `TRANSLATE_MAX_RESPONSE_MB`·`TRANSLATE_REASONING_STYLE`·`TRANSLATE_EXTRA_BODY` 등),
-  `LLM_LOCAL_OPENAI_*`도 마찬가지로 4개 전부에 있다 — 소비처(`api.py`·`pipeline/derived.py`·
-  `pipeline/pdf_worker.py`·번역·Q&A)가 엔진과 무관하게 모든 backend에서 돈다.
-  `OCR_MLX_QUANT_BITS`는 어느 서비스에도 없다 — MLX는 macOS 호스트 전용이다. ⚠ 이 중 하나라도 빠지면 운영자는 `.env`로
-  **조였다고 믿는데 컨테이너는 코드 기본값을 쓴다**(유료 LLM 키 소진 방어에서
-  가장 위험한 실패 형태). `tests/test_ci_ops_contracts.py`가 "코드가 읽는 env 키는
-  `.env.example`에 있고, 엔진 무관 키는 4개 서비스 전부에 있다"를 고정한다.
-  `MAX_LENGTH`는 일부러 `ocr-cpu`·`ocr-cuda`에만 둔다 — 소비처가
-  `engine/unlimited.py`(로컬 생성 상한) 하나뿐이라 sidecar 스택에서는 아무 효과가
-  없다. 반대로 `PAGE_SEPARATOR`는 **엔진과 무관**하다(`merge.py`의 result.md 조립,
-  `render.py`의 doc-page 분할, `qa.py`의 페이지 컨텍스트가 전부 이 값으로 split).
-  ⚠ 노브를 추가할 때는 "어느 코드가 읽는가"를 먼저 보고 그 코드를 도는 서비스에만
-  넣는다 — 전부에 복붙하면 소비되지 않는 값이 문서와 함께 굳어진다.
+  번역·Q&A·남용 방어·업로드 상한·PDF 내보내기·PDF 워커 설정처럼 장치와 무관한 키는 두 웹 서비스
+  **모두**에 있다. ⚠ 하나라도 빠지면 운영자는 `.env`로 **조였다고 믿는데 컨테이너는 코드 기본값을
+  쓴다**(유료 LLM 키 소진 방어에서 가장 위험한 실패 형태). `tests/test_ci_ops_contracts.py`가 "코드가
+  읽는 env 키는 `.env.example`에 있고, 장치와 무관한 키는 두 서비스 모두에 있다"를 고정한다.
+  `OCR_CPU_THREADS`는 ocr-cpu에만, `OCR_SIDECAR_*`는 ocr-cuda에만 있다. `OCR_MLX_QUANT_BITS`는 어느
+  서비스에도 없다 — MLX는 macOS 호스트 전용이다. ⚠ 노브를 추가할 때는 "어느 코드가 읽는가"를 먼저
+  보고 그 코드를 도는 서비스에만 넣는다 — 전부에 복붙하면 소비되지 않는 값이 문서와 함께 굳어진다.
 - **Ollama 컨테이너(선택)는 overlay로만**: `compose.ollama.yaml`은 프로필 없는
   `ollama` 서비스를 추가하고 ocr-cpu의 `OLLAMA_BASE_URL`을 `http://ollama:11434`로
   덮어쓴다. 본 파일에 병합하면 기본 경로(`docker compose up`)에서도 함께 기동돼
@@ -1685,28 +1655,30 @@ def banned_ngram_tokens_ref(sequence: list[int], ngram_size: int, window: int) -
   lookbehind 등)은 쓰지 않는다(`tests/browser-compat.test.mjs`가 막는다). lookbehind 하나로
   Safari 16.0–16.3에서 화면 전체가 비었다
 - ⚠ **`app.js`에는 로직이 없다**: 진입점(부트스트랩 `init()` + 테스트가 쓰는
-  공개 심볼 재노출)일 뿐이고, 실제 구현은 `frontend/js/` **17개 모듈**에
+  공개 심볼 재노출)일 뿐이고, 실제 구현은 `frontend/js/` **27개 모듈**에
   있다. 브라우저 네이티브 ES 모듈이라 번들러가 없으므로 임포트 그래프가 곧 구조다.
   | 모듈 | 역할 |
   |---|---|
   | `constants.js` · `state.js` · `ui.js` | UI 상수(KaTeX 옵션 포함) · 전역 DOM/상태 핸들 · DOM 헬퍼·토스트·테마·안전한 HTML 주입 |
   | `api.js` · `sse.js` | `/api` fetch 래퍼(타임아웃·503 재시도) · SSE 구독/재연결·폴백 폴링 |
   | `core.js` | **순수 함수 코어**(스트림 파싱·진행률·라벨·URL 조립·응답 판정·목록 페이징·노트·리포트 정리) — 노드 단위 테스트 대상 |
-  | `upload.js` · `jobs.js` · `health.js` | 드롭존/검증 · 잡 목록(키 기반 렌더·'더 보기')·라우팅·주의/참고 칩 · health 배지 |
-  | `live.js` · `results.js` · `tabs.js` | 3-패널 라이브 뷰 · 완료 화면 · 결과 탭 |
-  | `translate.js` · `qa.js` | 번역 실행/상태/경고 요약(429 재시도 잠금 포함) · 페이지 Q&A |
-  | `viewer.js` · `reader.js` · `notes.js` | 전체화면 뷰어 부트스트랩 · 연속 스크롤 리더(원문↔번역 동기화·PDF 생성 리포트) · 리더 노트 저장소 |
+  | `document.js` · `workflow.js` | 보고 있는 문서·언어가 바뀌면 진행 중 요청을 끊는 요청 묶음 · 서비스 종류(읽기·번역 / Markdown ZIP) 선택 |
+  | `upload.js` · `jobs.js` · `health.js` | 드롭존/검증 · 잡 목록(키 기반 렌더·검색·'더 보기')·라우팅·주의/참고 칩·다시 시도 · health 배지 |
+  | `live.js` · `results.js` · `tabs.js` · `downloads.js` | 3-패널 라이브 뷰 · 완료 화면 · 결과 탭 · 내려받기(진행률·취소·PDF 빌드 대기) |
+  | `translate.js` · `qa.js` · `qa-history.js` | 번역 실행/상태/경고 요약(429 재시도 잠금 포함) · 페이지 Q&A · 문답 기록 |
+  | `viewer.js` · `reader.js` · `notes.js` | 전체화면 뷰어 부트스트랩 · 연속 스크롤 리더의 공개 API · 리더 노트 저장소 |
+  | `reader-document.js` · `reader-render.js` · `reader-scroll.js` · `reader-alignment.js` · `reader-find.js` · `reader-notes.js` | 리더의 부분 — 문서·목차 / 레일 그리기 / 원문↔번역 스크롤 동기화 / 정렬 배치 / 본문에서 찾기 / 선택 문장 도구 |
 - `theme-init.js`는 `<head>`에서 동기로 도는 테마 부트스트랩이다 — CSP `script-src 'self'`
   아래 인라인 스크립트를 두지 않기 위해 파일로 뺐다.
 - 한국어 UI, 다크/라이트 자동(`prefers-color-scheme`) + 수동 토글(localStorage)
 - 구성:
   - 헤더: "PDF OCR Translator — PDF → HTML · 한국어", `/api/health` 기반 디바이스/엔진 배지
-    (`MLX · M4 Max`처럼 칩 이름 포함). health는 정상이면 30초, 로딩·실패·sidecar 오류·워커
+    (`MLX · M4 Max`처럼 칩 이름 포함). health는 정상이면 30초, 로딩·실패·모델 서비스 오류·워커
     중지·조회 실패면 10초마다 다시 묻고 숨긴 탭에서는 멈춘다(보이면 즉시). `model_load_error`는
     '모델 로드 실패'(사유는 툴팁), `worker_alive=false`는 '작업 처리기 중지됨' 배지다. 배지는
     자리(slot)마다 바뀐 곳만 갱신한다 — 같은 응답의 재폴링은 aria-live 배지 영역과 업로드 안내
     (role=alert)를 다시 쓰지 않아 스크린리더가 폴링마다 다시 읽지 않고, 상태가 바뀌면 한 번 알린다.
-  - 좌측: PDF 드롭존(+파일선택, 확장자/크기 검증) · 옵션(mode, dpi) · 잡 목록. 목록은 최신 50건을
+  - 좌측: PDF 드롭존(+파일선택, 확장자/크기 검증) · 옵션(workflow, mode, dpi) · 잡 목록과 파일 이름 검색(`?q=`). 목록은 최신 50건을
     5초마다 갱신하고(직렬화 — 진행 중이면 건너뜀), 서버가 `has_more`를 주면 '더 보기 (50/132)'로
     `?before=<마지막 id>` 50건씩 이어 받는다. 넓힌 창은 5초 폴에서도 유지된다(500건 넘게는 커서로
     이어 받음), 커서 잡이 지워져 422면 처음부터 다시 받는다. 행은 `job_id`로 키를 두고 바뀐 필드만
@@ -1716,12 +1688,16 @@ def banned_ngram_tokens_ref(sequence: list[int], ngram_size: int, window: int) -
        (0–999 정규화) 좌표로 컬러 박스를 실시간 오버레이, `<PAGE>` 마커로 페이지 자동 전환
     2. RAW OUTPUT — SSE `token` 델타 모노스페이스 append (자동 스크롤, 청크 경계 holdback)
     3. 실시간 미리보기 — 정리된 스트림 텍스트를 600ms debounce로
-       `POST /render-preview`(본문 256 KiB 상한)에 보내 렌더된 HTML 표시. 밀린 페이지는 3개씩
+       `POST /render-preview`(본문 96 KiB 상한)에 보내 렌더된 HTML 표시. 밀린 페이지는 3개씩
        동시에 렌더하고 순서대로 반영한다(실패하면 받은 페이지는 두고 다음 주기에 실패 페이지부터).
        429는 실패로 세지 않고 `Retry-After`(델타 초·HTTP 날짜, 1–300초, 없으면 30초)만큼 쉰다 —
        연속 5번 실패하면 멈추는 규칙은 다른 오류에만 적용된다.
     - 실행 중 STOP(정지) 버튼 → `POST /cancel` (부분 결과 보존) · 진행 바(phase + 페이지 n/N).
       대기 중 잡의 202 `{status:'canceled'}`는 즉시 마감한다(GET 한 번).
+    - `retryable`인 잡에는 다시 시도 버튼이 보인다: 멈춘 변환은 [이어서 다시 시도], 읽지 못한 쪽이 있는
+      완료 잡은 쪽 번호와 [실패한 N쪽 다시 읽기].
+    - 원문으로 남은 문단이 있으면 [미번역 N곳 다시 번역](`retry_failed`), 모두 다시 보내려면 비용을
+      알리고 확인받는 [전체 다시 번역](`force`).
     - 완료 시 탭 [읽기] [미리보기] [Markdown] [레이아웃] [감지 박스] [원본 페이지] [질문],
       다운로드 [원본 HTML] [한국어 HTML] [원문·한국어 PDF] [Markdown] [전체 ZIP] · 삭제
     - 헤더의 '주의 N건' 칩(경고 없이 참고만 있으면 흐린 '참고 N건')을 펼치면 `warnings`, 흐린
@@ -1748,8 +1724,9 @@ def banned_ngram_tokens_ref(sequence: list[int], ngram_size: int, window: int) -
   돌아간다. 503(+`Retry-After`)은 '… 준비 중… N초 뒤 다시 시도합니다 (k/4)'를 보이며 최대 4번,
   1–60초씩 기다린다(Retry-After가 없으면 5/10/20/30초). 네트워크 오류·그 밖의 5xx는 한국어
   보기를 유지하고 [다시 시도]·[원문 보기]를 띄운다. PDF 다운로드도 503을 최대 4번 기다린다.
-  같은 (탭, 잡, 언어) 요청은 진행 중 하나로 합치고, 아티팩트 요청은 시도당 240초, 폴링은 20초
-  타임아웃이다(멈춘 요청 하나가 폴링을 막지 않게).
+  같은 (탭, 잡, 언어) 요청은 진행 중 하나로 합친다. 타임아웃: 산출물 요청은 첫 응답까지 시도당
+  240초, 그 뒤에는 조각 사이 공백 60초. 폴링 20초. 업로드는 전송이 120초 멈추거나 다 보낸 뒤 300초
+  동안 답이 없을 때, Q&A는 615초. 처음 만드는 PDF는 서버 빌드가 이어지므로 최대 900초까지 다시 묻는다.
 - **안전한 HTML 주입**: 서버 HTML(미리보기·레이아웃·라이브 미리보기 조각·리더 레일)은 inert
   `<template>`에서 파싱한 뒤, 같은 출처·`data:image`·`blob:`이 아닌 이미지 출처(`src`·`srcset`·
   `poster`·`<source>`)를 '[외부 이미지 차단됨: alt]' 자리표시로 바꾸고 넣는다 — 서버 렌더러의
@@ -1771,8 +1748,8 @@ def banned_ngram_tokens_ref(sequence: list[int], ngram_size: int, window: int) -
   구현의 크기 묶기·style 상한·옵션·길이 상한과 20만 자 병적 입력의 선형 시간을 대조한다.
   `tests/katex-vendor.test.mjs`가 VERSION·번들 일치와 옵션 사용을 고정한다.
 - **리더 노트**(`notes.js`): 하이라이트·인용은 localStorage `uocr-reader-notes-<잡 id>`
-  (`{v, updated, items}`, 읽을 때마다 검증)에 잡당 200개, 브라우저당 50개 잡(오래 손대지 않은 잡부터
-  정리)까지 남는다. 저장소는 같은 잡을 연 다른 탭과 공유한다 — 저장·삭제는 매번 최신 저장
+  (`{v, updated, items}`, 읽을 때마다 검증)에 잡당 200개까지 남는다. 넘으면 오래된 것부터 지우고
+  알린다. 저장소는 같은 잡을 연 다른 탭과 공유한다 — 저장·삭제는 매번 최신 저장
   목록 위에 적용하고(read-modify-write), 다른 탭의 변경은 `storage` 이벤트로 목록과 하이라이트에
   반영한다. 용량 초과(QuotaExceededError)면 가장 오래 갱신하지 않은 다른 잡의 노트부터 지우고
   다시 저장하며, 저장 토스트가 몇 개 문서의 노트를 지웠는지 알린다. 그 밖의 실패(사생활 보호
@@ -1783,11 +1760,16 @@ def banned_ngram_tokens_ref(sequence: list[int], ngram_size: int, window: int) -
   다시 그린 뒤(언어 전환·정렬 도착·새로고침) 공백 무시 검색으로 다시 칠하고, 카드·페이지를 넘는
   선택은 텍스트 노드 조각마다 `<mark>`로 감싼다(DOM 복제·KaTeX 분할 없음). 수식을 가로지른
   하이라이트는 새로고침 뒤 목록에만 남을 수 있다.
+- **본문에서 찾기**(`reader-find.js`): 레일은 현재 페이지 주변만 그리므로 브라우저의 찾기로는 나머지를
+  찾지 못한다. 받아 둔 현재 언어의 본문 전체를 훑고 결과가 있는 쪽으로 옮긴다. 표시는 CSS
+  하이라이트라 본문 DOM을 바꾸지 않는다.
+- **Q&A 기록**(`qa-history.js`): 서버는 답변을 저장하지 않는다. sessionStorage `uocr-qa-log`에 잡당 30개,
+  20개 잡까지 이 탭이 열려 있는 동안만 남긴다.
 - 성능: token append는 rAF 배칭. 리더 레일은 레일이 다시 만들어질 때(잡·언어·페이지 수 변경)만
   전체를 다시 그리고 그 밖에는 아직 안 그린 섹션만 채운다. 레이아웃 탭이 보이게 될 때와
   `document.fonts.ready` 뒤 레이아웃 맞춤을 다시 돌린다.
 - 테스트: `tests/*.test.mjs`(node --test — `helpers/fake-dom.mjs`·`reader-setup.mjs`로 jsdom 없이
-  `js/*.js` 런타임을 돌린다) + `tests/e2e/`(`ui.e2e.mjs` 실서버, `mock-full-flow.e2e.mjs` hermetic).
+  `js/*.js` 런타임을 돌린다) + `tests/e2e/`(§11).
   mock E2E는 모든 브라우저 컨텍스트의 잡히지 않은 예외(pageerror·weberror)·콘솔 오류·HTTP ≥400을
   관문으로 삼고, 시나리오가 일부러 주입한 실패(502·503·429와 CSP 탐침 — URL로 맞춤)만 허용한다
   (`freshContext(options, label, allow)`). `tests/browser-compat.test.mjs`는 정규식 lookbehind를
@@ -1800,55 +1782,61 @@ def banned_ngram_tokens_ref(sequence: list[int], ngram_size: int, window: int) -
   - API 플로우: 업로드→상태→SSE→markdown/html/zip→삭제 (httpx + TestClient),
     번역·Q&A 라우트, 레이트리밋, 잡 GC
   - pdf.py 렌더 테스트(생성 PDF), render.py img src 재작성,
-    `test_pdf_export*.py`(레이아웃 보존·시각 안전성), translate/sidecar/llm 계약
+    `test_pdf_export*.py`(레이아웃 보존·시각 안전성), translate/llm·엔진 계약
   - 테스트 격리(`conftest.py`): `DISABLE_DOTENV=1`(개발자 `.env`의 실키를 읽지 않는다)과 세션
     임시 `DATA_DIR`을 앱 임포트 전에 강제하고, `PDF_WORKER_MODE=inline`으로 PyMuPDF 작업을
-    호출 스레드에서 돌린다(많은 테스트가 pymupdf 내부를 monkeypatch한다). 격리 자체는
+    호출 스레드에서 돌린다(많은 테스트가 pymupdf 내부를 monkeypatch한다). fake 엔진은
+    `OCR_TEST_MODE=1`에서만 만들어진다. 격리 자체는
     `pdf_worker_processes` 픽스처(그 테스트만 process 모드, 앞뒤로 풀 종료)와
     `test_pdf_worker.py`·`test_pdf_complexity_gate.py`·`test_pdf_isolation.py`가 검증한다.
     테스트는 `create_app()`을 인자 없이 부르지 않는다(`Settings(data_dir=tmp_path/…)`).
   - MLX 테스트(`test_mlx_*.py`)는 mlx가 없으면 건너뛰고, 전처리·후처리 패리티는 Linux CI에서도
     돈다. 문서·계약 드리프트 검사: `test_ci_ops_contracts.py`(env 키·compose·Dockerfile·워크플로·
-    SECURITY.md), `test_config_env_registry.py`(키 레지스트리), `test_dependency_floor.py`
+    SECURITY.md), `test_config_env_registry.py`(키 레지스트리), `test_docs_contracts.py`(문서의 링크·모델
+    고정값, 이 문서의 §5 라우트와 §7 설정 표), `test_dependency_floor.py`
     (보안 하한·레거시 `import fitz` 금지), `test_security_headers.py`(CSP 두 층 동기화).
 - **기기 의존 opt-in 테스트**(기본 스위트에서는 건너뛴다 — `-rs`로 사유가 보인다):
   - `make test-mps` = `OCR_MPS_TESTS=1` `tests/test_mps_contract.py`·`test_objc_pool.py` — 실제
-    MPS에서 P11·정적 ngram·P18·P17 뷰·ObjC 풀 회수를 확인한다. torch·macOS 업그레이드 전후에
-    돌린다(M4 Max 약 4초).
-  - `make test-mlx-real` = `OCR_MLX_REAL_TESTS=1` `tests/test_mlx_model_parity.py` — 실가중치
-    bf16 그리디 첫 64토큰 고정과 torch CPU fp32 로짓 비교. 고정 스냅샷이 로컬 HF 캐시
-    (`HF_HOME`, 기본 `~/.cache/huggingface`)에 있어야 한다(`local_files_only` — `make dev`를 한
-    번 띄우면 받아진다). 테스트는 `.env`를 읽지 않으므로(`DISABLE_DOTENV=1`) 앞단
+    MPS에서 이미지 임베딩 대입과 ObjC 풀 회수를 확인한다. torch·macOS 업그레이드 전후에 돌린다.
+  - `make test-mlx-real` = `OCR_MLX_REAL_TESTS=1` `tests/test_mlx_model_parity.py` — 고정 스냅샷의
+    실가중치로 한 쪽을 읽는다. 스냅샷이 로컬 HF 캐시(`HF_HOME`, 기본 `~/.cache/huggingface`)에 있어야
+    한다(`make dev`를 한 번 띄우면 받아진다). 테스트는 `.env`를 읽지 않으므로(`DISABLE_DOTENV=1`) 앞단
     `scripts/require_hf_snapshot.py`가 `make dev`와 같은 `.env`(cwd → 저장소 루트)에서 HF 캐시 위치
     키(`HF_HOME`·`HF_HUB_CACHE`·`HUGGINGFACE_HUB_CACHE`·`XDG_CACHE_HOME`, 셸 값 우선)만 넘기고,
     코드 기본 스냅샷의 가중치(`*.safetensors`)가 없으면 pytest를 돌리지 않고 종료코드 2로 멈춘다.
-    mlx 업그레이드·MLX 포팅 수정·스냅샷 갱신 전후에 돌린다. fp32 비교는 MLX 로짓을 먼저 구하고
-    MLX 모델·버퍼 캐시를 내린 뒤 torch 모델을 올려, 파일 전체 최고 메모리가 약 23GiB다(M4 Max
-    `/usr/bin/time -l` 실측 — 두 fp32 사본을 함께 들던 예전에는 44GiB, 16–36GB Mac에서 스왑·종료).
-    32GB 이상 Mac에서 돌린다(약 15초).
+    mlx 업그레이드·MLX 포팅 수정·스냅샷 갱신 전후에 돌린다.
   - 두 타깃은 `uv run` 대신 `backend/.venv/bin/python`을 직접 부른다(extra·C++ 모듈이 기본
     동기화 밖이라).
-- `services/{ovisocr2,paddleocr_vl}/tests/`: sidecar 파서·어댑터·수명주기(로드 재시도·엔진 사망
-  재시작) (stdlib만 — 모델·CUDA 불필요) + HTTP 계층(`test_api.py` — CI는 서비스
-  `requirements.lock`을 제약(`-c`)으로 걸어 웹 계층을 배포와 같은 버전·해시로 설치)
+- **기록된 출력 재생**(`make replay` = `scripts/replay_unlimited2.py --check`): 실제 Unlimited-OCR-2가 낸
+  출력(`benchmark_docs/unlimited2/results/`)을 후처리·병합·목 번역·모든 내보내기에 통과시켜
+  `benchmark_docs/unlimited2/replay/baseline.json`과 비교하고, 정답 파일에 대한 품질 하한도 본다. 모델·GPU·
+  네트워크가 필요 없고 한글 폰트(`fonts-noto-cjk` 또는 `PDF_EXPORT_FONT`)가 필요하다. 기준선은 출력이
+  바뀌는 것이 의도일 때만 `--update`로 다시 쓰고 diff를 검토한다. 테스트의 fake 엔진은 실제 출력 형식을
+  검사하지 못하므로 후처리나 병합을 바꿀 때 이것을 돌린다.
 - `native/tests/`: C++ ↔ 파이썬 레퍼런스 패리티
 - `frontend/tests/`: `node --test`(replay·reader-scroll·busy-retry·job-list·pdf-report·
-  translate-warnings 등 — `helpers/fake-dom.mjs`로 jsdom 없이 런타임 검증) + `tests/e2e/`
-  (`ui.e2e.mjs` = 실서버 대상, `mock-full-flow.e2e.mjs` = hermetic playwright — 포트는
-  `E2E_MOCK_PORT`·`E2E_BACKEND_PORT`로 고정 가능. CSP 아래 테마·외부 이미지 차단·내려받은
-  한국어 HTML을 디스크에서 열어 meta CSP 확인·'더 보기'·번역 참고 사항·PDF 리포트까지 본다)
-- 실모델 E2E: `scripts/smoke_e2e.sh` — compose 기동 후 샘플 PDF 변환, figure 파일 존재 검증
+  translate-warnings 등 — `helpers/fake-dom.mjs`로 jsdom 없이 런타임 검증) + `tests/e2e/`:
+
+  | 명령 (`frontend/`) | 내용 |
+  |---|---|
+  | `npm run test:e2e-mock` (= `make e2e-mock`) | fake 엔진 + mock OpenAI. 업로드부터 PDF·뷰어까지, CSP 아래 테마·외부 이미지 차단·내려받은 한국어 HTML의 meta CSP도 본다. 포트는 `E2E_MOCK_PORT`·`E2E_BACKEND_PORT`로 고정한다. `E2E_OCR_ENGINE=unlimited2`면 실제 모델을 쓴다 |
+  | `npm run test:e2e-resilience` | 응답을 늦춰 경합과 실패 복구를 본다 (fake 엔진) |
+  | `npm run test:e2e-markdown` | Markdown ZIP 서비스 (fake 엔진) |
+  | `npm run test:e2e` | 이미 떠 있는 실서버 대상 |
+  | `npm run test:e2e-live` | 실제 모델과 `.env`의 실제 번역 공급자 — **비용이 든다**. 일부러 부를 때만 돈다 |
+
+- 실서버 스모크: `scripts/smoke_e2e.sh` — 떠 있는 서버에서 샘플 PDF 변환, figure 파일 존재 검증
   (`capabilities.figures=true`인데 figure가 하나도 없으면 실패). `scripts/smoke_image.sh IMAGE
   [EXPECT_VERSION]`은 compose와 같은 하드닝으로 이미지를 띄워 health·네이티브·버전·비루트·
-  root 소유 코드를 본 뒤 smoke_e2e를 돌린다(CI `docker-image`·release 공용). Paddle GPU smoke는
-  입력 텍스트 레이어에 한글이 있는데(또는 `--expect-korean`) 출력에 없으면 실패한다.
+  root 소유 코드를 본 뒤 fake 엔진으로 smoke_e2e를 돌린다(CI `docker-image`·release 공용).
 
 ### 11.1 전 구간 검증 하네스 (`make verify-e2e`)
 
 `scripts/verify_e2e.py`는 smoke가 끝나는 지점(업로드→OCR→markdown/zip) **이후**를
-실제 서버를 띄워 검증한다. 외부 API·GPU·모델 다운로드가 필요 없다:
+실제 서버를 띄워 검증한다. 외부 API는 부르지 않지만 **실제 모델로 변환한다**: `--device cpu`(기본)는 torch로,
+`--device cuda`는 `--runtime-url`(기본 `http://127.0.0.1:10000`)의 SGLang 서비스로 읽는다.
 
-- `OCR_ENGINE=textlayer`로 backend를 띄우고, 번역 프로바이더로는 같은 하네스가 띄운
+- backend를 띄우고, 번역 프로바이더로는 같은 하네스가 띄운
   `scripts/mock_llm.py`(OpenAI 호환 목 서버)를 가리킨다. 목 서버는 마스킹
   플레이스홀더를 보존한 채 결정적으로 "번역"하므로 복원·layout 정렬·PDF 조판까지
   실제 경로가 전부 돈다.
@@ -1867,15 +1855,13 @@ def banned_ngram_tokens_ref(sequence: list[int], ngram_size: int, window: int) -
   PDF 내보내기(`verify_pdf_export`) → CropBox(`verify_cropbox`) → 뷰어 계약
   (`verify_viewer`) → 보안(`verify_security` — `/files` 경로 탈출 등) →
   번역 결함 주입(`verify_translation_faults`) → 워커 복원력(`verify_worker_resilience`).
-  `check()` 단언 89개를 세고 마지막에 `통과 N / 실패 M`을 출력한다(실패가 있으면 종료코드 1 —
-  `--pages 4`와 25쪽 전체가 같은 89개). M4 Max 실측: `--pages 4` 약 2분(그중 약 61초가 429
-  백오프 실증이다), 25쪽 전체 약 6분.
+  마지막에 `통과 N / 실패 M`을 출력한다(실패가 있으면 종료코드 1). 단언 수는 고른 단계에 따라 다르다.
 - **D-1(같은 유닛 이중 번역)**: 목이 센 원문별 LLM 호출 수를 하네스가 `result.md`·`layout.json`·
   `layout.{lang}.json`·`report.json`으로 **다시 세운 번역 계획**과 대조한다 — layout이 덮어 지연된
   md 유닛은 1차에서 호출되지 않아야 하고, 2차 패스 유닛 수는 엔진 로그와 같아야 하며, 원문별
   호출 수는 그 원문을 가진 유닛 수 이하여야 한다. 같은 문장이 다른 자리에 나오는 것은 정상
   이다(25쪽에 21종) — 예전의 '중복 원문 0건' 단언은 25쪽 전체에서 늘 실패했다.
-- 옵션: `--pdf PATH`(기본 `sample/2504.19874v1.pdf`) · `--pages N`(앞 N페이지만) ·
+- 옵션: `--device cpu|cuda` · `--runtime-url URL` · `--pdf PATH`(기본 `sample/2504.19874v1.pdf`) · `--pages N`(앞 N페이지만) ·
   `--skip faults,worker,cropbox` · `--work DIR`(기본 `tmp/verify-e2e`) ·
   `--mock-port`·`--api-port`(기본 0 = 빈 포트 자동, 둘은 달라야 한다).
   포트는 매 실행마다 빈 포트를 잡아 개발 서버(8000)와 충돌하지 않는다.
@@ -1896,10 +1882,11 @@ def banned_ngram_tokens_ref(sequence: list[int], ngram_size: int, window: int) -
 - 결함 주입 단계는 `refusal`·`refusal_ko`·`echo`·`summary`·`drop_placeholder`·`paired_tags`와
   HTTP 오류 2종(`http400` 결정적 4xx / `http429` 재시도성)을 모두 돌린다. `paired_tags`는 XML
   습관이 있는 소형 모델처럼 자기 닫힘 플레이스홀더를 쌍 태그로 바꾸는 결함이다 — 하네스는
-  닫는 태그·플레이스홀더 잔여물이 없고 빈 쌍이 채택되지 않았는지 본다(25쪽 기준 30–60초 추가).
-  429는 `Retry-After: 86400`을 함께 보내므로 상한(`_MAX_BACKOFF_S=30`)이 없으면
-  워커가 하루 묶인다 — 하네스는 벽시계로 **20초 이상 300초 미만**을 단언해 상·하한을
-  동시에 지킨다(하한이 없으면 "재시도를 아예 안 하는" 퇴화도 통과한다).
+  닫는 태그·플레이스홀더 잔여물이 없고, 내용 없는 쌍은 자기 닫힘처럼 받아들이는지 본다. 한국어가 하나도
+  나오지 않는 결함(`refusal`·`refusal_ko`·`summary`·`echo`)에서는 원문뿐인 문서를 완료로 내지 않고 번역이
+  error로 끝나야 한다.
+  429는 `Retry-After: 86400`을 함께 보낸다 — 자동으로 기다릴 수 있는 시간을 넘으므로, 기다리지 않고
+  **60초 안에** 요청받은 시간(`24시간`)을 알리며 끝나는지 본다.
   `drop_placeholder`는 `kept_original` 기록 여부에 더해 **보호 토큰 수**
   (`masking.mask()`로 원문/번역본을 같은 자로 잰다)와 잔여 `<c1`류 태그를 본다.
 
@@ -1907,21 +1894,25 @@ def banned_ngram_tokens_ref(sequence: list[int], ngram_size: int, window: int) -
 
 | 잡 | 내용 |
 |---|---|
-| `backend` | `uv sync --locked --extra cpu` → Noto CJK 설치 → `pytest --cov`(term+xml), coverage.xml 아티팩트 업로드. **네이티브 미설치 = 순수 파이썬 폴백 경로** |
+| `backend` | `uv sync --locked --extra cpu` → 패키지·모델 고정값 확인(`verify_release.py`) → Noto CJK 설치 → `pytest --cov`(term+xml), coverage.xml 아티팩트 업로드 → 기록된 출력 재생(`replay_unlimited2.py --check`). **네이티브 미설치 = 순수 파이썬 폴백 경로** |
 | `backend-native` | 선택 모듈을 `uv pip install ../native`로 설치하고 `HAVE_NATIVE=True`를 확인한 뒤 `.venv/bin/python -m pytest`로 전체 스위트를 다시 실행한다. |
-| `lint` | `ruff check . ../services` — sidecar는 backend uv.lock에 고정된 ruff를 재사용 |
+| `backend-mlx` | Linux에서 `mlx[cpu]==0.32.3`을 넣고 `tests/test_mlx_*.py`를 실제 MLX 연산으로 돌린다. Apple GPU 확인은 아니다 |
+| `lint` | `ruff check . ../services` — backend uv.lock에 고정된 ruff |
 | `dependency-audit` | backend `uv.lock`(배포 이미지와 같은 cpu extra)을 `uv export`로 풀어 `pip-audit==2.10.1 --strict`로 검사(torch `+cpu` 같은 로컬 버전 표기는 떼고 감사 — 안 떼면 조용히 빠진다). 수용 권고 11건(torch 2·transformers 8·pillow 1)은 이유 주석과 함께 `--ignore-vuln`, **2027-04-01**이 지나면 잡이 실패한다. backend 감사가 실패해도 SGLang 서비스의 `requirements.lock` 감사는 따로 돌며, 그쪽 수용 권고 2건은 `services/unlimited_ocr2/audit-policy.json`에 버전·이유·기한과 함께 있다. `make audit`(`scripts/dependency_audit.sh`)이 같은 검사를 로컬에서 돌린다(수용 목록·기한·pip-audit 버전이 같은지 계약 테스트가 본다) |
 | `frontend` | `node --test` 단위 테스트 |
 | `native` | C++ 빌드 + 패리티 pytest (`native/tests` — 모듈 자체의 의미론) |
-| `sidecar` | matrix(`ovisocr2`,`paddleocr_vl`) 파서/어댑터·수명주기 pytest + HTTP 계층(서비스 `requirements.lock`을 제약(`-c`)으로 걸어 웹 계층을 배포와 같은 버전으로 설치 — fastapi만 고정하면 starlette가 PyPI 최신으로 풀린다. 엔진 사망 503·폼 필드 상한) |
-| `docker-image` | matrix(amd64·arm64) CPU 이미지 빌드(push 없음) → `scripts/smoke_image.sh`(compose와 같은 하드닝 아래 textlayer 전 구간). GHA 캐시는 main(push·nightly·수동)에서만 쓴다 — PR·태그 캐시는 다른 ref에서 복원되지 않아 쿼터만 먹는다 |
-| `verify-e2e` | §11.1 하네스를 `--pages 6`으로 실행 (업로드→OCR→번역→PDF→뷰어→보안→결함 주입→워커 복원력). 실패 시 `api.log`·내보낸 PDF 아티팩트 업로드 |
-| `e2e-mock` | mock OpenAI + FakeEngine 백엔드 hermetic 브라우저 E2E. 러너 시간이 커서 **PR에서는 돌지 않고** main push·nightly(`schedule: 0 18 * * *`)·`workflow_dispatch`에서 실행, 실패 시 스크린샷 아티팩트 업로드. 릴리스가 태그 커밋의 push CI 성공을 요구하므로 **사실상 릴리스 게이트**다 |
+| `docker-image` | matrix(amd64·arm64) CPU 이미지 빌드(push 없음) → `scripts/smoke_image.sh`(compose와 같은 하드닝 아래 fake 엔진 전 구간). GHA 캐시는 main(push·nightly·수동)에서만 쓴다 — PR·태그 캐시는 다른 ref에서 복원되지 않아 쿼터만 먹는다 |
+| `e2e-mock` | fake 엔진 브라우저 E2E 셋(`test:e2e-mock`·`test:e2e-resilience`·`test:e2e-markdown`). 러너 시간이 커서 **PR에서는 돌지 않고** main push·nightly(`schedule: 0 18 * * *`)·`workflow_dispatch`에서 실행, 실패 시 스크린샷 아티팩트 업로드. 릴리스가 태그 커밋의 push CI 성공을 요구하므로 **사실상 릴리스 게이트**다 |
+| `verify-e2e` | 수동 실행에서 `run_real_ocr`를 고를 때만, 전용 self-hosted `ocr-gpu` 러너에서 돈다. 고정한 모델 서비스를 compose로 띄우고 `test:e2e-mock`을 실제 모델로 실행한다(번역·Q&A는 mock) |
+
+- **모델 이미지**(`model-image.yml`): 매주 화요일 05:00 KST와 수동으로 `services/unlimited_ocr2` 이미지를
+  빌드하고(빌드 안에서 `check_install.py` 실행) `trivy`로 수정판이 있는 HIGH/CRITICAL을 검사한다. 이미지는
+  올리지 않는다.
 
 - 액션은 전부 **전체 커밋 SHA**로 고정하고(버전은 주석) checkout은 `persist-credentials: false`다.
   Dependabot(`.github/dependabot.yml`)이 backend uv·액션·베이스 이미지·compose 이미지 갱신을 주 1회
-  묶어서 연다 — transformers·torch·torchvision(모델 카드 고정)과 vLLM 베이스, sidecar
-  lock(날짜 창·CDN URL로 다시 만들어야 한다)은 받지 않는다.
+  묶어서 연다 — 모델 코드에 묶인 transformers·torch·torchvision은 받지 않는다. 모델 서비스의 lock은
+  [UNLIMITED_OCR_2.md](UNLIMITED_OCR_2.md)의 절차로 다시 만든다.
 - **릴리스**(`release.yml`): 태그 커밋의 CI가 끝날 때까지 최대 90분 기다리고, 아키텍처별 이미지를
   빌드·스모크한 뒤 push **전에** `trivy`(0.75.0, digest 고정)로 수정판이 있는 HIGH/CRITICAL을
   막는다(수용 목록 `.github/trivyignore.yaml` — purl로 현재 고정 버전에만, 2027-04-01 만료).
@@ -1932,19 +1923,20 @@ def banned_ngram_tokens_ref(sequence: list[int], ngram_size: int, window: int) -
   의존성을 빠뜨린 채 빌드해 컨테이너 기동 시 ImportError로 드러난다.
 - 커버리지는 게이트가 아니라 관측용이다 — `pytest-cov`는 lock을 건드리지 않도록
   `uv run --with`로 임시 설치한다(`make coverage`도 동일).
-- **추적 중 — starlette TestClient의 httpx**: 지금 잠긴 starlette 1.3.1(backend `uv.lock`·두
-  sidecar `requirements.lock`)의 `TestClient`는 `httpx`로 돌면 `StarletteDeprecationWarning`
-  ("install `httpx2` instead")을 낸다 — 백엔드 실행과 sidecar 스위트의 경고 1건이 이것이다. 지금은
-  경고뿐이지만, httpx 지원을 뺀 starlette로 올리는 갱신(Dependabot의 backend uv 묶음 포함)은
-  TestClient를 쓰는 백엔드·sidecar 테스트를 한꺼번에 깨뜨린다. 그 갱신 때 backend dev 그룹과
-  sidecar 테스트 설치에 `httpx2`를 더하고 lock을 함께 다시 만든다(새 패키지라 공급망 검토 대상).
-- **`backend-native`·`verify-e2e`에서는 `uv run`을 쓰지 않는다**: `uv run`은 환경을
+- **추적 중 — starlette TestClient의 httpx**: 지금 잠긴 starlette 1.3.1의 `TestClient`는 `httpx`로 돌면 `StarletteDeprecationWarning`
+  ("install `httpx2` instead")을 낸다. 지금은 경고뿐이지만, httpx 지원을 뺀 starlette로 올리는 갱신(Dependabot의 backend uv 묶음
+  포함)은 TestClient를 쓰는 테스트를 한꺼번에 깨뜨린다. 그 갱신 때 backend dev 그룹에
+  `httpx2`를 더하고 lock을 함께 다시 만든다(새 패키지라 공급망 검토 대상).
+- **`backend-native`에서는 `uv run`을 쓰지 않는다**: `uv run`은 환경을
   `uv.lock`에 맞춰 재동기화한다. `uocr-native`는 lock 밖 패키지라 정리 대상이 될지가
   uv 버전·설정에 달려 있어, 의존하지 않고 `uv sync` 뒤 `.venv/bin/python`을 직접
-  부른다(하네스가 `_python()`으로 고르는 인터프리터와 같다). 진짜 가드는
+  부른다. 진짜 가드는
   pytest 앞의 `HAVE_NATIVE` 단언 스텝이다 — 설치가 되돌려지면 거기서 붉어진다.
 
 ## 12. 로드맵
+
+> **이력입니다.** 예전 계획의 기록이며 새 일정이 아닙니다. 2번과 3번의 엔진은 삭제됐고, SGLang 서빙은 CUDA의
+> 유일한 경로가 됐습니다(§6).
 
 1. ~~Metal 백엔드~~ — 완료 (§6 참조)
 2. ~~sidecar 기반 멀티 엔진(OvisOCR2/PaddleOCR-VL)~~ — 완료 (§1·§8, OvisOCR2 sidecar는

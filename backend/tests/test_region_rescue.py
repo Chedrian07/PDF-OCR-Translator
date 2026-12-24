@@ -358,7 +358,7 @@ def test_a_single_empty_line_is_read_once_more_with_a_wider_margin():
     ocr = SilentRegionOCR(geometry, lambda rect, pad: rect.y0 == 0 and pad == PAD)
     result = rescue_page(image, ocr, max_calls=10)
     assert _texts(result) == ["L0", "L1"] and result.unreadable == 0
-    assert ocr.pads == [0, PAD, 3 * PAD, PAD]
+    assert ocr.pads == [0, PAD, PAD, 3 * PAD]  # 다른 영역을 다 읽은 뒤에 다시 읽는다
 
     ocr = SilentRegionOCR(geometry, lambda rect, pad: rect.y0 == 0)
     result = rescue_page(image, ocr, max_calls=10)
@@ -393,6 +393,43 @@ def test_the_extra_read_of_an_empty_region_never_costs_the_rest_of_the_page():
     result = rescue_page(image, ocr, max_calls=3)
     assert _texts(result)[:6] == [f"L{i}" for i in range(6)]
     assert result.unreadable == 6 and result.calls == 3
+
+
+@pytest.mark.parametrize("limit", ["calls", "time"])
+@pytest.mark.parametrize("budget, lost", [(3, 6), (4, 4), (5, 0)])
+def test_an_empty_region_is_read_again_only_after_every_other_region(limit, budget, lost):
+    # 빈 위쪽을 먼저 다시 읽으면 예산이 끝나 읽을 수 있는 아래쪽까지 페이지 전체를 잃는다
+    image, geometry = _glyph_page()
+    middle = image.height // 2
+    ocr = SilentRegionOCR(geometry, lambda rect, pad: rect.y0 == 0 and rect.y1 > middle - 50)
+    result = rescue_page(
+        image, ocr, max_calls=budget if limit == "calls" else 40,
+        deadline=lambda: limit == "time" and len(ocr.calls) >= budget,
+    )
+    texts = _texts(result)
+    assert texts[-6:] == [f"L{i}" for i in range(6, 12)]
+    assert [t for t in texts[:-6] if t.startswith("L")] == [f"L{i}" for i in range(6 - lost)]
+    assert result.unreadable == lost and result.calls == budget
+
+
+@pytest.mark.parametrize("later", [True, False], ids=["read-later", "never-read"])
+def test_an_isolated_loop_block_that_comes_back_empty_is_not_dropped(later):
+    image, geometry = _glyph_page()
+    y0, y1 = geometry[5][1][1], geometry[5][1][3]
+
+    class EmptyTrap(FakeRegionOCR):
+        def __call__(self, crop, rect, pad):
+            output = super().__call__(crop, rect, pad)
+            alone = rect.y0 > y0 - 40 and rect.y1 < y1 + 40
+            return RegionOutput(True, "<PAGE>") if alone and (pad == PAD or not later) else output
+
+    ocr = EmptyTrap(geometry, traps={"L5"}, readable_alone={"L5"})
+    result = rescue_page(image, ocr, max_calls=10)
+    middle = ["L5"] if later else ["", UNREADABLE_TEXT]
+    assert _texts(result) == (
+        [f"L{i}" for i in range(5)] + middle + [f"L{i}" for i in range(6, 12)]
+    )
+    assert result.unreadable == (0 if later else 1) and result.calls == 4
 
 
 def test_a_loop_in_the_extra_read_of_an_empty_region_does_not_fail_the_page():

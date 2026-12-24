@@ -778,6 +778,108 @@ def test_tiled_or_margined_scans_are_still_scan_backgrounds(tmp_path, strips, ma
     assert before > 500 and left <= before * 0.02, (left, before)
 
 
+def _split_scan_into_strips(path: Path, strips: int) -> None:
+    """스캔 쪽을 같은 자리의 가로 띠 이미지 `strips`장으로 바꿔 쓴다.
+
+    insert_image는 장수의 제곱으로 느려 이미지 객체와 콘텐츠 스트림을 직접 쓴다.
+    """
+    with fitz.open(path) as source:
+        pixmap = source[0].get_pixmap(dpi=SCAN_DPI, colorspace=fitz.csGRAY, alpha=False)
+    samples, height = pixmap.samples, pixmap.height
+    doc = fitz.open()
+    page = doc.new_page(width=PAGE_W, height=PAGE_H)
+    names, draws = [], []
+    for index in range(strips):
+        top, bottom = height * index // strips, height * (index + 1) // strips
+        xref = doc.get_new_xref()
+        doc.update_object(xref, (
+            f"<</Type/XObject/Subtype/Image/Width {pixmap.width}/Height {bottom - top}"
+            "/ColorSpace/DeviceGray/BitsPerComponent 8>>"
+        ))
+        doc.update_stream(xref, samples[top * pixmap.stride:bottom * pixmap.stride], new=True)
+        names.append(f"/S{index} {xref} 0 R")
+        draws.append(
+            f"q {PAGE_W} 0 0 {PAGE_H * (bottom - top) / height:.5f} 0 "
+            f"{PAGE_H * (1 - bottom / height):.5f} cm /S{index} Do Q"
+        )
+    contents = doc.get_new_xref()
+    doc.update_object(contents, "<<>>")
+    doc.update_stream(contents, "\n".join(draws).encode(), new=True)
+    doc.xref_set_key(page.xref, "Resources", f"<</XObject<<{''.join(names)}>>>>")
+    doc.xref_set_key(page.xref, "Contents", f"{contents} 0 R")
+    data = doc.tobytes(deflate=True)
+    doc.close()
+    path.write_bytes(data)
+
+
+@pytest.mark.parametrize(("make_job", "region"), [
+    (lambda tmp_path: _scan_job(tmp_path, "paragraph"), BLOCK),
+    (lambda tmp_path: _uneven_table_job(tmp_path), TABLE_RECT),
+], ids=["paragraph", "table"])
+def test_scan_of_hundreds_of_strips_is_translated_like_one_image(tmp_path, make_job, region):
+    """띠가 400장을 넘으면 스캔으로 보지 않던 쪽 — 문단은 '공간 부족'으로 남고, 표는 셀 번역이
+    지우지 못한 원문 위에 그대로 겹쳐 찍혔다."""
+    exports = []
+    for strips in (1, 450):
+        folder = tmp_path / str(strips)
+        folder.mkdir()
+        job_dir = make_job(folder)
+        _split_scan_into_strips(job_dir / "source.pdf", strips)
+        with fitz.open(job_dir / "source.pdf") as source:
+            assert len(source[0].get_image_info()) == strips
+            before = len(_dark_pixels(source[0], region))
+        result = build_translated_pdf(job_dir, "ko")
+        assert result.raster_blocks_erased == 1, result.report()
+        assert not result.warnings, result.warnings
+        with fitz.open(result.path) as exported:
+            exports.append((
+                result.replaced, len(_dark_pixels(exported[0], region)),
+                exported[0].get_text(),
+            ))
+    (one_replaced, one_dark, one_text), (many_replaced, many_dark, many_text) = exports
+    assert many_replaced == one_replaced > 0 and many_text == one_text
+    # 원문이 번역 밑에 남았다면 어두운 픽셀이 원문만큼 더 많다.
+    assert abs(many_dark - one_dark) <= before * 0.02, (one_dark, many_dark, before)
+
+
+def test_table_image_that_cannot_be_erased_keeps_the_original(tmp_path):
+    """글자가 보이는 쪽에 띠로 나뉘어 놓인 표 이미지 — 덮을 스캔으로 확인되지 않는다.
+
+    셀 번역을 찍으면 이미지 속 원문과 겹쳐 둘 다 읽을 수 없으므로 원문 표를 남기고 알린다.
+    """
+    job_dir = _uneven_table_job(tmp_path)
+    with fitz.open(job_dir / "source.pdf") as scan:
+        pixmap = scan[0].get_pixmap(dpi=SCAN_DPI, clip=TABLE_RECT + (-2, -2, 2, 2), alpha=False)
+    table = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
+    doc = fitz.open()
+    page = doc.new_page(width=PAGE_W, height=PAGE_H)
+    page.insert_text((72, 300), "Visible body text of a born-digital page.", fontsize=11)
+    for index in range(3):
+        top, bottom = table.height * index // 3, table.height * (index + 1) // 3
+        buffer = io.BytesIO()
+        table.crop((0, top, table.width, bottom)).save(buffer, "PNG")
+        page.insert_image(
+            fitz.Rect(
+                TABLE_RECT.x0 - 2, TABLE_RECT.y0 - 2 + 58 * top / table.height,
+                TABLE_RECT.x1 + 2, TABLE_RECT.y0 - 2 + 58 * bottom / table.height,
+            ),
+            stream=buffer.getvalue(), keep_proportion=False,
+        )
+    data = doc.tobytes()
+    doc.close()
+    (job_dir / "source.pdf").write_bytes(data)
+
+    result = build_translated_pdf(job_dir, "ko")
+
+    assert result.table_cells_replaced == 0, result.report()
+    assert result.specialist_kept.get("table") == 1, result.report()
+    assert sum(result.kept_reasons.values()) == result.kept == 3, result.report()
+    assert any("이미지 픽셀이라 지우지 못함" in warning for warning in result.warnings), result.warnings
+    with fitz.open(job_dir / "source.pdf") as source, fitz.open(result.path) as exported:
+        assert _dark_pixels(exported[0], TABLE_RECT) == _dark_pixels(source[0], TABLE_RECT)
+        assert not any("가" <= char <= "힣" for char in exported[0].get_text())
+
+
 def test_large_image_with_visible_text_over_it_is_still_a_figure(tmp_path):
     """보이는 글자가 위에 얹힌 큰 이미지(born-digital 그림)는 스캔 배경이 아니다 — 그대로 보존."""
     job_dir = tmp_path / "big-figure"

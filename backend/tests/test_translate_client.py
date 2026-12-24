@@ -1137,15 +1137,17 @@ def test_numeric_config_defaults_and_clamps_are_preserved():
     assert (negative.concurrency, negative.timeout_s, negative.max_retries) == (1, 5.0, 0)
 
 
-def test_retry_after_헤더에도_백오프_상한을_적용():
-    """"Retry-After: 3600" 한 줄이 워커를 한 시간 묶으면 번역이 멈춘 것처럼 보인다."""
+def test_백오프는_서버가_알려_준_시간을_따르고_없으면_지수로_는다():
+    """긴 Retry-After를 잘라 일찍 다시 보내면 같은 거절만 되풀이한다. 자동 대기의 총량은
+    _send가 _SERVER_WAIT_BUDGET_S로 묶는다(test_translate_rate_limit.py)."""
     c = OpenAICompatClient(_cfg())
-    assert c._backoff({"Retry-After": "3600"}, 0) == 30.0
-    assert c._backoff({"retry-after": "2"}, 0) == 2.0          # 상한 이하면 그대로 따른다
+    assert c._backoff({"Retry-After": "45"}, 0) == 45.0
+    assert c._backoff({"retry-after": "2"}, 0) == 2.0
     assert c._backoff({"Retry-After": "-5"}, 0) == 0.0         # 음수 방어
-    # HTTP-date 형식은 파싱 실패 → 지수 백오프로 폴백
-    assert c._backoff({"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"}, 1) == 3.0
-    assert c._backoff({}, 5) == 30.0                           # 지수 백오프 상한도 동일
+    assert c._backoff({"Retry-After": "Wed, 21 Oct 2026 07:28:30 GMT",
+                       "Date": "Wed, 21 Oct 2026 07:28:00 GMT"}, 1) == 30.0
+    assert c._backoff({"Retry-After": "나중에"}, 1) == 3.0      # 못 읽으면 지수 백오프
+    assert c._backoff({}, 5) == 30.0                           # 지수 백오프 상한
 
 
 @pytest.mark.parametrize("status", [400, 413, 422])

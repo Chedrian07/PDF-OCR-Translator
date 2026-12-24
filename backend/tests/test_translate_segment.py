@@ -11,7 +11,6 @@ from app.translate.segment import (
     join_list,
     layout_covers_unit,
     layout_line_map,
-    layout_line_sources,
     layout_units,
     map_unit_lines,
     settle_references,
@@ -262,15 +261,17 @@ def test_같은_원문의_상충_번역은_매핑하지_않는다():
     translated = [{"page": 1, "blocks": [
         {"type": "text", "content": "같은 줄."}, {"type": "text", "content": "동일한 줄."},
     ]}]
-    assert layout_line_map(source, translated) == {}
+    mapping = layout_line_map(source, translated)
+    assert mapping == {}
+    # 그 쪽의 유닛에는 그 쪽의 첫 번역을 쓴다
+    lines, runs = mapping.on_page(1)
+    assert map_unit_lines("Same line.", lines, runs=runs) == "같은 줄."
+    assert mapping.on_page(2)[0] == {}
     assert layout_line_map("깨진 값", translated) == {}
 
 
-def test_layout_line_sources_는_reconcile과_같은_필터를_쓴다():
-    """엔진의 2단 패스가 md 유닛 지연 여부를 판단하는 집합 — ref_text·다중 줄·
-    중복 원문은 layout_line_map이 매핑하지 않으므로 여기서도 제외한다."""
-    from app.translate.segment import layout_line_sources
-
+def test_원문을_그대로_넘기면_덮일_수_있는_줄을_준다():
+    """엔진의 2단 패스가 md 유닛 지연 여부를 판단하는 집합 — reconcile과 같은 필터를 쓴다."""
     pages = [
         {"page": 1, "blocks": [
             {"type": "text", "content": "Single line block."},
@@ -284,8 +285,10 @@ def test_layout_line_sources_는_reconcile과_같은_필터를_쓴다():
             {"type": "text", "content": "Duplicated line."},
         ]},
     ]
-    assert layout_line_sources(pages) == {"Single line block."}
-    assert layout_line_sources("깨진 값") == set()
+    assert set(layout_line_map(pages, pages)) == {
+        "Single line block.", "Multi line\nblock here.", "Duplicated line.",
+    }
+    assert layout_line_map("깨진 값", "깨진 값") == {}
 
 
 # ── 참고문헌 규칙 불일치 관측 (md heading 스윕 vs layout ref_text) ──────────
@@ -390,14 +393,10 @@ def test_불일치_표본은_블록당_한_건만_센다():
 
 def test_유닛_전체가_여러_줄_블록과_같으면_그_번역을_통째로_쓴다():
     """textlayer 잡의 저자 블록·여러 줄 문단 — 줄 매핑으로는 덮이지 않아 두 번 번역됐다."""
-    from app.translate.segment import layout_line_sources
-
     block = "Amir Zandieh\nGoogle Research\nzandieh@google.com"
     source = [{"page": 1, "blocks": [{"type": "text", "content": block}]}]
     translated = [{"page": 1, "blocks": [{"type": "text", "content":
                                           "Amir Zandieh\n구글 리서치\nzandieh@google.com"}]}]
-    assert block not in layout_line_sources(source)                   # 줄 매핑 후보는 아님
-    assert block in layout_line_sources(source, multiline=True)       # 유닛 매핑 후보
     mapping = layout_line_map(source, translated)
     assert map_unit_lines(block, mapping) == "Amir Zandieh\n구글 리서치\nzandieh@google.com"
     assert map_unit_lines("Amir Zandieh\nGoogle Research", mapping) is None   # 일부만 같으면 안 됨
@@ -434,11 +433,9 @@ def _page_one_pages(author_ko: str | None):
 
 
 def test_md_유닛의_연속_줄이_여러_줄_블록과_같으면_그_번역으로_덮는다():
-    from app.translate.segment import layout_covers_unit, layout_line_sources
-
     src = "\n".join(_PAGE_ONE)
     source, translated, final = _page_one_pages("아미르 잔디에\n구글 리서치\nzandieh@google.com")
-    assert layout_covers_unit(src, layout_line_sources(source, multiline=True))
+    assert layout_covers_unit(src, layout_line_map(source, source))
     mapped = map_unit_lines(src, layout_line_map(source, translated, final))
     assert mapped == "\n".join([
         "TurboQuant: 온라인 벡터 양자화", "아미르 잔디에", "구글 리서치", "zandieh@google.com",
@@ -450,7 +447,7 @@ def test_md_유닛의_연속_줄이_여러_줄_블록과_같으면_그_번역으
     assert lines[1:3] == ["아미르 잔디에 · 구글 리서치", "zandieh@google.com"] and len(lines) == 5
     # 묶음의 일부만 같으면(저자 블록의 두 줄) 덮지 않는다
     assert not layout_covers_unit(
-        "\n".join(_PAGE_ONE[:3]), layout_line_sources(source, multiline=True))
+        "\n".join(_PAGE_ONE[:3]), layout_line_map(source, source))
 
 
 def test_partial이면_덮이는_줄만_옮기고_나머지는_원문으로_둔다():
@@ -629,7 +626,7 @@ def test_CRLF_문서는_바이트까지_그대로다():
 def test_layout_블록의_CR도_md_줄과_같은_기준으로_읽는다():
     pages = [{"page": 1, "blocks": [{"type": "text", "content": "x line\ry line"}]}]
     assert [u.src for u in layout_units(pages)] == ["x line\ny line"]
-    assert layout_line_sources(pages, multiline=True) == {"x line\ny line"}
+    assert set(layout_line_map(pages, pages)) == {"x line\ny line"}
 
 
 def _reference_layout(kind: str = "ref_text") -> list:

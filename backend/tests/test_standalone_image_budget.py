@@ -77,6 +77,30 @@ def test_large_scan_keeps_every_page_image_by_shrinking_the_large_ones(dirs, mon
     assert notices == [] and 'role="status"' not in html   # 빠진 것이 없으면 안내도 없다
 
 
+def test_smaller_pages_stay_whole_next_to_large_ones(dirs, monkeypatch):
+    """큰 쪽을 줄이려고 고른 단계는 크기가 다른 쪽에 맞지 않는다 — 몫에 드는 작은 쪽까지 줄이거나 뺐다."""
+    sides = (2000, 2000, 1100, 700, 2000)                  # 1100은 두 단계(1000·1200) 사이
+    sizes = [_noise_png(dirs / "pages" / f"page_{n:04d}.png", side, n)
+             for n, side in enumerate(sides, 1)]
+    full = io.BytesIO()
+    with Image.open(dirs / "pages" / "page_0003.png") as image:
+        image.save(full, "JPEG", quality=85)
+    limit = full.tell()
+    assert min(sizes) > limit                              # 모든 쪽이 PNG로는 몫을 넘는다
+    monkeypatch.setattr(layout_mod, "_FACSIMILE_MAX_TOTAL_BYTES", limit * len(sides))
+    notices: list[str] = []
+
+    images = _inlined(_render(dirs, _pages(len(sides)), notices))
+
+    widths = []
+    for _kind, data in images:
+        with Image.open(io.BytesIO(data)) as image:
+            widths.append(image.width)
+    assert len(widths) == len(sides) and notices == []
+    assert widths[2:4] == [1100, 700]
+    assert max(widths[0], widths[1], widths[4]) < 2000
+
+
 def test_page_that_cannot_be_shrunk_becomes_text_with_a_notice_on_top(dirs, monkeypatch):
     size = _noise_png(dirs / "pages" / "page_0001.png", 600)
     (dirs / "pages" / "page_0002.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"x" * size)

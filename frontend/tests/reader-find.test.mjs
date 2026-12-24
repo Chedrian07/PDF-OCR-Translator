@@ -12,14 +12,16 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  closestSearchMatch, foldSearchText, htmlSearchText, searchMatches,
+  SEARCH_BREAK, foldSearchText, htmlSearchText, pairSearchMatches, searchMatches,
 } from '../js/core.js';
 import { el, state } from '../js/state.js';
 import {
-  READER_FIND_DELAY_MS, clearReaderFind, onReaderFindInput, onReaderFindKey, stepReaderFind,
+  READER_FIND_DELAY_MS, clearReaderFind, onReaderFindInput, onReaderFindKey, releaseReaderFindWindow,
+  stepReaderFind,
 } from '../js/reader-find.js';
 import {
-  highlightReaderSelection, renderRailPage, renderReaderDocument, resetReaderForJob,
+  highlightReaderSelection, onRailLateLayout, renderRailPage, renderReaderDocument, resetReaderForJob,
+  restoreReaderMeasureAnchor,
 } from '../js/reader.js';
 import { installFakeStorage, mount } from './helpers/fake-dom.mjs';
 import { alignment, setupReader } from './helpers/reader-setup.mjs';
@@ -49,14 +51,28 @@ test('searchMatches: 겹치지 않게 센다', () => {
   assert.deepEqual(searchMatches('abc', ''), []);
 });
 
-test('closestSearchMatch: 앞뒤 글자가 같은 자리를 고르고, 구별할 수 없으면 순서로 고른다', () => {
+test('pairSearchMatches: 앞뒤 글자가 같은 자리끼리, 구별할 수 없으면 순서대로 잇는다', () => {
+  const pair = (source, shown, needle) => pairSearchMatches(
+    shown, searchMatches(shown, needle), source, searchMatches(source, needle), needle.length,
+  );
   const source = 'the model is big. a model is small.';
-  const shown = 'extra model. a model is small. the model is big.';
-  const shownAt = searchMatches(shown, 'model');
-  assert.equal(closestSearchMatch(shown, shownAt, source, source.indexOf('model'), 0, 5), 2);
-  assert.equal(closestSearchMatch(shown, shownAt, source, source.lastIndexOf('model'), 1, 5), 1);
-  assert.equal(closestSearchMatch('x x x', [0, 2, 4], 'x x x', 2, 1, 1), 1);
-  assert.equal(closestSearchMatch('', [], source, 4, 0, 5), -1);
+  assert.deepEqual(pair(source, 'extra model. a model is small. the model is big.', 'model'), [2, 1]);
+  assert.deepEqual(pair('x x x', 'x x x', 'x'), [0, 1, 2]);
+  assert.deepEqual(pair(source, '', 'model'), [-1, -1]);
+});
+
+test('pairSearchMatches: 화면의 한 자리는 한 결과에만 잇고, 짝이 없으면 -1이다', () => {
+  const pair = (source, shown, needle) => pairSearchMatches(
+    shown, searchMatches(shown, needle), source, searchMatches(source, needle), needle.length,
+  );
+  assert.deepEqual(pair('first model here. second model there.', 'second model there.', 'model'), [-1, 0]);
+  assert.deepEqual(pair('first model here. second model there.', 'first model here.', 'model'), [0, -1]);
+  // 앞의 것이 빠지고 똑같은 글이 되풀이돼도 앞에서 뒤로 간다
+  const line = 'the very same model sentence is written here once more. ';
+  // 한 낱말뿐인 제목은 그 제목과, 경계를 적는 방식이 달라도 잇는다
+  const gap = `${SEARCH_BREAK} ${SEARCH_BREAK}`;
+  assert.deepEqual(pair(`a model.${gap}Model${gap}`, `${SEARCH_BREAK}Model`, 'odel'), [-1, 0]);
+  assert.deepEqual(pair(`intro model. ${line}${line}`, `${line}${line}`, 'model'), [-1, 0, 1]);
 });
 
 /* ---------------- 런타임 ---------------- */
@@ -206,6 +222,7 @@ test('표시는 본문 DOM을 바꾸지 않고, 하이라이트로 글자가 나
   assert.equal(target.textContent, 'Alpha model beta model');
   assert.equal(status(), '1 / 2');
   assert.equal(marked('reader-find-current').length, 1);
+  assert.deepEqual(marked('reader-find'), [['model', 1]], '나뉜 뒤의 글자 노드를 가리킨다');
 });
 
 test('페이지를 다시 그리면 결과 표시도 다시 칠한다', (t) => {
@@ -287,7 +304,9 @@ test('본문을 받기 전에 입력한 검색은 본문이 오면 센다. 새 �
   assert.equal(status(), '0 / 1', '저절로 온 본문으로 화면을 옮기지 않는다');
   stepReaderFind(1);
   assert.equal(status(), '1 / 1');
-  state.readerPages.orig = [{ page: 1, html: '<p>model model</p>' }];
+  state.readerPages.orig = [{
+    page: 1, html: '<section class="doc-page" data-page="1"><p>one model model</p></section>',
+  }];
   renderReaderDocument();
   assert.match(status(), /\/ 2$/);
 });
@@ -320,4 +339,64 @@ test('본문에는 있으나 좌표 카드에 없는 결과는 그렇다고 알�
   renderRailPage(1);
   assert.equal(status(), '1 / 1 · 카드에 없음');
   assert.equal(painted.size, 0);
+});
+
+test('카드가 같은 말의 일부만 실으면, 실리지 않은 결과는 다른 자리를 가리키지 않고 그렇다고 알린다', (t) => {
+  const { type, key, marked } = setup(t, ['first model here. second model there.']);
+  const [block] = state.readerAlignments.orig.get(1).blocks;
+  block.source = 'second model there.';
+  renderRailPage(1);
+  type('model');
+  assert.equal(status(), '1 / 2 · 카드에 없음');
+  assert.deepEqual(marked('reader-find-current'), []);
+  assert.deepEqual(marked('reader-find'), [['model', 1]]);
+  key('Enter');
+  assert.equal(status(), '2 / 2');
+  assert.deepEqual(marked('reader-find-current'), [['model', 1]]);
+});
+
+// 결과로 옮긴 뒤 좌표 카드·그림이 늦게 와 결과가 창 아래로 밀린 상황.
+function pushedBelow(t) {
+  const { doc, type } = setup(t, ['one model']);
+  const saved = Object.getOwnPropertyDescriptor(globalThis, 'innerHeight');
+  globalThis.innerHeight = 700;
+  t.after(() => {
+    if (saved) Object.defineProperty(globalThis, 'innerHeight', saved); else delete globalThis.innerHeight;
+  });
+  let top = 300;
+  doc.createRange = () => ({
+    setStart(node, offset) { this.startContainer = node; this.startOffset = offset; },
+    setEnd() {},
+    getBoundingClientRect: () => ({ top, bottom: top + 18, left: 0, right: 0, height: 18 }),
+  });
+  const shown = [];
+  el.readerContent.scrollIntoView = () => shown.push(top);
+  type('model');
+  assert.deepEqual(shown, [], '이미 보이는 결과는 작업 화면을 옮기지 않는다');
+  el.readerContent.scrollTop = 0;
+  top = 720;
+  return shown;
+}
+
+test('카드나 그림이 늦게 와 결과가 창 아래로 밀리면 레일과 작업 화면이 함께 따라간다', (t) => {
+  const shown = pushedBelow(t);
+  onRailLateLayout();
+  assert.equal(el.readerContent.scrollTop, 720);
+  assert.deepEqual(shown, [720]);
+});
+
+test('원문 면을 다시 잰 뒤에도 결과를 창 안에 둔다', (t) => {
+  const shown = pushedBelow(t);
+  state.readerBands = [{ page: 1, top: 0, height: 500 }];
+  restoreReaderMeasureAnchor({ page: 1, fraction: 0 });
+  assert.equal(el.readerContent.scrollTop, 720);
+  assert.deepEqual(shown, [720]);
+});
+
+test('옮겨 온 뒤 사용자가 화면을 움직였으면 작업 화면은 되돌리지 않는다', (t) => {
+  const shown = pushedBelow(t);
+  releaseReaderFindWindow();
+  onRailLateLayout();
+  assert.equal(el.readerContent.scrollTop, 720, '레일 안에서는 계속 따라간다');
+  assert.deepEqual(shown, []);
 });

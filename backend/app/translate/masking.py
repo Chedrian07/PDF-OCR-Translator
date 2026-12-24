@@ -1018,20 +1018,43 @@ _AUTHORS_RE = re.compile(
     rf"|{_FULL_NAME},\s*[A-Z]\.|(?:[A-Z]\.[ -]?)+{_FULL_NAME}(?:[,.]|\s+and\b)"
 )
 _ONE_AUTHOR_RE = re.compile(rf"{_FULL_NAME}\.\s")  # `OpenAI. GPT-4 technical report. 2023.`
-# 서지에 쓰는 꼴의 연도·쪽·식별자 — `(2020)`, `, 2020.`, `2017;30:59`. 문장 속 `in 2019`는 아니다
+# 서지에 쓰는 꼴의 연도·쪽·식별자 — `(2020)`, `, 2020.`, `2017;30:59`. 문장 속 `in 2019`나
+# 변경 이력의 `. Released 2019.`는 아니다
 _SOURCE_DATE_RE = re.compile(
-    r"[,.(]\s*(?:[A-Z][a-z]{2,8}\.?\s+(?:\d{1,2},\s*)?)?(?:19|20)\d{2}[a-z]?\s*(?:[).,;:]|\Z)"
+    r"[,.(]\s*(?:(?![A-Z][a-z]+ed\b)[A-Z][a-z]{2,8}\.?\s+(?:\d{1,2},\s*)?)?(?:19|20)\d{2}[a-z]?\s*(?:[).,;:]|\Z)"
     r"|\b(?:19|20)\d{2}\s*[;:]\s*\d|\barXiv\b|\bdoi\b|\bpp\.\s*\d"
 )
+# `May 2015`의 달 이름은 조동사가 아니다
 _STATEMENT_RE = re.compile(
-    r"\b(?:is|are|was|were|be|been|has|have|had|can|must|should|will|may|we|our|you|your|it"
-    r"|this|these|they|their)\b", re.I,
+    r"\b(?:may|(?i:is|are|was|were|be|been|has|have|had|can|must|should|will|we|our|you|your|it"
+    r"|this|these|they|their))\b"
 )
+# 저자로 시작하지만 문장인 글(`J. Smith and A. Doe contributed …`)과 변경 이력(`Version 1.0. …`)
+_WRITTEN_NAME = r"(?:(?:[A-Z]\.-?)+|[A-Z][\w'’-]*)(?:\s(?:(?:[A-Z]\.-?)+|[A-Z][\w'’-]*)){1,4}"
+_NOT_ENTRY_RE = re.compile(
+    rf"{_WRITTEN_NAME}(?:,\s*{_WRITTEN_NAME})*,?\s+(?:and|&)\s+{_WRITTEN_NAME}"
+    r"\s+(?!(?:eds?|et|in|of|on|for|with|to|from|at|by|van|von|de|der|den|di|da|del|la|le)\b)[a-z]{2,}"
+    r"|(?i:version|revision|release|rev\.|v\.?)\s*\d"
+)
+# 연도 없이 기관·표준 이름부터 적은 항목 — `ISO 4301-1:2016. Cranes: …`, `OpenAI. ChatGPT. https://…`
+_SOURCE_NAME_RE = re.compile(r"[A-Z][\w'’:/&.-]*(?:\s[A-Z\d][\w'’:/&.-]*){0,6}\.\s+\S")
+
+
+def _entry_body(text: str) -> str:
+    """목록 표시·번호를 뗀 글. 서지 항목일 수 없는 글이면 빈 문자열."""
+    body = _CITATION_MARK_RE.sub("", text, count=1)
+    return "" if _NOT_ENTRY_RE.match(body) else body
+
+
+def starts_citation(line: str) -> bool:
+    """서지 항목의 첫 줄인가 — 번호나 저자로 시작한다."""
+    mark = _CITATION_MARK_RE.match(line)[0]
+    return bool(mark.strip() or _AUTHORS_RE.match(line))
 
 
 def is_citation(text: str) -> bool:
     """서지 항목으로 시작하는 글인가 — 번호·저자·연도 표기의 모양으로 본다."""
-    body = _CITATION_MARK_RE.sub("", text, count=1)
+    body = _entry_body(text)
     if _looks_reference_list(text) or _CITATION_RE.match(body):
         return True
     if not _SOURCE_DATE_RE.search(body):
@@ -1044,16 +1067,21 @@ def is_citation(text: str) -> bool:
 
 def has_source_date(text: str) -> bool:
     """서지 꼴의 연도·식별자가 있고 문장의 동사·대명사는 없는 글 — 제목부터 적은 서지 항목."""
-    return bool(_SOURCE_DATE_RE.search(text)) and not _STATEMENT_RE.search(text)
+    return bool(_SOURCE_DATE_RE.search(_entry_body(text))) and not _STATEMENT_RE.search(text)
 
 
 def may_be_citation(text: str) -> bool:
     """서지 목록 안에 있을 때 서지로 볼 글인가 — 연도가 없는 항목(`… In press.`)과 쪽에 걸쳐 잘린
     항목은 남기고, 이어지는 본문 문단만 가른다."""
+    body = _entry_body(text)
     return (
-        not reads_like_prose(text) or bool(_SOURCE_DATE_RE.search(text))
-        or bool(_AUTHORS_RE.match(_CITATION_MARK_RE.sub("", text, count=1)))
+        not reads_like_prose(text) or bool(_SOURCE_DATE_RE.search(body)) or bool(_AUTHORS_RE.match(body))
     )
+
+
+def names_source(text: str) -> bool:
+    """이름 뒤에 마침표를 찍어 시작하고 문장의 동사·대명사는 없는 글 — 서지 항목 사이에 있을 때만 서지로 본다."""
+    return bool(_SOURCE_NAME_RE.match(_entry_body(text))) and not _STATEMENT_RE.search(text)
 
 
 def _name_line(line: str) -> bool:

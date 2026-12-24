@@ -48,6 +48,8 @@ from .fonts import (
     _SYSTEM_SANS_FONT_CANDIDATES,
     _balance_title_text,
     _document_font_resource_names,
+    _metrics_font,
+    _missing_glyphs,
     _portable_text_for_font,
     _resolve_font,
     _unique_font_resource_name,
@@ -71,6 +73,7 @@ from .spans import (
     _leading_bold_prefix,
     _listing_segments,
     _ownership_text,
+    _page_fields,
     _reflow_flattened_text,
     _source_span_matches_rect,
     _span_paint_order,
@@ -275,6 +278,16 @@ class _PageContext:
     # 블록이 소유한 인라인 수식 선(분수선·근호 윗선, `_PageVisuals.inline_rules`). 원문
     # 글리프와 같이 그 블록이 남을 때만 장애물이고, 교체되면 함께 지운다.
     owned_rules: dict = field(default_factory=dict)
+    # 원문을 지울 수 없어 번역을 넣지 않는 블록 — {블록 인덱스: 보존 사유}(_unerasable_blocks).
+    unerasable: dict = field(default_factory=dict)
+    # 양식 필드의 사각형과, 그 필드가 덮은 글자의 주인 — {블록 인덱스: {필드 인덱스}}.
+    fields: list = field(default_factory=list)
+    fields_over: dict = field(default_factory=dict)
+
+    def field_obstacles(self, block: int) -> list:
+        """이 블록이 비켜 갈 양식 필드 — 그 글자를 처음부터 덮고 있던 필드(투명한 버튼)는 뺀다."""
+        over = self.fields_over.get(block, ())
+        return [rect for index, rect in enumerate(self.fields) if index not in over]
 
     def drawing_obstacles(self, blocks: "set[int]", *, in_place: bool = False) -> list:
         """이 블록들이 피해야 할 벡터 도형 — 자기 글자 뒤에 깔린 도형은 뺀다.
@@ -297,6 +310,11 @@ class _PageContext:
         background = self.backgrounds.get(block)
         return None if background is None else background.bounds
 
+    def flow_zone(self, block: int) -> tuple:
+        """함께 흘릴 수 있는 블록끼리 같은 값 — 담긴 상자와 글자를 덮은 양식 필드."""
+        box = self.box_of(block)
+        return None if box is None else tuple(box), frozenset(self.fields_over.get(block, ()))
+
     def paint_of(self, block: int, spans) -> _TextPaint | None:
         """원문 span들의 글자색. 원문이 래스터 픽셀이면 밝은 덮개 위라 정하지 않는다(검정)."""
         return None if block in self.raster_blocks else _dominant_paint(spans)
@@ -317,12 +335,12 @@ class _PageContext:
         yield from self.raster_obstacles(self.cleared_indices | frozenset(exclude))
 
     def raster_obstacles(self, skip: "set[int] | frozenset[int]" = frozenset()):
-        """남는 래스터 원문 블록의 영역 — 스캔에는 장애물로 셀 span이 없다.
+        """남는 래스터·윤곽선 원문 블록의 영역 — 장애물로 셀 span이 없다.
 
         이게 없으면 스캔 페이지의 보존 블록(수식·표·머리말 픽셀)은 장애물이 아니어서
         번역이 그 위로 자라 겹쳐 찍힌다.
         """
-        for owner in self.raster_blocks:
+        for owner in (*self.raster_blocks, *self.unerasable):
             if owner in skip:
                 continue
             rect = self.block_rects[owner]
@@ -803,7 +821,9 @@ def _span_in_panel(span: _SourceSpan, panel: _Panel) -> bool:
     )
 
 
-def _block_backgrounds(page, ownership: dict, raster_blocks, visuals: _PageVisuals) -> dict:
+def _block_backgrounds(
+    page, ownership: dict, raster_blocks, visuals: _PageVisuals, backdrop: "_Backdrop",
+) -> dict:
     """블록마다 자기 원문보다 먼저 그려져 그 글자를 담은 도형 — {블록 인덱스: _BlockBackground}.
 
     블록의 글자를 (거의) 다 담은 도형은 그 블록의 상자다. 일부만 담은 도형(인라인 코드 바탕,
@@ -812,7 +832,6 @@ def _block_backgrounds(page, ownership: dict, raster_blocks, visuals: _PageVisua
     """
     if not visuals.panels:
         return {}
-    backdrop = _Backdrop(page)
     sideways = page.rotation in (90, 270)
     entries = sorted(
         (
@@ -1004,6 +1023,8 @@ def _reads_on(paint: _TextPaint, under) -> bool:
 
 # 렌더한 글자 픽셀이 글자색과 채널마다 이만큼 다를 수 있다.
 _INK_TOLERANCE = 0.1
+# 바탕과 구별되는 픽셀이 이보다 많으면 무언가 그려져 있다(본문 한 줄은 10% 이상).
+_INK_SHARE = 0.02
 
 
 class _Backdrop:
@@ -1022,24 +1043,11 @@ class _Backdrop:
         `ink`는 지금 그 자리에 있는 글자의 색 — 그 색의 픽셀은 바탕이 아니라 그 글자다. 다만
         절반을 넘으면 글자가 아니라 바탕이 그 색이다(흰 종이 위 흰 글자).
         """
-        fitz, zoom = quiet_fitz(), _RASTER_SAMPLE_DPI / 72.0
-        if not self._rendered:
-            self._rendered = True
-            try:
-                self._pixmap = self._page.get_pixmap(
-                    matrix=fitz.Matrix(zoom, zoom), colorspace=fitz.csRGB, alpha=False,
-                )
-            except Exception:  # noqa: BLE001 — 확인하지 못하면 원문 색을 믿는다
-                logger.warning("PDF 내보내기: 글자 바탕 렌더 실패 — 원문 색을 그대로 사용")
-        if self._pixmap is None:
-            return 0.0
-        clip = _sample_clip(fitz, self._page, region, zoom)
-        clip &= fitz.IRect(0, 0, self._pixmap.width, self._pixmap.height)
-        if clip.is_empty:
+        colors = self._colors(region)
+        if not colors:
             return 0.0
         hidden = total = own = own_hidden = 0
-        for color, count in self._pixmap.color_count(colors=True, clip=clip).items():
-            under = [component / 255 for component in color[:3]]
+        for under, count in colors:
             unread = 0 if _reads_on(paint, under) else count
             if ink is not None and all(
                 abs(base - own_color) <= _INK_TOLERANCE
@@ -1053,6 +1061,37 @@ class _Backdrop:
         if own > total:
             hidden, total = hidden + own_hidden, total + own
         return hidden / total
+
+    def has_ink(self, region) -> bool:
+        """`region`에 바탕(가장 흔한 색)과 뚜렷이 구별되는 것이 그려져 있는가. 렌더하지 못했으면 거짓."""
+        colors = self._colors(region)
+        if not colors:
+            return False
+        ground = max(colors, key=lambda item: item[1])[0]
+        ink = sum(count for color, count in colors if _contrast(color, ground) >= _MIN_CONTRAST)
+        return ink > sum(count for _color, count in colors) * _INK_SHARE
+
+    def _colors(self, region) -> list[tuple[list[float], int]]:
+        """`region`의 (색, 픽셀 수) 목록 — 렌더하지 못했거나 페이지 밖이면 비어 있다."""
+        fitz, zoom = quiet_fitz(), _RASTER_SAMPLE_DPI / 72.0
+        if not self._rendered:
+            self._rendered = True
+            try:
+                self._pixmap = self._page.get_pixmap(
+                    matrix=fitz.Matrix(zoom, zoom), colorspace=fitz.csRGB, alpha=False,
+                )
+            except Exception:  # noqa: BLE001 — 확인하지 못하면 원문 색을 믿는다
+                logger.warning("PDF 내보내기: 글자 바탕 렌더 실패 — 원문 색을 그대로 사용")
+        if self._pixmap is None:
+            return []
+        clip = _sample_clip(fitz, self._page, region, zoom)
+        clip &= fitz.IRect(0, 0, self._pixmap.width, self._pixmap.height)
+        if clip.is_empty:
+            return []
+        return [
+            ([component / 255 for component in color[:3]], count)
+            for color, count in self._pixmap.color_count(colors=True, clip=clip).items()
+        ]
 
 
 # ── 인라인 수식 선 ────────────────────────────────────────────────────────────
@@ -1304,6 +1343,85 @@ def _raster_backed_blocks(block_rects, oblocks, source_records, visuals) -> froz
     return frozenset(out)
 
 
+# 원문을 지울 수 없어 남기는 블록·표 칸의 보존 사유 → 리포트 문구(쪽마다 한 줄로 모은다).
+_UNERASABLE_WARNINGS = {
+    "form_field": "양식 필드의 값이거나 필드와 겹친 글자 {}개는 번역하지 않음 — 원문 보존",
+    "outlined_text": "글자가 윤곽선(도형)이나 그림으로 그려져 지울 수 없는 블록·표 칸 {}개 — 원문 보존",
+}
+
+
+def _settle_field_spans(ownership: dict, unowned: list, oblocks) -> set[int]:
+    """양식 필드의 값을 원문으로 읽은 블록 인덱스.
+
+    필드 옆에서 상자만 겹친 블록이 받은 필드 글자는 주인 없는 글자로 돌린다.
+    """
+    held = set()
+    for index, spans in ownership.items():
+        values = [span for span in spans if span.field]
+        if not values:
+            continue
+        content = _ownership_text(oblocks[index].get("content"))
+        if len(values) == len(spans) or any(
+            text and text in content for text in (_ownership_text(span.text) for span in values)
+        ):
+            held.add(index)
+        else:
+            ownership[index] = [span for span in spans if not span.field]
+            unowned.extend(values)
+    return held
+
+
+def _fields_over_blocks(oblocks, ownership: dict, fields) -> dict[int, set[int]]:
+    """블록의 글자를 통째로(표는 어느 글자라도) 덮은 양식 필드 — {블록 인덱스: {필드 인덱스}}."""
+    out: dict[int, set[int]] = {}
+    for index, spans in ownership.items() if fields else ():
+        rects = [span.rect for span in spans if not span.field]
+        covers = any if oblocks[index].get("type") == "table" else all
+        if rects:
+            out[index] = {
+                number for number, field_rect in enumerate(fields)
+                if covers(field_rect.contains(rect) for rect in rects)
+            }
+    return out
+
+
+def _unerasable_blocks(
+    block_rects, oblocks, source_records, ownership, raster_blocks, fields, field_blocks,
+    backdrop: _Backdrop,
+) -> dict[int, str]:
+    """원문을 지울 수 없어 번역을 넣지 않는 블록 — {블록 인덱스: 보존 사유}.
+
+    필드 값은 annotation이고, 보이는 글자도 스캔 바탕도 없는데 무언가 그려져 있으면 그 원문은
+    벡터 윤곽선이거나 그림의 일부다. 번역을 넣으면 그대로 남은 원문과 겹치거나 뒤섞인다.
+    """
+    out: dict[int, str] = {}
+    for index, (rect, block) in enumerate(zip(block_rects, oblocks)):
+        if (
+            rect is None
+            or str(block.get("type") or "") not in _REPLACEABLE_TYPES
+            or not str(block.get("content") or "").strip()
+        ):
+            continue
+        if index in field_blocks:
+            out[index] = "form_field"
+        elif index not in raster_blocks and (
+            any(span.visible for span in ownership[index])
+            or any(
+                span.visible and _source_span_matches_rect(span, rect) for span in source_records
+            )
+            or not backdrop.has_ink(rect)
+        ):
+            continue
+        elif not _FILL_IN_RE.search(str(block["content"])) and any(
+            _rect_overlap_area(rect, field_rect) >= rect.width * rect.height / 2
+            for field_rect in fields
+        ):
+            out[index] = "form_field"        # 필드가 덮은 스캔·윤곽선 — 'City: ____'의 빈 줄은 빼고
+        elif index not in raster_blocks:
+            out[index] = "outlined_text"
+    return out
+
+
 def _align_to_baseline(page, plan: _TextFitPlan, baseline, cell_rect, avoid) -> _TextFitPlan:
     """한 줄 계획을 원문 줄의 baseline(표시 공간 y)으로 옮긴다.
 
@@ -1406,6 +1524,24 @@ def _plan_table_block(
                 f"p{ctx.pno}: 표 셀 격자 추정 실패(원문 검색 불일치) — 원문 표 보존"
             )
             return []
+        if changed and not any(
+            span.visible and _source_span_matches_rect(span, table_rect)
+            for span in ctx.source_records
+        ) and any(ctx.analysis["backdrop"].has_ink(cell_rects[index]) for index in changed):
+            result.keep("outlined_text", len(changed))
+            result.specialist_kept["table"] = result.specialist_kept.get("table", 0) + 1
+            return []
+    in_field = set()
+    for index in changed if ctx.fields else ():
+        in_cell = [
+            span for span in ctx.source_records
+            if cell_rects[index].contains((span.rect.tl + span.rect.br) / 2)
+        ]
+        if any(span.field for span in in_cell) or _fields_on_text(ctx, block_index, in_cell):
+            in_field.add(index)
+    if in_field:
+        result.keep("form_field", len(in_field))
+        changed = [index for index in changed if index not in in_field]
     table_targets: list[_Replacement] = []
     changed_cell_specs = [
         (index, old_cells[index], new_cells[index], cell_rects[index]) for index in changed
@@ -1426,6 +1562,7 @@ def _plan_table_block(
             for rect in cell_zone
         )
     ]
+    table_avoid.extend(ctx.field_obstacles(block_index))
     if raster_grid is not None:
         # 스캔 표에는 span이 없다 — 남는 원문은 바뀌지 않은 셀의 글자 픽셀과 괘선이다.
         changed_set = set(changed)
@@ -1610,6 +1747,9 @@ def _plan_text_block(
         )
         result.warnings.append(f"p{ctx.pno}: 그림 위 텍스트 — 원문 보존")
         return None
+    if block_index in ctx.unerasable:
+        result.keep(ctx.unerasable[block_index])
+        return None
     fs_cqw = ob.get("fs") or tb.get("fs") or _estimated_fs_cqw(ctx, block_type, ob) or 1.8
     base_pt = min(_MAX_FONT_PT, max(
         _MIN_FONT_PT, fs_cqw / 100 * ctx.page.rect.width))
@@ -1623,6 +1763,21 @@ def _plan_text_block(
         block_fontfile, block_fontname = ctx.fonts.serif_ff, ctx.fonts.serif_name
     new = _normalize_inline_spacing(new)
     new = _portable_text_for_font(new, block_fontfile)
+    covering = _fields_on_text(ctx, block_index, ctx.source_ownership.get(block_index, []))
+    if covering:
+        # '성명: ______'의 밑줄 위에 얹은 필드 — 번역해도 필드 밑에 밑줄만 놓일 때만 바꾼다.
+        # 자리를 옮기면 라벨이 어느 필드의 것인지 알 수 없게 된다.
+        label = _FILL_IN_RE.sub("", new)
+        width = _metrics_font(block_fontfile, block_fontname).text_length(label, fontsize=base_pt)
+        if "\n" in label or width > min(covering.values()):
+            result.keep("form_field")
+            return None
+        ctx.fields_over.setdefault(block_index, set()).update(covering)
+    room = _beside_fields(ctx, block_index, rect)
+    if room.x0 > rect.x0 or room.y0 > rect.y0 or room.y1 < rect.y1:
+        new = new.lstrip(_CHECK_MARKS) or new
+    if room.x1 < rect.x1 and block_index in ctx.raster_blocks:
+        new = _FILL_IN_RE.sub("", new) or new    # 필드 밑의 밑줄은 덮지 않아 스캔에 남아 있다
     if block_type != "title":
         new = _protect_trailing_words(new)
     if block_type == "title":
@@ -1697,6 +1852,7 @@ def _plan_text_block(
             for span in spans
         )
         listing_avoid.extend(ctx.image_regions)
+        listing_avoid.extend(ctx.field_obstacles(block_index))
         listing_avoid.extend(ctx.drawing_obstacles({block_index}, in_place=True))
         # 줄 단위 조판은 인라인 수식 선을 지우지 않는다 — 예전처럼 모두 피한다.
         listing_avoid.extend(_all_owned_rules(ctx))
@@ -1731,7 +1887,7 @@ def _plan_text_block(
         block_index,
         block_type,
         new,
-        rect,
+        room,
         base_pt,
         block_fontname,
         block_fontfile,
@@ -1747,6 +1903,61 @@ def _plan_text_block(
         listing_dropped,
         ctx.paint_of(block_index, owned_records),
     )
+
+
+# 양식 필드와 그 옆 글자 사이에 남길 간격.
+_FIELD_GAP_PT = 1.0
+_FIELD_RASTER_GAP_PT = 3.0
+# 라벨 앞의 체크 상자를 글자로 읽은 것 — 상자가 그대로 남으므로 번역문에는 찍지 않는다.
+_CHECK_MARKS = "☐☑☒□■✓✔✗✘ "
+# 필드가 놓일 자리를 그린 줄 끝의 글자('성명: ______').
+_FILL_IN_RE = re.compile(r"\s*(?:_{3,}|[.…·]{3,})\s*$")
+
+
+def _beside_fields(ctx: _PageContext, block_index: int, rect):
+    """블록 사각형에서 원문 글자의 옆·위아래에 걸친 양식 필드(라벨 앞의 체크 상자)를 뺀 자리."""
+    spans = ctx.source_ownership.get(block_index, [])
+    if spans:
+        ink = _union_rect(span.rect for span in spans)
+        gap = _FIELD_GAP_PT
+    else:                                    # 글자가 픽셀이면 블록 가운데를 글자로 본다
+        middle = (rect.tl + rect.br) / 2
+        ink, gap = ctx.fitz.Rect(middle, middle), _FIELD_RASTER_GAP_PT
+    room = +rect
+    for field_rect in ctx.field_obstacles(block_index):
+        if not field_rect.intersects(room):
+            continue
+        center = (field_rect.tl + field_rect.br) / 2
+        # 글자가 span이면 원문이 시작하던 자리에 맞춘다.
+        if center.x <= ink.x0:
+            room.x0 = max(room.x0, field_rect.x1 + gap, ink.x0 if spans else room.x0)
+        elif center.x >= ink.x1:
+            room.x1 = min(room.x1, field_rect.x0 - gap)
+        elif center.y <= ink.y0:
+            room.y0 = max(room.y0, field_rect.y1 + gap)
+        elif center.y >= ink.y1:
+            room.y1 = min(room.y1, field_rect.y0 - gap)
+    return rect if room.is_empty else room
+
+
+def _fields_on_text(ctx: _PageContext, block_index: int, spans) -> dict[int, float]:
+    """블록의 이 글자들 일부를 덮은 필드 — {필드 인덱스: 화면에서 글자가 시작한 곳부터 필드까지의 거리}."""
+    matrix = ctx.page.rotation_matrix if ctx.page.rotation else None
+    out: dict[int, float] = {}
+    if not ctx.fields:
+        return out
+    for span in spans:
+        shown = _shown_rect(span.rect, matrix)
+        middle = (shown.y0 + shown.y1) / 2
+        for index, field_rect in enumerate(ctx.fields):
+            if index in ctx.fields_over.get(block_index, ()):
+                continue
+            field_shown = _shown_rect(field_rect, matrix)
+            covered = min(shown.x1, field_shown.x1) - max(shown.x0, field_shown.x0)
+            if field_shown.y0 < middle < field_shown.y1 and covered > span.size / 2:
+                room = field_shown.x0 - shown.x0
+                out[index] = min(room, out.get(index, room))
+    return out
 
 
 def _listing_dropped_lines(old: str, new: str, segments) -> int:
@@ -1880,6 +2091,10 @@ def _plan_page_targets(ctx: _PageContext, result: PdfExportResult):
         )
         if candidate is not None:
             flow_candidates.append(candidate)
+    result.warnings.extend(
+        f"p{ctx.pno}: {text.format(result.kept_reasons[reason])}"
+        for reason, text in _UNERASABLE_WARNINGS.items() if reason in result.kept_reasons
+    )
     return targets, flow_candidates, repeated_scheme_link_rects
 
 
@@ -1950,22 +2165,21 @@ class _DisplaySpace:
 
 
 def _shown_flow_components(
-    space: _DisplaySpace | None, candidates: list[_FlowCandidate], box_of,
+    space: _DisplaySpace | None, candidates: list[_FlowCandidate], zone_of,
 ):
     """`_flow_components`를 화면 기준으로 — 같은 단·위아래 이웃은 화면에서 정한다.
 
-    한 흐름은 같은 상자(`box_of(블록 인덱스)`) 안의 블록끼리만 이룬다 — 흐름은 장애물과 자랄 수
+    한 흐름은 같은 구역(`zone_of(블록 인덱스)`)의 블록끼리만 이룬다 — 흐름은 장애물과 자랄 수
     있는 범위를 함께 쓴다.
     """
     shown = (
         candidates if space is None else [space.candidate(candidate) for candidate in candidates]
     )
     original = {id(item): candidate for item, candidate in zip(shown, candidates)}
-    by_box: dict = {}
+    by_zone: dict = {}
     for item in shown:
-        box = box_of(item.block_index)
-        by_box.setdefault(None if box is None else tuple(box), []).append(item)
-    components = [component for items in by_box.values() for component in _flow_components(items)]
+        by_zone.setdefault(zone_of(item.block_index), []).append(item)
+    components = [component for items in by_zone.values() for component in _flow_components(items)]
     components.sort(key=lambda component: (component[0].rect.y0, component[0].rect.x0))
     return [[original[id(item)] for item in component] for component in components]
 
@@ -2013,12 +2227,13 @@ def _plan_flow_components(
 ) -> None:
     # 일반 텍스트는 페이지에서 모두 수집한 뒤 같은 단의 인접 블록을
     # 원자적으로 reflow한다. 이 단계 전에는 어떤 원문도 redaction하지 않는다.
-    for component in _shown_flow_components(space, flow_candidates, ctx.box_of):
+    for component in _shown_flow_components(space, flow_candidates, ctx.flow_zone):
         component_indices = {candidate.block_index for candidate in component}
         fixed_rects = [span.rect for span in ctx.unowned_source]
         # 이번 패스에서 지워질 블록의 원문은 장애물이 아니다 — 남을 블록만 센다.
         fixed_rects.extend(ctx.obstacle_spans(exclude=component_indices))
         fixed_rects.extend(ctx.image_regions)
+        fixed_rects.extend(ctx.field_obstacles(component[0].block_index))
         fixed_rects.extend(
             target.plan.ink_rect
             for target in targets
@@ -2644,6 +2859,8 @@ def _subtract_rect(fitz, rect, hole) -> list:
 # 자리(예: 캡션 덮개가 그림 bbox 옆으로 삐져나온 1.6pt 띠)라 블록 자신의 글자가 아니라
 # 이웃의 가장자리 픽셀(눈금 라벨 끝 등)만 지운다.
 _RASTER_ERASE_MIN_PIECE_PT = 2 * _RASTER_ERASE_PAD_PT + 0.01
+# 스캔에 인쇄된 상자의 테두리가 그 위의 양식 필드보다 바깥에 놓이는 거리.
+_FIELD_BORDER_PT = 1.5
 
 
 def _raster_erase_regions(ctx: _PageContext, targets) -> tuple[list, set[int]]:
@@ -2680,6 +2897,11 @@ def _raster_erase_regions(ctx: _PageContext, targets) -> tuple[list, set[int]]:
             )
             if keep_out.x1 > keep_out.x0 and keep_out.y1 > keep_out.y0:
                 protected.append((index, keep_out))
+    # 필드의 테두리는 흔히 스캔에 인쇄된 상자다 — 필드보다 조금 크다.
+    protected.extend(
+        (-1, field_rect + (-_FIELD_BORDER_PT, -_FIELD_BORDER_PT, _FIELD_BORDER_PT, _FIELD_BORDER_PT))
+        for field_rect in ctx.fields
+    )
     regions: list = []
     uncovered: set[int] = set()
     seen: set[tuple] = set()
@@ -2899,6 +3121,8 @@ def _insert_page_targets(page, targets, result: PdfExportResult) -> None:
             target.bold_prefix,
             target.paint,
         )
+        for char in _missing_glyphs(target.text, target.fontname, target.fontfile):
+            result.missing_glyphs.setdefault(char, set()).add(page.number + 1)
         result.replaced += 1
         if target.plan.expanded:
             result.relocated += 1
@@ -3020,7 +3244,8 @@ def _plan_until_consistent(base_ctx: _PageContext, result: PdfExportResult):
     cleared = frozenset(
         index
         for index in _optimistically_cleared(base_ctx.oblocks, base_ctx.tblocks)
-        if not _raster_block_looks_vertical(base_ctx, index, base_ctx.oblocks[index])
+        if index not in base_ctx.unerasable
+        and not _raster_block_looks_vertical(base_ctx, index, base_ctx.oblocks[index])
     )
     targets: list[_Replacement] = []
     links: list[object] = []
@@ -3056,6 +3281,14 @@ def _plan_until_consistent(base_ctx: _PageContext, result: PdfExportResult):
     return targets, links
 
 
+def _user_unit(fitz, page) -> float:
+    """페이지의 /UserUnit 배율. PyMuPDF는 rect·글자 좌표에만 곱하고 리댁션·삽입에는 곱하지 않는다."""
+    mu = fitz.mupdf
+    page_obj = mu.pdf_load_object(mu.pdf_document_from_fz_document(page.parent.this), page.xref)
+    value = mu.pdf_dict_gets(page_obj, "UserUnit")
+    return mu.pdf_to_real(value) if mu.pdf_is_number(value) else 1.0
+
+
 def _process_page(
     fitz, page, pno, tpage, opage, fonts, result, misregistered=None,
 ) -> None:
@@ -3075,6 +3308,19 @@ def _process_page(
             "PDF 내보내기: p%d 레이아웃이 p%d와 일치(%.2f vs %.2f) — 페이지 미수정",
             pno, elsewhere, score, mine,
         )
+        return
+
+    unit = _user_unit(fitz, page)
+    if unit != 1.0:
+        skipped = sum(
+            str(block.get("type") or "") in _REPLACEABLE_TYPES | _PRESERVE_TYPES | {"table"}
+            for block in tpage.get("blocks", [])
+        )
+        if skipped:
+            result.keep("page_user_unit", skipped, page=pno)
+            result.warnings.append(
+                f"p{pno}: 페이지 배율(UserUnit {unit:g})을 지원하지 않아 이 페이지는 건너뜀 — 원문 보존"
+            )
         return
 
     _hide_visible_link_borders(page)
@@ -3101,15 +3347,24 @@ def _process_page(
         image_infos=image_infos, source_records=source_records,
     )
     raster_blocks = _raster_backed_blocks(block_rects, oblocks, source_records, visuals)
+    backdrop = _Backdrop(page)
+    field_blocks = _settle_field_spans(source_ownership, unowned_source, oblocks)
+    fields = [rect for rect, _is_mark in _page_fields(fitz, page)]
     base_ctx = _PageContext(
         fitz, page, pno, aspect, oblocks, tblocks, block_rects,
         source_records, source_ownership, unowned_source, ambiguous_blocks,
         visuals.image_regions, fonts,
         drawing_visuals=visuals.drawing_rects,
-        backgrounds=_block_backgrounds(page, source_ownership, raster_blocks, visuals),
+        backgrounds=_block_backgrounds(page, source_ownership, raster_blocks, visuals, backdrop),
         raster_blocks=raster_blocks,
-        analysis={"horizontal_segments": visuals.horizontal_segments},
+        analysis={"horizontal_segments": visuals.horizontal_segments, "backdrop": backdrop},
         owned_rules=visuals.inline_rules,
+        unerasable=_unerasable_blocks(
+            block_rects, oblocks, source_records, source_ownership, raster_blocks, fields,
+            field_blocks, backdrop,
+        ),
+        fields=fields,
+        fields_over=_fields_over_blocks(oblocks, source_ownership, fields),
     )
     try:
         targets, repeated_scheme_link_rects = _plan_until_consistent(base_ctx, result)
@@ -3399,6 +3654,7 @@ def _build_translated_pdf(job_dir: Path, lang: str, *, fontfile: str, output_dir
         finally:
             doc.close()
 
+    result.warn_missing_glyphs()
     if result.warnings:
         for w in result.warnings[:5]:
             logger.warning("PDF 내보내기: %s", w)

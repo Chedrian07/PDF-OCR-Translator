@@ -7,12 +7,15 @@ compose 스레딩 누락은 컨테이너 배포 후에야, 빌드 핀 해제는 
 """
 
 import importlib.util
+import json
 import os
 import posixpath
 import re
 import subprocess
 import sys
+import threading
 import tomllib
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
@@ -78,7 +81,7 @@ _ENV_KEY_RE = re.compile(r'"([A-Z][A-Z0-9_]{3,})"')
 
 # .env.example에 적지 않는 키 — 운영자가 조정할 대상이 아니다.
 NOT_OPERATOR_KNOBS = {
-    "OCR_TEST_MODE", "OCR_NGRAM_HOST",
+    "OCR_TEST_MODE",
     "DATA_DIR",     # Dockerfile ENV(/data) + compose 볼륨이 정한다
     "FRONTEND_DIR", # 이미지 안 경로 — 리포 상대 탐색이 기본
     "FAKE_DELAY",   # FakeEngine 전용(테스트/데모)
@@ -167,6 +170,137 @@ def test_max_length_only_where_a_consumer_exists(compose):
     for svc in ("ocr-cpu", "ocr-cuda"):
         assert "MAX_LENGTH" in compose["services"][svc]["environment"]
     assert "MAX_LENGTH" not in compose["services"]["unlimited-ocr2"]["environment"]
+
+
+@pytest.mark.parametrize(("svc", "image"), [
+    ("ocr-cpu", "${OCR_WEB_IMAGE:-unlimited-ocr-web:cpu}"),
+    ("ocr-cuda", "${OCR_CUDA_WEB_IMAGE:-unlimited-ocr-web:cuda}"),
+    ("unlimited-ocr2", "${OCR_SGLANG_IMAGE:-unlimited-ocr2-sglang:0.5.20.dev13-g75b9b06b02-ocr1}"),
+])
+def test_image_names_can_be_replaced_without_an_override_file(compose, svc, image):
+    """배포된 이미지(GHCR·오프라인 tar.gz)를 재태깅 없이 쓴다 — 기본값은 로컬 빌드 이름 그대로."""
+    assert compose["services"][svc]["image"] == image
+
+
+@pytest.mark.parametrize("svc", (*BACKEND_SERVICES, "unlimited-ocr2"))
+def test_hub_offline_switch_reaches_every_process_that_downloads_the_model(compose, svc):
+    """.env의 HF_HUB_OFFLINE=1이 컨테이너에서 조용히 무시되면 폐쇄망에서도 허브에 접속한다."""
+    assert compose["services"][svc]["environment"]["HF_HUB_OFFLINE"] == "${HF_HUB_OFFLINE:-0}"
+
+
+def _run_healthcheck(spec: dict, port: int) -> int:
+    kind, python, *args = spec["test"]
+    assert (kind, python) == ("CMD", "python"), "모델 이미지에는 curl이 없다"
+    assert any("127.0.0.1:10000/ready" in a for a in args), args
+    args = [a.replace("127.0.0.1:10000", f"127.0.0.1:{port}") for a in args]
+    # Docker 클라이언트 설정의 프록시는 컨테이너 env로 들어온다 — 루프백 확인이 프록시를 타면 안 된다
+    env = {**os.environ, "HTTP_PROXY": "http://127.0.0.1:9", "http_proxy": "http://127.0.0.1:9"}
+    env = {k: v for k, v in env.items() if k.lower() != "no_proxy"}
+    return subprocess.run([sys.executable, *args], env=env, capture_output=True, timeout=60).returncode
+
+
+def test_model_service_reports_healthy_only_when_it_is_ready(compose):
+    """`docker compose ps`가 다운로드·로드 중이거나 멈춘 모델 서비스를 정상처럼 보이지 않게 한다."""
+    spec = compose["services"]["unlimited-ocr2"].get("healthcheck")
+    assert spec, "unlimited-ocr2에 healthcheck가 없다"
+    status = {"code": 503}
+    paths = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            paths.append(self.path)
+            self.send_response(status["code"])
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+    try:
+        assert _run_healthcheck(spec, port) != 0, "준비 전(503)인데 정상으로 판정한다"
+        status["code"] = 200
+        assert _run_healthcheck(spec, port) == 0
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+    assert _run_healthcheck(spec, port) != 0, "닫힌 포트를 정상으로 판정한다"
+    # /health·/health_generate는 추론을 한 번 돌린다 — 확인마다 GPU를 쓰지 않는다
+    assert set(paths) == {"/ready"}
+    # 첫 기동의 모델 다운로드를 '비정상'으로 표시하지 않는다 (웹 이미지 HEALTHCHECK와 같은 값)
+    assert spec["start_period"] == "30m"
+    # 웹은 준비될 때까지 스스로 기다린다 — 기동을 healthy에 묶으면 첫 다운로드 내내 웹이 뜨지 않는다
+    assert compose["services"]["ocr-cuda"]["depends_on"] == ["unlimited-ocr2"]
+
+
+def test_model_service_limits_are_adjustable_and_off_by_default(compose):
+    """필요한 메모리를 아무도 재지 않았다 — 0(상한 없음)이 기본이고 운영자만 켠다."""
+    limits = compose["services"]["unlimited-ocr2"]["deploy"]["resources"]["limits"]
+    assert limits == {
+        "memory": "${OCR_SGLANG_MEM_LIMIT:-0}", "pids": "${OCR_SGLANG_PIDS_LIMIT:-0}",
+    }
+
+
+# ─────────────────── .env.example 안내 ───────────────────
+
+_EXAMPLE_KEY_LINE = re.compile(r"^#\s*([A-Z][A-Z0-9_]+)=(.*)$")
+
+
+def _env_example_entries() -> dict[str, tuple[str, str]]:
+    """키 → (예시 값, 안내문). 안내문 = 바로 위의 설명 주석(키 묶음이 나눠 쓴다) + 아래 들여쓴 설명."""
+    entries: dict[str, tuple[str, str]] = {}
+    lines = (REPO / ".env.example").read_text(encoding="utf-8").splitlines()
+    for i, line in enumerate(lines):
+        m = _EXAMPLE_KEY_LINE.match(line)
+        if not m:
+            continue
+        above, j = [], i - 1
+        while j >= 0 and _EXAMPLE_KEY_LINE.match(lines[j]):
+            j -= 1
+        while j >= 0 and re.match(r"#(?!  )", lines[j]) and not _EXAMPLE_KEY_LINE.match(lines[j]):
+            above.insert(0, lines[j])
+            j -= 1
+        below, j = [], i + 1
+        while j < len(lines) and lines[j].startswith("#  "):
+            below.append(lines[j])
+            j += 1
+        entries[m.group(1)] = (m.group(2), "\n".join(above + below))
+    return entries
+
+
+def test_env_example_says_docker_is_exposed_by_default(compose):
+    """주석 처리된 루프백 값을 기본값으로 읽으면 무인증 서비스가 망에 열린 채 뜬다."""
+    entries = _env_example_entries()
+    ports = "".join(str(p) for p in compose["services"]["ocr-cpu"]["ports"])
+    exposed = re.search(r"\$\{BIND_HOST:-([^}]+)\}", ports).group(1)
+    for key in ("BIND_HOST", "ALLOWED_HOSTS"):
+        note = entries[key][1]
+        assert "Docker" in note and exposed in note and "*" in note, f"{key}: {note!r}"
+
+
+def test_env_example_labels_keys_docker_ignores():
+    """compose가 넘기지 않는 키를 표시 없이 두면 Docker 사용자가 적용된 줄로 안다."""
+    text = "".join(
+        (REPO / name).read_text(encoding="utf-8")
+        for name in ("docker-compose.yml", "compose.ollama.yaml")
+    )
+    passed = set(re.findall(r"\$\{([A-Z][A-Z0-9_]*)", text))
+    entries = _env_example_entries()
+    passed |= {key for key in entries if key.startswith("COMPOSE_")}  # compose가 직접 읽는다
+    native = sorted(set(entries) - passed)
+    assert "DATA_DIR" in native, native
+    unlabeled = [k for k in native if "네이티브" not in entries[k][1]]
+    assert not unlabeled, f"네이티브 실행 전용 표시가 없는 키: {unlabeled}"
+    mislabeled = [k for k in entries if k in passed and "네이티브 실행 전용" in entries[k][1]]
+    assert not mislabeled, f"Docker에서도 듣는 키를 네이티브 전용으로 적었다: {mislabeled}"
+
+
+def test_env_example_cpu_threads_matches_the_default(compose):
+    default = compose["services"]["ocr-cpu"]["environment"]["OCR_CPU_THREADS"]
+    assert default == f"${{OCR_CPU_THREADS:-{_env_example_entries()['OCR_CPU_THREADS'][0]}}}"
 
 
 # ─────────────────── 네이티브 빌드 의존성 고정 ───────────────────
@@ -279,6 +413,28 @@ def test_backend_native_job_exercises_the_installed_native_path(ci):
     assert "uv run" not in after_install, "설치 후 uv run 재동기화에 운을 맡기고 있다"
 
 
+def test_every_ci_job_has_a_time_limit(ci):
+    """멈춘 테스트가 GitHub 기본 상한(6시간)까지 러너와 릴리스 대기를 붙잡지 않게 한다."""
+    limits = {name: job.get("timeout-minutes") for name, job in ci["jobs"].items()}
+    assert not [name for name, minutes in limits.items() if not minutes], limits
+    # release.yml은 이 커밋의 CI를 90분까지 기다린다 — 그 안에 결론이 나야 한다
+    assert max(limits.values()) < 90, limits
+
+
+@pytest.mark.parametrize("name", ("backend", "backend-native"))
+def test_backend_jobs_run_the_whole_suite_in_parallel(ci, name):
+    """병렬화로 테스트가 빠지면 안 된다 — 경로·-k·-m 선택 없이 전체를 파일 단위로 나눈다.
+
+    같은 파일의 테스트는 모듈 전역(PDF 슬롯 등)을 공유하므로 한 워커에 모은다(loadfile).
+    """
+    script = _job_script(ci["jobs"][name])
+    line = next(ln for ln in script.splitlines() if re.search(r"pytest .*--dist", ln))
+    args = line.rsplit("pytest ", 1)[1].split()
+    assert args[:5] == ["-n", "auto", "--dist", "loadfile", "--durations=25"], line
+    assert all(a.startswith("--cov") for a in args[5:]), f"일부만 고르는 인자: {line}"
+    assert "pytest-xdist" in script
+
+
 # ─────────────────── 하네스 작업 디렉터리 격리 ───────────────────
 
 def test_work_lock_blocks_a_concurrent_run(tmp_path):
@@ -380,9 +536,10 @@ def test_protected_token_count_uses_the_real_masker():
 # CPU 스택 실측으로 검증한 하드닝이 새 서비스 추가·리팩터에서 조용히 빠지지 않게 한다.
 
 ALL_COMPOSE_SERVICES = (*BACKEND_SERVICES, "unlimited-ocr2")
-# 같은 CPU 이미지를 쓰는 백엔드 — 쓰기 경로가 /data·/tmp뿐임을 실측했다(read_only 대상).
-# ocr-cuda·sidecar는 GPU 호스트에서 검증하기 전까지 read_only를 걸지 않는다.
-READ_ONLY_SERVICES = ("ocr-cpu",)
+# 같은 CPU 이미지를 쓰는 백엔드 — 쓰기 경로가 /data·/tmp뿐이다(read_only 대상). ocr-cuda도
+# GPU를 직접 쓰지 않고 HTTP로 모델 서비스를 부른다. unlimited-ocr2는 드라이버 JIT·컴파일
+# 캐시 쓰기를 GPU 호스트에서 확인하기 전까지 read_only를 걸지 않는다.
+READ_ONLY_SERVICES = BACKEND_SERVICES
 
 
 @pytest.mark.parametrize("svc", ALL_COMPOSE_SERVICES)
@@ -508,6 +665,18 @@ def test_local_dependency_audit_matches_the_ci_job(ci):
         assert flag in local, f"CI와 다른 감사 방식: {flag} 없음"
 
 
+def test_torch_pin_reason_cites_records_that_exist():
+    """근거로 든 패치 번호가 지금 벤더 기록에 없으면 재검토 때 무엇을 다시 시험할지 알 수 없다."""
+    vendor = REPO / "backend/app/vendor/unlimited_ocr2/PROVENANCE.md"
+    recorded = set(re.findall(r"\bP\d+\b", vendor.read_text(encoding="utf-8")))
+    for rel in ("backend/pyproject.toml", ".github/workflows/ci.yml", "scripts/dependency_audit.sh"):
+        text = (REPO / rel).read_text(encoding="utf-8")
+        cited = set(re.findall(r"\bP\d+\b", text))
+        assert cited <= recorded, f"{rel}: PROVENANCE.md에 없는 번호 {sorted(cited - recorded)}"
+        for test_file in re.findall(r"\btest_\w+\.py\b", text):
+            assert (REPO / "backend/tests" / test_file).is_file(), f"{rel}: {test_file}"
+
+
 def test_ci_builds_and_smokes_the_image_without_pushing(ci):
     job = ci["jobs"]["docker-image"]
     build = next(s for s in job["steps"] if "build-push-action" in str(s.get("uses", "")))
@@ -529,6 +698,56 @@ def test_release_scans_the_image_before_pushing(release):
     assert scan < push, "취약점 스캔이 push 뒤에 있다"
     assert "--exit-code 1" in runs[scan] and "--ignorefile" in runs[scan]
     assert re.search(r"aquasec/trivy:[\w.]+@sha256:[0-9a-f]{64}", runs[scan]), "trivy 이미지 digest 미고정"
+
+
+_TRIVY_IMAGE = re.compile(r"aquasec/trivy:\S+")
+
+
+def test_model_service_image_is_built_and_scanned_outside_the_gates(release):
+    """CPU 이미지만 빌드하던 CI는 SGLang 이미지의 베이스·잠금 갱신이 깨져도 초록이었다.
+
+    오래 걸리고 외부 다운로드에 기대므로 push·PR·릴리스를 막지 않는 별도 워크플로다.
+    """
+    yaml = pytest.importorskip("yaml", reason="PyYAML 없음 — 모델 이미지 계약 검사 생략")
+    path = REPO / ".github/workflows/model-image.yml"
+    assert path.is_file(), "모델 서비스 이미지를 빌드하는 워크플로가 없다"
+    workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+    triggers = workflow.get("on", workflow.get(True))
+    assert set(triggers) == {"schedule", "workflow_dispatch"}
+    assert workflow["permissions"] == {"contents": "read"}
+    (job,) = workflow["jobs"].values()
+    assert "permissions" not in job and job["timeout-minutes"]
+    assert job["runs-on"].startswith("ubuntu-"), "GPU 없는 호스티드 러너에서 돈다"
+    script = _job_script(job)
+    build = script.index("services/unlimited_ocr2/Dockerfile")
+    scan = script.index("aquasec/trivy")
+    assert script.index("rm -rf") < build < scan, "디스크 확보 → 빌드 → 스캔 순서여야 한다"
+    assert "docker push" not in script and "login" not in str(job["steps"])
+    # 릴리스 게이트와 같은 스캐너·같은 기준
+    release_scan = next(
+        s["run"] for s in release["jobs"]["publish-images"]["steps"] if "trivy" in s.get("run", "")
+    )
+    assert _TRIVY_IMAGE.findall(script) == _TRIVY_IMAGE.findall(release_scan)
+    for flag in ("--severity HIGH,CRITICAL", "--ignore-unfixed", "--exit-code 1",
+                 "--ignorefile /trivyignore.yaml", ".github/trivyignore.yaml:/trivyignore.yaml:ro"):
+        assert flag in script and flag in release_scan, flag
+
+
+def test_image_scan_accepts_the_reviewed_model_service_advisories():
+    """SGLang 감사가 수용한 권고 중 수정판이 있는 것은 이미지 스캔에도 같은 버전으로 걸려야 한다 —
+    빠지면 모델 이미지 스캔이 늘 빨갛고, 새 권고가 그 뒤에 묻힌다."""
+    yaml = pytest.importorskip("yaml")
+    policy = json.loads(
+        (REPO / "services/unlimited_ocr2/audit-policy.json").read_text(encoding="utf-8")
+    )
+    entries = yaml.safe_load((REPO / ".github/trivyignore.yaml").read_text(encoding="utf-8"))
+    accepted = {(e["id"], purl): str(e["expired_at"])
+                for e in entries["vulnerabilities"] for purl in e["purls"]}
+    for risk in policy["accepted_risks"]:
+        if risk["package"] == "pillow":
+            continue  # 수정판이 없다 — --ignore-unfixed가 뺀다. 나오면 스캔이 알려야 한다
+        key = (risk["id"], f"pkg:pypi/{risk['package']}@{risk['version']}")
+        assert accepted.get(key) == risk["review_by"], key
 
 
 def test_release_waits_for_ci_and_ships_checksummed_assets(release):
@@ -724,8 +943,6 @@ def test_browser_and_release_checks_are_in_regular_ci(ci):
     ("1", "9", None, None),
 ])
 def test_benchmark_samples_the_resolved_gpu(tmp_path, sample_pdf, monkeypatch, device, override, index, uuid):
-    import json
-    import threading
     from types import SimpleNamespace
 
     from app.engine import registry

@@ -5,6 +5,7 @@
 """
 
 import json
+import textwrap
 
 import pytest
 
@@ -168,7 +169,10 @@ def test_a_bibliography_in_one_list_keeps_the_source(tmp_path, cfg, entries, mar
     [f"{n + 1}. Version 1.{n}, March {2019 + n}." for n in range(4)],
     [f"{n + 1}. {name} crane. Released {2019 + n}." for n, name in enumerate(["Small", "Tall", "Fast", "Wide"])],
     ["J. Smith and A. Doe contributed equally to this work, 2021."],
-], ids=["dated prose", "release words", "release dates", "product releases", "author sentence"])
+    ["T. Brown acknowledges support from the Harbor Trust (2019)."],
+    ["He et al. (2016) introduced deeper maps. Huang et al. (2017) connected every map to all later maps."],
+], ids=["dated prose", "release words", "release dates", "product releases", "author sentence",
+        "funding sentence", "cited authors"])
 @pytest.mark.parametrize("separate", [True, False])
 @pytest.mark.parametrize("layout", [True, False])
 def test_dated_body_text_is_translated_everywhere(tmp_path, cfg, lines, separate, layout):  # noqa: F811
@@ -182,6 +186,45 @@ def test_dated_body_text_is_translated_everywhere(tmp_path, cfg, lines, separate
     # 이어진 목록은 Markdown에서 유닛 하나, layout에서 블록마다 하나다
     assert client.unit_calls == (1 if separate else 3) + (len(lines) if separate or layout else 1)
     assert "references" not in report["skip_reasons"]
+
+
+WRAPPED = {
+    "funding": "This research received funding from the River Trust (2019), the Basin Fund (2020), and the Upper"
+               " Valley Council (2021). Field campaigns took place in March 2019, June 2020, and May 2021. The"
+               " authors thank the crews of both stations for their help.",
+    "related work": "Harbor planning has been dominated by fixed rules (Sutter et al., 2014; Bahr et al., 2015; Cho"
+                    " et al., 2014). Learned planners (Gehring et al., 2017; Kalbach et al., 2016) reduce the work"
+                    " by hand, while map attention (Vaswani et al., 2017) dispenses with rules entirely. Early"
+                    " training (Devlin et al., 2019; Radford et al., 2018) further improved results across ports"
+                    " (Wang et al., 2019).",
+    "cited authors": "Several groups studied the wear of ropes. Smith and Jones (2019) showed that small loads"
+                     " matter most. Lee et al. (2020) repeated the tests with wet ropes and found the same trend."
+                     " Hamburg, Rotterdam, and Antwerp followed in 2021.",
+    "standards": "The controller conforms to EN 60204-32 (2008), EN 13001-1 (2015), and ISO 12100 (2010)."
+                 " Electromagnetic compatibility follows EN 61000-6-2 (2019) and EN 61000-6-4 (2019). Functional"
+                 " safety follows ISO 13849-1 (2015), performance level d.",
+}
+
+
+@pytest.mark.parametrize("width", [42, 45, 48, 70])
+@pytest.mark.parametrize("layout", [True, False])
+def test_line_breaks_do_not_turn_body_text_into_entries(tmp_path, cfg, width, layout):  # noqa: F811
+    """OCR이 지면의 줄바꿈을 남긴 문단 — 연도와 인용이 있는 줄이 저마다 서지 항목으로 읽히면 안 된다."""
+    texts = {name: "\n".join(textwrap.wrap(text, width)) for name, text in WRAPPED.items()}
+    entries = BIBLIOGRAPHIES["author-year"]
+    _write(tmp_path, [
+        [("#", "Harbor Logistics"), ("", INTRO), ("##", "Acknowledgments"), ("", texts["funding"])],
+        [("##", "References"), *(("", entry) for entry in entries),
+         ("###", "A Related Work"), ("", texts["related work"]), ("", texts["cited authors"]),
+         ("###", "B Conformity"), ("", texts["standards"])],
+    ], layout=layout)
+    markdown, blocks, report, client = _run(tmp_path, cfg)
+    assert [name for name, text in texts.items() if text in markdown or text in blocks] == []
+    assert all(entry in markdown for entry in entries)
+    assert all(entry in blocks for entry in entries) or not layout
+    assert report["reference_rule"]["md_only"] == report["reference_rule"]["layout_only"] == 0
+    # 제목 넷·본문 다섯, layout은 References 제목도 옮긴다
+    assert client.unit_calls == (10 if layout else 9)
 
 
 def test_undated_entries_between_others_keep_the_source(tmp_path, cfg):  # noqa: F811
@@ -203,8 +246,11 @@ def test_short_lists_and_wrapped_entries_keep_the_source(tmp_path, cfg):  # noqa
         "OpenAI. A technical\nreport about large\nmodels. arXiv preprint, 2023.",
         "Rope wear in small\nand large ports. M. Poe. Journal\nof Cranes, 14(2), 2021.",
         "Yard planning for small\nand large ports. R. Roe. Journal\nof Cranes, 15(2), 2022.",
+        # 문단 하나에 이은 항목들 — 주소로 끝나도 항목의 끝이다
+        "Kim JH, Lee SY. Is it safe\nto lift? BMJ. 2016;352:157.\nZhou L, Wu Q. What it was. https://harbor.org/wear"
+        "\nPark S, Choi M. How we have\nchanged the yard. Lancet. 2018;101:12-20.",
     ]
-    for n, listed in enumerate([entries[:1], entries[1:2], entries[1:]]):
+    for n, listed in enumerate([entries[:1], entries[1:2], entries[1:4], entries[4:]]):
         job = tmp_path / str(n)
         job.mkdir()
         _write(job, [[("", INTRO), ("##", "References"), *(("", e) for e in listed)]])
@@ -259,6 +305,8 @@ def test_units_translated_before_are_not_sent_again(tmp_path, cfg):  # noqa: F81
     "John Smith and Jane Doe arXiv:2101.00001, 2021.",
     "J. Smith and A. Doe unpublished manuscript, 2020.",
     "World Health Organization. Hand hygiene in health care. Updated 2021.",
+    "Zhang Y, Li X (2010) Is it time to rethink crane care. Water Res 20:10-19",
+    "Smith J. Harbor maps. 2020.",
 ])
 def test_entries_are_citations(text):
     assert is_citation(text)
@@ -273,6 +321,10 @@ def test_entries_are_citations(text):
     "--port N. Sets the port. Default 2020.",
     "Command Line Options",
     "J. Smith, A. Doe, and K. Lee designed the study, 2021.",
+    "Hamburg, Rotterdam, and Antwerp followed in 2020.",
+    "Smith and Jones (2019) showed that small loads matter most.",
+    "K. Marsh received a travel grant from the Harbor Fund (2020).",
+    "Lemma A.2 extends a result of Erdős and Rényi (1960).",
 ])
 def test_sentences_with_names_or_years_are_not_citations(text):
     assert not is_citation(text)

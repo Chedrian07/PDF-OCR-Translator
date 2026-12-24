@@ -15,10 +15,13 @@ import fitz
 import pytest
 
 from app.pipeline.pdf_export import _table_cell_rects, _table_cells, build_translated_pdf
+from app.pipeline.pdf_export import build as build_mod
 from app.pipeline.pdf_export.tables import (
     _drawing_horizontal_segments,
     _horizontal_table_rules,
 )
+
+from tests.test_pdf_export import _unit_job
 
 PAGE_W, PAGE_H = 595.0, 842.0
 TABLE_HTML = (
@@ -223,3 +226,35 @@ def test_rich_prefix_trials_reuse_the_font_archive_and_extract_once(monkeypatch)
     assert len(font_reads) == 1, font_reads
     assert trials, trials
     assert len(extractions) == len(trials), (len(extractions), len(trials))
+
+
+def test_the_mupdf_store_is_emptied_before_each_page(tmp_path, monkeypatch):
+    """글꼴·이미지를 쪽마다 따로 든 합본은 앞쪽의 캐시가 쌓일수록 다음 쪽이 느려지고 메모리를 더 쓴다."""
+    job_dir = _unit_job(tmp_path)
+    with fitz.open(job_dir / "source.pdf") as page, fitz.open() as merged:
+        for _ in range(3):
+            merged.insert_pdf(page)
+        merged.save(tmp_path / "merged.pdf")
+    (tmp_path / "merged.pdf").replace(job_dir / "source.pdf")
+    for name in ("layout.json", "layout.ko.json"):
+        [first] = json.loads((job_dir / name).read_text(encoding="utf-8"))
+        pages = [{**first, "page": number} for number in (1, 2, 3)]
+        (job_dir / name).write_text(json.dumps(pages, ensure_ascii=False), encoding="utf-8")
+
+    events = []
+    shrink, process_page = fitz.TOOLS.store_shrink, build_mod._process_page
+
+    def _shrink(percent):
+        events.append(("shrink", percent))
+        return shrink(percent)
+
+    def _process(*args, **kwargs):
+        events.append(("page", args[2]))
+        return process_page(*args, **kwargs)
+
+    monkeypatch.setattr(fitz.TOOLS, "store_shrink", _shrink)
+    monkeypatch.setattr(build_mod, "_process_page", _process)
+    assert build_translated_pdf(job_dir, "ko").replaced == 3
+    assert events == [
+        ("shrink", 100), ("page", 1), ("shrink", 100), ("page", 2), ("shrink", 100), ("page", 3),
+    ]

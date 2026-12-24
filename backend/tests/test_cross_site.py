@@ -4,9 +4,16 @@
 주소라 ALLOWED_HOSTS도 통과한다. 브라우저가 붙이는 Sec-Fetch-Site·Origin만이 출처를 알려 준다.
 """
 
+import asyncio
 import dataclasses
+import http.client
+import json
+import socket
+import threading
+import time
 
 import pytest
+import uvicorn
 from fastapi.testclient import TestClient
 
 from conftest import wait_done
@@ -69,6 +76,101 @@ def test_cross_site_upload_is_refused_before_the_body_is_read(settings, sample_p
         response = client.post("/api/jobs", headers={"Origin": EVIL}, **_pdf(sample_pdf))
         assert response.status_code == 403
         assert [p.name for p in settings.jobs_dir.iterdir()] == [".owner.lock"]
+
+
+@pytest.fixture
+def refusing_port(settings):
+    """실제 uvicorn 소켓 — 다 읽지 않은 본문을 두고 닫는 연결의 리셋은 서버에서만 드러난다."""
+    from app.main import create_app
+
+    app = create_app(dataclasses.replace(settings, allowed_hosts=["*"]))
+    running = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_config=None))
+    thread = threading.Thread(target=running.run, daemon=True)
+    thread.start()
+    while not running.started:
+        assert thread.is_alive()
+        time.sleep(0.01)
+    try:
+        yield running.servers[0].sockets[0].getsockname()[1]
+    finally:
+        running.should_exit = running.force_exit = True
+        thread.join(30)
+
+
+def _evil_upload(port: int, declared: int, sent: int) -> tuple[socket.socket, http.client.HTTPResponse]:
+    """본문을 다 보낸 뒤에야 응답을 읽는 클라이언트(스트리밍 리버스 프록시)."""
+    sock = socket.create_connection(("127.0.0.1", port), timeout=30)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 64 * 1024)
+    sock.sendall(
+        f"POST /api/jobs HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {EVIL}\r\n"
+        f"Content-Type: application/pdf\r\nContent-Length: {declared}\r\n\r\n".encode()
+    )
+    sock.sendall(b"x" * sent)
+    response = http.client.HTTPResponse(sock)
+    response.begin()
+    return sock, response
+
+
+def test_refusal_reaches_a_client_that_sends_the_whole_upload_first(refusing_port):
+    """본문을 남기고 연결을 닫으면 보내던 쪽은 리셋을 받아 403과 안내 문구를 잃었다."""
+    size = 24 * 1024 * 1024
+    sock, response = _evil_upload(refusing_port, size, size)
+    with sock:
+        assert response.status == 403
+        assert "TRUSTED_ORIGINS" in json.loads(response.read())["detail"]
+        assert sock.recv(1) == b""
+
+
+def test_refused_client_that_stops_sending_is_disconnected(refusing_port, monkeypatch):
+    monkeypatch.setattr("app.cross_site._DRAIN_MAX_SECONDS", 0.3)
+    sock, response = _evil_upload(refusing_port, 1_000_000, 10)
+    with sock:
+        assert response.status == 403
+        assert "다른 사이트" in json.loads(response.read())["detail"]
+        assert sock.recv(1) == b""
+
+
+def _refuse(receive) -> list[dict]:
+    from app.cross_site import CrossSiteRequestMiddleware
+
+    async def _app(scope, receive, send):
+        raise AssertionError("거절할 요청이 앱에 닿았다")
+
+    sent: list[dict] = []
+
+    async def _send(message):
+        sent.append(message)
+
+    scope = {"type": "http", "method": "POST", "path": "/api/jobs",
+             "headers": [(b"sec-fetch-site", b"cross-site")]}
+    asyncio.run(asyncio.wait_for(CrossSiteRequestMiddleware(_app)(scope, receive, _send), 20))
+    return sent
+
+
+@pytest.mark.parametrize("chunk", [b"x" * 1000, b""], ids=["끝없는 본문", "빈 조각"])
+def test_discarding_a_refused_body_is_bounded(monkeypatch, chunk):
+    """거절한 연결을 본문으로 붙들 수 없다 — 양과 전체 시간에 모두 상한이 있다."""
+    monkeypatch.setattr("app.cross_site._DRAIN_MAX_BYTES", 10_000)
+    monkeypatch.setattr("app.cross_site._DRAIN_MAX_SECONDS", 0.3 if not chunk else 15)
+    taken = 0
+
+    async def _endless():
+        nonlocal taken
+        taken += len(chunk)
+        await asyncio.sleep(0.01 if not chunk else 0)
+        return {"type": "http.request", "body": chunk, "more_body": True}
+
+    sent = _refuse(_endless)
+    assert taken == (10_000 if chunk else 0)
+    assert sent[0]["status"] == 403 and sent[-1].get("more_body", False) is False
+    assert "다른 사이트" in json.loads(b"".join(m.get("body", b"") for m in sent[1:]))["detail"]
+
+
+def test_refusal_ends_when_the_client_is_gone():
+    async def _gone():
+        return {"type": "http.disconnect"}
+
+    assert _refuse(_gone)[0]["status"] == 403
 
 
 # (Host, 요청 헤더, 통과하는가) — /cancel은 통과하면 없는 잡이라 404다.
@@ -146,3 +248,13 @@ def test_unusable_trusted_origin_stops_the_start(monkeypatch, value):
         Settings.from_env()
     monkeypatch.setenv("TRUSTED_ORIGINS", "")       # compose는 미설정 키를 빈 문자열로 넘긴다
     assert Settings.from_env().trusted_origins == ()
+
+
+@pytest.mark.parametrize("value", ["https://*.example.com", "http://*", "https://*:8443"])
+def test_wildcard_trusted_origin_stops_the_start_and_says_why(monkeypatch, value):
+    """ALLOWED_HOSTS의 `*.example.com` 표기를 옮겨 적으면 기동은 되고 모든 업로드가 403이었다."""
+    from app.config import Settings
+
+    monkeypatch.setenv("TRUSTED_ORIGINS", f"http://ok.lan,{value}")
+    with pytest.raises(ValueError, match="TRUSTED_ORIGINS.*와일드카드"):
+        Settings.from_env()

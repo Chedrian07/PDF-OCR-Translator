@@ -23,8 +23,8 @@ temperature>0은 이 SGLang 이미지의 sampling 커널 JIT 빌드가 실패해
    keep_partial이면 예산이 끝나도 그때까지 읽은 내용을 두고 못 읽은 영역을 '인식 불가'로 남긴다
    (느린 CPU). 그 페이지를 채택할지는 호출자가 unreadable_share와 충실도로 정한다.
 5. 정상 종료했는데 내용이 없는 영역은, 잉크가 글자처럼 보이면 실패한 읽기다. 다르게 잘라(한 줄이면
-   여백을 넓혀) 한 번 더 읽고, 그래도 비면 '인식 불가'로 남긴다. 괘선·테두리·채운 띠뿐이면
-   읽을 것이 없는 영역이다.
+   여백을 넓혀) 한 번 더 읽고, 그래도 비면 '인식 불가'로 남긴다. 다시 읽기는 나머지 영역을 다 읽고
+   남은 예산으로만 한다. 괘선·테두리·채운 띠뿐이면 읽을 것이 없는 영역이다.
 
 ## 인식 불가 줄
 모델이 끝내 못 읽은 줄은 두 블록이 된다: 그 줄의 원본 이미지(`image` — 벤더 크롭 경로가 잘라
@@ -127,6 +127,7 @@ class Block:
     text: str
     lines: int = 0  # 인식 불가 안내 블록이 대신하는 줄 수
     rows: int = 0  # 그 줄들의 높이 합(px)
+    reread: Rect | None = None  # 빈 결과로 끝나 나중에 다시 읽을 영역의 자리(_Solver.reread)
 
 
 @dataclass(frozen=True)
@@ -504,22 +505,31 @@ class _Solver:
         # 원본 줄 이미지 + 안내 — 이미지는 벤더 크롭 경로가 잘라 낸다(내용 없는 image 블록)
         return [Block("image", "", box, ""), Block(UNREADABLE_LABEL, "", box, note, len(lines), rows)]
 
-    def _empty(self, rect: Rect, retried: bool) -> list[Block]:
-        """정상 종료했지만 내용이 없는 영역 — 글자가 있으면 다르게 잘라 한 번만 더 읽는다."""
-        if not self.ink.has_text(rect):
-            return []
-        if not retried and not self._spent():
-            try:
-                if self.ink.middle_cut(rect) is None:
-                    result, blocks = self._read(rect, RETRY_PAD)
-                    return blocks if result.ok and has_content(blocks) else self._lost(rect)
-                blocks = self.split(rect, retried=True)
-            except RescueFailed:
-                return self._lost(rect)  # 이 영역을 더 읽으려다 페이지 전체를 버리지 않는다
-            markers = sum(b.label == UNREADABLE_LABEL for b in blocks)
-            # 두 조각 다 못 읽었으면 한 영역이다 — 이미지를 조각내지 않는다
-            return self._lost(rect) if markers > 1 and len(blocks) == 2 * markers else blocks
-        return self._lost(rect)
+    def _empty(self, rect: Rect) -> list[Block]:
+        """정상 종료했지만 내용이 없는 영역 — 글자가 있으면 다시 읽을 자리만 남긴다. 여기서 바로 다시
+        읽으면 아직 읽지 않은 영역의 예산을 써서, 읽을 수 있는 페이지 전체를 버릴 수 있다."""
+        return [Block("", "", None, "", reread=rect)] if self.ink.has_text(rect) else []
+
+    def reread(self, blocks: list[Block]) -> list[Block]:
+        """빈 결과로 끝난 영역들을 남은 예산으로 다르게 잘라 한 번만 더 읽어 제자리에 넣는다."""
+        out = []
+        for block in blocks:
+            out += [block] if block.reread is None else self._read_again(block.reread)
+        return out
+
+    def _read_again(self, rect: Rect) -> list[Block]:
+        if self._spent():
+            return self._lost(rect)
+        try:
+            if self.ink.middle_cut(rect) is None:
+                result, blocks = self._read(rect, RETRY_PAD)
+                return blocks if result.ok and has_content(blocks) else self._lost(rect)
+            blocks = self.reread(self.split(rect, retried=True))
+        except RescueFailed:
+            return self._lost(rect)  # 이 영역을 더 읽으려다 페이지 전체를 버리지 않는다
+        markers = sum(b.label == UNREADABLE_LABEL for b in blocks)
+        # 두 조각 다 못 읽었으면 한 영역이다 — 이미지를 조각내지 않는다
+        return self._lost(rect) if markers > 1 and len(blocks) == 2 * markers else blocks
 
     def solve(self, rect: Rect, pad: int, first: tuple | None = None,
               retried: bool = False) -> list[Block]:
@@ -529,7 +539,9 @@ class _Solver:
             return self._lost(rect)
         result, blocks = first if first is not None else self._read(rect, pad)
         if result.ok:
-            return blocks if has_content(blocks) else self._empty(rect, retried)
+            if has_content(blocks):
+                return blocks
+            return self._lost(rect) if retried else self._empty(rect)
         done, trap = blocks[:-1], (blocks[-1] if blocks else None)
         if trap is not None and trap.box is not None and done and sane(blocks):
             t0, t1 = self.ink.expand_to_blank(rect, self._px(trap.box[1]), self._px(trap.box[3]) + 1)
@@ -547,7 +559,7 @@ class _Solver:
             return self._lost(rect)
         result, blocks = self._read(rect, PAD)
         if result.ok:
-            return blocks if has_content(blocks) else self._empty(rect, False)
+            return blocks if has_content(blocks) else self._empty(rect)
         return self.split(rect)
 
     def split(self, rect: Rect, retried: bool = False) -> list[Block]:
@@ -620,6 +632,7 @@ def rescue_page(
                 blocks += solver.solve(column, PAD)
         else:
             blocks = solver.solve(page, 0, first=first)
+        blocks = solver.reread(blocks)
     read = any(b.text.strip() for b in blocks if b.label != UNREADABLE_LABEL)
     unreadable = sum(b.lines for b in blocks)
     if not read and (solver.lost or not unreadable):

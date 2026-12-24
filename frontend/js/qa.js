@@ -236,6 +236,10 @@ export function setQaBusyUI(on) {
   if (!on) applyRetryLock(retryLockRemaining('qaRetryAt'), [el.qaSend, ...el.qaSuggestions]);
 }
 
+// 서버가 LLM에 주는 600초에 여유를 더한다 — 추론 모델은 몇 분씩 걸리고, 먼저 끊으면 서버도 그
+// 호출을 버린다. 시간이 다 되면 서버의 사유가 도착한다. 그 전에는 [질문 취소]로 멈춘다.
+const QA_TIMEOUT_MS = 615000;
+
 export async function submitQaQuestion() {
   const id = state.currentJobId;
   if (!id || state.opening || state.qaBusy) return;
@@ -293,7 +297,7 @@ export async function submitQaQuestion() {
     res = await fetch(`/api/jobs/${id}/qa`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify(body), signal: requestSignal(120000, controller.signal),
+      body: JSON.stringify(body), signal: requestSignal(QA_TIMEOUT_MS, controller.signal),
     });
     data = safeParse(await res.text());
     if (res.ok && (typeof data?.answer !== 'string' || !data.answer.trim())) {
@@ -301,7 +305,7 @@ export async function submitQaQuestion() {
     }
   } catch (error) {
     failure = controller.signal.aborted ? '질문을 취소했습니다.'
-      : error.name === 'TimeoutError' ? '답변 시간이 초과되었습니다. 다시 시도해 주세요.'
+      : ['TimeoutError', 'AbortError'].includes(error.name) ? '답변 시간이 초과되었습니다. 다시 시도해 주세요.'
       : '네트워크 오류로 질문을 보내지 못했습니다. 다시 시도해 주세요.';
   }
   if (state.currentJobId !== id || state.qaGen !== gen || sending?.controller !== controller) return;

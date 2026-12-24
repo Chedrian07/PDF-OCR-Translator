@@ -138,3 +138,15 @@ def test_invalid_metadata_is_still_quarantined_and_counted(tmp_path, content):
         assert [j.id for j in store.list()] == [healthy.id]
         assert (store.skipped_jobs, store.quarantined_jobs) == (0, 1)
     assert (tmp_path / ".recovery" / broken.id / "source.pdf").is_file()
+
+
+@pytest.mark.parametrize("record", ["{", "[]", '{"id": "j_000000000000"}'])
+def test_job_with_an_invalid_delete_record_is_kept(tmp_path, record):
+    """삭제가 확정됐다고 볼 수 없는 표식으로 원본을 지우지 않는다."""
+    job = _job(JobStore(tmp_path))
+    (job.dir / "meta.json").unlink()
+    (job.dir / ".deleted").write_text(record)
+    store = JobStore(tmp_path)
+    store.load_existing()
+    assert store.list() == [] and store.quarantined_jobs == 1
+    assert (tmp_path / ".recovery" / job.id / "source.pdf").read_bytes() == b"%PDF-1.4 original"

@@ -66,9 +66,11 @@ GitHub's private vulnerability reporting or another agreed private channel.
   and port of `Origin` must match `Host` or be listed in `TRUSTED_ORIGINS`. Requests with
   neither header (curl, scripts) are accepted, so this is not authentication: it only
   stops a web page open in the same browser from uploading, translating or deleting.
+  The rest of a refused body is discarded, never stored, so that the client can read the
+  answer; after 128 MiB or 30 seconds the connection is closed regardless.
   A reverse proxy must forward the original `Host` including the port
   (`proxy_set_header Host $http_host;` in nginx), or `TRUSTED_ORIGINS` must name the
-  address users open.
+  address users open. Wildcards are not accepted there; the server refuses to start.
 - Keep `ALLOWED_HOSTS` narrow when clients reach the service via a stable hostname/IP.
   Do not rely on the wildcard default on an untrusted network.
 - Behind a reverse proxy, set `TRUSTED_PROXY_HOPS` to the number of proxies and
@@ -76,7 +78,10 @@ GitHub's private vulnerability reporting or another agreed private channel.
   host proxy reaching a container through a published port, the Docker bridge gateway,
   e.g. `172.17.0.1`). `X-Forwarded-For` is honoured only when the direct peer is in that
   list; other peers are rate limited by their own address and the spoofed header is
-  ignored (logged once).
+  ignored (logged once). The Docker image and `make dev` start uvicorn with
+  `--no-proxy-headers`, so nothing else reads the header. Add that option when you start
+  uvicorn yourself: by default it trusts the header from any loopback peer, even with
+  `TRUSTED_PROXY_HOPS=0`.
 - `POST /api/jobs/{id}/qa` and `POST /api/jobs/{id}/translate` are rate limited per job
   and per client IP over a 60s sliding window, and capped on concurrent execution.
   Requests over a cap are rejected with `429` and a `Retry-After` header. Defaults:

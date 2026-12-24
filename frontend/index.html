@@ -77,6 +77,8 @@
         </div>
 
         <div id="upload-error" class="inline-error" role="alert" hidden></div>
+        <!-- 서버가 잠시 받지 않아 기다리는 중 — 남은 초는 아래 버튼에만 (매초 다시 읽히지 않게) -->
+        <div id="upload-wait" class="inline-notice" role="status" hidden></div>
 
         <!-- 모델 로딩 중 안내 — 지금 업로드해도 로딩 완료 후 자동 처리됨. 로드가 실패했으면
              같은 자리에 실패 사유를 보인다 (JS가 문구·표시/숨김을 바꾼다) -->

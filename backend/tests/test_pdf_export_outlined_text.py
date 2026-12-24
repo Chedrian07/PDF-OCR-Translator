@@ -86,6 +86,26 @@ def test_real_text_beside_an_outlined_paragraph_is_translated_without_touching_i
     assert max(abs(a - b) for a, b in zip(_pixels(out, outlined), before, strict=True)) < 32
 
 
+def test_outlined_paragraph_is_an_obstacle_when_drawings_cannot_be_read(tmp_path, monkeypatch):
+    """도형 목록을 못 읽는 쪽에서도 이웃 번역문이 남은 윤곽선 위로 자라지 않는다."""
+    doc = _outlined(_two_paragraphs())
+    doc[0].insert_textbox((60, 65, 535, 100), EN, fontsize=11)
+
+    def unreadable(*_args, **_kwargs):
+        raise RuntimeError("path 오류")
+
+    monkeypatch.setattr(fitz.Page, "get_drawings", unreadable)
+    result, exported = _build(tmp_path, doc, [
+        ("text", (60, 66, 535, 96), EN, " ".join([KO] * 2)),
+        ("text", FIRST, EN, KO),
+        ("text", SECOND, EN, KO),
+    ])
+
+    assert (result.replaced, result.kept_reasons) == (1, {"outlined_text": 2}), result.report()
+    spans = _korean_spans(exported[0])
+    assert spans and all(_ink(span).y1 <= FIRST[1] for span in spans)
+
+
 def test_outlined_table_is_kept(tmp_path):
     doc = fitz.open()
     page = doc.new_page()

@@ -98,23 +98,29 @@ _TILT_WINDOW_PX = 4
 _TILT_FIT_SLACK_PX = 0.25
 # 괘선으로 재지 못해 투영만 볼 때: 날카로움(제곱합)이 바른 투영보다 이만큼 높아야 한다.
 _TILT_MIN_GAIN = 1.05
-# 바로 세운 렌더의 흐린 괘선: 세 행의 농도 합이 검정 한 행의 이 비율 이상이면 선이다. 한 행만으로
-# 잉크가 되는 농도(1 - _DARK_RATIO)보다 낮아, 토막이라도 잉크로 보이는 괘선은 전체가 잡힌다.
-_FAINT_RULE_LEVEL = 0.3
-# 그 선에서 이만큼(px) 떨어진 위아래 행에는 잉크가 이 비율까지만 있어야 한다. 글자 획은 넘고,
-# 옅은 셀 음영과 가로지르는 세로 괘선은 넘지 않는다.
+# 바로 세운 렌더의 흐린 괘선: 세 행의 농도 합이 검정 한 행의 이 비율 이상이면 선 후보다.
+# 0.2pt 회색(50%) 괘선이 0.2다.
+_FAINT_RULE_LEVEL = 0.15
+# 후보는 이만큼(px) 떨어진 위아래 행에 잉크가 이 비율(평균 창에서 1px)까지만 있는 곳이다. 글자
+# 획은 넘고, 옅은 셀 음영과 가로지르는 가는 세로 괘선은 넘지 않는다.
 _FAINT_RULE_REACH_PX = 3
-_FAINT_RULE_BLANK = 0.15
+_FAINT_RULE_BLANK = 0.06
 # 가장 짙은 행은 위아래보다 이만큼 짙어야 한다 — 셀 음영의 경계는 선이 아니다.
-_FAINT_RULE_PEAK = 0.08
-# 잡음과 JPEG 얼룩이 괘선을 끊지 않게 농도를 선을 따라 평균하는 길이(px).
-_FAINT_RULE_MEAN_PX = 16
+_FAINT_RULE_PEAK = 0.05
+# 후보는 선을 따라 앞뒤 이만큼(px) 평균한 농도로 본다 — 잡음과 JPEG 얼룩을 누른다.
+_FAINT_RULE_HALF_PX = 8
+# 괘선은 끊기지 않는다: 3px 평균이 어디서도 그 선 농도의 이 비율 아래로 꺼지지 않는다. 실측한
+# 최솟값은 괘선이 0.9(잡음 낀 가장 흐린 선은 0.5), 여러 행에 겹쳐 선 글자 세로획은 0.05다.
+_RULE_SOLID = 0.4
 # 기운 띠를 똑바른 사각형으로 나눠 덮을 때 한 장이 띠 밖으로 나가도 되는 높이. 글자가
 # 괘선에 이보다 가까우면 그 틈만큼으로 줄인다(하한까지) — 덮개는 괘선에 닿지 않는다.
 _TILT_STEP_PT = 0.4
 _TILT_MIN_STEP_PT = 0.15
 # 이웃한 덮개 조각이 겹치는 폭 — 딱 맞대면 안티앨리어싱된 이음매로 원문이 비친다.
 _TILT_LAP_PT = 0.5
+# 바로 세운 분석의 괘선 상자는 실제 선보다 1px(0.5pt) 넓다. 덮개는 그 여백의 절반까지 들어간다 —
+# 괘선에 닿은 디센더 끝이 덜 남는다.
+_TILT_RULE_MARGIN_PT = 0.25
 
 
 @dataclass(frozen=True)
@@ -525,39 +531,70 @@ def _rule_slope(shade) -> float:
     return guess
 
 
-def _rule_ink(dark, gray, background: int):
-    """바로 세운 렌더에서 가로 괘선 후보 — 1px 키운 잉크와, 여러 행에 번져 옅어진 가는 선.
+def _tilted_rules(dark, gray, background: int, length: int):
+    """바로 세운 렌더에서 길이 `length`px 이상인 가로 괘선의 픽셀(위아래 1px 여백 포함).
 
-    0.2~0.4pt 괘선은 분석 배율에서 1px이 안 된다. 두세 행에 나뉘면 잉크 문턱을 군데군데만
-    넘어, 남은 토막이 글자로 섞이고 덮개가 그 괘선을 지웠다. 그래서 문턱을 넘은 픽셀이 아니라
-    선을 따라 평균한 세 행의 농도 합으로 찾는다. 글자 획이 아니게 위아래에 잉크가 없는
-    곳만이다.
+    바로 세운 괘선은 두세 행에 번져 있고, 0.2~0.4pt 괘선은 분석 배율에서 1px이 안 되어 잉크
+    문턱을 군데군데만 넘거나 아예 넘지 못한다. 놓친 토막은 글자로 섞이거나 덮개에 지워진다.
+    그래서 한 행이 아니라 세 행의 농도 합으로 두 단계에 걸쳐 찾는다.
+     1) 후보: 선을 따라 평균한 농도가 있고 위아래가 빈 곳 — 글자 획은 위아래가 비지 않는다.
+     2) 후보에서 이어진 선 전체: 디센더 아래처럼 위아래가 비지 않은 곳도 농도가 끊기지 않는
+        데까지는 같은 선이다. 끊기면 선이 아니다 — 여러 행에 겹쳐 선 'I'의 세로획은 평균하면
+        이어져 보이지만 행 사이마다 종이가 드러난다.
     """
     import numpy as np
 
     height, width = dark.shape
-    reach, half = _FAINT_RULE_REACH_PX, _FAINT_RULE_MEAN_PX // 2
+    rule = _long_runs(_grown(dark), length)
+    reach = _FAINT_RULE_REACH_PX
     xs = np.arange(width)
-    low, high = np.clip(xs - half, 0, None), np.clip(xs + half, None, width)
 
-    def mean(values):
-        """행마다 선을 따라 평균한 값. 렌더 밖(위아래 `reach`행)은 0이다."""
+    def mean(values, half: int):
+        """행마다 앞뒤 `half`px을 평균한 값. 렌더 밖(위아래 `reach`행)은 0이다."""
+        low, high = np.clip(xs - half, 0, None), np.clip(xs + half + 1, None, width)
         total = np.zeros((height + 2 * reach, width + 1), dtype=np.int32)
         np.cumsum(values, axis=1, out=total[reach:-reach, 1:])
         out = (total[:, high] - total[:, low]).astype(np.float32)
         out /= (high - low).astype(np.float32)
         return out
 
-    level = mean(background - gray.astype(np.int32)) / np.float32(background)
+    shade = background - gray.astype(np.int32)
+    level = mean(shade, _FAINT_RULE_HALF_PX) / np.float32(background)
     above, below = level[:-2 * reach], level[2 * reach:]
     rows = [level[reach + shift:height + reach + shift] for shift in (-1, 0, 1)]
-    line = rows[0] + rows[1] + rows[2] - 1.5 * (above + below) >= _FAINT_RULE_LEVEL
-    line &= np.maximum(np.maximum(rows[0], rows[1]), rows[2]) >= (
+    seed = rows[0] + rows[1] + rows[2] - 1.5 * (above + below) >= _FAINT_RULE_LEVEL
+    seed &= np.maximum(np.maximum(rows[0], rows[1]), rows[2]) >= (
         np.maximum(above, below) + _FAINT_RULE_PEAK
     )
-    blank = mean(dark) <= _FAINT_RULE_BLANK
-    line &= blank[:-2 * reach] & blank[2 * reach:]
-    return _grown(dark) | line
+    blank = mean(dark, _FAINT_RULE_HALF_PX) <= _FAINT_RULE_BLANK
+    seed &= blank[:-2 * reach] & blank[2 * reach:]
+    seed |= rule
+
+    # 종이(또는 셀 음영)의 농도는 위아래 중 옅은 쪽이다 — 한쪽에 글자가 있어도 맞는다.
+    paper = 3 * np.minimum(above, below)
+    fine = mean(shade, 1) / np.float32(background)
+    for y in np.flatnonzero(seed.sum(axis=1) >= length).tolist():
+        line = fine[y + reach - 1:y + reach + 2].sum(axis=0) - paper[y]
+        for x0, x1 in _runs(line >= _RULE_SOLID * _FAINT_RULE_LEVEL):
+            found = seed[y, x0:x1]
+            if found.sum() < length:
+                continue
+            typical = float(np.median(line[x0:x1][found]))
+            for start, end in _runs(line[x0:x1] >= _RULE_SOLID * typical):
+                if found[start:end].sum() >= length:
+                    rule[y, x0 + start:x0 + end] = True
+    return rule
+
+
+def _touching(rule, inside, horizontal: bool):
+    """`inside`에 조금이라도 든 선분만 남긴 괘선 마스크."""
+    import numpy as np
+
+    out = np.zeros_like(rule)
+    for x0, y0, x1, y1 in _rule_boxes(rule, horizontal):
+        if (rule[y0:y1, x0:x1] & inside[y0:y1, x0:x1]).any():
+            out[y0:y1, x0:x1] = rule[y0:y1, x0:x1]
+    return out
 
 
 def _table_pixels(page, shown, slope: float = 0.0) -> _TablePixels | None:
@@ -621,31 +658,36 @@ def _table_pixels(page, shown, slope: float = 0.0) -> _TablePixels | None:
         return None
     dark = gray < background * _DARK_RATIO
     shade = int(background * _PAPER_RATIO) - np.minimum(gray, int(background * _PAPER_RATIO))
-    if inside is not None:
-        dark &= inside
-        shade[~inside] = 0
-        gray = np.where(inside, gray, background)
-    if not dark.any():
+    if not (dark if inside is None else dark & inside).any():
         return None
 
     # 2) 괘선을 떼어 낸다 — 글자 잉크의 투영을 흐리고, 덮개가 지워서는 안 되는 픽셀이다.
     #    바로 세운 렌더의 괘선은 픽셀 행 두셋에 번져 있다. 1px 키워 이어 붙이고, 키운
     #    채로 떼어 내야 가장자리의 옅은 픽셀이 글자로 남지 않는다.
-    hrule = _long_runs(dark if tilt is None else _rule_ink(dark, gray, background), max(
+    h_length = max(
         int(round(_HRULE_MIN_PT * _ZOOM)),
         int(round((table_x1 - table_x0) * _HRULE_MIN_FRACTION)),
-    ))
-    vrule = _long_runs(dark.T if tilt is None else _rule_ink(dark.T, gray.T, background), max(
+    )
+    v_length = max(
         int(round(_VRULE_MIN_PT * _ZOOM)),
         int(round((table_y1 - table_y0) * _VRULE_MIN_FRACTION)),
-    )).T
-    if tilt is not None:
-        # OCR 상자가 기운 표를 다 감싸지 못하면 되찾은 높이가 실제보다 낮다 — 괘선이
-        # 놓인 데까지는 표다.
+    )
+    if tilt is None:
+        hrule = _long_runs(dark, h_length)
+        vrule = _long_runs(dark.T, v_length).T
+    else:
+        # OCR 상자가 기운 표의 모서리를 자르면 괘선과 글자가 상자 밖으로 이어진다. 괘선은 상자
+        # 밖까지 따라가고, 맨 위와 맨 아래 괘선 사이는 상자 밖이어도 표다.
+        hrule = _touching(_tilted_rules(dark, gray, background, h_length), inside, True)
+        vrule = _touching(_tilted_rules(dark.T, gray.T, background, v_length).T, inside, False)
         rule_rows = np.flatnonzero(hrule.any(axis=1))
         if len(rule_rows):
-            table_y0 = min(table_y0, int(rule_rows[0]))
-            table_y1 = max(table_y1, int(rule_rows[-1]) + 1)
+            first, last = int(rule_rows[0]), int(rule_rows[-1]) + 1
+            rule_columns = np.flatnonzero(hrule.any(axis=0))
+            inside[first:last, int(rule_columns[0]):int(rule_columns[-1]) + 1] = True
+            table_y0, table_y1 = min(table_y0, first), max(table_y1, last)
+        dark &= inside
+        shade[~inside] = 0
     return _TablePixels(
         dark, shade, hrule, vrule, (table_x0, table_y0, table_x1, table_y1),
         origin_x, origin_y, tilt,
@@ -907,7 +949,7 @@ def _estimate_grid(page, table_rect, cells, rows: int, cols: int) -> RasterTable
             min(float(x1), box[2] + pad), min(float(y1), box[3] + pad),
         ]
         # 기운 덮개 조각은 띠를 `step`만큼 넘으므로 괘선 앞에서 그만큼 먼저 멈춘다.
-        step = 0.0
+        step = stop = 0.0
         if tilt is not None:
             step = min([_TILT_STEP_PT * _ZOOM] + [
                 max(gap, _TILT_MIN_STEP_PT * _ZOOM)
@@ -916,26 +958,27 @@ def _estimate_grid(page, table_rect, cells, rows: int, cols: int) -> RasterTable
                 for gap in (box[1] - ry1, ry0 - box[3])
                 if gap > -(ry1 - ry0)
             ])
+            stop = step - _TILT_RULE_MARGIN_PT * _ZOOM
         for rx0, ry0, rx1, ry1 in hrules:
             if (
                 rx1 <= cover[0] or rx0 >= cover[2]
-                or ry1 + step <= cover[1] or ry0 - step >= cover[3]
+                or ry1 + stop <= cover[1] or ry0 - stop >= cover[3]
             ):
                 continue
             if (ry0 + ry1) / 2 < center_y:
-                cover[1] = max(cover[1], float(ry1) + step)
+                cover[1] = max(cover[1], float(ry1) + stop)
             else:
-                cover[3] = min(cover[3], float(ry0) - step)
+                cover[3] = min(cover[3], float(ry0) - stop)
         for rx0, ry0, rx1, ry1 in vrules:
             if (
-                rx1 + step <= cover[0] or rx0 - step >= cover[2]
+                rx1 + stop <= cover[0] or rx0 - stop >= cover[2]
                 or ry1 <= cover[1] or ry0 >= cover[3]
             ):
                 continue
             if (rx0 + rx1) / 2 < center_x:
-                cover[0] = max(cover[0], float(rx1) + step)
+                cover[0] = max(cover[0], float(rx1) + stop)
             else:
-                cover[2] = min(cover[2], float(rx0) - step)
+                cover[2] = min(cover[2], float(rx0) - stop)
         if cover[2] <= cover[0] or cover[3] <= cover[1]:
             ink_rects.append(None)
             cover_rects.append(())

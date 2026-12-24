@@ -1019,7 +1019,7 @@ def verify_security(job_id: str) -> None:
 _FAULT_EXPECT: dict[str, tuple[str, tuple[str, ...]]] = {
     "refusal": ("영문 거부문", ("cannot translate",)),
     "refusal_ko": ("한국어 거부문", ("죄송합니다", "번역할 수 없습니다")),
-    "echo": ("원문 echo", ()),  # echo는 문구가 아니라 구조(줄 수·라틴 문자)로 잡는다
+    "echo": ("원문 echo", ()),  # echo는 문구가 아니라 실패 상태와 구조(줄 수·라틴 문자)로 잡는다
     "summary": ("한 줄 요약", ("요약입니다",)),
     # 목이 수식 플레이스홀더(<mN …/>)만 지운 응답을 낸다. 문구가 아니라 **보호 토큰
     # 수**로 잡는다 — unmask가 missing을 보고하지 않고 통과시키면 수식·코드가
@@ -1029,6 +1029,23 @@ _FAULT_EXPECT: dict[str, tuple[str, tuple[str, ...]]] = {
     # 나머지는 내용을 감싼 쌍. 문구가 아니라 **닫는 태그 잔여물**과 채택 여부로 잡는다.
     "paired_tags": ("쌍 태그", ()),
 }
+
+# 쓸 수 있는 한국어가 하나도 나오지 않는 결함 — 원문뿐인 문서를 '완료'로 내지 않고 번역이
+# 실패해야 한다. 값은 오류 문구에 있어야 하는 말이다.
+_FAULT_FAILS_RUN = {
+    "refusal": "번역 모델", "refusal_ko": "번역 모델", "summary": "번역 모델",
+    "echo": "한국어를 지원하지 않는",
+}
+
+
+def failed_run_problem(fault: str, state: dict, body: str) -> str:
+    """결함이 번역 전체를 실패로 끝내고 산출물을 내지 않았는가 — 문제가 없으면 ""."""
+    if state.get("status") != "error":
+        return f"status={state.get('status')}"
+    if _FAULT_FAILS_RUN[fault] not in str(state.get("error")):
+        return f"error={str(state.get('error'))[:120]}"
+    return f"result.ko.md {len(body)}자가 게시됨" if body else ""
+
 
 # 이 fault들은 FAULT 환경변수 대신 **OPENAI_BASE_URL의 `?fault=` 쿼리**로 주입한다.
 # 문서(ARCHITECTURE §11.1)가 두 경로를 모두 주장하는데 하네스는 env만 썼다 —
@@ -1096,10 +1113,15 @@ def verify_translation_faults(pdf: Path, data_dir: Path) -> None:
             check(f"A-1[{label}]: 프롬프트·repair 스캐폴딩이 result.ko.md에 새지 않음",
                   not hits, f"누출 {hits[:4]}")
 
-            # (c) echo 전용 구조 단언 — 원문 echo면 산출물이 원문과 같은 규모여야 한다.
+            # 산출물이 없으면 아래 본문 검사는 모두 통과한다 — 실패로 끝났는지를 따로 단언한다.
+            if fault in _FAULT_FAILS_RUN:
+                problem = failed_run_problem(fault, st, body)
+                check(f"A-1[{label}]: 원문뿐인 문서를 완료로 내지 않고 번역이 실패함", not problem, problem)
+
+            # (c) echo 전용 구조 단언 — 산출물이 나왔다면 원문과 같은 규모여야 한다.
             #     실측: 원문 108줄 → 170줄로 불어나며 repair 스캐폴딩 25줄이 박혔는데
             #     기존 검사는 통과했다. 문구가 바뀌어도 이 단언은 남는다.
-            if fault == "echo" and src:
+            if fault == "echo" and src and body:
                 src_lines, ko_lines = src.count("\n") + 1, body.count("\n") + 1
                 src_latin, ko_latin = hangul_latin(src)[1], hangul_latin(body)[1]
                 check(f"A-1[{label}]: 산출물 줄 수가 원문 대비 부풀지 않음",
@@ -1137,10 +1159,9 @@ def verify_translation_faults(pdf: Path, data_dir: Path) -> None:
                       len(single) <= max(2, 0.02 * n_units),
                       f"플레이스홀더 1개인데 원문 유지 {len(single)}개 (예: {single[:3]})")
 
-            # 한국어 번역이 하나도 없으면 원문뿐인 문서를 '완료'로 내지 않고 번역이 실패한다
-            check(f"A-1[{label}]: kept_original 기록 또는 번역 실패로 관측 가능",
-                  len(kept) > 0 or st.get("status") == "error",
-                  f"kept={len(kept)} units_cached={n_units} state={st.get('status')}")
+            if fault not in _FAULT_FAILS_RUN:
+                check(f"A-1[{label}]: kept_original에 기록되어 관측 가능", len(kept) > 0,
+                      f"kept={len(kept)} units_cached={n_units} state={st.get('status')}")
 
     # 결정적 4xx / 재시도성 429 — 잡 전체가 죽지 않고 상태로 마감되는지.
     # 429는 Retry-After: 86400 을 함께 보낸다. 클라이언트가 헤더를 그대로 따르면 워커가

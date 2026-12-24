@@ -93,7 +93,7 @@ require_stopped() {
   local users
   users="$(docker ps --filter "volume=$volume" --format '{{.Names}}')"
   [ -z "$users" ] || die "볼륨 $volume 을 사용 중인 컨테이너가 있습니다: ${users//$'\n'/, }
-  docker compose --profile cuda stop ocr-cpu ocr-cuda 로 멈춘 뒤 다시 실행하세요"
+  docker compose -p $project --profile cuda stop ocr-cpu ocr-cuda 로 멈춘 뒤 다시 실행하세요"
 }
 
 list_jobs() {

@@ -464,3 +464,63 @@ def test_invalid_or_unfinished_answers_raise_llm_error(provider, body):
             provider=provider, model=None, system="test", prompt="question",
             reasoning_effort="low", reasoning_summary="none", thinking=False,
         ))
+
+
+def _ask_openai_chat(finish_reason):
+    client = openai_client(lambda _: httpx.Response(200, json={
+        "choices": [{"message": {"content": "answer"}, "finish_reason": finish_reason}],
+    }))
+    return asyncio.run(client.generate(
+        provider="openai-chat", model=None, system="test", prompt="question",
+        reasoning_effort="low", reasoning_summary="none", thinking=False,
+    ))
+
+
+@pytest.mark.parametrize("reason", [
+    None, "stop", "STOP", "eos", "eos_token", "end_turn", "stop_sequence", "complete", "completed",
+])
+def test_chat_accepts_every_spelling_of_a_normal_end(reason):
+    assert _ask_openai_chat(reason).content == "answer"
+
+
+@pytest.mark.parametrize("reason", ["length", "LENGTH", "max_tokens", "max_output_tokens"])
+def test_chat_reports_every_spelling_of_a_length_stop_as_cut_off(reason):
+    with pytest.raises(LlmError, match="cut off at max_tokens"):
+        _ask_openai_chat(reason)
+
+
+@pytest.mark.parametrize("reason", ["weird", "tool_calls", "error", 7])
+def test_chat_names_an_unknown_finish_reason(reason):
+    with pytest.raises(LlmError, match=str(reason)):
+        _ask_openai_chat(reason)
+
+
+@pytest.mark.parametrize(("reason", "accepted"), [
+    ("stop", True), ("STOP", True), ("eos", True), ("length", False), ("load", False),
+])
+def test_ollama_reads_the_done_reason_like_a_finish_reason(reason, accepted):
+    def handler(request):
+        if request.url.path == "/api/tags":
+            return httpx.Response(200, json={"models": [{"name": "qwen3:4b"}]})
+        return httpx.Response(200, json={
+            "message": {"content": "answer"}, "done": True, "done_reason": reason,
+        })
+
+    client = OllamaClient("http://localhost:11434", "qwen3:4b", httpx.MockTransport(handler))
+    call = client.generate(
+        model=None, system="answer", prompt="page", reasoning_effort="default",
+        reasoning_summary="none", thinking=False,
+    )
+    if accepted:
+        assert asyncio.run(call).content == "answer"
+    else:
+        with pytest.raises(LlmError, match=reason):
+            asyncio.run(call)
+
+
+def test_finish_reason_spellings_match_the_translation_client():
+    from app.llm import providers
+    from app.translate import client
+
+    assert providers._FINISH_STOP == client._FINISH_STOP
+    assert providers._FINISH_LENGTH == client._FINISH_LENGTH

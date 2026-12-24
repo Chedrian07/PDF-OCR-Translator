@@ -17,6 +17,7 @@ import {
 import {
   updateReaderResearchTools, clearReaderSelection, dropReaderSelectionIn, applyStoredHighlights,
 } from './reader-notes.js';
+import { paintReaderFindPage, syncReaderFind } from './reader-find.js';
 
 export function alignmentTypeLabel(type) {
   const labels = {
@@ -138,7 +139,7 @@ export function buildReaderRailStack() {
   const frag = document.createDocumentFragment();
   for (let page = 1; page <= total; page += 1) {
     const body = h('div', { class: 'reader-rail-body' },
-      h('p', { class: 'reader-rail-pending muted', text: '불러오는 중…' }));
+      h('p', { class: 'reader-rail-pending muted', text: '이 페이지로 이동하면 본문을 표시합니다.' }));
     const section = h('section', {
       class: 'reader-rail-page',
       'data-page': String(page),
@@ -324,6 +325,7 @@ export function renderRailFlowContent(page, section, body, pages, transient = fa
   }
   // 언어 전환/일시 실패 뒤 현재 언어 좌표가 없으면 이전 bbox를 남기지 않는다.
   renderPageOverlay(page);
+  paintReaderFindPage(page);
   state.readerRailIndexDirty = true;
   return true;
 }
@@ -350,6 +352,7 @@ export function renderRailPage(page) {
     }
     renderPageOverlay(page);
     applyStoredHighlights(page, body);
+    paintReaderFindPage(page);
   } else {
     renderRailFlowContent(page, section, body, pages);
   }
@@ -526,6 +529,7 @@ export function renderReaderDocument() {
 
   const builtStack = buildReaderPageStack();
   const builtRail = buildReaderRailStack();
+  syncReaderFind();
   el.readerVisualLabel.textContent = state.currentLang === 'ko'
     ? '원문 PDF · 한국어 대조'
     : '원문 PDF · 좌표 기준면';

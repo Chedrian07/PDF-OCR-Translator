@@ -43,6 +43,9 @@ from .merge import (
     IncrementalMerger,
     keep_leading_pages,
     load_title_levels,
+    overlapping_blocks,
+    owns_any,
+    seems_overlapping,
     split_pages,
 )
 from . import artifacts, pdf_worker, rerun
@@ -1490,6 +1493,60 @@ def execute_job(
                     )
                 return pages + stuck
 
+            def _clear_overlaps(
+                adopted: list[int], span_pages: range, refill: Callable[[int], None],
+            ) -> None:
+                """따로 다시 읽어 바꾼 쪽의 글이 이웃 쪽에 남아 있으면 지운다.
+
+                모델이 페이지 표시를 늦게(이르게) 내면 한 쪽의 글 일부가 이웃 쪽에 붙는다. 그 쪽을
+                다시 읽어 온전히 채우면 같은 글이 두 쪽에 있게 된다. 다시 읽은 쪽에 글자 그대로
+                있고 이웃 쪽의 원본에는 없는 것만 지우고, 확실하지 않으면 경고만 남긴다."""
+                source_pdf = job.dir / "source.pdf"
+                blocks_of = {
+                    int(entry["page"]): entry["blocks"] for entry in merger.layout_pages
+                    if int(entry.get("page") or 0) in span_pages
+                }
+                found: list[tuple[int, int, bool, int]] = []
+                unsure: list[tuple[int, int, bool]] = []
+                for page in adopted:
+                    for near, at_end in ((page - 1, True), (page + 1, False)):
+                        if near not in blocks_of or near in adopted:
+                            continue
+                        blocks, reread = blocks_of[near], blocks_of.get(page) or []
+                        count = overlapping_blocks(blocks, reread, at_end=at_end)
+                        if not count and not seems_overlapping(blocks, reread, "", at_end=at_end):
+                            continue
+                        source = "".join(merger._source_page_texts(near, 1))
+                        if count and source:
+                            piece = blocks[-count:] if at_end else blocks[:count]
+                            rest = blocks[:-count] if at_end else blocks[count:]
+                            if rest and not owns_any(piece, rest, source) and _piece_is_foreign(
+                                source_pdf, near, [blocks_to_raw(rest)], blocks_to_raw(piece),
+                                cancel.is_set,
+                            ):
+                                found.append((near, page, at_end, count))
+                                continue
+                        if seems_overlapping(blocks, reread, source, at_end=at_end):
+                            unsure.append((near, page, at_end))
+                changed: list[int] = []
+                for near, page, at_end, count in found:
+                    if merger.drop_edge_blocks(near, count, at_end=at_end):
+                        changed.append(near)
+                        merger.notices.append(
+                            f"{near}페이지: {'끝' if at_end else '처음'}에 붙어 있던 {page}페이지의 "
+                            f"본문을 지웠습니다 — 다시 읽은 {page}페이지에 그대로 있습니다"
+                        )
+                    else:
+                        unsure.append((near, page, at_end))
+                for near, page, at_end in sorted(unsure):
+                    merger.warnings.append(
+                        f"{near}페이지: {'끝' if at_end else '처음'}부분에 {page}페이지의 본문이 "
+                        "겹쳐 있는 것 같습니다 — 확실하지 않아 지우지 않았으니 원본을 확인하세요"
+                    )
+                if changed:
+                    sink.rewind_to(min(changed), "이웃 쪽과 겹친 본문 정리")
+                    refill(min(changed))
+
             def _repair_low_fidelity_pages(
                 start_page: int, chunk_pages: list[Path], work_dir: Path,
             ) -> None:
@@ -1613,6 +1670,7 @@ def execute_job(
                     _refill(pno + 1)
                     raise JobCanceled()
 
+                adopted: list[int] = []
                 for pno in range(first, end_page):
                     if cancel.is_set():
                         # 되감아 놓고 그냥 끝내면 라이브 뷰에서 그 뒤 페이지가 사라진다.
@@ -1664,6 +1722,8 @@ def execute_job(
                             f"{', '.join(left)}페이지: 충실도 미달이지만 {why} "
                             "다시 읽지 못했습니다 — 원래 결과 유지"
                         )
+                        if broken is None:
+                            _clear_overlaps(adopted, span_pages, _refill)
                         return
                     except Exception as retry_error:  # noqa: BLE001 — 페이지 격리
                         if cancel.is_set():
@@ -1701,6 +1761,7 @@ def execute_job(
                                 ChunkResult(page_dir, pno, 1, page_md, single=True),
                             )
                             accepted = True
+                            adopted.append(pno)
                             tally.accepted += 1
                             # 열화를 고쳤으면 남은 품질 문제가 없다
                             informational = before.measured or not after.missing_lines
@@ -1784,6 +1845,7 @@ def execute_job(
                             "개선되지 않아 이 문서에서는 부분 열화 페이지 재처리를 멈춥니다 "
                             f"({limit}통째로 유실된 페이지만 계속 재처리)"
                         )
+                _clear_overlaps(adopted, span_pages, _refill)
 
             def _gate(gate_start: int, gate_pages: list[Path]) -> None:
                 """충실도 게이트 — **선택적 개선**이다. 여기서 난 IO 오류가 이미 완주한

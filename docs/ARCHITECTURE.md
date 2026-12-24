@@ -1696,8 +1696,10 @@ def banned_ngram_tokens_ref(sequence: list[int], ngram_size: int, window: int) -
       대기 중 잡의 202 `{status:'canceled'}`는 즉시 마감한다(GET 한 번).
     - `retryable`인 잡에는 다시 시도 버튼이 보인다: 멈춘 변환은 [이어서 다시 시도], 읽지 못한 쪽이 있는
       완료 잡은 쪽 번호와 [실패한 N쪽 다시 읽기].
-    - 원문으로 남은 문단이 있으면 [미번역 N곳 다시 번역](`retry_failed`), 모두 다시 보내려면 비용을
-      알리고 확인받는 [전체 다시 번역](`force`).
+    - 원문으로 남은 문단이 있으면 [미번역 N곳 다시 번역]
+      버튼(`retry_failed`), 모두 다시 보내려면 비용을
+      알리고 확인받는 [전체 다시 번역]
+      버튼(`force`).
     - 완료 시 탭 [읽기] [미리보기] [Markdown] [레이아웃] [감지 박스] [원본 페이지] [질문],
       다운로드 [원본 HTML] [한국어 HTML] [원문·한국어 PDF] [Markdown] [전체 ZIP] · 삭제
     - 헤더의 '주의 N건' 칩(경고 없이 참고만 있으면 흐린 '참고 N건')을 펼치면 `warnings`, 흐린
@@ -2083,7 +2085,7 @@ translations/{lang}/runs/{run_id}/ 실행 하나의 산출물 — 게시된 뒤�
   "no_targets": false, "no_target_reason": "",
   "cache_config": {"model": "…", "prompt_v": "6", "context": true, "temperature": "0",
                    "reasoning": "", "request_variant": ""},   // retry_failed 판정에 쓴다 (§13.3)
-  "kept_original": ["u12", "…"],      // 원문 유지 유닛 id (§13.4)
+  "kept_original": ["md:0:3", "…"],      // 원문 유지 유닛 id (§13.4)
   "retried": 0, "repaired": 0, "split": 0, "sanitized": 0, "skipped": 4,
   "skip_reasons":  {"references": 3, "non-linguistic": 1},  // 왜 번역 대상에서 빠졌나
   "kept_reasons":  {"gate-rejected": 1},                    // 왜 원문이 그대로 남았나
@@ -2091,7 +2093,7 @@ translations/{lang}/runs/{run_id}/ 실행 하나의 산출물 — 게시된 뒤�
   "cache_prior": 120, "cache_reused": 0,                  // 전량 재번역 감지 (§15.1)
   "cache_rejected": 0,                // 예전 캐시 중 지금 게이트를 통과하지 못해 다시 번역한 수
   "reference_rule": "…", "cached": 0, "translated": 8,
-  "number_mismatch": {"count": 1, "units": [{"unit": "md:12", "page": 3}]},  // units는 100개까지
+  "number_mismatch": {"count": 1, "units": [{"unit": "md:2:12", "page": 3}]},  // units는 100개까지
   "usage": {"requests": 12, "retries": 1, "input_tokens": 9000, "output_tokens": 7000},
   "api_mode": "chat", "temperature": "0", "temperature_omitted": false,
   "responses_input_list": false, "warnings": ["…"]
@@ -2382,7 +2384,7 @@ translations/{lang}/runs/{run_id}/ 실행 하나의 산출물 — 게시된 뒤�
   인터넷에 노출한다면 **반드시 인증을 제공하는 리버스 프록시**(nginx basic auth 등)
   뒤에 두어야 한다. README §보안 · SECURITY.md와 같은 정책이다. Docker 게시 포트는
   `ufw`·`firewalld` 규칙을 거치지 않으므로 '방화벽 뒤'는 네트워크 방화벽·`DOCKER-USER` 체인·
-  밖에서 닿지 않는 `BIND_HOST`를 뜻한다(§8). CSRF 방어도 두지 않는다 — 이 기본값들은 의도된
+  밖에서 닿지 않는 `BIND_HOST`를 뜻한다(§8). 이 기본값들은 의도된
   결정이고 0.0.0.0·`*` 기본은 `test_ci_ops_contracts`가 고정한다.
 - **로컬 전용으로 되돌리기(opt-in 하드닝)** — `.env`에:
   1. `BIND_HOST=127.0.0.1` — 포트를 루프백에만 바인딩
@@ -2401,9 +2403,18 @@ translations/{lang}/runs/{run_id}/ 실행 하나의 산출물 — 게시된 뒤�
   Starlette는 포트를 떼고 비교하므로 `localhost:8000`도 통과하고, 컨테이너 내부
   healthcheck(`curl http://localhost:8000/api/health`)도 동작한다.
   테스트는 conftest가 테스트 프로세스의 기본 화이트리스트에만 `testserver`를 추가한다.
+- **다른 사이트의 요청 차단** (`cross_site.CrossSiteRequestMiddleware`): 인증이 없으면 사용자가 같은
+  브라우저로 연 다른 웹페이지가 업로드·삭제·유료 번역을 시킬 수 있다. `POST`·`PUT`·`PATCH`·`DELETE`는
+  본문을 읽기 전에 헤더로 판정해 거절하면 403이다.
+  - `Sec-Fetch-Site`가 `cross-site`면 거절하고 `same-origin`·`none`이면 허용한다.
+  - `same-site`이거나 이 헤더가 없으면(평문 HTTP의 LAN 주소) `Origin`이 요청의 `Host`와 포트까지 같거나
+    `TRUSTED_ORIGINS`에 있어야 한다. `Origin: null`은 거절한다.
+  - 두 헤더가 모두 없으면 브라우저가 아니므로 허용한다(curl·스크립트).
+  - 원래 Host를 넘기지 않는 리버스 프록시 뒤에서는 접속 주소를 `TRUSTED_ORIGINS`에 넣는다(§7).
+  - GET과 SSE는 판정하지 않는다. 인증을 대신하지 않는다.
 - **비용 남용 방어**: 인증이 없는 대신 유료 경로(`/qa`·`/translate`)에 잡·IP 단위
   레이트리밋과 동시 실행 상한을 두고 초과분을 429 + `Retry-After`로 거절한다 (§5).
-  `/render-preview`도 크기 가중 레이트리밋·동시 4건·본문 256 KiB로 묶고, SSE 구독은 잡당 8·전체
+  `/render-preview`도 크기 가중 레이트리밋·동시 4건·본문 96 KiB로 묶고, SSE 구독은 잡당 8·전체
   64로 묶는다. 리버스 프록시 뒤에서는 `TRUSTED_PROXY_IPS`에 있는 피어의 `X-Forwarded-For`만
   믿는다(§5).
 - **HTTP 보안 헤더** (`main.SecurityHeadersMiddleware`, 순수 ASGI): 모든 `text/html` 응답에 CSP와
@@ -2432,9 +2443,8 @@ translations/{lang}/runs/{run_id}/ 실행 하나의 산출물 — 게시된 뒤�
 - **외부 이미지 차단**: 렌더러(`pipeline/render.py`)는 `images/<파일>`(하위 경로·`..` 없음)과
   `data:image/(png|jpeg|gif|webp)`만 `<img>`로 만들고, 그 밖(http(s)·`//호스트`·LAN 주소·같은
   출처 절대 경로·경로 탈출)은 클릭해야 열리는 링크 `<a class="blocked-image" rel="noopener
-  noreferrer nofollow">`로 바꾼다 — OCR·텍스트 레이어 마크다운의 `![](https://…)`가 문서를 여는
-  순간 열람 사실·IP·인스턴스 주소를 흘리고 내부망 GET을 유도하던 경로(텍스트 레이어의 보이지 않는
-  `render_mode=3` 비콘 포함). SPA도 넣기 전에 외부 이미지 출처를 자리표시로 바꾼다(§10).
+  noreferrer nofollow">`로 바꾼다 — OCR 마크다운의 `![](https://…)`가 문서를 여는
+  순간 열람 사실·IP·인스턴스 주소를 흘리고 내부망 GET을 유도하던 경로다. SPA도 넣기 전에 외부 이미지 출처를 자리표시로 바꾼다(§10).
 - **렌더러 선형 시간**: 수식·코드 펜스 스캔이 선형이다(다음 이스케이프 안 된 여는 기호나 빈 줄에서
   멈추고, `\\[2pt]` 같은 이스케이프는 구분자가 아니다) — 예전 2차 정규식은 20 KiB에 0.56초였고
   `/render-preview` 한 번이 GIL을 쥔 채 서버 전체를 멈출 수 있었다. 마스크 복원은 한 번에 하고
@@ -2445,11 +2455,11 @@ translations/{lang}/runs/{run_id}/ 실행 하나의 산출물 — 게시된 뒤�
   렌더 없이 작업량을 재는 복잡도 게이트를 지난다(§18). 손상 PDF는 서버 경로 없는 고정 문구로
   거부하고(원래 오류는 서버 로그에만), Pillow 압축 폭탄 상한은 앱의 최대 렌더 픽셀 + 5%
   (5,250만 픽셀)로 낮춘다(프로세스 전역 — 낮추기만 하고 올리지 않는다).
-- **모델 출력은 비신뢰**: 벤더 P8/P9가 `eval()`을 없앴고(좌표는 `ast.literal_eval`), P22가 bbox를
-  페이지 안으로 자른다(MLX 포팅 M4도 같다). sidecar 응답은 스키마 검증·정화를 거친다
-  (OCR_ENGINE_PROTOCOL.md).
+- **모델 출력은 비신뢰**: 좌표는 `eval()`이 아니라 `ast.literal_eval`로 읽고 페이지 안으로 자른다
+  (`engine/postprocess.py` — 세 실행 경로 공용). SGLang 서비스의 응답은 크기·형식을 검사한다
+  ([OCR_ENGINE_PROTOCOL.md](OCR_ENGINE_PROTOCOL.md)).
 - **공급망**: pip-audit(`dependency-audit` 잡·`make audit`)·trivy(릴리스 push 전)·Dependabot,
-  digest 고정 베이스 + `apt-get upgrade`, 해시 고정 sidecar lock, SHA 고정 액션(§11.2).
+  digest 고정 베이스 + `apt-get upgrade`, 해시 고정 모델 서비스 lock, SHA 고정 액션(§11.2).
   `tests/test_dependency_floor.py`가 MuPDF/PyMuPDF·Pillow·urllib3·anyio 보안 하한을 지킨다.
   수용한 잔여 권고(고정한 torch·transformers와 수정판이 없는 pillow)는 이유와 2027-04-01 기한을
   달고 있다(SECURITY.md).
@@ -2472,6 +2482,7 @@ translations/{lang}/runs/{run_id}/ 실행 하나의 산출물 — 게시된 뒤�
   수동 정리한다. N>0으로 설정하면 서버 시작 시 1회 + 6시간마다, 터미널 상태이고
   meta.json mtime이 N일보다 오래된 잡을 DELETE 엔드포인트와 같은 경로
   (`JobStore.delete_dir`)로 제거한다(삭제마다 `logger.info` 1줄).
+  마지막으로 번역한 시각(`translations/*/state.json`)이 더 늦으면 그 시각으로 센다.
   queued/running 잡과 번역 스레드가 실행 중인 잡은 절대 삭제되지 않는다.
 - **⚠ `output/` 추적 해제는 다른 클론에서 "파일 삭제"로 나타난다**: `fd478ce`가
   일회성 변환 산출물 40MB(6개 파일)를 `.gitignore` + `git rm -r --cached output/`으로
@@ -2483,6 +2494,8 @@ translations/{lang}/runs/{run_id}/ 실행 하나의 산출물 — 게시된 뒤�
   때는 커밋 메시지에 "다른 클론에서는 삭제된다"를 반드시 적을 것.
 
 ### 15.1 업그레이드 노트 — 버전 상수 상향 = 캐시 전량 무효화
+
+0.1.0에서 올린다면 [이번 업그레이드](#이번-업그레이드010--현재에서-운영자가-보게-되는-것)부터 읽는다.
 
 이 리포에는 산출물 캐시를 무효화하는 **버전 상수가 셋** 있다. 오르면 기존 배포를 올린 뒤
 잡마다 1회씩 아래가 실제로 일어난다. **코드 변경 없이 조용히 일어나므로**, 모르면 "왜 갑자기
@@ -2504,7 +2517,7 @@ translations/{lang}/runs/{run_id}/ 실행 하나의 산출물 — 게시된 뒤�
   잡의 번역을 재실행하지 말 것.
 - **확인 방법**: 재번역이 일어났다면 `report.json`에 `cache_prior > 0 && cache_reused == 0`이
   남고 `warnings`에 "기존 캐시 N건이 하나도 적중하지 않아 유닛 M개를 전량 재번역했습니다"가
-  들어간다. 서버 로그에도 같은 줄이 `WARNING`으로 남는다. `state.json`/`report.json`의
+  들어간다. 서버 로그에도 같은 줄이 `WARNING`으로 남는다. `state.json`의
   `prompt_v`로 어떤 프롬프트 버전으로 만든 결과인지 구분한다.
 - **PDF/레이아웃 쪽은 CPU만 든다**: 다만 업그레이드 직후 사용자가 여러 잡을 동시에 열면
   export 빌드가 한꺼번에 몰린다. 그래서 전역 상한(`PDF_EXPORT_MAX_CONCURRENT`, 기본 2)이
@@ -2513,15 +2526,30 @@ translations/{lang}/runs/{run_id}/ 실행 하나의 산출물 — 게시된 뒤�
   상한을 올려 흡수한다. 이 값은 이제 export **워커 프로세스 수**라 빌드가 코어를 실제로 나눠
   쓴다(예전 스레드 빌드는 GIL 때문에 몇 개를 띄워도 코어 하나였다) — 작은 서버에서는 OCR과
   코어를 다투므로 1–2로 둔다(1이면 예열하지 않는다).
-- **권장 절차**: ① 이미지 갱신 전 `data/jobs`(=`ocr-data` 볼륨) 백업 → ② 올린 뒤 잡 하나로
+- **권장 절차**: ① 이미지 갱신 전 웹 서비스를 멈추고(`docker compose --profile cuda stop
+  ocr-cpu ocr-cuda`) 작업을 백업(`make backup BACKUP_DIR=/백업/폴더`, 로컬 실행은 `data/` 복사) → ② 올린 뒤 잡 하나로
   번역을 재실행해 `report.json`의 `cache_reused`로 비용 규모를 실측 → ③ 여럿이 쓰는 서버라면
   `TRANSLATE_RATE_LIMIT_PER_MIN`·`TRANSLATE_MAX_ACTIVE`를 임시로 낮춰 동시 재번역을 묶는다.
-- **롤백의 비대칭**: `units.json`은 키→번역문 **사전**이라 옛 항목이 지워지지 않는다 —
+- **캐시 상수를 되돌릴 때의 비대칭**: `units.json`은 키→번역문 **사전**이라 옛 항목이 지워지지 않는다 —
   구버전으로 되돌리면 옛 키가 다시 맞아 재번역이 일어나지 않는다(신·구 항목이 함께 쌓인다).
   반면 `export.{lang}.pdf`·`layout.json`은 **덮어쓰는 단일 산출물**이라 버전을 오갈 때마다
   매번 재생성된다(CPU만).
 
 #### 이번 업그레이드(0.1.0 → 현재)에서 운영자가 보게 되는 것
+
+- **모델이 바뀐다**: OCR 모델은 `baidu/Unlimited-OCR-2` 하나다. 첫 실행에서 새 가중치를 받고 compose는
+  새 캐시 볼륨 `hf-cache-v2`를 쓴다(옛 `hf-cache`와 sidecar 캐시 볼륨은 쓰지 않으며 자동으로 지워지지
+  않는다). CUDA는 웹 서비스와 모델 서비스 두 컨테이너로 돈다(§8). 이미 변환한 문서는 다시 변환하지
+  않는다.
+- **옛 설정이 있으면 시작하지 않는다**: 없어진 엔진의 `OCR_ENGINE` 값, `OVIS_*`·`PADDLEOCR_*`,
+  `OCR_FAST_DECODE`·`OCR_LANGUAGES`·`NATIVE_TEXT_THRESHOLD`·`OCR_SIDECAR_RETRIES` 등을 지워야 한다.
+  오류가 남은 설정 이름을 알린다(§7).
+- **롤백은 백업으로 한다**: 0.1.0은 새 번역의 실행 디렉터리와 `last_success`(§13.2)를 모르므로, 올린 뒤
+  만든 번역은 0.1.0에서 보이지 않는다. 0.1.0은 잡 디렉터리 락(§4)도 확인하지 않으므로 두 버전을 같은
+  데이터로 동시에 띄우지 않는다. 되돌리려면 멈춘 뒤 올리기 전 백업을
+  `make restore ARCHIVE=… REPLACE=1`로 복원한다.
+- **멈춘 변환**: 0.1.0에서 오류나 취소로 끝난 변환도 다시 시도할 수 있지만 이어 쓸 기록이 없어 1쪽부터
+  읽는다.
 
 - **내보내기 캐시 1회 재생성**: `PDF_EXPORT_FORMAT_VERSION` 19와 새 빌드 스탬프(§5 `/pdf` —
   옛 `export.{lang}.font.txt`는 스탬프가 아니라 무효), `archive.zip`의 내용 서명 때문에 잡마다
@@ -2553,51 +2581,19 @@ translations/{lang}/runs/{run_id}/ 실행 하나의 산출물 — 게시된 뒤�
 - **`PDF_EXPORT_MAX_CONCURRENT=1`이면 예열하지 않는다.** 업로드 복잡도 게이트가 아주 조밀한
   도면·지도 페이지를 400으로 거부하면 사유에 적힌 설정을 올리거나 0으로 끈다(§18).
 - **시작 직후 첫 잡 목록 폴**은 잡마다 layout.json을 한 번 파싱한다(그 뒤로는 파일 버전별
-  캐시). 메타데이터가 없는 `j_<12hex>` 디렉터리는 기동 때 지워진다.
-- **더 엄격한 기동 검증**: 범위 밖 숫자 노브(예: `PAGES_PER_CHUNK=0`·`OCR_DECODE_BLOCK=0`·
+  캐시). 메타데이터가 없거나 손상된 `j_<12hex>` 디렉터리는 지우지 않고 `jobs/.recovery`로 옮긴다.
+  health의 `quarantined_jobs`가 그 수다(§4).
+- **더 엄격한 기동 검증**: 범위 밖 숫자 노브(예: `PAGES_PER_CHUNK=0`·
   음수 `JOB_TTL_DAYS`)는 예전처럼 조용히 보정되지 않고 기동 시 실패한다(§7).
 
 ## 16. textlayer 엔진 (Localight 통합)
 
-`OCR_ENGINE=textlayer` — **모델 다운로드 없이 CPU만으로 즉시 동작**하는 경량 엔진.
-Localight의 "텍스트 레이어 우선 + OCR 폴백" 추출기를 기존 엔진 계약
-(`app/engine/base.py`의 OCREngine)에 맞춰 이식했다.
+> **이력입니다.** 삭제된 엔진의 기록입니다. 지금은 `OCR_ENGINE=textlayer`로 시작할 수 없습니다.
 
-### 16.1 계약
-
-- **텍스트 레이어 우선**: 페이지별로 pymupdf 내장 텍스트 레이어를 먼저 추출한다.
-  추출 영숫자 수가 `NATIVE_TEXT_THRESHOLD`(기본 `120`) 미만인 페이지만
-  **Tesseract OCR**(`OCR_LANGUAGES`, 기본 `eng+kor`)로 폴백한다 — 텍스트 PDF는
-  OCR 오류 없이 원문 그대로, 스캔 페이지만 OCR을 거친다. Tesseract 출력에는 bbox가 없어
-  OCR한 페이지는 레이아웃 블록이 없다 — 전면 스캔 문서는 `layout.json`이 생기지 않는다(§4).
-- **읽기 순서** (`pipeline/reading_order.py`, 텍스트 레이어 복구 경로와 공용): `sort=True`의 좌표
-  정렬 대신 **내용 스트림 순서**에서 시작해 다단을 감지한다 — 가로지르는 블록 높이가 가장 작은
-  x를 단 사이 홈으로 보고(양쪽 각 20% 이상, 가로지름 25% 이하, O(n log n)) 가로지르는 블록을 띠
-  경계로 삼아 띠마다 왼쪽 단 → 오른쪽 단으로 읽는다(3단 이상은 재귀). 세로 여백 도장은 맨 뒤로
-  보낸다. 같은 줄 조각과 같은 문단의 다음 줄 이어짐을 합친다(글자 크기·마침 구두점·목록·알고리즘
-  항목·표 행·가운데 제목 규칙으로 막는다). 왼쪽·오른쪽 블록이 행마다 짧은 블록으로 마주 보는
-  띠(줄바꿈되는 셀의 표, 부캡션 그림 격자 — 양쪽 블록의 60% 이상이 같은 행 짝을 두고 그 블록이
-  3.5줄 이하)는 단으로 가르지 않고 내용 순서(행 순서)를 지킨다. 2504.19874v1: 블록 969 → 673,
-  글자 손실 0(페이지별 글자 다중집합 대조). PyMuPDF 1.28의 문단 감지가 제목·수식을 더 잘게 쪼개는 것도 여기서
-  다시 붙는다.
-- **결정적 재실행**: `deterministic_rerun = True` — 같은 페이지를 다시 돌려도 결과가 같으므로
-  충실도 게이트가 재처리하지 않는다(§4).
-- 텍스트 레이어 추출은 ocr 워커 프로세스에서 페이지 단위로 돈다(§18). 시간 상한을 넘거나
-  워커가 죽은 페이지는 `… 텍스트 레이어 추출을 건너뛰었습니다 (…) — 이 페이지는 OCR 경로로
-  처리합니다` 경고와 함께 Tesseract 경로로 간다.
-- **raw_pages.json 합성**: 블록 좌표(0–999 정규화)를 담은 raw_pages.json을 벤더
-  P14와 같은 스키마로 합성한다 → 기존 pipeline/layout.py 경로로 **레이아웃 뷰
-  (`GET /layout`)가 그대로 동작**한다.
-- **내장 래스터 그림 추출**: PDF 워커에서 표시된 이미지 좌표를 조사하고, 회전·페이지 경계를
-  반영해 이미 렌더된 페이지 PNG를 크롭한다. 기존 엔진의 파일명·boxes.json 규약을 사용하고
-  그림 링크를 해당 페이지 본문 뒤에 붙인다. capabilities는 `figures: true`다.
-  페이지 면적의 95% 이상인 전체 페이지 이미지는 중복 크롭하지 않는다. 벡터 도표와 스캔
-  내부 그림의 의미별 분리는 수행하지 않으며 `scope=original` ZIP의 전체 페이지 PNG로 보존한다.
-  그림 추출 실패는 텍스트를 보존하고 작업 경고에 기록한다.
-- 모델 로딩이 없어 `model_loaded`는 즉시 `true` — GPU·HF 캐시·sidecar 불필요.
-- **Tesseract 런타임**: Docker 이미지에 `tesseract-ocr` + `eng`/`kor` 데이터 포함
-  (backend/Dockerfile 2단계 apt). 로컬(uv) 실행은 별도 설치 —
-  macOS: `brew install tesseract tesseract-lang`.
+모델 없이 CPU로 PDF의 텍스트 레이어를 옮겨 적고, 글자가 적은 페이지만 Tesseract로 읽던 엔진이다. 출력을
+같은 입력의 산출물 계약(`raw_pages.json`·`boxes.json`)에 맞춰 레이아웃 보기까지 지원했다. 모델을
+Unlimited-OCR-2 하나로 줄이면서 엔진, 읽기 순서 모듈(`reading_order.py`), Tesseract 의존성을 함께
+지웠다. PDF의 텍스트 레이어는 이제 충실도 비교(§4)와 모델이 읽지 못한 줄의 원본 표시에만 쓴다.
 
 ## 17. LLM 공급자 레이어 + 페이지 Q&A (Localight 통합)
 
@@ -2643,7 +2639,8 @@ UI가 서버(oMLX·LM Studio·mlx_lm.server)를 켜고 `LLM_LOCAL_OPENAI_BASE_UR
 - **POST /api/jobs/{id}/qa** — **현재 페이지에서 추출된 텍스트만** 문맥으로 질의.
   공급자·모델·effort·thinking을 요청별로 오버라이드할 수 있고, 미지정 시
   `LLM_PROVIDER`/`LLM_REASONING_EFFORT`와 공급자별 기본 모델을 쓴다.
-  상태코드: 404 잡 없음 / 409 미완료 잡 / 422 페이지 범위 밖·빈 페이지 /
+  질문은 1–2,000자, `page`는 1부터다. 상태코드: 404 잡 없음 / 409 미완료 잡·원문과 Markdown의 페이지 수
+  불일치 / 422 페이지 범위 밖·빈 페이지·본문 형식 오류 / 499 답을 기다리던 연결이 끊김(LLM 요청도 끊는다) /
   400 지원하지 않는 프로바이더·허용목록 밖 모델 / **429 레이트리밋·동시 실행 상한
   초과(`Retry-After` 동반 — §5)** / 503 공급자 미구성 또는 업스트림 LLM 장애.
   응답은 Localight `/ask` 형태(`answer`·`provider`·`model`·`page`·`reasoning_effort`·
@@ -2677,7 +2674,7 @@ UI가 서버(oMLX·LM Studio·mlx_lm.server)를 켜고 `LLM_LOCAL_OPENAI_BASE_UR
   (자격증명 유출). `build_router()`는 `settings.llm_openai_api_key`만 읽고,
   미설정이면 `openai-*` 공급자는 `available:false`·`qa_available:false`로 광고되며
   호출 시 `LLM_OPENAI_API_KEY is not configured…` 오류를 낸다.
-  compose는 4개 backend 서비스 모두에 이 키를 스레딩한다(§8).
+  compose는 두 웹 서비스 모두에 이 키를 넘긴다(§8).
 - **`:cloud`/`remote_host` 모델 이중 차단**: 이런 모델은 프롬프트를 외부로 보낼 수
   있으므로 `models()` 목록에서 필터링하고 `generate()`에서 재검증해 호출도 막는다.
 - **OpenAI 모델 허용목록 강제**: 요청 `model`은 `LLM_OPENAI_*_MODELS`(+해당 공급자의
@@ -2726,7 +2723,7 @@ spawn 방식 상주 워커 프로세스가 이름 붙은 작업(`'모듈:함수'
 
 | 풀 | 워커 수 | 작업 |
 |---|---|---|
-| `ocr` | 1 | OCR 입력 페이지 렌더, 충실도 분석·재처리 채점, 텍스트 레이어 복구, 페이지 정렬 텍스트, 병합 때 폰트 실측 주입, textlayer 엔진 추출 |
+| `ocr` | 1 | OCR 입력 페이지 렌더, 충실도 분석·재처리 채점, 인식 불가 줄의 원본 텍스트, 페이지 정렬 텍스트, 병합 때 폰트 실측 주입 |
 | `export` | `PDF_EXPORT_MAX_CONCURRENT`(0 이하면 min(8, CPU)) | 번역·대조 PDF 빌드, facsimile 래스터, API 레이아웃 폰트 백필(백그라운드 스레드, `pool_scope('export')`) |
 | `probe` | 2 | 업로드 검증(`probe_pdf` + 복잡도 게이트) |
 
@@ -2748,8 +2745,8 @@ spawn 방식 상주 워커 프로세스가 이름 붙은 작업(`'모듈:함수'
   30초 쉬거나 작업 오류가 나면 닫는다.
 - **격리(quarantine)**: 상한을 넘기거나 워커를 죽인 (파일, 페이지)는 서버 프로세스가 기억해 같은
   잡의 다음 단계가 상한을 또 기다리지 않고 곧바로 건너뛴다 — 충실도는 그 페이지를 `timed_out`
-  으로 표시하고 참고를 남기며, 정렬은 빈 텍스트로, 폰트 주입은 그 페이지만 스탬프하고, 텍스트
-  복구는 None이다. 이 기억은 서버를 재시작하면 사라진다.
+  으로 표시하고 참고를 남기며, 정렬은 빈 텍스트로, 폰트 주입은 그 페이지만 스탬프하고, 원본
+  텍스트 표시는 하지 않는다. 이 기억은 서버를 재시작하면 사라진다.
 - **렌더 규칙**: 페이지 렌더가 상한을 넘으면 흰 페이지 + 경고
   `{k}/{n}페이지가 렌더 시간 상한({t}초)을 넘어 흰 페이지로 대체했습니다 (…) (PDF_PAGE_TIMEOUT_S)`.
   한 문서에서 세 번이면 잡을 끝낸다(`페이지 N개의 렌더가 시간 상한(…)을 넘어 처리를 중단했습니다`).
@@ -2769,7 +2766,7 @@ spawn 방식 상주 워커 프로세스가 이름 붙은 작업(`'모듈:함수'
 
 ### 18.3 워커 프로세스
 
-- 이 모듈과 작업 모듈만 임포트한다(pdf·fidelity·pdf_fonts·pdf_export·engine.textlayer — torch·
+- 이 모듈과 작업 모듈만 임포트한다(pdf·fidelity·pdf_fonts·pdf_export·text_reference — torch·
   mlx·app.main·설정/LLM 계층·httpx는 끌어오지 않는다. `app.engine`은 `build_engine`을 PEP 562로
   지연 로드한다). 부모의 `__main__`도 다시 실행하지 않는다 — spawn 준비 데이터에서 그 항목을
   뺀다(CPython 내부 `multiprocessing.spawn.get_preparation_data`를 감싼다. 사라지면 기본 동작으로
@@ -2779,8 +2776,7 @@ spawn 방식 상주 워커 프로세스가 이름 붙은 작업(`'모듈:함수'
 - **자격 증명 제거**: 이름에 `KEY`·`TOKEN`·`SECRET`·`PASSWORD`·`CREDENTIAL`이 든 환경 변수(번역·
   Q&A API 키, HF 토큰)와 값에 키가 실릴 수 있는 변수(`…_URL`·`…_URI` — `OPENAI_BASE_URL` 쿼리·
   userinfo, `…PROXY` — 프록시 user:pass, `TRANSLATE_EXTRA_BODY`)를 기동 즉시 `os.environ`에서
-  지운다 — PDF 작업은 네트워크를 쓰지 않고, 워커가 띄우는 자식 프로세스에는 키가 가지 않는다
-  (Tesseract는 워커가 아니라 서버 프로세스가 띄운다). 다만 커널이 보관하는 처음 환경 블록(`/proc/self/environ`)과 같은 사용자가
+  지운다 — PDF 작업은 네트워크를 쓰지 않고, 워커가 띄우는 자식 프로세스에는 키가 가지 않는다. 다만 커널이 보관하는 처음 환경 블록(`/proc/self/environ`)과 같은 사용자가
   읽을 수 있는 서버 프로세스의 환경에는 남으므로, 워커가 장악됐다면 키는 노출된 것으로 보고
   교체한다.
 - **임시 파일**: 부모가 워커마다 `mkdtemp`로 `$TMPDIR/pdfocr-worker-<풀>-<서버 pid>-<기동 토큰>-<임의>`
@@ -2851,7 +2847,7 @@ spawn 방식 상주 워커 프로세스가 이름 붙은 작업(`'모듈:함수'
 | 평면 path 10^6개 | 33 MB | — | 통과, 렌더 1.5초 · 벡터 추출 3.4초/1.66 GB |
 | 마커 산점도 10^6개 | — | 10^6 | 통과, 렌더 3.6초 |
 | 1 GB flate 폭탄 | — | — | 35 ms에 거부, 추가 메모리 없음 |
-| 감사의 손상 PDF들 | — | — | 통과하고 정상 완료 |
+| 손상 PDF 표본 | — | — | 통과하고 정상 완료 |
 
 실서버(fake 엔진)에서 bomb_12는 10 ms, 1 GB flate 폭탄은 50 ms에 400이었다. 게이트를 끄고 페이지
 상한을 10초로 둔 실험에서 정상-폭탄-정상 문서는 10.3초에 done(2쪽은 흰 페이지 + 경고), 폭탄

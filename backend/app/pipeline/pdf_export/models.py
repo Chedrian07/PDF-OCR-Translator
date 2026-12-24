@@ -152,3 +152,5 @@ class _SourceSpan:
     anchor: tuple[float, float] | None = None
     # 양식 필드(annotation)가 그린 글자 — 텍스트 리댁션으로 지워지지 않고 사용자가 고칠 수 있다.
     field: bool = False
+    # 글꼴 이름 — 같은 코드의 글자가 기호 글꼴에서는 상자나 동그라미다.
+    font: str = ""

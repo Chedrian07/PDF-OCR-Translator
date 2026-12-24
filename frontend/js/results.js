@@ -1,4 +1,6 @@
-import { clampReaderPage, docLayoutIsFigureOnly } from './core.js';
+import {
+  clampReaderPage, docLayoutIsFigureOnly, failedPages, failedPagesText, jobRetryLabel,
+} from './core.js';
 import { el, state } from './state.js';
 import { h, setDownload } from './ui.js';
 import { applyDownloadLangs, initTranslateForJob, resetTranslateUI } from './translate.js';
@@ -136,11 +138,34 @@ export function renderThumbGrid(grid, arr, emptyMsg) {
 
 /* ============================ Error rendering ============================ */
 
+// 다시 시도 버튼 — 실패·취소는 오류 상자에, 읽지 못한 쪽이 남은 완료 작업은 결과 위에.
+export function renderRetry(job) {
+  const label = jobRetryLabel(job);
+  const done = !!job && job.status === 'done';
+  el.jobRetry.hidden = !label || done;
+  el.jobFailedPages.hidden = !label || !done;
+  if (done && label) {
+    el.jobRetryPages.textContent = label;
+    el.jobFailedPagesText.textContent = failedPagesText(failedPages(job));
+  } else if (job && !done) {
+    if (label) el.jobRetry.textContent = label;
+    renderErrorHint(job.status === 'canceled', !!label);
+  }
+}
+
+// 목록 폴링마다 불린다 — 오류 상자는 role=alert라 같은 글을 다시 넣으면 또 읽힌다.
+function renderErrorHint(canceled, retryable) {
+  const text = [
+    canceled && '중단 시점까지의 부분 결과를 아래 Markdown 탭에서 확인할 수 있습니다.',
+    retryable && '이미 읽은 페이지가 남아 있으면 그다음부터 이어서 처리합니다.',
+    !canceled && !retryable && '다시 시도하려면 왼쪽에서 PDF를 다시 업로드해 주세요.',
+  ].filter(Boolean).join(' ');
+  if (el.errorHint.textContent !== text) el.errorHint.textContent = text;
+}
+
 export function renderError(message, canceled) {
   el.errorSection.classList.toggle('canceled', !!canceled);
   el.errorTitle.textContent = canceled ? '취소됨' : '오류';
   el.errorMessage.textContent = message || (canceled ? '작업이 취소되었습니다.' : '변환 중 오류가 발생했습니다.');
-  el.errorHint.textContent = canceled
-    ? '중단 시점까지의 부분 결과를 아래 Markdown 탭에서 확인할 수 있습니다.'
-    : '다시 시도하려면 왼쪽에서 PDF를 다시 업로드해 주세요.';
+  renderErrorHint(canceled, false);
 }

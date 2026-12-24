@@ -6,6 +6,8 @@ import asyncio
 import base64
 import concurrent.futures
 import json
+import logging
+import re
 import threading
 import time
 import uuid
@@ -18,6 +20,7 @@ from PIL import Image
 from .base import (
     EngineCapabilities,
     EngineError,
+    EngineUnavailable,
     JobCanceled,
     NullSink,
     OCREngine,
@@ -35,6 +38,8 @@ from .region_rescue import RegionOutput, rescue_files
 from .repetition import SemanticRepetitionDetector
 from .image_input import normalize_model_image
 
+logger = logging.getLogger(__name__)
+
 # dill.loads accepts the standard pickle GLOBAL representation. This references
 # the installed wheel's official class, without importing CUDA into the web app.
 NGRAM_PROCESSOR = json.dumps(
@@ -46,6 +51,11 @@ NGRAM_PROCESSOR = json.dumps(
 )
 
 
+# wait_until_ready의 준비 확인 간격(초)
+MODEL_WAIT_POLL_S = 1.0
+# 서버 오류 본문에서 읽는 바이트와 메시지로 남기는 글자 수
+ERROR_BODY_MAX_BYTES = 64 * 1024
+ERROR_DETAIL_MAX_CHARS = 300
 # /api/health가 sidecar 확인을 기다리는 상한(초) — 넘기면 직전 결과를 낸다 (provider_health)
 HEALTH_PROBE_WAIT_S = 1.0
 # 영역 재처리(run_single_rescue) 예산 — 페이지 한 장당 영역 호출 수·시간 상한. 실측 116쪽 논문의
@@ -54,9 +64,80 @@ RESCUE_MAX_CALLS = 40
 RESCUE_MAX_SECONDS = 240.0
 
 
-class SGLangUnavailable(EngineError):
-    transient = True
+class SGLangUnavailable(EngineUnavailable):
+    """SGLang에 연결할 수 없거나 아직 준비되지 않음."""
+
+
+class SGLangTimeout(EngineError):
+    """읽기 시간 초과. 서비스는 살아 있고 같은 요청은 다시 시간을 넘기기 쉽다."""
+
     retry_same_page = False
+
+
+class SGLangRequestRejected(EngineError):
+    """서버가 요청 자체를 거부함(4xx). 같은 요청은 다시 보내도 거부된다."""
+
+    retry_same_page = False
+
+
+# 오류 문구에 요청·문서 내용이 되돌아온 부분: 검증 오류의 input 값, 모델 출력 마커
+_ECHOED_INPUT = re.compile(r"""['"]input['"]\s*:|<PAGE>|<BLOCK>|<\|""")
+_LONG_RUN = re.compile(r"\S{80,}")
+
+
+def _server_message(payload) -> str:
+    """서버 오류 응답에서 로그·예외에 남길 문구만 꺼낸다 — 한 줄, 길이 제한, 요청 내용 제외."""
+    if isinstance(payload, bytes):
+        text = payload.decode("utf-8", "replace")
+        try:
+            payload = json.loads(text)
+        except ValueError:
+            payload = text
+    if isinstance(payload, dict):
+        inner = payload.get("error", payload)
+        payload = (
+            next((inner[key] for key in ("message", "detail") if inner.get(key)), "")
+            if isinstance(inner, dict) else inner
+        )
+    text = _ECHOED_INPUT.split(payload if isinstance(payload, str) else str(payload or ""), 1)[0]
+    text = "".join(char if char.isprintable() else " " for char in text)
+    text = _LONG_RUN.sub("…", " ".join(text.split()))
+    return text[:ERROR_DETAIL_MAX_CHARS]
+
+
+def _server_failure(code, payload, *, streaming: bool = False) -> EngineError:
+    """서버가 알린 오류(HTTP 상태나 스트림 안의 error 이벤트)를 예외로 바꾸고 로그에 남긴다."""
+    code = code if type(code) is int else None
+    label = f"HTTP {code}" if code is not None else "코드 없음"
+    detail = _server_message(payload) or "사유 없음"
+    logger.warning("SGLang 오류 응답 (%s): %s", label, detail)
+    if code == 503:
+        return SGLangUnavailable(
+            f"SGLang is unavailable ({label}): {detail}", during_request=streaming
+        )
+    if code is not None and 400 <= code < 500:
+        return SGLangRequestRejected(f"SGLang rejected the request ({label}): {detail}")
+    return EngineError(f"SGLang generation failed ({label}): {detail}")
+
+
+def _may_be_capped(segment: str, cap: int) -> bool:
+    """이 페이지가 페이지 토큰 상한에서 잘렸을 수 있는가 — 토큰 수를 넉넉히 올려 잡아 판정한다.
+
+    상한 여부는 스트림 끝의 토큰 목록으로만 알 수 있는데, 반복으로 끊은 스트림에는 그것이
+    없다. 영문자·공백은 2자, 나머지는 UTF-8 1바이트를 토큰 하나로 센다."""
+    loose = sum(1 for char in segment if char.isascii() and (char.isalpha() or char == " "))
+    return loose // 2 + len(segment.encode("utf-8", "replace")) - loose >= cap
+
+
+async def _raise_for_status(response) -> None:
+    if response.is_success:
+        return
+    body = b""
+    async for block in response.aiter_bytes():
+        body += block
+        if len(body) >= ERROR_BODY_MAX_BYTES:
+            break
+    raise _server_failure(response.status_code, body[:ERROR_BODY_MAX_BYTES])
 
 
 class SGLangPageLimit(PageOutputLimit):
@@ -79,7 +160,10 @@ class SGLangEngine(OCREngine):
         self._health = None
         # 한 번이라도 준비 확인에 성공했는지 — 그 전의 미준비는 정상 기동 과정(starting),
         # 그 뒤의 미준비는 sidecar 중단·재시작(unavailable)이다 (provider_health)
-        self._ever_ready = False
+        self.ever_ready = False
+        # 지금 장애의 대기 데드라인(time.monotonic). 첫 대기가 정하고 준비 확인 성공이 지운다 —
+        # 대기열의 잡과 한 잡의 여러 페이지가 상한을 각자 다시 쓰지 않게 한다.
+        self._wait_deadline: float | None = None
         # /api/health용 sidecar 확인 — 한 번에 하나만 돌고(single-flight) 마지막 결과를 남긴다
         self._probe_lock = threading.Lock()
         self._probe: concurrent.futures.Future | None = None
@@ -148,7 +232,8 @@ class SGLangEngine(OCREngine):
                     "start services/unlimited_ocr2/launch.py"
                 )
             self._loaded = True
-            self._ever_ready = True
+            self.ever_ready = True
+            self._wait_deadline = None
             self._health = {"status": "ready", "model_revision": s.model_revision}
         except (httpx.HTTPError, ValueError) as exc:
             self._mark_unavailable()
@@ -185,7 +270,7 @@ class SGLangEngine(OCREngine):
         if self._loaded:
             return {"status": "ready", "model_revision": self._settings.model_revision}
         return {
-            "status": "unavailable" if self._ever_ready else "starting",
+            "status": "unavailable" if self.ever_ready else "starting",
             "error": "Unlimited-OCR-2 SGLang readiness check is still running",
         }
 
@@ -207,7 +292,7 @@ class SGLangEngine(OCREngine):
             # 정상 기동이다 — 웹은 '로딩 중'으로 두고(대기 상한을 넘기면 프리로드가
             # model_load_error로 올린다), 준비된 뒤 끊긴 sidecar만 '연결 안 됨'으로 띄운다.
             # 둘을 구분하지 않으면 웹은 기동 중을 장애로 띄우거나, 장애를 '로딩 중'으로 숨긴다.
-            starting = exc.transient and not self._ever_ready
+            starting = exc.transient and not self.ever_ready
             self._health = {
                 "status": "starting" if starting else "unavailable",
                 "error": str(exc),
@@ -215,17 +300,44 @@ class SGLangEngine(OCREngine):
         return self._health
 
     def wait_until_ready(self, cancel, on_wait=None):
-        deadline = time.monotonic() + self._settings.sidecar_model_wait_s
+        deadline = self._wait_deadline
+        if deadline is None:
+            deadline = time.monotonic() + self._settings.sidecar_model_wait_s
+            self._wait_deadline = deadline
         while not cancel.is_set():
             try:
-                self.load()
+                self._load_or_cancel(cancel)
                 return
-            except SGLangUnavailable:
+            except EngineUnavailable:
                 if time.monotonic() >= deadline:
                     raise
                 if on_wait:
-                    on_wait("Unlimited-OCR-2 SGLang 모델 준비 대기")
-                cancel.wait(1)
+                    on_wait(
+                        "모델 서비스가 돌아오기를 기다리는 중…" if self.ever_ready else
+                        "모델 준비를 기다리는 중… (첫 실행은 모델 다운로드로 오래 걸릴 수 있습니다)"
+                    )
+                cancel.wait(MODEL_WAIT_POLL_S)
+        raise JobCanceled()
+
+    def renew_wait_budget(self):
+        self._wait_deadline = None
+
+    def _load_or_cancel(self, cancel):
+        """load()를 데몬 스레드에서 돌려 취소에 바로 응답한다.
+
+        정지된 컨테이너의 이름 조회는 10초쯤 멈추고 httpx 타임아웃도 듣지 않는다."""
+        probe = concurrent.futures.Future()
+
+        def run():
+            try:
+                probe.set_result(self.load())
+            except Exception as exc:  # noqa: BLE001 — 기다리는 쪽에서 다시 던진다
+                probe.set_exception(exc)
+
+        threading.Thread(target=run, name="sglang-ready-wait", daemon=True).start()
+        while not cancel.is_set():
+            if concurrent.futures.wait([probe], timeout=0.1).done:
+                return probe.result()
         raise JobCanceled()
 
     def payload(self, paths, *, single, rid, max_page_tokens=None):
@@ -310,7 +422,7 @@ class SGLangEngine(OCREngine):
                 async with client.stream(
                     "POST", "/v1/chat/completions", json=payload
                 ) as response:
-                    response.raise_for_status()
+                    await _raise_for_status(response)
                     # Bound raw bytes and individual SSE frames before JSON parsing.
                     buffer = b""
                     async for block in response.aiter_bytes():
@@ -340,8 +452,14 @@ class SGLangEngine(OCREngine):
                                 event = json.loads(data)
                             except ValueError as exc:
                                 raise EngineError("Invalid SGLang stream JSON") from exc
-                            if not isinstance(event, dict) or "error" in event:
-                                raise EngineError("SGLang generation failed")
+                            if not isinstance(event, dict):
+                                raise EngineError("Malformed SGLang event")
+                            if "error" in event:
+                                error = event["error"]
+                                raise _server_failure(
+                                    error.get("code") if isinstance(error, dict) else None, event,
+                                    streaming=True,
+                                )
                             ext = event.get("sglext")
                             if ext is not None:
                                 if not isinstance(ext, dict):
@@ -379,7 +497,7 @@ class SGLangEngine(OCREngine):
                     if cancel.is_set():
                         raise JobCanceled()
                     if time.monotonic() >= deadline:
-                        raise SGLangUnavailable("SGLang OCR timeout")
+                        raise SGLangTimeout("SGLang OCR timeout")
                     await asyncio.wait({task}, timeout=0.1)
                 result = await task
                 completed = True
@@ -398,6 +516,32 @@ class SGLangEngine(OCREngine):
                     except httpx.HTTPError:
                         pass  # Socket-disconnect cleanup is still owned by SGLang.
 
+    def _before_loop(self, error, repetition) -> str | None:
+        """반복으로 멈춘 multi 출력에서 멈춘 페이지까지의 원문. 남길 앞 페이지가 없으면 None."""
+        partial = getattr(error, "partial_text", "")
+        if not partial.lstrip().startswith("<PAGE>"):
+            return None  # 첫 마커가 없으면 감지기의 페이지 번호가 한 칸 밀린다
+        # 마지막 델타에 다음 페이지가 섞였어도 멈춘 페이지가 마지막 세그먼트가 되게 자른다
+        segments = partial.split("<PAGE>")[1:][: repetition.page_index + 1]
+        cap = self._settings.max_page_output_tokens or 20000
+        for index, segment in enumerate(segments[:-1]):
+            if _may_be_capped(segment, cap):
+                segments = segments[: index + 1]
+                break
+        return "<PAGE>" + "<PAGE>".join(segments) if len(segments) > 1 else None
+
+    def _stream_failure(self, exc) -> EngineError:
+        """생성 요청 중의 전송 예외를 '서비스 중단'과 '살아 있는 서비스의 실패'로 나눈다."""
+        if isinstance(exc, (httpx.ReadTimeout, httpx.WriteTimeout)):
+            return SGLangTimeout(f"SGLang OCR timeout ({type(exc).__name__})")
+        if isinstance(exc, httpx.TransportError):
+            self._mark_unavailable()
+            return SGLangUnavailable(
+                f"SGLang OCR connection failed ({type(exc).__name__})",
+                during_request=not isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)),
+            )
+        return EngineError("SGLang OCR returned an unreadable response")
+
     def _run(self, paths, out_dir, sink, cancel, *, single):
         if cancel.is_set():
             raise JobCanceled()
@@ -409,14 +553,19 @@ class SGLangEngine(OCREngine):
             expected_pages=len(paths),
         )
         payload = self.payload(paths, single=single, rid=uuid.uuid4().hex)
+        looped = None
         try:
             raw, finish = asyncio.run(self._stream(payload, sink, cancel, repetition))
+        except RepetitiveOutputError as exc:
+            raw = None if single else self._before_loop(exc, repetition)
+            if raw is None:
+                raise
+            looped, finish = exc, "loop"  # 앞 페이지의 산출물을 남긴 뒤 다시 올린다
         except SGLangUnavailable:
             self._mark_unavailable()
             raise
         except (httpx.HTTPError, ValueError) as exc:
-            self._mark_unavailable()
-            raise SGLangUnavailable("SGLang OCR connection/stream failed") from exc
+            raise self._stream_failure(exc) from exc
         if cancel.is_set():
             raise JobCanceled()
         sink.end()
@@ -432,9 +581,17 @@ class SGLangEngine(OCREngine):
                 if single
                 else save_results_multi(raw, images, str(out_dir))
             )
+        except Exception as exc:
+            if looped is None:
+                raise
+            logger.warning("반복 앞 페이지의 산출물 저장 실패 (%s)", type(exc).__name__)
+            raise looped from exc
         finally:
             for image in images:
                 image.close()
+        if looped is not None:
+            looped.partial_output = output
+            raise looped
         if finish == "page_limit":
             raise SGLangPageLimit(
                 max(1, len(_split_multi_pages(raw))), output=None if single else output
@@ -489,8 +646,7 @@ class SGLangEngine(OCREngine):
                 self._mark_unavailable()
                 raise
             except (httpx.HTTPError, ValueError) as exc:
-                self._mark_unavailable()
-                raise SGLangUnavailable("SGLang OCR connection/stream failed") from exc
+                raise self._stream_failure(exc) from exc
             finally:
                 path.unlink(missing_ok=True)
             return output

@@ -115,6 +115,19 @@ export function setupTheme() {
   } catch (_) { /* ignore */ }
 }
 
+// 누르고 있는 Enter는 버튼을 한 번만 누른다. 브라우저는 반복 keydown마다 그때 포커스가 있는 버튼을
+// 누르는데, 화면은 누른 뒤 포커스를 다음 버튼으로 옮긴다 — 번역 시작과 취소가 서로를 되풀이해
+// 유료 요청을 보내고, 두 번 눌러야 하는 삭제 확인도 그대로 지나갔다. 앱의 키 처리보다 먼저
+// 보도록 캡처 단계에서 막는다. 입력란의 반복 입력은 그대로 둔다.
+export function setupHeldEnterGuard() {
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'Enter' || !ev.repeat) return;
+    if (!ev.target.closest || !ev.target.closest('button,a[href],summary,[role="button"]')) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+  }, true);
+}
+
 /* ── KaTeX 타이포셋 (로컬 벤더 — vendor/katex) ────────────────────────── */
 // 수식 하나를 조판한다 — 앱의 모든 KaTeX 조판(typesetMath·reader.mathTextNodes)이 이 함수를
 // 거친다. TeX는 업로드 PDF에서 온 신뢰할 수 없는 입력이다: KaTeX maxSize는 양수 크기만 묶어

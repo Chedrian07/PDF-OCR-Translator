@@ -1062,9 +1062,13 @@ export function openWarningPage(page) {
     state.readerPage = target;
     activateTab('reader');
   }
+  if (el.readerPagePane) {
+    // 스크롤하는 포커스를 나중에 주면 방금 시작한 쪽 이동이 끊겨 보던 쪽에 머문다
+    el.readerPagePane.focus({ preventScroll: true });
+    el.readerPagePane.scrollIntoView({ block: 'nearest' });
+  }
   if (state.readerPages[readerLangKey()]) setReaderPage(target);
   else state.readerPage = target;
-  if (el.readerPagePane) el.readerPagePane.focus({ preventScroll: false });
 }
 
 export function hasLiveContent() {

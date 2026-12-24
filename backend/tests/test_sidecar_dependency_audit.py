@@ -1,4 +1,4 @@
-"""The pinned OCR wheel and every index dependency must be audited without exemptions."""
+"""The pinned OCR wheel is audited without exemptions; index packages only with reviewed ones."""
 
 import ast
 import base64
@@ -49,6 +49,59 @@ def test_cannot_reenable_the_retired_diskcache_exception(policy, field):
     policy[field] = "unexpected"
     with pytest.raises(ValueError, match="exemption"):
         builder.validate_policy(policy, ["diskcache==5.6.4"])
+
+
+def _risk(**changes):
+    return {
+        "id": "CVE-2026-0001", "package": "example", "version": "1.0",
+        "reason": "The service never calls it.", "review_by": "2027-01-01", **changes,
+    }
+
+
+LOCKED = ["example==1.0 --hash=sha256:" + "0" * 64, "sglang==9 --hash=sha256:" + "1" * 64]
+
+
+def test_accepted_risk_is_tied_to_the_exact_locked_version():
+    risks = [_risk()]
+    assert builder.accepted_risks({"accepted_risks": risks}, LOCKED) == risks
+    assert builder.accepted_risks({}, LOCKED) == []
+    upgraded = [LOCKED[0].replace("==1.0", "==1.1"), LOCKED[1]]
+    with pytest.raises(ValueError, match="review it again"):
+        builder.accepted_risks({"accepted_risks": risks}, upgraded)
+
+
+@pytest.mark.parametrize("changes", [
+    {"id": "CVE-2026-*"}, {"id": "--strict"}, {"reason": "  "}, {"version": "2.0"},
+    {"review_by": "2027-13-01"}, {"review_by": "20270101"}, {"review_by": 20270101},
+    {"package": "sglang", "version": "9"}, {"package": "missing"}, {"extra": "field"},
+])
+def test_accepted_risk_rejects_incomplete_or_unlocked_entries(changes):
+    with pytest.raises(ValueError):
+        builder.accepted_risks({"accepted_risks": [_risk(**changes)]}, LOCKED)
+
+
+@pytest.mark.parametrize("risks", [{}, ["CVE-2026-0001"], [{"id": "CVE-2026-0001"}], [_risk(), _risk()]])
+def test_accepted_risks_must_be_a_list_of_unique_complete_entries(risks):
+    with pytest.raises(ValueError):
+        builder.accepted_risks({"accepted_risks": risks}, LOCKED)
+
+
+def test_policy_validation_covers_accepted_risks_but_not_their_date(policy):
+    """The image build and the release check validate the policy, so a date must not break them."""
+    locked = builder.requirements((SERVICE / "requirements.lock").read_text())
+    policy["accepted_risks"][0]["review_by"] = "2020-01-01"
+    assert builder.validate_policy(policy, locked) is None
+    policy["accepted_risks"][0]["version"] = "0.0.1"
+    with pytest.raises(ValueError, match="review it again"):
+        builder.validate_policy(policy, locked)
+
+
+def test_overdue_risk_is_no_longer_ignored():
+    risks = [_risk(), _risk(id="CVE-2026-0002", review_by="2027-02-01")]
+    assert audit.risk_arguments(risks, "2026-12-31") == (
+        ["--ignore-vuln", "CVE-2026-0001", "--ignore-vuln", "CVE-2026-0002"], [])
+    assert audit.risk_arguments(risks, "2027-01-01") == (
+        ["--ignore-vuln", "CVE-2026-0002"], ["CVE-2026-0001"])
 
 
 def test_custom_wheel_pin_matches_canonical_input_and_launcher_revision():
@@ -124,11 +177,14 @@ def test_custom_wheel_metadata_identity_and_bytes_are_both_verified(
 
 
 def test_custom_and_index_audits_are_strict_and_no_blanket_ignores_are_used(
-    monkeypatch,
+    monkeypatch, policy,
 ):
     calls = []
     builds = []
     monkeypatch.setattr(builder, "build", lambda folder: builds.append(folder))
+    # The real review dates must not turn this test red on a calendar day.
+    monkeypatch.setattr(audit, "risk_arguments", lambda risks, _today: (
+        [arg for risk in risks for arg in ("--ignore-vuln", risk["id"])], []))
 
     def run(command, **kwargs):
         requirements = Path(command[command.index("-r") + 1]).read_text()
@@ -149,7 +205,9 @@ def test_custom_and_index_audits_are_strict_and_no_blanket_ignores_are_used(
     assert " @ " not in index[1] and "--hash=sha256:" in index[1]
     assert custom[1] == "sglang==0.5.20.dev13+g75b9b06b02\n"
     assert custom[0][custom[0].index("--vulnerability-service") + 1] == "osv"
-    assert all("--ignore-vuln" not in command for command, _ in calls)
+    assert "--ignore-vuln" not in custom[0]
+    ignored = [index[0][i + 1] for i, arg in enumerate(index[0]) if arg == "--ignore-vuln"]
+    assert ignored == [risk["id"] for risk in policy["accepted_risks"]]
     expected = builder.requirements((SERVICE / "requirements.lock").read_text())
     assert index[1].splitlines() == [req for req in expected if not req.startswith("sglang==")]
     assert "msgspec==" in index[1]
@@ -158,6 +216,21 @@ def test_custom_and_index_audits_are_strict_and_no_blanket_ignores_are_used(
         "PYSEC-2026-2447" not in backend_script
         and "CVE-2025-69872" not in backend_script
     )
+
+
+@pytest.mark.parametrize("returncodes,overdue,expected", [
+    ((0, 0), [], 0), ((1, 0), [], 1), ((0, 1), [], 1), ((0, 0), ["CVE-2026-0001"], 1),
+])
+def test_audit_runs_both_scans_and_fails_on_either_or_on_an_overdue_review(
+    monkeypatch, returncodes, overdue, expected,
+):
+    codes = iter(returncodes)
+    monkeypatch.setattr(builder, "build", lambda folder: None)
+    monkeypatch.setattr(audit, "risk_arguments", lambda *_: ([], overdue))
+    monkeypatch.setattr(
+        audit.subprocess, "run", lambda *_args, **_kw: SimpleNamespace(returncode=next(codes)))
+    assert audit.main() == expected
+    assert next(codes, None) is None, "both scans must run"
 
 
 def test_ocr_build_is_reproducible_and_preserves_the_model_and_license(tmp_path):

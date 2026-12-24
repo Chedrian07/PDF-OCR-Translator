@@ -236,6 +236,7 @@ export function renderReread(reread) {
     el.jobRereadCount.textContent = count;
     el.jobRereadTrack.classList.toggle('indeterminate', percent == null);
     el.jobRereadFill.style.width = percent == null ? '' : `${percent}%`;
+    el.jobRereadTranslate.hidden = state.currentWorkflow === 'markdown_zip'; // 번역이 없는 작업
     const canceling = state.cancelRequestedFor === state.currentJobId;
     el.jobRereadStop.textContent = canceling ? '취소 중…' : '정지';
     if (canceling) el.jobRereadStop.setAttribute('aria-busy', 'true');

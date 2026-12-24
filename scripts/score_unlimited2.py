@@ -160,8 +160,11 @@ _NUMBER = re.compile(r"[+-]?\d[\d.,]*%?")
 
 
 def _number_text(text):
-    """A cell as shown, without math delimiters. Spaces inside the number are kept."""
-    return re.sub(r"\\[()[\]]|\$", "", unicodedata.normalize("NFKC", text)).strip()
+    """The same presentation rules as _cell_text, but spaces inside the number are kept."""
+    while (unwrapped := _FONT_WRAPPER.sub(r"\1", text)) != text:
+        text = unwrapped  # _math_presentation would drop the spaces inside \text{...}
+    text = unicodedata.normalize("NFKC", _math_presentation(text))
+    return re.sub(r"\\[()[\]]|\$", "", text).strip()
 
 
 def split_pages(text):

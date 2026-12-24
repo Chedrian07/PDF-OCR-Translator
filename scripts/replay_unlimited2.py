@@ -160,6 +160,12 @@ def replay(root: Path, output: Path | None, data: Path, boxes: Path | None = Non
             time.sleep(0.05)
         raise TimeoutError(route)
 
+    def holds(name, field, expected, got, why):
+        """An invariant of the replay. A check goes on, so that the other values are compared."""
+        if got != expected:
+            assert boxes is not None, (name, field, expected, got)
+            broken.append(f"{name} · {field}({why}): 기대 {expected}, 실제 {got}")
+
     def document(name):
         nonlocal calls, base, candidate, count
         calls = 0
@@ -177,7 +183,8 @@ def replay(root: Path, output: Path | None, data: Path, boxes: Path | None = Non
         if boxes is not None and job["warnings"]:
             print(name, "warnings:", job["warnings"], flush=True)
         row = {"pages": count, "replay_s": round(finish - t, 3), "warnings": len(job["warnings"])}
-        assert fetch("/viewer-manifest").json()["document"]["ready_page_count"] == count
+        row["pages"] = fetch("/viewer-manifest").json()["document"]["ready_page_count"]
+        holds(name, "pages", count, row["pages"], "원본 쪽수와 다름")
         assert client.post(base + "/translate", json={"lang": "ko", "force": False}).status_code == 202
         state = wait("/translate/state", {"running", "none"})
         translated = time.perf_counter()
@@ -198,11 +205,8 @@ def replay(root: Path, output: Path | None, data: Path, boxes: Path | None = Non
             # Every title block is a Markdown heading, in the source and in the translation.
             titles = len(fetch("/outline" + suffix).json()["items"])
             row["headings"] = len(re.findall(r"^#{1,6} \S", text, re.MULTILINE))
-            if row["headings"] != titles:
-                # A check goes on, so that the other values of this document are compared too.
-                assert boxes is not None, name
-                broken.append(f"{name} · headings(목차와 다름{', 번역' if suffix else ''}): "
-                              f"기대 {titles}, 실제 {row['headings']}")
+            holds(name, "headings", titles, row["headings"],
+                  "목차와 다름, 번역" if suffix else "목차와 다름")
         for scope in ("all", "original"):
             with zipfile.ZipFile(io.BytesIO(fetch("/archive?scope=" + scope).content)) as z:
                 assert z.testzip() is None and "result.md" in z.namelist()
@@ -218,8 +222,8 @@ def replay(root: Path, output: Path | None, data: Path, boxes: Path | None = Non
         for view in ("single", "dual"):
             response = fetch("/pdf?lang=ko&view=" + view)
             with pymupdf.open(stream=response.content, filetype="pdf") as result:
-                assert len(result) == count
                 row[view] = len(result)
+                holds(name, view, count, row[view], "원본 쪽수와 다름")
         fetch("/pdf/report?lang=ko")
         row["exports_s"] = round(time.perf_counter() - translated, 3)
         row["peak_parent_kib"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss

@@ -660,3 +660,47 @@ def test_v2_character_budget_excludes_coordinates_across_delta_boundaries():
             assert not detector.feed(char)
         assert not detector.feed("", stream_end=True)
         assert detector.page_chars == 100
+
+
+# ── 블록 머리로 보이다가 끝나지 않는 출력 ──────────────────────────────────────
+_PROSE = "".join(f"Sentence {i} explains how the marker is parsed by a client. " for i in range(40))
+_LITERAL = f"<PAGE><BLOCK>text[10, 10, 900, 500]<FORK>The token <BLOCK> opens a block. {_PROSE}"
+_RUNAWAY = "<PAGE><BLOCK>text[10, 10, 900, 100]<FORK>first\n<BLOCK>text[" + "12, " * 2000
+
+
+def _stream_of(text, step=7):
+    pieces = [text[i:i + step] for i in range(0, len(text), step)]
+    return [{"choices": [{"delta": {"content": piece}}]} for piece in pieces] + [
+        {"choices": [{"delta": {}, "finish_reason": "stop"}], "sglext": {"output_ids": [[5] * 9]}},
+    ]
+
+
+def _ready_engine(tmp_path, monkeypatch, **settings):
+    engine = SGLangEngine(Settings(**settings))
+    monkeypatch.setattr(engine, "load", lambda: None)
+    engine._loaded = True
+    image = tmp_path / "page.png"
+    Image.new("RGB", (100, 100), "white").save(image)
+    return engine, image
+
+
+def test_a_page_that_prints_the_block_marker_is_read_as_text(tmp_path, monkeypatch):
+    _mock_sse(monkeypatch, _stream_of(_LITERAL))
+    engine, image = _ready_engine(tmp_path, monkeypatch)
+    sink = Sink()
+    markdown = engine.run_single(image, tmp_path / "out", sink, threading.Event())
+    assert f"The token <BLOCK> opens a block. {_PROSE}".strip() in markdown
+    assert _PROSE in sink.text  # 라이브에서도 빠지지 않는다
+
+
+@pytest.mark.parametrize("chars", [16_384, None])
+def test_a_loop_inside_a_block_header_is_a_repetition_not_a_lost_server(
+    tmp_path, monkeypatch, chars,
+):
+    _mock_sse(monkeypatch, _stream_of(_RUNAWAY))
+    engine, image = _ready_engine(tmp_path, monkeypatch, max_page_output_chars=chars)
+    sink = Sink()
+    with pytest.raises(RepetitiveOutputError) as error:
+        engine.run_single(image, tmp_path / "out", sink, threading.Event())
+    assert "12, 12" not in str(error.value)  # 메시지는 잡 경고에 남는다 — 모델 출력은 싣지 않는다
+    assert engine.loaded and "first" in sink.text

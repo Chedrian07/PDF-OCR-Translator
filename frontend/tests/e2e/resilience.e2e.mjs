@@ -125,7 +125,7 @@ try {
     return { top: second.getBoundingClientRect().top - rail.getBoundingClientRect().top, scroll: rail.scrollTop };
   });
   await page.evaluate(async () => {
-    const { markReaderRailIndexDirty } = await import('/js/reader-render.js');
+    const { markReaderRailIndexDirty } = await import('/assets/js/reader-render.js');
     const rail = document.getElementById('reader-content');
     Object.assign(rail.style, { flex: '0 0 180px', height: '180px', minHeight: '0', overflowAnchor: 'none' });
     const second = rail.querySelector('.reader-rail-page[data-page="2"]');
@@ -133,7 +133,7 @@ try {
     rail.scrollTop += second.getBoundingClientRect().top - rail.getBoundingClientRect().top + 30;
     await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
   });
-  await page.waitForFunction(async () => (await import('/js/state.js')).state.readerRailAnchor?.page === 2);
+  await page.waitForFunction(async () => (await import('/assets/js/state.js')).state.readerRailAnchor?.page === 2);
   const beforeImage = await readerOffset();
   figure.release();
   await page.waitForFunction(() => document.querySelector('#reader-content img')?.naturalHeight > 0);
@@ -174,7 +174,7 @@ try {
   await page.evaluate(async () => {
     Object.defineProperty(document, 'hidden', { configurable: true, value: true });
     document.dispatchEvent(new Event('visibilitychange'));
-    const { pollJobs } = await import('/js/jobs.js');
+    const { pollJobs } = await import('/assets/js/jobs.js');
     await pollJobs();
     await pollJobs();
   });
@@ -297,7 +297,7 @@ try {
   await page.waitForFunction(() => document.getElementById('qa-input').value === 'Draft for A');
   await page.click('[data-tab="reader"]');
   await page.evaluate(async () => {
-    const { state } = await import('/js/state.js');
+    const { state } = await import('/assets/js/state.js');
     state.readerSelection = '가'.repeat(2000);
     const button = document.getElementById('reader-explain');
     button.disabled = false;
@@ -335,7 +335,7 @@ try {
   assert.match(await page.textContent('#upload-error'), /접수 여부 미확인.*en-mixed\.pdf.*목록/);
   assert(await page.locator('#upload-btn').isDisabled());
   await page.waitForSelector('[data-job-id="' + accepted[0] + '"]');
-  await page.evaluate(async () => (await import('/js/upload.js')).handleUpload());
+  await page.evaluate(async () => (await import('/assets/js/upload.js')).handleUpload());
   assert.equal(accepted.length, 1);
   await page.unroute(base + '/api/jobs');
   console.log('PASS upload accepted before abort is listed and excluded from resubmission');
@@ -415,6 +415,29 @@ try {
   assert.equal(await page.textContent('#job-filename'), 'B.pdf');
   assert.deepEqual(errors, []);
   console.log('PASS restart restores the surviving documents including the interrupted upload');
+
+  // 긴 파일명은 좁은 화면을 옆으로 넓히지 않고, 주의 목록의 쪽 링크는 그 쪽으로 옮긴다
+  await page.setViewportSize({ width: 390, height: 844 });
+  const long = await upload('Vaswani et al. - 2017 - Attention Is All You Need (NeurIPS camera-ready).pdf');
+  await page.route(base + '/api/jobs/' + long, async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...await response.json(), warnings: ['2페이지: 확인 필요'] } });
+  });
+  await page.goto(base + '/#' + long);
+  await shown(long);
+  await page.waitForSelector('[data-job-id="' + long + '"]');
+  const width = () => page.evaluate(() => document.documentElement.scrollWidth);
+  assert.equal(await width(), 390);
+  await page.waitForSelector('.reader-rail-page');
+  await page.click('#job-warnings-chip');
+  await page.click('.warning-page-link');
+  await page.waitForFunction(() => document.getElementById('reader-page').value === '2'
+    && document.getElementById('reader-page-pane').scrollTop > 100);
+  await page.waitForTimeout(1500); // 부드러운 이동이 끝난 뒤에도 그 쪽이다
+  assert.equal(await page.inputValue('#reader-page'), '2');
+  assert.equal(await width(), 390);
+  assert.deepEqual(errors, []);
+  console.log('PASS long file name at 390 px and page link of a warning');
 } finally {
   await browser.close();
   await stop();

@@ -201,8 +201,9 @@ class OCREngine(abc.ABC):
 
         model_image는 모델에 보낼 렌더(보통 고해상도), page_image는 산출물(그림 크롭·박스
         이미지)을 만들 저장 페이지다 — 좌표는 0~999 정규화라 해상도가 달라도 맞는다.
-        on_region(호출 수)은 영역 호출마다 불린다(라이브 진행·워커 생존 신호).
+        on_region(호출 수)은 영역 호출마다, 느린 엔진은 한 호출 중에도 불린다(라이브 진행·워커 생존 신호).
         line_text(상자들)는 끝내 못 읽은 줄의 원본 텍스트를 준다(region_rescue.fill_unreadable).
+        빈 결과로 끝난 영역이나 예산이 끝나 못 읽은 영역은 원본 이미지로 남고 unreadable에 든다.
         살리면 region_rescue.RescueResult(markdown 포함), 못 살리면 RescueFailed."""
         raise NotImplementedError
 

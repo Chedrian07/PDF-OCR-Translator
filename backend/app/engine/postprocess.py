@@ -345,17 +345,26 @@ _LIST_ITEM = re.compile(r"([-+*]|\d{1,9}(?=[.)]))([.)]?)[ \t]+\S")
 _CODE_LABELS = ("code", "algorithm")
 
 
+def _title_levels(page: str) -> list[int | None]:
+    """제목마다의 깊이 — 본문이 이미 `#`으로 시작하는 제목은 `_heading`이 그대로 두므로 그 수다."""
+    spans = list(_ANY_TAG.finditer(page))
+    ends = [m.start() for m in spans[1:]] + [len(page)]
+    levels: list[int | None] = []
+    for m, end in zip(spans, ends):
+        title = _TITLE_LABEL.fullmatch((m[2] if m[1] else m[5]).strip())
+        if title is None:
+            continue
+        marks = _HEADING_MARK.match(page[m.end() : end].strip())
+        level = marks[0].count("#") if marks else title[1]
+        levels.append(int(level) if title[1] else None)
+    return levels
+
+
 def _dump_title_levels(output_path, pages) -> None:
     """페이지마다 제목의 깊이를 나온 순서대로 title_levels.json에 남긴다(깊이를 내지 않는 옛
     출력 형식의 제목은 null, 그런 제목뿐이면 파일이 없다). raw_pages.json의 라벨은 읽는 쪽이
     맞춰 보는 그대로 둔다."""
-    levels = [
-        [int(title[1]) if title[1] else None for title in (
-            _TITLE_LABEL.fullmatch((m[2] if m[1] else m[5]).strip())
-            for m in _ANY_TAG.finditer(page)
-        ) if title]
-        for page in pages
-    ]
+    levels = [_title_levels(page) for page in pages]
     path = Path(output_path) / "title_levels.json"
     try:
         if any(level for page in levels for level in page):

@@ -495,10 +495,12 @@ for (const canceled of [true, false]) {
       state.translateEs.emit('error', { message: 'failed', canceled, run_id: 'attempt' });
       assert.notEqual(state.translateState, 'done');
       await flush();
-      assert.deepEqual(calls, ['/api/jobs/job-a/translate/state?lang=ko']);
-      const restored = outcome === 'valid';
+      assert.equal(calls[0], '/api/jobs/job-a/translate/state?lang=ko');
+      // 상태를 조회하지 못하면 읽고 있던 번역본을 남긴다 — 실패한 시도는 공개된 판을 바꾸지
+      // 않고, 정말 손상됐으면 서버가 본문 요청을 409로 거절해 원문으로 되돌아간다.
+      const restored = outcome === 'valid' || outcome === 'unreachable';
       assert.equal(state.translateState === 'done', restored);
-      if (restored) assert.equal(state.translationRunId, 'verified');
+      if (restored) assert.equal(state.translationRunId, outcome === 'valid' ? 'verified' : 'cached');
       else assert.equal(state.lastSuccess, null);
       assert.equal(el.translateBtn.hidden, restored);
       assert.equal(el.langToggle.hidden, !restored);

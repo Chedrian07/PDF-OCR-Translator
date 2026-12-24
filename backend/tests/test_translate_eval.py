@@ -5,6 +5,7 @@
 기존 tests/test_translate_engine.py의 마커/에코 패턴을 재사용한다.
 """
 
+import dataclasses
 import json
 
 import pytest
@@ -426,6 +427,25 @@ def test_evaluator_recognizes_markdown_covered_by_layout_without_double_counting
     assert report["process"]["total"] == report["quality"]["found"] == 1
     assert report["quality"]["unverified"] == 0
     assert report["quality"]["layout_derived"] == 1
+
+
+def test_evaluator_recognizes_a_paragraph_repeated_on_every_page(tmp_path, cfg):
+    """쪽마다 번역이 다른 같은 문단 — Markdown은 그 쪽의 layout 번역을 받으므로 '미확인'이 아니다."""
+    notice = "We watched the fishing boats from the harbor at sunrise."
+    pages = [["The first boat left early.", notice], ["The second boat stayed all day.", notice]]
+
+    class Turns(EchoClient):
+        def complete(self, system, user, *, max_tokens):
+            reply = super().complete(system, user, max_tokens=max_tokens)
+            return reply + " 끝" if "second boat" in user else reply
+
+    _build(tmp_path, dataclasses.replace(cfg, context=True), "\n\n---\n\n".join(map("\n\n".join, pages)), [
+        {"page": n, "blocks": [{"type": "text", "bbox": [10, 20, 300, 450], "content": t} for t in page]}
+        for n, page in enumerate(pages, 1)
+    ], client=Turns())
+    report = evaluate(tmp_path)
+    assert report["hard_ok"]
+    assert report["quality"]["unverified"] == 0 and report["quality"]["layout_derived"] == 4
 
 
 def test_invalid_state_does_not_silently_select_the_legacy_copy(job):

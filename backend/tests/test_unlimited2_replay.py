@@ -17,6 +17,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = ROOT / "scripts"
 BASELINE = ROOT / "benchmark_docs/unlimited2/replay/baseline.json"
+# 손상을 심는 prelude가 app을 import할 수 있게 한다
+_PATHS = f"import sys; sys.path.insert(0, {str(ROOT / 'backend')!r});"
 _RUN = (
     "import sys, replay_unlimited2 as replay;"
     "replay.DOCUMENTS = tuple(sys.argv[1].split(','));"
@@ -34,13 +36,13 @@ def korean_font(tmp_path_factory) -> str:
 
 @pytest.fixture
 def run(tmp_path, korean_font):
-    def run(documents, *args):
+    def run(documents, *args, prelude=""):
         env = {**os.environ, "PYTHONPATH": str(SCRIPTS), "TMPDIR": str(tmp_path),
                "PDF_EXPORT_FONT": korean_font,
                # 셸에 남은 번역 설정이 결과를 바꾸지 않아야 한다
                "TRANSLATE_CONTEXT": "2", "OPENAI_MODEL": "something-else"}
         return subprocess.run(
-            [sys.executable, "-c", _RUN, documents, *args],
+            [sys.executable, "-c", _PATHS + prelude + _RUN, documents, *args],
             env=env, cwd=tmp_path, capture_output=True, text=True, timeout=300,
         )
 
@@ -97,6 +99,25 @@ def test_a_document_that_cannot_be_replayed_is_reported_not_raised(run, tmp_path
     assert result.returncode == 1, result.stdout + result.stderr
     assert "no-such-document · 재생 실패: FileNotFoundError" in result.stdout
     assert "Traceback" not in result.stderr
+
+
+def test_a_lost_heading_is_reported_with_both_counts(run, tmp_path):
+    # 목차와 Markdown 제목 수가 어긋나도 재생을 끊지 않고 값으로 보고한다
+    path, data = _baseline(tmp_path, "columns")
+    before = _rewrite(path, data)
+    damaged = (
+        "import app.engine.postprocess as postprocess;"
+        "postprocess._heading = lambda text, level: text;"
+    )
+    result = run("columns", "--check", str(path), prelude=damaged)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "columns · headings: 기대 1, 실제 0" in result.stdout
+    assert "columns · headings(목차와 다름): 기대 1, 실제 0" in result.stdout
+    assert "columns · source_md: 기대 " in result.stdout  # 나머지 값도 계속 비교한다
+    result = run("columns", "--update", str(path), prelude=damaged)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "columns · headings(목차와 다름): 기대 1, 실제 0" in result.stdout
+    assert path.read_text(encoding="utf-8") == before
 
 
 def test_update_rewrites_expected_values_and_keeps_the_minimums(run, tmp_path):

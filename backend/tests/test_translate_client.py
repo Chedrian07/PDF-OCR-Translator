@@ -22,7 +22,7 @@ class _FakeResponse:
 
 def _cfg(**kw) -> TranslateConfig:
     base = dict(
-        base_url="https://host/v1", api_key="sk-x", model="m",
+        base_url="https://provider.example/v1", api_key="sk-x", model="m",
         api_mode="auto", max_retries=3, temperature="0", max_tokens_param="max_tokens",
     )
     base.update(kw)
@@ -64,7 +64,7 @@ def test_post는_connect와_read_timeout을_분리(timeout_s, expected):
 
     assert captured["timeout"] == expected
     assert captured["stream"] is True        # 본문 상한을 강제하려면 직접 읽어야 한다
-    assert captured["url"] == "https://host/v1/responses"
+    assert captured["url"] == "https://provider.example/v1/responses"
     assert status == 200 and body == {"output_text": "ok"}
     assert headers["X-Test"] == "yes"
 

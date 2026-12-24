@@ -41,6 +41,8 @@ _OPENERS = {
 # 오프셋은 그대로이고, CRLF는 건드리지 않는다.
 _LONE_CR_RE = re.compile(r"\r(?!\n)")
 
+_TITLE_MARK_RE = re.compile(r"^ {0,3}#{1,6}[ \t]+")
+
 _REF_HEADING_RE = re.compile(r"(?i)^(references?|bibliography|acknowledg\w*)$")
 
 
@@ -603,7 +605,10 @@ def _line_segments(lines: list[str], keys, runs) -> list[tuple[int, int, str | N
                 index = end
                 break
         else:
-            segments.append((index, index + 1, stripped if stripped in keys else None))
+            # 제목 한 줄의 `#`은 Markdown에만 있다 — 표시는 restore_structure가 되살린다
+            title = _TITLE_MARK_RE.sub("", stripped) if len(lines) == 1 else stripped
+            key = next((text for text in (stripped, title) if text in keys), None)
+            segments.append((index, index + 1, key))
             index += 1
     return segments
 
@@ -618,6 +623,25 @@ def layout_covers_unit(src: str, sources, runs=None) -> bool:
     return any(key for _start, _end, key in segments) and all(
         key is not None for _start, _end, key in segments
     )
+
+
+def follow_layout_references(md_units: list[Unit], lay_units: list[Unit]) -> None:
+    """layout이 서지 항목(ref_text)을 구분한 문서는 heading 스윕보다 그 구분을 따른다.
+
+    모델이 준 제목 깊이는 쪽마다 달라, 부록 제목이 References보다 깊으면 스윕이 부록 끝까지
+    이어진다. layout이 본문으로 본 블록의 유닛은 스윕에서 풀어 PDF와 같게 번역한다."""
+    if not any(unit.skip_reason == "references" for unit in lay_units):
+        return
+    body: set[str] = set()
+    for unit in lay_units:
+        if unit.skip_reason != "references":
+            # 여러 줄 제목은 Markdown에서 한 줄이다
+            body.update((*_nonempty_lines(unit.src), " ".join(unit.src.split())))
+    for unit in md_units:
+        if unit.skip_reason == "references" and all(
+            line in body or _TITLE_MARK_RE.sub("", line) in body for line in _nonempty_lines(unit.src)
+        ):
+            unit.skip_reason = ""
 
 
 def _keep_spacing(line: str, text: str) -> str:

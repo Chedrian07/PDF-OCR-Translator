@@ -352,6 +352,11 @@ def _trusted_origins() -> tuple[str, ...]:
     조용히 버리면 운영자는 허용한 줄 아는데 프록시 뒤의 모든 업로드·번역이 403이 된다."""
     origins = tuple(item.rstrip("/") for item in _env_csv("TRUSTED_ORIGINS", ""))
     for origin in origins:
+        if "*" in origin:
+            raise ValueError(
+                f"TRUSTED_ORIGINS={origin!r}: 와일드카드(*)는 쓸 수 없습니다 — "
+                "https://ocr.example.com 처럼 접속 주소를 하나씩 적으세요"
+            )
         if parse_origin(origin) is None:
             raise ValueError(
                 f"TRUSTED_ORIGINS={origin!r}: https://ocr.example.com 처럼 "

@@ -9,7 +9,9 @@ import pytest
 from PIL import Image, ImageDraw
 
 from app.engine.region_rescue import (
+    PAD,
     UNREADABLE_FILLED,
+    UNREADABLE_REGION_TEXT,
     UNREADABLE_TEXT,
     Block,
     InkMap,
@@ -289,3 +291,234 @@ def test_an_empty_result_is_a_failure():
 
     with pytest.raises(RescueFailed):
         rescue_page(image, nothing, max_calls=5)
+
+
+def test_a_looping_last_line_is_kept_even_with_the_page_margin_below_it():
+    image, geometry = _page()
+    tall = Image.new("RGB", (image.width, image.height + 300), "white")
+    tall.paste(image, (0, 0))
+    result = rescue_page(tall, FakeRegionOCR(geometry, traps={"L0", "L19"}), max_calls=40)
+    assert _texts(result).count(UNREADABLE_TEXT) == 2 and result.unreadable == 2
+    assert _texts(result)[2:-2] == [f"L{i}" for i in range(1, 19)]
+
+
+# ── 정상 종료했는데 내용이 없는 영역 ─────────────────────────────────────────────
+def _glyph_page(lines=12, **kwargs):
+    """줄마다 글자처럼 끊긴 획이 있는 페이지 — 위 _page의 채운 막대는 장식(띠)과 구별되지 않는다."""
+    image, geometry = _page(lines=lines, **kwargs)
+    draw = ImageDraw.Draw(image)
+    for _, (x0, y0, x1, y1) in geometry:
+        for x in range(x0 + 7, x1, 12):
+            draw.rectangle((x, y0, x + 4, y1), fill="white")
+    return image, geometry
+
+
+class SilentRegionOCR(FakeRegionOCR):
+    """전체 페이지는 루프, silent(영역, 여백)인 크롭은 정상 종료하되 raw만 낸다."""
+
+    def __init__(self, geometry, silent, raw="<PAGE>"):
+        super().__init__(geometry)
+        self.silent, self.raw, self.pads = silent, raw, []
+
+    def __call__(self, crop, rect, pad):
+        self.pads.append(pad)
+        output = super().__call__(crop, rect, pad)
+        if len(self.calls) == 1:
+            return RegionOutput(False, "<PAGE>", "loop")
+        return RegionOutput(True, self.raw) if self.silent(rect, pad) else output
+
+
+def test_an_inked_region_that_comes_back_empty_is_read_again_in_smaller_cuts():
+    image, geometry = _glyph_page()
+    ocr = SilentRegionOCR(geometry, lambda rect, pad: rect.y0 == 0 and rect.y1 > 250)
+    result = rescue_page(image, ocr, max_calls=10)
+    assert _texts(result) == [name for name, _ in geometry]
+    assert result.unreadable == 0 and result.calls == 5  # 전체, 위(빈 결과), 위의 두 반쪽, 아래
+
+
+@pytest.mark.parametrize("raw", ["<PAGE>", "<PAGE><BLOCK>text[10, 10, 900, 900]<FORK>\n"])
+def test_an_inked_region_that_stays_empty_is_kept_as_its_original_image(raw):
+    image, geometry = _glyph_page()
+    middle = image.height // 2
+    ocr = SilentRegionOCR(geometry, lambda rect, pad: rect.y1 <= middle + 20, raw)
+
+    def line_text(boxes):
+        raise AssertionError("문단은 원본 텍스트로 채우지 않는다")
+
+    result = rescue_page(image, ocr, max_calls=10, line_text=line_text)
+    texts = _texts(result)
+    assert texts[-6:] == [f"L{i}" for i in range(6, 12)]     # 읽은 아래쪽은 그대로
+    assert texts[:-6] == ["", UNREADABLE_REGION_TEXT]          # 다시 자른 두 조각은 이미지 하나로
+    assert result.unreadable == 6 and result.filled == 0       # 6줄 — 호출자가 경고로 알린다
+    assert result.unreadable_share == pytest.approx(6 * 21 / image.height, abs=0.01)
+
+
+def test_a_single_empty_line_is_read_once_more_with_a_wider_margin():
+    image, geometry = _glyph_page(lines=2, gap=300)
+    ocr = SilentRegionOCR(geometry, lambda rect, pad: rect.y0 == 0 and pad == PAD)
+    result = rescue_page(image, ocr, max_calls=10)
+    assert _texts(result) == ["L0", "L1"] and result.unreadable == 0
+    assert ocr.pads == [0, PAD, 3 * PAD, PAD]
+
+    ocr = SilentRegionOCR(geometry, lambda rect, pad: rect.y0 == 0)
+    result = rescue_page(image, ocr, max_calls=10)
+    assert _texts(result) == ["", UNREADABLE_TEXT, "L1"] and result.unreadable == 1
+    assert len(ocr.calls) == 4
+
+
+def test_a_page_that_ends_normally_without_text_is_cut_and_read_again():
+    image, geometry = _glyph_page()
+
+    class EmptyPage(FakeRegionOCR):
+        def __call__(self, crop, rect, pad):
+            output = super().__call__(crop, rect, pad)
+            return RegionOutput(True, "<PAGE>") if len(self.calls) == 1 else output
+
+    result = rescue_page(image, EmptyPage(geometry), max_calls=10)
+    assert _texts(result) == [name for name, _ in geometry]
+
+
+def test_a_page_without_a_single_read_character_is_not_recovered():
+    image, _ = _glyph_page()
+    with pytest.raises(RescueFailed):
+        rescue_page(image, lambda *_: RegionOutput(True, "<PAGE>"), max_calls=10)
+
+
+def test_the_extra_read_of_an_empty_region_never_costs_the_rest_of_the_page():
+    image, geometry = _glyph_page()
+    middle = image.height // 2
+    # 마지막 호출이 빈 위쪽을 다시 읽는 데 쓰인다 — 구조 전체를 버리지 않고 그 조각만 남긴다
+    below = Rect(0, middle, image.width, image.height)
+    ocr = SilentRegionOCR(geometry, lambda rect, pad: rect.y0 >= below.y0 - 20)
+    result = rescue_page(image, ocr, max_calls=3)
+    assert _texts(result)[:6] == [f"L{i}" for i in range(6)]
+    assert result.unreadable == 6 and result.calls == 3
+
+
+def test_a_loop_in_the_extra_read_of_an_empty_region_does_not_fail_the_page():
+    image, geometry = _glyph_page()
+    middle = image.height // 2
+
+    class LoopsLater(FakeRegionOCR):
+        def __call__(self, crop, rect, pad):
+            output = super().__call__(crop, rect, pad)
+            if len(self.calls) == 1:
+                return RegionOutput(False, "<PAGE>", "loop")
+            if rect.y0 < middle - 20:
+                return output
+            return RegionOutput(len(self.calls) == 3, "<PAGE>", "loop")
+
+    result = rescue_page(image, LoopsLater(geometry), max_calls=5)
+    assert _texts(result) == [f"L{i}" for i in range(6)] + ["", UNREADABLE_REGION_TEXT]
+    assert result.unreadable == 6
+
+
+def test_a_boxed_paragraph_is_not_treated_as_one_line():
+    # 테두리 때문에 모든 행에 잉크가 있어 줄이 하나로 보이는 상자
+    image, geometry = _glyph_page()
+    ImageDraw.Draw(image).rectangle((60, 50, 940, 290), outline="black", width=3)
+    ocr = SilentRegionOCR(geometry, lambda rect, pad: rect.y0 < 280)
+    result = rescue_page(image, ocr, max_calls=10, line_text=lambda boxes: ["folded"] * len(boxes))
+    assert UNREADABLE_REGION_TEXT in result.raw and "folded" not in result.raw
+    assert result.unreadable_share > 0.3
+
+
+def test_text_without_a_block_header_is_kept():
+    image, geometry = _glyph_page()
+    middle = image.height // 2
+    ocr = SilentRegionOCR(
+        geometry, lambda rect, pad: rect.y1 <= middle + 20, "<PAGE>upper half without a header",
+    )
+    result = rescue_page(image, ocr, max_calls=10)
+    assert _texts(result) == ["upper half without a header"] + [f"L{i}" for i in range(6, 12)]
+    # 영역의 잉크만 덮는다 — 페이지 전체 상자면 레이아웃·번역 PDF가 아래쪽까지 덮는다
+    x0, y0, x1, y1 = _box(result.raw.split("\n")[0])
+    assert y0 == pytest.approx(60 / image.height * 999, abs=2)
+    assert y1 == pytest.approx(geometry[5][1][3] / image.height * 999, abs=3)
+    assert x0 == pytest.approx(80, abs=2) and x1 < 925
+
+
+@pytest.mark.parametrize("raw, texts", [
+    ("<PAGE>loose first\n<BLOCK>text[80, 500, 900, 600]<FORK>second", ["loose first", "second"]),
+    ("<PAGE><BLOCK>text<FORK>no coordinates", ["no coordinates"]),
+    ("<PAGE><BLOCK>text[1, 2]<FORK>two coordinates", ["two coordinates"]),
+    ("<PAGE>the literal <BLOCK> token marks a block", ["the literal <BLOCK> token marks a block"]),
+])
+def test_loose_text_and_broken_headers_do_not_cover_the_page(raw, texts):
+    image, _ = _glyph_page()
+    result = rescue_page(image, lambda *_: RegionOutput(True, raw), max_calls=3)
+    assert _texts(result) == texts
+    boxes = [_box(line) for line in result.raw.split("\n")]
+    assert all(box != [0, 0, 999, 999] for box in boxes)
+    assert all(a[3] <= b[1] for a, b in zip(boxes, boxes[1:]))
+
+
+def _ornaments(kind):
+    """위쪽은 장식, 아래쪽은 글 여섯 줄인 페이지."""
+    image, geometry = _glyph_page()
+    middle = image.height // 2
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((0, 0, image.width, middle - 1), fill="white")
+    if kind == "rules":
+        for y in (100, 180, 182):
+            draw.line((80, y, 920, y), fill="black", width=2)
+    elif kind == "frame":
+        draw.rectangle((80, 40, 920, middle - 30), outline="black", width=3)
+    elif kind == "band":
+        draw.rectangle((80, 60, 920, 160), fill="black")
+    elif kind == "dashes":
+        for x in range(80, 920, 20):
+            draw.line((x, 150, x + 10, 150), fill="black", width=1)
+    return image, geometry[6:], middle
+
+
+@pytest.mark.parametrize("kind", ["rules", "frame", "band", "dashes"])
+def test_a_region_with_only_rules_or_frames_may_be_empty(kind):
+    image, geometry, middle = _ornaments(kind)
+
+    class Ornament(FakeRegionOCR):
+        def __call__(self, crop, rect, pad):
+            output = super().__call__(crop, rect, pad)
+            return RegionOutput(False, "<PAGE>", "loop") if len(self.calls) == 1 else output
+
+    result = rescue_page(image, Ornament(geometry), max_calls=20)
+    assert _texts(result) == [name for name, _ in geometry]
+    assert result.unreadable == 0
+
+
+def test_white_text_on_a_dark_band_is_not_an_ornament():
+    image, _ = _page(lines=1, line_h=60)
+    draw = ImageDraw.Draw(image)
+    for x in range(200, 700, 12):
+        draw.rectangle((x, 80, x + 5, 100), fill="white")
+    ink = InkMap(image)
+    assert ink.has_text(Rect(0, 0, *image.size))
+
+
+def test_a_region_read_as_a_picture_is_not_empty():
+    image, geometry = _glyph_page()
+    middle = image.height // 2
+    raw = "<PAGE><BLOCK>figure[80, 80, 900, 900]<FORK>\n"
+    ocr = SilentRegionOCR(geometry, lambda rect, pad: rect.y1 <= middle + 20, raw)
+    result = rescue_page(image, ocr, max_calls=10)
+    assert result.calls == 3 and result.unreadable == 0
+    assert "<BLOCK>figure[" in result.raw
+
+
+# ── 예산이 끝나도 읽은 내용을 두는 엔진(CPU) ────────────────────────────────────
+def test_keep_partial_leaves_the_unread_rest_as_its_original_image():
+    image, geometry = _glyph_page(lines=20)
+    ocr = FakeRegionOCR(geometry, traps={"L9"}, readable_alone={"L9"})
+    result = rescue_page(image, ocr, max_calls=2, keep_partial=True)
+    texts = _texts(result)
+    assert texts == [f"L{i}" for i in range(10)] + ["", UNREADABLE_REGION_TEXT]
+    assert result.unreadable == 10 and result.calls == 2
+    assert result.unreadable_share == pytest.approx(10 * 21 / image.height, abs=0.01)
+
+
+def test_keep_partial_still_fails_a_page_that_was_not_read_at_all():
+    image, _ = _glyph_page()
+    with pytest.raises(RescueFailed):
+        rescue_page(
+            image, lambda *_: RegionOutput(False, "<PAGE>", "time"), max_calls=1, keep_partial=True,
+        )

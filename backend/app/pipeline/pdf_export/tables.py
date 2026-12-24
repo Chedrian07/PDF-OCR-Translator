@@ -7,7 +7,7 @@ from statistics import median
 
 from ..pdf import quiet_fitz
 from .constants import _MAX_TABLE_CELLS, _MIN_FONT_PT, _TABLE_RULE_TEXT_GAP_PT
-from .geometry import _rect_horizontal_overlap
+from .geometry import _holds_center, _rect_horizontal_overlap
 from .models import _RawTableCell, _SourceSpan, _TableCell
 from .spans import _ownership_text, _source_span_records, _span_redaction_band
 from .text import _plain_text
@@ -320,7 +320,7 @@ def _ruled_cell_rects(
 
 def _spans_in(rect, records: list[_SourceSpan]) -> list[_SourceSpan]:
     """중심이 `rect` 안에 있는 span."""
-    return [span for span in records if rect.contains((span.rect.tl + span.rect.br) / 2)]
+    return [span for span in records if _holds_center(rect, span.rect)]
 
 
 def _narrow_to_source(rect, spans: list[_SourceSpan], align: int):
@@ -434,11 +434,17 @@ def _table_cell_rects(
         expected_y = table_rect.y0 + (
             cell.row + cell.rowspan / 2
         ) * table_rect.height / rows
-        hits = (
-            page.search_for(cell.text, textpage=textpage)
-            if textpage is not None
-            else page.search_for(cell.text, clip=search_clip)
-        )
+        # 괘선에 맞춰 다시 볼 때와 다음 계획 패스에서 같은 검색을 되풀이하지 않는다.
+        key = ("cell_hits", tuple(search_clip), cell.text)
+        hits = cache.get(key) if cache is not None else None
+        if hits is None:
+            hits = (
+                page.search_for(cell.text, textpage=textpage)
+                if textpage is not None
+                else page.search_for(cell.text, clip=search_clip)
+            )
+            if cache is not None:
+                cache[key] = hits
         if not hits:
             continue
         hit = min(hits, key=lambda r: abs((r.x0 + r.x1) / 2 - expected_x)
@@ -556,10 +562,7 @@ def _table_cell_source_style(
     # 그 잘린 조각까지 현재 셀의 redaction으로 합치면, 왼쪽 셀 번역이 오른쪽
     # 값의 첫 글자들을 지우는 일이 생긴다. 전체 span의 중심이 실제 셀 안에
     # 있는 경우만 소유하게 해 인접 셀 경계를 침범하지 않는다.
-    spans = [
-        span for span in records
-        if cell_rect.contains((span.rect.tl + span.rect.br) / 2)
-    ]
+    spans = _spans_in(cell_rect, records)
 
     if not spans:
         size = min(12.0, max(_MIN_FONT_PT, cell_rect.height * 0.65))

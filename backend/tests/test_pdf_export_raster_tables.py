@@ -206,9 +206,11 @@ def _tilt_grid(doc, degrees: float, box=None):
     return raster_table_grid(doc[0], box or _tilted_box(degrees), cells, rows, cols)
 
 
-@pytest.mark.parametrize("dpi", [150, 200, 300])
-@pytest.mark.parametrize("rule_pt", [0.3, 0.5, 1.5])
-@pytest.mark.parametrize("degrees", [0.3, 1.3, -1.3])
+@pytest.mark.parametrize(
+    ("rule_pt", "dpi"),
+    [(rule_pt, dpi) for rule_pt in (0.3, 0.5, 1.5) for dpi in (150, 200, 300)] + [(2.0, 72)],
+)
+@pytest.mark.parametrize("degrees", [0.3, 1.3, -1.3, 2.2])
 @pytest.mark.parametrize("box", [None, fitz.Rect(TILT_BOX)], ids=["enclosing", "upright"])
 def test_tilted_ruled_table_is_resolved_and_mapped_back_to_the_page(box, degrees, rule_pt, dpi):
     """기운 괘선은 픽셀 행을 길게 잇지 못해 글자로 섞였고, 괘선 있는 표가 늘 보존됐다.
@@ -420,7 +422,7 @@ def test_tilted_scan_table_is_translated_in_place(
         assert word.y0 < start.y - 5 and word.y1 > start.y, (row, col, word)
 
 
-@pytest.mark.parametrize(("degrees", "dpi"), [(2.2, 300), (-1.3, 150)])
+@pytest.mark.parametrize(("degrees", "dpi"), [(0.4, 150), (-1.3, 150)])
 def test_hairline_rules_of_a_tilted_table_survive_the_covers(tmp_path, degrees, dpi):
     """0.3pt 괘선은 토막만 괘선으로 보이고 나머지가 글자로 섞여, 덮개가 괘선을 지웠다."""
     ys = tuple(200 + 15 * index for index in range(4))

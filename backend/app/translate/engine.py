@@ -45,13 +45,12 @@ from .masking import (
     untranslated_reason,
 )
 from .segment import (
+    LineMap,
     apply_layout,
     assemble_pages,
     join_list,
     layout_covers_unit,
     layout_line_map,
-    line_runs,
-    layout_line_sources,
     layout_units,
     map_unit_lines,
     reference_rule_mismatch,
@@ -245,15 +244,6 @@ def _repair_worthy(masked: str, clean: str, missing: list, dup: list) -> bool:
     if is_degenerate_repetition(clean, masked):
         return False
     return len(clean) <= 4 * max(1, len(masked))
-
-
-def _fully_covered(src: str, covered: set[str], runs=None) -> bool:
-    """유닛이 layout 번역으로 완전히 덮이는가 — 유닛 전체가 블록 하나와 같거나(여러 줄
-    블록 포함) 비어있지 않은 모든 줄이 단일 줄 블록 또는 여러 줄 블록의 연속 줄 묶음과 같다
-    (map_unit_lines와 같은 규칙). 저자 블록 넷(각 3줄)이 섞인 1쪽 md 유닛(19줄)은 묶음을 못 봐
-    지연되지 않고 따로 번역됐다가 실패해 1쪽 전체가 영어로 남았다(실앱 4B). runs는
-    line_runs(covered) — 유닛마다 다시 만들지 않게 호출자가 한 번 만든다."""
-    return layout_covers_unit(src, covered, runs)
 
 
 _SIGNATURE_PUNCT_RE = re.compile(r"[^\w\s]")
@@ -1229,17 +1219,13 @@ class _TranslationRun:
         # md 문단이 지연되지 않아 같은 문장을 두 번 번역했다(버린 번역 6~71%).
         self.deferred = []
         if self.layout_pages is not None and self.lay_units:
-            target_ids = {u.id for u in targets}
-            lay_final_srcs = {
-                u.src.strip() for u in self.lay_units
-                if u.id in self.preserved_layout or u.id in target_ids
-            }
-            covered = layout_line_sources(self.layout_pages, multiline=True) & lay_final_srcs
+            covered = layout_line_map(
+                self.layout_pages, self.layout_pages, {u.id for u in self.lay_units},
+            )
             if covered:
                 remaining = []
-                runs = line_runs(covered)
                 for u in self.targets:
-                    if u.id.startswith("md:") and _fully_covered(u.src, covered, runs):
+                    if u.id.startswith("md:") and layout_covers_unit(u.src, *covered.on_page(u.page + 1)):
                         self.deferred.append(u)
                     else:
                         remaining.append(u)
@@ -1385,8 +1371,7 @@ class _TranslationRun:
         new_pages, mapping = self._layout_mapping()
         # 지연된 md 유닛 중 layout 번역으로 덮이지 않는 것(그 블록이 번역에 실패·축퇴)은
         # 지금 번역한다(2단 패스). SSE는 total 증가를 허용한다.
-        runs = line_runs(mapping)
-        pending = [u for u in self.deferred if self._mapped(u, mapping, runs) is None]
+        pending = [u for u in self.deferred if self._mapped(u, mapping) is None]
         if pending:
             self.total += len(pending)
             self.write_state("running", self.done, self.total)
@@ -1412,7 +1397,7 @@ class _TranslationRun:
         self._write_markdown(self._md_translations(mapping))
         return None
 
-    def _layout_mapping(self) -> tuple[list, dict[str, str]]:
+    def _layout_mapping(self) -> tuple[list, LineMap]:
         """layout.{lang}.json 페이지와 md 줄 → layout 번역 줄 매핑.
 
         results에는 원문 유지(kept) 유닛도 원문 그대로 들어 있다 — 그 블록은 번역 실패라
@@ -1426,14 +1411,15 @@ class _TranslationRun:
         return new_pages, layout_line_map(self.layout_pages, new_pages, final)
 
     @staticmethod
-    def _mapped(u, mapping: dict[str, str], runs) -> str | None:
+    def _mapped(u, mapping: LineMap) -> str | None:
         """md 유닛 전체를 덮는 layout 번역 — 없거나 Markdown 구조를 되살릴 수 없으면 None."""
-        text = map_unit_lines(u.src, mapping, runs=runs)
+        lines, runs = mapping.on_page(u.page + 1)
+        text = map_unit_lines(u.src, lines, runs=runs)
         if text is None or restore_structure(u.src.rstrip("\n"), text, u.kind) is None:
             return None
         return text
 
-    def _md_translations(self, mapping: dict[str, str]) -> dict[str, str]:
+    def _md_translations(self, mapping: LineMap) -> dict[str, str]:
         """md 유닛별 최종 번역 — 유닛 단위 reconcile (translate-llm-1).
 
         모든 줄이 layout 번역으로 덮이는 유닛은 layout 번역을 쓴다(PDF·리더와 같은 표기).
@@ -1444,11 +1430,10 @@ class _TranslationRun:
         """
         out: dict[str, str] = {}
         kept = set(self.kept_original)
-        runs = line_runs(mapping)
         for u in self.md_units:
             if u.skip_reason or u.id in self.md_skipped:
                 continue
-            mapped = self._mapped(u, mapping, runs) if mapping else None
+            mapped = self._mapped(u, mapping)
             if mapped is not None:
                 out[u.id] = mapped
             elif u.id in self.results and u.id not in kept:
@@ -1457,9 +1442,8 @@ class _TranslationRun:
                 # 자기 번역이 실패(원문 유지·축퇴)한 유닛도 layout 번역이 덮는 줄은 옮긴다 — 1쪽 md
                 # 유닛(19줄)이 실패하자 같은 문장의 layout 번역(제목·초록·서론)까지 버려 한국어
                 # 미리보기·result.ko.md의 1·6·12·20쪽이 통째로 영어였다(실앱 4B, PDF·리더는 한국어).
-                partial = (
-                    map_unit_lines(u.src, mapping, partial=True, runs=runs) if mapping else None
-                )
+                lines, runs = mapping.on_page(u.page + 1)
+                partial = map_unit_lines(u.src, lines, partial=True, runs=runs)
                 if partial is not None:
                     out[u.id] = partial
                 elif u.id in self.results:

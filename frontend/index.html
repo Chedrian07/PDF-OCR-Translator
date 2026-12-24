@@ -129,6 +129,13 @@
         <div class="panel-head">
           <h2>변환 기록</h2>
         </div>
+        <!-- 파일명 검색 — 기록이 하나라도 있을 때 보인다 (GET /api/jobs?q=) -->
+        <div id="job-search-box" class="job-search" role="search" hidden>
+          <input id="job-search" type="search" class="job-search-input" placeholder="파일명 검색"
+                 aria-label="변환 기록에서 파일명 검색" maxlength="200" autocomplete="off" spellcheck="false">
+          <button id="job-search-clear" class="icon-btn-sm" type="button" aria-label="검색어 지우기" title="검색어 지우기" hidden></button>
+        </div>
+        <p id="job-search-status" class="job-search-status" role="status"></p>
         <ul id="job-list" class="job-list" aria-label="변환 작업 목록"></ul>
         <!-- 최신 50건 뒤의 기록 — 서버가 더 있다고 할 때만 보인다(GET /api/jobs?before=…) -->
         <button id="job-list-more" class="btn btn-small btn-block job-list-more" type="button" hidden>더 보기</button>

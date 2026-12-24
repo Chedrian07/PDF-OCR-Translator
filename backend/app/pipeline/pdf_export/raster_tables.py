@@ -34,6 +34,7 @@ from ..pdf import quiet_fitz
 from .constants import _MIN_FONT_PT, _SINGLE_LINE_SCALES
 from .fitting import _plan_single_line
 from .fonts import _metrics_font
+from .geometry import _ink_collides
 from .models import _TableCell, _TextFitPlan
 from .text import _plain_text
 
@@ -261,13 +262,14 @@ def raster_table_grid(
 
 def plan_tilted_cell(
     page, grid: RasterTableGrid, index: int, text: str, base_pt: float,
-    fontname: str, fontfile: str | None, *, align: int, bold: bool,
+    fontname: str, fontfile: str | None, *, align: int, bold: bool, avoid_rects=(),
 ) -> tuple[object, _TextFitPlan | None]:
     """기운 표의 셀에 글을 똑바로 앉힐 `(사각형, 한 줄 계획)`.
 
     넓게 쓸수록 남는 높이가 줄므로 글자 크기마다 그 줄 폭만큼만 잘라 본다. 사각형이
-    기운 괘선과 이웃 셀을 이미 피하므로 장애물은 따로 보지 않는다. 한 줄로 안 되면
-    계획은 None이고 사각형은 여러 줄 조판에 쓸 것이다(높이가 없으면 빈 사각형).
+    기운 괘선과 이웃 셀을 이미 피하므로 `avoid_rects`는 그 밖의 장애물(양식 필드)이다.
+    한 줄로 안 되면 계획은 None이고 사각형은 여러 줄 조판에 쓸 것이다(높이가 없으면
+    빈 사각형).
     """
     font = _metrics_font(fontfile, fontname)
 
@@ -286,15 +288,20 @@ def plan_tilted_cell(
         rect = grid.place(index, line_width(text, size))
         plan = None if rect.is_empty else _plan_single_line(
             page, rect, text, base_pt, fontname, fontfile,
-            max_rect=rect, align=align, bold=bold, scales=(scale,),
+            max_rect=rect, align=align, bold=bold, scales=(scale,), avoid_rects=avoid_rects,
         )
         if plan is not None:
-            return rect, _on_tilted_baseline(page, grid, index, plan, rect, text, font)
+            return rect, _on_tilted_baseline(
+                page, grid, index, plan, rect, text, font, avoid_rects,
+            )
     return grid.place(index), None
 
 
-def _on_tilted_baseline(page, grid, index: int, plan, rect, text: str, font) -> _TextFitPlan:
-    """계획을 줄 가운데에서 원문 baseline에 맞춘다 — 글자 잉크가 `rect` 안에 남는 만큼만."""
+def _on_tilted_baseline(
+    page, grid, index: int, plan, rect, text: str, font, avoid_rects,
+) -> _TextFitPlan:
+    """계획을 줄 가운데에서 원문 baseline에 맞춘다 — 글자 잉크가 `rect` 안에 남고 장애물에
+    닿지 않는 만큼만."""
     fitz = quiet_fitz()
     to_display, to_page = page.rotation_matrix, page.derotation_matrix
     ink, limit = plan.ink_rect * to_display, rect * to_display
@@ -312,6 +319,8 @@ def _on_tilted_baseline(page, grid, index: int, plan, rect, text: str, font) -> 
     shift = min(max(wanted, highest), lowest) - origin.y
     moved = (ink + (0, shift, 0, shift)) * to_page
     moved.normalize()
+    if _ink_collides(moved, avoid_rects):
+        return plan
     point = tuple(fitz.Point(origin.x, origin.y + shift) * to_page)
     return replace(plan, origin=point, first_origin=point, ink_rect=moved)
 

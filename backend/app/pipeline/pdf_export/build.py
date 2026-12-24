@@ -58,7 +58,7 @@ from .fonts import (
     _resolve_font,
     _unique_font_resource_name,
 )
-from .geometry import _ink_collides, _page_bounds, _rect_overlap_area
+from .geometry import _holds_center, _ink_collides, _page_bounds, _rect_overlap_area
 from .models import (
     _FlowCandidate,
     _Replacement,
@@ -1777,9 +1777,8 @@ def _holds_same_places(ctx: _PageContext, changed: list[int], cell_rects, ruled_
 
     def holds(guessed, ruled) -> bool:
         for rect, span in places:
-            center = (rect.tl + rect.br) / 2
-            inside = ruled.contains(center)
-            if guessed.contains(center) != inside:
+            inside = _holds_center(ruled, rect)
+            if _holds_center(guessed, rect) != inside:
                 return False
             if not inside or span is None:
                 continue
@@ -1838,10 +1837,7 @@ def _plan_table_cells(
     beside_boxes: dict[int, tuple] = {}     # 체크 상자가 있는 셀 — (상자를 뺀 자리, 원문 span들)
     for index in changed if ctx.fields else ():
         cell_rect = cell_rects[index]
-        in_cell = [
-            span for span in ctx.source_records
-            if cell_rect.contains((span.rect.tl + span.rect.br) / 2)
-        ]
+        in_cell = _spans_in(cell_rect, ctx.source_records)
         boxes = [
             box for box in ctx.check_boxes if cell_rect.contains((box.tl + box.br) / 2)
         ]
@@ -1964,10 +1960,7 @@ def _plan_table_cells(
             ctx.fonts.table_ff,
             cover,
             block_index,
-            paint=ctx.paint_of(block_index, [
-                span for span in ctx.source_records
-                if cell_rect.contains((span.rect.tl + span.rect.br) / 2)
-            ]),
+            paint=ctx.paint_of(block_index, _spans_in(cell_rect, ctx.source_records)),
             redact_rects=raster_grid.cover_rects[cell_index] if tilted else (),
         ))
     return _TablePlan(table_targets, frozenset(in_field))

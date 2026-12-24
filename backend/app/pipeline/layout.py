@@ -20,6 +20,7 @@ import re
 import ast
 import base64
 import functools
+import io
 import logging
 import math
 import stat
@@ -537,35 +538,128 @@ def _image_data_uri(job_dir: Path, name: str) -> str:
         return "data:,"  # 결측 크롭 — 빈 이미지로 폴백
 
 
-def _page_image_data_uri(pages_dir: Path, page_number: int) -> str:
-    """pages_dir/page_NNNN.png을 standalone용 data URI로 인라인한다."""
-    p = pages_dir / f"page_{page_number:04d}.png"
-    try:
-        data = p.read_bytes()
-        return f"data:image/png;base64,{base64.b64encode(data).decode()}" if data else "data:,"
-    except OSError:
-        return "data:,"
-
-
-# facsimile standalone은 모든 페이지 PNG를 base64로 메모리에 쌓는다(원본의 4/3 +
-# HTML 문자열 사본 + 응답 인코딩). 대형 스캔 문서에서 워커를 OOM시키므로 원본
-# 바이트 총량에 상한을 둔다. 넘으면 facsimile을 포기하고 좌표 텍스트 렌더로
-# 폴백한다 — 개별 페이지를 빈 이미지로 떨구면 텍스트가 투명한 facsimile에서
-# 백지 페이지가 되기 때문(내용 소실보다 낫다).
+# facsimile standalone은 모든 페이지 이미지를 base64로 메모리에 쌓는다(원본의 4/3 +
+# HTML 문자열 사본 + 응답 인코딩). 대형 스캔 문서에서 워커를 OOM시키므로 문서에 넣는
+# 이미지(페이지·크롭)의 원본 바이트 총량에 상한을 둔다. 200dpi 스캔은 PNG가 쪽당 2MB를 넘어
+# 30쪽쯤에서 닿는다 — 그때는 큰 페이지부터 JPEG로 줄여 넣는다(같은 쪽이 0.4MB).
 _FACSIMILE_MAX_TOTAL_BYTES = 64 * 1024 * 1024
+# 줄이는 순서 (긴 변 px, JPEG 품질) — None은 원래 해상도. 앞에서부터 몫에 드는 첫 단계를 쓴다.
+_PAGE_JPEG_STEPS = ((None, 85), (None, 75), (2400, 80), (1600, 75), (1200, 70), (1000, 60))
 
 
-def _facsimile_pages_fit(pages_dir: Path, pages: list[dict]) -> bool:
-    total = 0
-    for p in pages:
-        src = pages_dir / f"page_{int(p.get('page', 0)):04d}.png"
+def _page_image_sizes(pages_dir: Path, page_numbers: list[int]) -> list[int]:
+    sizes = []
+    for number in page_numbers:
         try:
-            total += src.stat().st_size
+            sizes.append((pages_dir / f"page_{number:04d}.png").stat().st_size)
         except OSError:
-            continue
-        if total > _FACSIMILE_MAX_TOTAL_BYTES:
-            return False
-    return True
+            sizes.append(0)
+    return sizes
+
+
+def _page_image_numbers(pages: list[dict], failed: set[int]) -> list[int]:
+    return [number for p in pages if (number := int(p.get("page", 0))) not in failed]
+
+
+def page_images_fit(pages_dir: Path, pages: list[dict]) -> bool:
+    """페이지 PNG를 줄이지 않고 모두 넣을 수 있는가 — 아니면 렌더가 페이지마다 다시 인코딩한다."""
+    numbers = _page_image_numbers(pages, display_failures(pages_dir) or set())
+    return sum(_page_image_sizes(pages_dir, numbers)) <= _FACSIMILE_MAX_TOTAL_BYTES
+
+
+def _page_byte_limit(sizes: list[int]) -> int:
+    """한 쪽이 쓸 수 있는 최대 바이트. 이보다 작은 쪽은 그대로 두고 큰 쪽만 줄이면 총량이 상한에
+    든다 — 똑같이 나누면 디지털 페이지의 작은 PNG까지 더 커질 수 있는 JPEG로 바꾸게 된다."""
+    remaining = _FACSIMILE_MAX_TOTAL_BYTES
+    ordered = sorted(sizes)
+    for index, size in enumerate(ordered):
+        share = remaining // (len(ordered) - index)
+        if size > share:
+            return share
+        remaining -= size
+    return _FACSIMILE_MAX_TOTAL_BYTES
+
+
+def _page_jpeg(png: bytes, limit: int, first_step: int) -> tuple[bytes | None, int]:
+    """페이지 PNG를 limit 바이트 안의 JPEG로 — 어느 단계로도 안 되거나 깨진 PNG면 None.
+    다음 쪽이 시작할 단계도 함께 준다: 한 문서의 쪽들은 비슷해서, 매번 처음부터 시도하면
+    수백 쪽 문서의 인코딩 시간이 몇 배가 된다. 몫이 절반 넘게 남으면 한 단계 되돌린다."""
+    from PIL import Image
+
+    try:
+        with Image.open(io.BytesIO(png)) as opened:
+            page = opened.convert("RGB")
+        for step, (side, quality) in enumerate(_PAGE_JPEG_STEPS[first_step:], first_step):
+            image = page
+            if side is not None:
+                if side >= max(page.size):
+                    continue
+                image = page.copy()
+                image.thumbnail((side, side), Image.Resampling.LANCZOS)
+            out = io.BytesIO()
+            image.save(out, "JPEG", quality=quality)
+            if out.tell() <= limit:
+                return out.getvalue(), max(0, step - 1) if out.tell() * 2 < limit else step
+    except Exception as exc:  # noqa: BLE001 — 한 쪽의 깨진 이미지가 내려받기를 막지 않게 본문으로 둔다
+        logger.warning("페이지 이미지를 줄이지 못했습니다: %s", exc)
+    return None, first_step
+
+
+class _FacsimileImages:
+    """문서 하나에 넣는 페이지 이미지와 크롭 — 원본 바이트 합이 상한을 넘지 않게 나눈다."""
+
+    def __init__(self, job_dir: Path, pages_dir: Path | None, page_numbers: list[int]) -> None:
+        self.job_dir = job_dir
+        self.pages_dir = pages_dir
+        sizes = _page_image_sizes(pages_dir, page_numbers) if pages_dir is not None else []
+        self.sizes = dict(zip(page_numbers, sizes))
+        self.limit = _page_byte_limit(sizes)
+        # 크롭은 페이지 몫을 뺀 나머지와, 줄인 쪽·뺀 쪽이 남긴 몫을 쓴다.
+        self.spare = _FACSIMILE_MAX_TOTAL_BYTES - sum(min(size, self.limit) for size in sizes)
+        self.jpeg_step = 0
+        self.dropped_pages = self.dropped_crops = 0
+
+    def page(self, number: int) -> str | None:
+        """페이지 이미지의 data URI. None이면 렌더러가 그 쪽을 보이는 본문과 안내로 바꾼다."""
+        size = self.sizes.get(number, 0)
+        if not size:
+            return None
+        try:
+            data = (self.pages_dir / f"page_{number:04d}.png").read_bytes()
+        except OSError:
+            data = b""
+        if size <= self.limit:
+            return f"data:image/png;base64,{base64.b64encode(data).decode()}" if data else None
+        jpeg, self.jpeg_step = _page_jpeg(data, self.limit, self.jpeg_step)
+        self.spare += self.limit - len(jpeg or b"")
+        if jpeg is None:
+            self.dropped_pages += 1
+            return None
+        return f"data:image/jpeg;base64,{base64.b64encode(jpeg).decode()}"
+
+    def crop(self, name: str) -> str:
+        size = _image_file_size(self.job_dir, name)
+        if size > self.spare:
+            self.dropped_crops += 1
+            return "data:,"
+        self.spare -= size
+        return _image_data_uri(self.job_dir, name)
+
+    def notice(self) -> str:
+        """상한 때문에 뺀 것이 있으면 읽는 사람에게 알릴 문장, 없으면 빈 문자열."""
+        dropped = [
+            text for count, text in (
+                (self.dropped_pages, f"페이지 이미지 {self.dropped_pages}쪽"),
+                (self.dropped_crops, f"그림 {self.dropped_crops}개"),
+            ) if count
+        ]
+        if not dropped:
+            return ""
+        shown = " 이미지가 빠진 페이지는 인식한 본문으로 표시합니다." if self.dropped_pages else ""
+        return (
+            f"파일이 너무 커지지 않도록 일부를 뺐습니다({' · '.join(dropped)}).{shown} "
+            "원본 PDF를 확인하세요."
+        )
 
 
 def render_layout_standalone(
@@ -573,36 +667,35 @@ def render_layout_standalone(
     lang: str | None = None,
     pages_dir: Path | None = None,
     facsimile: bool = False,
+    notices: list[str] | None = None,
 ) -> str:
     """이미지 base64·KaTeX 인라인의 완전 자립형 HTML 문서 — 오프라인에서 그대로 열림.
     바깥 출처는 meta CSP(STANDALONE_CSP)로 전부 막는다 — 필요한 자원은 모두 파일 안에 있다.
     lang을 주면 <html>·<main>에 lang 속성을 부여해 번역본에 `[lang="ko"] .layout-block`
     (한글 서리프·word-break) 규칙이 적용된다. 원본(lang=None)에는 lang을 붙이지 않아
-    비한국어 문서에 한글 타이포가 잘못 적용되는 것을 막는다."""
+    비한국어 문서에 한글 타이포가 잘못 적용되는 것을 막는다.
+    상한 때문에 뺀 이미지가 있으면 문서 맨 위에 알리고, 그 문장을 notices에도 담는다."""
     # body에는 lang을 전달하지 않는다 — 컨테이너(<main>)에서 한 번만 부여.
-    page_source = None
-    if facsimile and pages_dir is not None:
-        failed = display_failures(pages_dir)
-        if failed is None:
-            # Keep facsimile mode so each page gets a warning and visible text.
-            page_source = None
-        elif _facsimile_pages_fit(pages_dir, pages):
-
-            def page_source(page_number):
-                return None if page_number in failed else _page_image_data_uri(pages_dir, page_number)
-        else:
-            logger.warning(
-                "facsimile 인라인 상한(%dMB) 초과 — 좌표 텍스트 렌더로 폴백 (페이지 %d개)",
-                _FACSIMILE_MAX_TOTAL_BYTES // (1024 * 1024), len(pages),
-            )
-            facsimile = False
+    # 렌더 기록을 읽을 수 없으면(None) 어느 페이지 이미지도 믿지 않는다 — facsimile 모드는 그대로
+    # 두어 페이지마다 안내와 보이는 본문이 나가게 한다.
+    failed = display_failures(pages_dir) if facsimile and pages_dir is not None else None
+    images = _FacsimileImages(
+        job_dir, pages_dir, [] if failed is None else _page_image_numbers(pages, failed),
+    )
     body = render_layout_html(
         pages,
         files_base_url="",
-        image_src=lambda name: _image_data_uri(job_dir, name),
-        page_src=page_source,
+        image_src=images.crop,
+        page_src=images.page,
         facsimile=facsimile,
     )
+    notice = images.notice()
+    if notice:
+        logger.warning("%s (상한 %dMB, 페이지 %d개)", notice,
+                       _FACSIMILE_MAX_TOTAL_BYTES // (1024 * 1024), len(pages))
+        body = f'<p role="status">{notice}</p>\n{body}'
+        if notices is not None:
+            notices.append(notice)
     katex = _katex_inline_bundle(str(frontend_dir)) if frontend_dir else ""
     fitter = _layout_fit_script(frontend_dir)  # katex 뒤에 배치 → 타이포셋 후 실행
     lang_attr = f' lang="{lang}"' if lang else ""
@@ -675,11 +768,12 @@ def _image_file_size(job_dir: Path, name: str) -> int:
 
 def render_document_standalone(
     inner_html: str, job_dir: Path, title: str, frontend_dir: Path | None,
-    lang: str | None = None,
+    lang: str | None = None, notices: list[str] | None = None,
 ) -> str:
     """문서 뷰(/html과 동일 렌더 결과)를 완전 자립형 HTML로 — 이미지 base64·KaTeX
     인라인, 바깥 출처는 meta CSP(STANDALONE_CSP)로 차단. inner_html은 신뢰 경로
-    (render_document_html 출력)만 받는다. 인라인 총량은 _DOCUMENT_MAX_INLINE_BYTES까지다."""
+    (render_document_html 출력)만 받는다. 인라인 총량은 _DOCUMENT_MAX_INLINE_BYTES까지다.
+    넣지 못한 그림이 있으면 문서 맨 위에 알리고, 그 문장을 notices에도 담는다."""
     remaining = _DOCUMENT_MAX_INLINE_BYTES
     uris: dict[str, str] = {}
     dropped = 0
@@ -698,7 +792,10 @@ def render_document_standalone(
 
     body = _DOC_IMG_SRC.sub(inline, inner_html)
     if dropped:
-        body = f'<p role="status">그림 {dropped}개를 포함하지 못했습니다. 원본 PDF를 확인하세요.</p>' + body
+        notice = f"그림 {dropped}개를 포함하지 못했습니다. 원본 PDF를 확인하세요."
+        body = f'<p role="status">{notice}</p>' + body
+        if notices is not None:
+            notices.append(notice)
         logger.warning(
             "document.html 그림 인라인 상한(%dMB) 초과 — 그림 참조 %d개를 빈 이미지로 둠",
             _DOCUMENT_MAX_INLINE_BYTES // (1024 * 1024), dropped,

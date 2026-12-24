@@ -296,6 +296,34 @@ def test_qa_llm_error_maps_to_503(client, sample_pdf):
     assert "Ollama is not running" in r.json()["detail"]
 
 
+def test_qa_error_does_not_reveal_the_configured_key(client, sample_pdf):
+    """키를 되울리는 서버의 오류 본문이 인증 없는 응답으로 나가지 않는다."""
+    import httpx
+
+    from app.llm.providers import LlmRouter, LocalOpenAIClient, OllamaClient, OpenAIClient
+
+    key = "sk-qa-0123456789abcdef"
+    transport = httpx.MockTransport(lambda request: httpx.Response(401, json={"error": {
+        "message": f"Incorrect API key provided: {request.headers['authorization']}"}}))
+    client.app.state.llm_router = LlmRouter(
+        openai=OpenAIClient(
+            api_key=key, base_url="https://api.openai.test/v1",
+            responses_models=("m",), chat_models=("m",),
+            default_responses_model="m", default_chat_model="m", transport=transport,
+        ),
+        ollama=OllamaClient("http://127.0.0.1:1", "m"),
+        local_openai=LocalOpenAIClient(
+            "http://127.0.0.1:1/v1", default_model="m", api_key=key, transport=transport,
+        ),
+        default_provider="local-openai", default_reasoning_effort="low",
+    )
+    jid = _done_job(client, sample_pdf)
+    for provider in ("local-openai", "openai-chat", "openai-responses"):
+        r = client.post(f"/api/jobs/{jid}/qa", json={"question": "q", "provider": provider})
+        assert r.status_code == 503
+        assert r.json()["detail"].endswith("Incorrect API key provided: Bearer <redacted>")
+
+
 # ── 7b. 허용목록 위반은 클라이언트 입력 오류(400) — 업스트림 장애(503)와 구분 ──
 def test_qa_model_allowlist_violation_maps_to_400(client, sample_pdf):
     """app/llm/providers.py는 입력 거절과 업스트림 장애를 같은 LlmError로 던진다.

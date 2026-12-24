@@ -29,17 +29,38 @@ class EngineError(RuntimeError):
 
     retry_same_page=False이면 runner가 같은 청크·페이지를 **즉시 다시 요청하지 않고**
     곧바로 페이지 격리(플레이스홀더)로 넘긴다. 같은 입력을 곧장
-    다시 보내 봐야 소용없는 실패용이다 — 예: sidecar 읽기 타임아웃(SidecarTimeoutError)은
-    provider가 끊긴 요청의 추론을 끝까지 하므로 재요청이 그 뒤에 줄을 서 다시 타임아웃이
-    난다. 기본값 True(1회 재시도). runner는 EngineError가 아닌 예외(벤더 RuntimeError·
+    다시 보내 봐야 소용없는 실패용이다 — 예: 읽기 시간 초과, 서버가 거부한 요청(4xx).
+    기본값 True(1회 재시도). runner는 EngineError가 아닌 예외(벤더 RuntimeError·
     OOM 등)도 받으므로 `getattr(error, "retry_same_page", True)`로 읽는다."""
 
     transient: bool = False
     retry_same_page: bool = True
 
 
+class EngineUnavailable(EngineError):
+    """모델 서비스가 내려가 있음 — 연결 거부·끊김, 이름 조회 실패, 503, 아직 준비 안 됨.
+
+    기다리면 풀릴 수 있다. runner는 wait_until_ready로 복구를 기다렸다가 같은 요청을 한 번
+    더 보낸다. 살아 있는 서비스의 실패(읽기 시간 초과·4xx·잘못된 응답)에는 쓰지 않는다.
+
+    during_request: 요청을 처리하던 중에 끊겼는가 — 그 페이지가 서비스를 내렸을 수 있다.
+    False면 준비 확인·연결에서 막혔거나 503으로 거절돼 페이지와 무관하다."""
+
+    transient = True
+    retry_same_page = False
+
+    def __init__(self, message: str, *, during_request: bool = False) -> None:
+        super().__init__(message)
+        self.during_request = during_request
+
+
 class RepetitiveOutputError(EngineError):
-    """모델 생성이 반복에 빠지거나 페이지별 출력 상한을 넘어 조기 중단됨."""
+    """모델 생성이 반복에 빠지거나 페이지별 출력 상한을 넘어 조기 중단됨.
+
+    partial_output: 멈추기 전까지의 run_multi 형식 출력(OutputLimitError 참조). 마지막
+    세그먼트가 멈춘 페이지여야 한다. 엔진이 싣지 않으면 None — 청크 전체를 다시 처리한다."""
+
+    partial_output: str | None = None
 
 
 class OutputLimitError(RepetitiveOutputError):
@@ -120,6 +141,10 @@ class OCREngine(abc.ABC):
     # 반복 생성으로 실패한 페이지를 영역 단위로 다시 읽는 run_single_rescue를 지원하는가.
     # runner는 페이지별 single까지 반복·출력 상한으로 실패한 페이지에만 이를 부른다.
     supports_region_rescue: bool = False
+    # 백엔드가 뜬 뒤 한 번이라도 준비된 적이 있는가. False면 미준비가 첫 기동(모델 다운로드)일
+    # 수 있어 워커가 대기 상한을 넘겨도 잡을 실패시키지 않는다. in-process 엔진은 load()가
+    # 끝까지 블로킹하므로 해당이 없다(True).
+    ever_ready: bool = True
 
     @property
     @abc.abstractmethod
@@ -166,8 +191,14 @@ class OCREngine(abc.ABC):
         기본 구현은 load() 1회 — in-process 엔진은 load()가 모델 적재까지 블로킹하므로
         반환 시점에 곧 사용 가능하다. sidecar 엔진은 이를 오버라이드해 모델이 준비될
         때까지 취소 가능하게 폴링 대기한다(최초 기동의 다운로드·컴파일을 잡 실패로
-        만들지 않기 위해). on_wait(note)는 대기 중 진행 문구를 전달하는 콜백."""
+        만들지 않기 위해). on_wait(note)는 대기 중 진행 문구를 전달하는 콜백.
+
+        대기 상한은 장애 한 번에 하나다 — 준비될 때까지 이어지는 호출이 같은 데드라인을 쓰고,
+        다 쓴 뒤의 호출은 한 번만 확인하고 EngineUnavailable을 낸다."""
         self.load()
+
+    def renew_wait_budget(self) -> None:
+        """다음 wait_until_ready부터 대기 상한을 새로 잰다 (워커가 대기열이 비었을 때 호출)."""
 
     @abc.abstractmethod
     def run_multi(

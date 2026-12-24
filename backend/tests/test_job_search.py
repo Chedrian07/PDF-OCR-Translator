@@ -1,5 +1,6 @@
 """변환 기록 검색 — GET /api/jobs?q=. 아직 화면에 불러오지 않은 작업까지 파일 이름으로 찾는다."""
 
+import threading
 import unicodedata
 from pathlib import Path
 
@@ -82,10 +83,21 @@ def test_search_reads_nothing_from_disk(client, add, monkeypatch):
     for index in range(5):
         add(f"paper-{index}.pdf")
 
-    def _touched(self, *args, **kwargs):
-        raise AssertionError(f"검색이 디스크를 읽었다: {self}")
+    touched, here = [], threading.get_ident()
 
-    monkeypatch.setattr(Path, "stat", _touched)
-    monkeypatch.setattr(Path, "open", _touched)
-    assert client.app.state.store.page(50, None, "없음") == ([], False, 0)
-    assert client.app.state.store.page(50, None, "paper-3")[2] == 1
+    def _recorded(original):
+        def _call(self, *args, **kwargs):
+            if threading.get_ident() == here:
+                touched.append(str(self))
+            return original(self, *args, **kwargs)
+
+        return _call
+
+    # 확인은 패치를 거둔 뒤에 한다 — pytest도 실패를 보고할 때 Path를 쓴다
+    with monkeypatch.context() as patch:
+        for name in ("stat", "open"):
+            patch.setattr(Path, name, _recorded(getattr(Path, name)))
+        missing = client.app.state.store.page(50, None, "없음")
+        found = client.app.state.store.page(50, None, "paper-3")
+    assert touched == []
+    assert missing == ([], False, 0) and found[2] == 1

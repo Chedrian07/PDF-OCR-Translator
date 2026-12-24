@@ -509,7 +509,9 @@ def _rule_slope(shade) -> float:
     typical = float(np.median(weight[weight > 0])) if weight.any() else 0.0
     on_rule = (weight > typical * 0.4) & (window[:, 0] + window[:, -1] <= weight * 0.05)
     if typical > 0 and int(on_rule.sum()) >= max(6, len(centers) / 3):
-        middle = (lines * window).sum(axis=1)[on_rule] / weight[on_rule]
+        # 괘선 곁의 옅은 잉크(흐린 글자 끝)가 중심을 끌어가면 바른 표가 기운 표로 재진다.
+        core = np.maximum(window - 0.1 * window.max(axis=1, keepdims=True), 0.0)[on_rule]
+        middle = (lines[on_rule] * core).sum(axis=1) / core.sum(axis=1)
         slope = _fit_line(centers[on_rule], middle)
         return slope if abs(slope) * width >= _TILT_MIN_DRIFT_PX else 0.0
     if abs(guess) * width < 1.0 or (

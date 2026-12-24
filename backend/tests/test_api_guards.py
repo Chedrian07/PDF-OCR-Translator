@@ -80,12 +80,12 @@ def test_render_preview_rate_limit_is_weighted_by_body_size(client, sample_pdf, 
     잡·IP 버킷을 빠르게 소진해 429 + Retry-After를 받는다."""
     import app.api as api_mod
 
-    monkeypatch.setattr(api_mod, "_PREVIEW_UNITS_PER_MIN", 20)   # 가드는 첫 사용 때 생긴다
+    monkeypatch.setattr(api_mod, "_PREVIEW_UNITS_PER_MIN", 10)   # 가드는 첫 사용 때 생긴다
     jid = _upload(client, sample_pdf).json()["job_id"]
     url = f"/api/jobs/{jid}/render-preview"
-    big = b"x" * api_mod._PREVIEW_MAX_BYTES                # 16단위
+    big = b"x" * api_mod._PREVIEW_MAX_BYTES                # 6단위
     assert client.post(url, content=big).status_code == 200
-    busy = client.post(url, content=big)                  # 16 + 16 > 20
+    busy = client.post(url, content=big)                  # 6 + 6 > 10
     assert busy.status_code == 429, busy.text
     assert int(busy.headers["Retry-After"]) >= 1
     for _ in range(4):                                    # 작은 본문(1단위)은 남은 몫으로 통과

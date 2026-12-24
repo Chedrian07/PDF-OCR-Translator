@@ -137,6 +137,55 @@ def test_a_failed_merge_write_leaves_a_readable_result(tmp_path, monkeypatch):
     _assert_stopped(job, events, pages=8)
 
 
+def test_the_error_counts_the_pages_that_reached_the_disk(tmp_path, monkeypatch):
+    """마지막 병합을 끝내 쓰지 못했으면 메모리에만 있는 쪽을 보존했다고 하지 않는다."""
+    write = merge_mod.IncrementalMerger._write_partial
+
+    def full(self, **kwargs):
+        if len(self.pages_md) > 8:
+            raise _os_error(errno.ENOSPC)
+        return write(self, **kwargs)
+
+    monkeypatch.setattr(merge_mod.IncrementalMerger, "_write_partial", full)
+    job, _events = run_job(tmp_path, PageDroppingEngine(), pages=12, pages_per_chunk=4)
+
+    assert job.status == "error"
+    assert "8페이지까지의 결과는 보존했습니다" in job.error, job.error
+    assert len(_saved(job)) == 8
+
+
+def test_a_failed_final_write_reports_each_empty_page_once(tmp_path, monkeypatch):
+    write = merge_mod.IncrementalMerger._write_partial
+    failed = []
+
+    def full_once(self, *, final=False):
+        if final and not failed:
+            failed.append(True)
+            raise _os_error(errno.ENOSPC)
+        return write(self, final=final)
+
+    monkeypatch.setattr(merge_mod.IncrementalMerger, "_write_partial", full_once)
+
+    class Empty(PageDroppingEngine):
+        def _raw(self, page, *, degraded):
+            return ("", "") if page == 2 else super()._raw(page, degraded=degraded)
+
+    job, _events = run_job(tmp_path, Empty(), pages=3, pages_per_chunk=3)
+
+    assert job.status == "error" and failed
+    assert len([w for w in job.warnings if w.startswith("2페이지에 내용이 있지만")]) == 1, job.warnings
+
+
+def test_skipped_pages_are_still_listed_when_the_disk_fills_up(tmp_path):
+    engine = FullDiskEngine(7, drop_pages={1, 2, 3, 4}, single_also_bad={1, 2})
+    run_single = PageDroppingEngine.run_single
+    engine.run_single = lambda *args: run_single(engine, *args)
+    job, _events = run_job(tmp_path, engine, pages=12, pages_per_chunk=6)
+
+    assert job.status == "error" and "6페이지까지의 결과는 보존했습니다" in job.error
+    assert any("건너뛴 페이지: 3, 4 (차례로 0.0" in w for w in job.warnings), job.warnings
+
+
 def test_a_full_disk_while_rendering_does_not_turn_pages_blank(tmp_path, monkeypatch):
     blanks = []
     monkeypatch.setattr(pdf_mod, "_write_blank_page", lambda path, *_a: blanks.append(path.name))

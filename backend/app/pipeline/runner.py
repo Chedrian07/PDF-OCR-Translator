@@ -1517,16 +1517,18 @@ def execute_job(
                         if not count and not seems_overlapping(blocks, reread, "", at_end=at_end):
                             continue
                         source = "".join(merger._source_page_texts(near, 1))
-                        if count and source:
+                        foreign = False
+                        if count:
                             piece = blocks[-count:] if at_end else blocks[:count]
                             rest = blocks[:-count] if at_end else blocks[count:]
-                            if rest and not owns_any(piece, rest, source) and _piece_is_foreign(
+                            foreign = not owns_any(piece, rest, source)
+                            if foreign and source and rest and _piece_is_foreign(
                                 source_pdf, near, [blocks_to_raw(rest)], blocks_to_raw(piece),
                                 cancel.is_set,
                             ):
                                 found.append((near, page, at_end, count))
                                 continue
-                        if seems_overlapping(blocks, reread, source, at_end=at_end):
+                        if foreign or seems_overlapping(blocks, reread, source, at_end=at_end):
                             unsure.append((near, page, at_end))
                 changed: list[int] = []
                 for near, page, at_end, count in found:

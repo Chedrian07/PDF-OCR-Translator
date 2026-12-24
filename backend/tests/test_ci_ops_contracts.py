@@ -413,6 +413,20 @@ def test_backend_native_job_exercises_the_installed_native_path(ci):
     assert "uv run" not in after_install, "설치 후 uv run 재동기화에 운을 맡기고 있다"
 
 
+def test_backend_mlx_job_runs_the_mlx_tests_for_real(ci):
+    """MLX 검사가 CI에서 skip되지 않고 도는가 — 제품이 고정한 것과 같은 mlx 버전으로."""
+    script = _job_script(ci["jobs"]["backend-mlx"])
+    extras = tomllib.loads((REPO / "backend/pyproject.toml").read_text(encoding="utf-8"))[
+        "project"]["optional-dependencies"]
+    version = re.match(r"mlx==([\d.]+);", extras["mlx"][0])[1]
+    install = f'"mlx[cpu]=={version}"'
+    assert install in script, "mlx CPU 휠의 버전이 pyproject.toml의 mlx extra와 다르다"
+    after_install = script.split(install, 1)[1]
+    assert "mlx_support import mlx_status" in after_install, "조용한 skip을 막는 단언이 없다"
+    assert "tests/test_mlx_*.py" in after_install
+    assert "uv run" not in after_install, "uv run은 lock 밖의 mlx를 지울 수 있다"
+
+
 def test_every_ci_job_has_a_time_limit(ci):
     """멈춘 테스트가 GitHub 기본 상한(6시간)까지 러너와 릴리스 대기를 붙잡지 않게 한다."""
     limits = {name: job.get("timeout-minutes") for name, job in ci["jobs"].items()}

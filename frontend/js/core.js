@@ -1583,7 +1583,8 @@ const FAILED_PAGES_SHOWN = 10;
 
 export function failedPagesText(pages) {
   const rest = pages.length - FAILED_PAGES_SHOWN;
-  return `${pages.slice(0, FAILED_PAGES_SHOWN).join(', ')}쪽${rest > 0 ? ` 외 ${rest}쪽` : ''}을 읽지 못했습니다.`;
+  // '2쪽을 못 읽었다'는 쪽 번호인지 쪽수인지 헷갈린다 — 번호만 나열하고 수는 버튼에 적는다
+  return `읽지 못한 쪽 번호: ${pages.slice(0, FAILED_PAGES_SHOWN).join(', ')}${rest > 0 ? ` 외 ${rest}개` : ''}`;
 }
 
 // 다시 시도 버튼 문구. 서버가 받아 주지 않는 작업(retryable 아님·필드 없음)이면 ''.

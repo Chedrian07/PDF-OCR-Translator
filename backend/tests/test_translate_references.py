@@ -177,8 +177,10 @@ def test_dated_body_text_is_translated_everywhere(tmp_path, cfg, lines, separate
         _write(tmp_path, [[("##", "Reference"), *(("", line) for line in lines)]], layout=layout)
     else:
         _write_list(tmp_path, "Reference", lines, layout=layout)
-    markdown, blocks, report, _client = _run(tmp_path, cfg)
+    markdown, blocks, report, client = _run(tmp_path, cfg)
     assert [line for line in lines if line in markdown or line in blocks] == []
+    # 이어진 목록은 Markdown에서 유닛 하나, layout에서 블록마다 하나다
+    assert client.unit_calls == (1 if separate else 3) + (len(lines) if separate or layout else 1)
     assert "references" not in report["skip_reasons"]
 
 
@@ -189,8 +191,9 @@ def test_undated_entries_between_others_keep_the_source(tmp_path, cfg):  # noqa:
     first, second, _, last = BIBLIOGRAPHIES["author-year"]
     entries = (first, second, *undated, note, last)
     _write(tmp_path, [[("", INTRO), ("##", "References"), *(("", e) for e in entries)]])
-    markdown, blocks, _report, _client = _run(tmp_path, cfg)
+    markdown, blocks, _report, client = _run(tmp_path, cfg)
     assert all(entry in markdown and entry in blocks for entry in undated)
+    assert client.unit_calls == 3                               # 본문·References 제목·note
     assert koreanize(note) in markdown and koreanize(note) in blocks
 
 
@@ -205,8 +208,9 @@ def test_short_lists_and_wrapped_entries_keep_the_source(tmp_path, cfg):  # noqa
         job = tmp_path / str(n)
         job.mkdir()
         _write(job, [[("", INTRO), ("##", "References"), *(("", e) for e in listed)]])
-        markdown, blocks, _report, _client = _run(job, cfg)
+        markdown, blocks, _report, client = _run(job, cfg)
         assert [e for e in listed if e not in markdown or e not in blocks] == []
+        assert client.unit_calls == 2                           # 본문·References 제목
 
 
 @pytest.mark.parametrize("closing", [
@@ -252,6 +256,9 @@ def test_units_translated_before_are_not_sent_again(tmp_path, cfg):  # noqa: F81
     "Müller K. Robust control of the moving load. Springer 2011.",
     "John Smith and Jane Doe. Harbor cranes under load. 2020.",
     "John Smith and Jan Peter van der Berg. Harbor cranes under load. 2020.",
+    "John Smith and Jane Doe arXiv:2101.00001, 2021.",
+    "J. Smith and A. Doe unpublished manuscript, 2020.",
+    "World Health Organization. Hand hygiene in health care. Updated 2021.",
 ])
 def test_entries_are_citations(text):
     assert is_citation(text)

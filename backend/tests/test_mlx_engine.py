@@ -646,7 +646,7 @@ def test_canceled_output_limit_returns_partial_instead_of_raising(monkeypatch, t
 
 @needs_mlx
 def test_page_budget_raises_repetitive_output_and_stops_generation(monkeypatch, tmp_path, tok):
-    model = ScriptedModel(single=lambda: endless_text(marker=False))  # single은 <PAGE>를 내지 않는다
+    model = ScriptedModel(single=lambda: endless_text(marker=False))  # <PAGE> 없이 예산만 채운다
     eng = _engine(monkeypatch, model, tok, max_page_output_tokens=50)
     with pytest.raises(RepetitiveOutputError) as info:
         eng.run_single(_page_images(tmp_path, 1)[0], tmp_path / "out", RecSink(), threading.Event())
@@ -768,18 +768,18 @@ def _tiny_run(eng, image: Path, out: Path):
 
 @needs_mlx
 def test_tiny_model_streams_its_generated_tokens(monkeypatch, tmp_path, tiny_model, tok):
-    eng = _tiny_engine(monkeypatch, tiny_model, tok, max_length=640)
+    eng = _tiny_engine(monkeypatch, tiny_model, tok, max_length=1600)
     image = _page_images(tmp_path, 1, size=(1280, 640))[0]  # 2x1 타일 gundam 경로 포함
     ids, streamed = _tiny_run(eng, image, tmp_path / "a")
     assert ids and all(2 <= i < 258 for i in ids)
     assert streamed == tok.decode(ids)  # EOS가 없으니 스트림 = 생성 원문 디코드
-    assert eng.last_generation.prompt_length + len(ids) == 640
+    assert eng.last_generation.prompt_length + len(ids) == 1600
 
 
 @needs_mlx
 def test_tiny_model_runs_identically_off_the_loading_thread(monkeypatch, tmp_path, tiny_model, tok):
     """프리로드 스레드에서 load()하고 워커 스레드에서 실행해도(동시 실행 포함) 같은 결과."""
-    eng = _tiny_engine(monkeypatch, tiny_model, tok, max_length=600)
+    eng = _tiny_engine(monkeypatch, tiny_model, tok, max_length=1560)
     image = _page_images(tmp_path, 1, size=(1280, 640))[0]
     loader = threading.Thread(target=eng.load)
     loader.start()

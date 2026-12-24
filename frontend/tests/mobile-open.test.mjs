@@ -8,9 +8,11 @@
 //    제목에 포커스가 간다. [목록으로]는 연 줄로 돌아간다.
 //  · 자동 갱신(폴링·상태 전이)과 넓은 화면은 스크롤도 포커스도 건드리지 않는다.
 //  · 동작 줄이기 설정이면 부드러운 스크롤을 쓰지 않는다.
+//  · 긴 파일 이름은 줄임표로 줄고 화면 폭을 넓히지 않는다.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 
 import { onJobError } from '../js/sse.js';
 import { openJob, refreshJobs, renderJobList, returnToJobList } from '../js/jobs.js';
@@ -260,4 +262,11 @@ test('올리지 못한 파일이 있으면 사유가 보이는 자리에 남는�
   await flush();
   assert.match(el.uploadError.textContent, /손상된 PDF/);
   assert.deepEqual(scrolls, []);
+});
+
+// 실제 폭은 브라우저만 잴 수 있다(tests/e2e/ui.e2e.mjs) — 여기서는 그 규칙이 사라지지 않게 지킨다.
+test('목록 칸은 내용보다 좁아질 수 있어 긴 파일 이름이 화면을 넓히지 않는다', () => {
+  const css = fs.readFileSync(new URL('../styles.css', import.meta.url), 'utf8');
+  const sidebar = /^\.sidebar \{([^}]*)\}/m.exec(css);
+  assert.match(sidebar[1], /min-width:\s*0;/);
 });

@@ -123,3 +123,89 @@ def test_dual_view_stays_free_of_active_content(tmp_path):
     exported = _all_objects(dual)
     for marker in ("JavaScript", "submitForm", "/Launch", "/EmbeddedFile"):
         assert marker not in exported, marker
+
+
+_PAYLOAD = b"associated payload bytes " * 40
+
+
+def _attach_associated_files(job_dir) -> None:
+    """/AF(연관 파일)로 카탈로그·페이지·이미지에 첨부를 매단다 — /Names/EmbeddedFiles에는 없다."""
+    src = job_dir / "source.pdf"
+    staged = job_dir / "associated.pdf"
+    doc = fitz.open(src)
+    pixmap = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 8, 8), False)
+    pixmap.clear_with(200)
+    doc[0].insert_image(fitz.Rect(40, 700, 60, 720), pixmap=pixmap)
+    image = doc[0].get_images()[0][0]
+
+    def filespec(name: str, kind: str = "/Type/Filespec") -> int:
+        stream = doc.get_new_xref()
+        doc.update_object(stream, "<</Type/EmbeddedFile>>")
+        doc.update_stream(stream, name.encode() + b" " + _PAYLOAD)
+        spec = doc.get_new_xref()
+        doc.update_object(
+            spec, f"<<{kind}/F({name})/UF({name})/EF<</F {stream} 0 R/UF {stream} 0 R>>"
+                  f"/RF<</F[({name}) {stream} 0 R]>>/AFRelationship/Data>>",
+        )
+        return spec
+
+    doc.xref_set_key(doc.pdf_catalog(), "AF", f"[{filespec('evil.exe')} 0 R]")
+    doc.xref_set_key(doc[0].xref, "AF", f"[{filespec('page.exe', '')} 0 R]")
+    doc.xref_set_key(image, "AF", f"{filespec('image.exe')} 0 R")
+    # /AF가 아닌 경로에 남은 파일 명세도 내용물을 쥐고 있으면 안 된다
+    doc.xref_set_key(doc.pdf_catalog(), "PieceInfo", f"<</App {filespec('other.exe')} 0 R>>")
+    doc.save(staged)
+    doc.close()
+    staged.replace(src)
+
+
+def _streams(path) -> bytes:
+    """저장된 파일 자체와 압축을 푼 모든 스트림 — 참조가 끊겼어도 남은 바이트를 찾는다."""
+    doc = fitz.open(path)
+    try:
+        return path.read_bytes() + b"\n".join(
+            doc.xref_stream(x) or b"" for x in range(1, doc.xref_length()) if doc.xref_is_stream(x)
+        )
+    finally:
+        doc.close()
+
+
+def test_translated_pdf_drops_associated_files_and_their_bytes(tmp_path):
+    job_dir = _unit_job(tmp_path)
+    _attach_associated_files(job_dir)
+    armed = _streams(job_dir / "source.pdf")
+    for name in (b"evil.exe", b"page.exe", b"image.exe", b"other.exe"):
+        assert name + b" " + _PAYLOAD in armed                  # 픽스처가 실제로 심었다
+
+    result = build_translated_pdf(job_dir, "ko")
+    assert _PAYLOAD[:25] not in _streams(result.path)
+    exported = _all_objects(result.path)
+    for marker in ("/EmbeddedFile", "/EF", "/RF", "/AF "):
+        assert marker not in exported, marker
+
+    dual = build_dual_pdf(job_dir / "source.pdf", result.path, job_dir / "export.ko.dual.pdf")
+    assert _PAYLOAD[:25] not in _streams(dual)
+
+
+def test_fonts_named_like_removed_keys_keep_their_text(tmp_path):
+    """리소스 이름은 만드는 쪽이 정한다 — /AA·/AF·/EF라는 글꼴을 동작·첨부로 보고 지우지 않는다."""
+    job_dir = _unit_job(tmp_path)
+    src = job_dir / "source.pdf"
+    doc = fitz.open(src)
+    font = fitz.Font("helv").buffer
+    for index, name in enumerate(("AA", "AF", "EF")):
+        doc[0].insert_font(fontname=name, fontbuffer=font)
+        doc[0].insert_text((60, 600 + 30 * index), f"Kept {name} line", fontname=name, fontsize=14)
+    doc.saveIncr()
+    doc.close()
+
+    result = build_translated_pdf(job_dir, "ko")
+    dual = build_dual_pdf(src, result.path, job_dir / "export.ko.dual.pdf")
+    for path, copies in ((result.path, 1), (dual, 2)):
+        doc = fitz.open(path)
+        try:
+            text = doc[0].get_text().replace("\xa0", " ")
+            for name in ("AA", "AF", "EF"):
+                assert text.count(f"Kept {name} line") == copies, (path.name, name)
+        finally:
+            doc.close()

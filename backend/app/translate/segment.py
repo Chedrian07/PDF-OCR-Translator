@@ -137,9 +137,35 @@ def _item_lines(text: str) -> list[int]:
     return sorted({t.map[0] for t in _md.parse(text) if t.type == "list_item_open" and t.map})
 
 
+_LIST_MARK_RE = re.compile(r"[-+*]|\d{1,9}[.)]")
+_YEAR_RE = re.compile(r"(?:19|20)\d\d\.")
+
+
+def _split_marker(line: str, own: list[str]) -> tuple[str, str]:
+    """번역 줄을 (앞머리 표시, 본문)으로 나눈다. own은 원문 줄에 있는 목록 표시들.
+
+    `- 2021. 5. 5. 발표`의 날짜도 항목 번호로 읽힌다 — 원문에 있는 만큼만 표시로 보고, 본문을
+    여는 번호는 다시 목록이 되지 않게 이스케이프한다. 모델이 바꾼 표시(`-` → `1.`)는 표시다.
+    """
+    head = _ITEM_PREFIX.match(line)
+    if not head:
+        return "", line
+    numbers = sum(mark[0].isdigit() for mark in own)
+    for n, mark in enumerate(_LIST_MARK_RE.finditer(head[0])):
+        if not mark[0][0].isdigit():
+            continue
+        year = _YEAR_RE.fullmatch(mark[0]) and mark[0] not in own
+        if year or (n >= len(own) and numbers <= 0):
+            return line[:mark.start()], f"{mark[0][:-1]}\\{line[mark.end() - 1:]}"
+        numbers -= 1
+    return head[0], line[head.end():]
+
+
 def _with_marker(source_line: str, line: str) -> str:
     marker = _ITEM_PREFIX.match(source_line)
-    return marker[0] + _ITEM_PREFIX.sub("", line) if marker else line
+    if not marker:
+        return line
+    return marker[0] + _split_marker(line, _LIST_MARK_RE.findall(marker[0]))[1]
 
 
 _BARE_QUOTE_RE = re.compile(r"[ \t>]*>[ \t]*")
@@ -212,6 +238,8 @@ def _restore_items(source: str, translated: str, kind: str) -> str | None:
     if kind == "blockquote":
         target = [line if line.lstrip().startswith(">") else f"> {line}".rstrip() for line in target]
     starts = _item_lines(source)
+    if kind == "blockquote" and not starts:
+        target = ["".join(_split_marker(line, [])) for line in target]
     by_prefix = [n for n, line in enumerate(target) if _ITEM_PREFIX.sub("", line) != line]
     # 표시를 하나도 옮기지 않은 번역은 항목 하나로 본다 — 항목이 하나뿐인 목록이면 되살린다
     for found in (_item_lines("\n".join(target)), by_prefix or [0]):

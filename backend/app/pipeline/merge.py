@@ -62,6 +62,7 @@ _HEADING_MARKS = re.compile(r"^#{1,6}[ \t]+", re.MULTILINE)
 # 이웃 쪽과 겹친 글로 보기 위한 최소 글자 수 — 짧은 꼬리말·쪽 번호는 우연히도 같다
 _OVERLAP_MIN_CHARS = 20
 _OVERLAP_MIN_BLOCK = 12
+_OVERLAP_BOX_SLACK = 20  # 같은 자리를 두 번 읽은 상자의 오차(0~999)
 
 
 def _align_norm(text: str) -> str:
@@ -115,6 +116,26 @@ def overlapping_blocks(blocks: list[dict], reread: list[dict], *, at_end: bool) 
         ):
             found = count
     return found
+
+
+def same_places(blocks: list[dict], reread: list[dict]) -> bool:
+    """blocks가 모두 다시 읽은 쪽에서 같은 글이 있는 자리의 것인가.
+
+    표시가 어긋나 붙은 글은 제 쪽의 좌표를 그대로 갖는다. 두 쪽에 따로 인쇄된 같은 글(앞쪽의 끝줄과
+    뒤쪽의 첫 줄)은 자리가 다르다 — 그림으로 인쇄돼 원본 글자로는 가릴 수 없는 것도 갈라낸다."""
+    slack = _OVERLAP_BOX_SLACK
+
+    def at_same_place(block: dict) -> bool:
+        x0, y0, x1, y1 = block["bbox"]
+        text = _bare(str(block.get("content") or ""))
+        return any(
+            text in _bare(str(other.get("content") or ""))
+            and other["bbox"][0] - slack <= x0 and other["bbox"][1] - slack <= y0
+            and x1 <= other["bbox"][2] + slack and y1 <= other["bbox"][3] + slack
+            for other in reread
+        )
+
+    return all(at_same_place(block) for block in blocks)
 
 
 def _is_own(text: str, source: str, rest: str) -> bool:

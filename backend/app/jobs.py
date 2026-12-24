@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import storage
-from .pipeline import artifacts, rerun
+from .pipeline import artifacts, publication, rerun
 from .storage import atomic_json
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -183,11 +183,26 @@ class Job:
     # progress·started_at·finished_at. failed_pages_only면 완료된 결과의 실패한 페이지만 다시
     # 읽으며, 어떻게 끝나도 완료로 돌아간다. 아니면 None.
     retry: dict | None = None
+    # 결과 파일들이 한 번의 변환·다시 읽기에서 나온 것인가(런타임 전용). 새 결과를 옮기다 멈춘
+    # 잡만 거짓이다 — 옛것과 새것이 섞여 있어 완료된 결과로 내줄 수 없다(rerun.unfinished).
+    result_whole: bool = True
+    # 결과를 새 페이지로 바꾸는 순간을 읽는 쪽에 알린다(런타임 전용)
+    result_switch: publication.ResultSwitch = field(default_factory=publication.ResultSwitch)
 
     @property
     def rereads(self) -> bool:
         """완료된 결과에서 실패한 페이지만 다시 읽는 중(대기 포함)인가."""
         return bool(self.retry and self.retry.get("failed_pages_only"))
+
+    @property
+    def rereading(self) -> bool:
+        """다시 읽는 동안에도 앞서 완료된 결과를 그대로 내주는가."""
+        return self.status in ("queued", "running") and self.rereads and self.result_whole
+
+    @property
+    def has_result(self) -> bool:
+        """완료된 결과를 내줄 수 있는가 — 리더·내보내기·Q&A의 기준이다."""
+        return self.status == "done" or self.rereading
 
     def retryable(self) -> bool:
         """다시 시도할 수 있는 상태인가(번역이 도는지는 호출자가 따로 본다)."""
@@ -246,7 +261,7 @@ class Job:
         self.finished_at = _now_iso()
 
     def _result_block(self, *, include_files: bool = True) -> dict | None:
-        if self.status != "done":
+        if not self.has_result:
             return None
         base = f"/api/jobs/{self.id}"
 
@@ -314,6 +329,9 @@ class Job:
         # 선택 필드 — queued 잡에만 존재(계약). running/터미널 잡은 필드 자체가 없다.
         if queue_position is not None:
             d["queue_position"] = queue_position
+        # 선택 필드 — 완료된 결과를 내주면서 실패한 페이지만 다시 읽는 동안에만 존재(계약)
+        if self.rereading:
+            d["rereading"] = True
         return d
 
     def meta(self) -> dict:
@@ -349,6 +367,16 @@ class Job:
             # 옛 meta는 분리 전 모양 그대로 — 분류는 기동마다 지금 표식으로 다시 한다
             meta["warnings"] = list(self.legacy_warnings)
             del meta["notices"]
+        return meta
+
+    def finished_meta(self) -> dict:
+        """다시 읽는 잡이 지금 내주는 결과의 meta — 다시 읽기 전 완료된 때의 모습이다."""
+        before = self.retry or {}
+        meta = {
+            **self.meta(), "status": "done", "error": None,
+            **{key: before.get(key) for key in ("progress", "started_at", "finished_at")},
+        }
+        meta.pop("retry", None)
         return meta
 
 
@@ -622,8 +650,11 @@ class JobStore:
                     rerun.discard(job.dir)
             job.error, job.progress, job.notices = pending.error, pending.progress, pending.notices
             job.started_at, job.finished_at = pending.started_at, pending.finished_at
-            job.retry = pending.retry
+            if job.rereads and not returns:
+                job.result_whole = False
+            # 상태가 먼저다 — 다시 읽기를 마친 잡이 잠깐이라도 결과 없는 잡으로 보이지 않게
             job.status = pending.status
+            job.retry = pending.retry
             return status, error if returns else pending.error
 
     def _save_preserving_mtime(self, job: Job, meta_path: Path) -> None:
@@ -989,6 +1020,12 @@ class JobStore:
                 if job.page_separator is None and default_page_separator is not None:
                     job.page_separator = default_page_separator
                     self._save_preserving_mtime(job, meta_path)
+                if job.rereads:
+                    try:
+                        job.result_whole = not rerun.unfinished(d)
+                    except OSError as exc:
+                        self._skip(d, exc)
+                        continue
                 if resumable:
                     with self._lock:
                         self._jobs[job.id] = job
@@ -1004,6 +1041,7 @@ class JobStore:
                         continue
                     if moved:
                         job.apply_reread(moved)
+                    job.result_whole = True
                     # 멈춘 시각을 모르니 시작·종료 시각은 접수 전의 것으로 되돌린다
                     job.status = "queued"
                     job.return_to_done("done" if moved else "error", INTERRUPTED_MESSAGE)

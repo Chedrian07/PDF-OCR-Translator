@@ -3,7 +3,7 @@
 # 필드만 남긴 축약판. 출처·패치 내역: PROVENANCE.md
 """Unlimited-OCR MLX 설정.
 
-값의 진리원은 torch 벤더 코드(app/vendor/unlimited_ocr)다 — torch는 HF config.json의
+값의 진리원은 torch 벤더 코드(app/vendor/unlimited_ocr2)다 — torch는 HF config.json의
 **최상위** 키를 DeepseekV2Config 기본값 위에 읽고(language_config 하위 dict는 쓰지
 않는다), SAM ViT-B·CLIP-L 크기는 deepencoder.py에 하드코딩한다. 여기서는 같은 값을
 같은 위치에서 읽고, 비전 크기는 config.json의 vision_config.width(정보용 사본)가 있으면

@@ -605,7 +605,8 @@ def test_preload_shows_a_starting_sidecar_as_loading_not_a_load_error(sidecar_ap
 
 def test_preload_reports_the_error_once_the_wait_budget_runs_out(sidecar_app):
     """대기 상한(OCR_SIDECAR_MODEL_WAIT_S)을 넘긴 미준비는 그때 실패로 드러난다 — '로딩 중'이
-    끝없이 이어지지 않게. 업로드한 잡도 워커가 같은 상한까지 기다린 뒤 실패한다."""
+    끝없이 이어지지 않게. 한 번도 준비된 적 없는 서비스를 기다리는 잡은 그 뒤에도 대기열에
+    남는다(첫 모델 다운로드일 수 있다 — tests/test_model_service_outage.py)."""
     app, _sidecar = sidecar_app
     app.state.engine._settings.sidecar_model_wait_s = 0.3
     with TestClient(app) as client:

@@ -201,9 +201,14 @@ def _html(rows) -> str:
     ) + "</table>"
 
 
-def _tilt_grid(doc, degrees: float, box=None):
+def _tilt_grid(doc, degrees: float, *, cut: bool = False):
     cells, rows, cols = _table_cells(_html(TILT_ROWS))
-    return raster_table_grid(doc[0], box or _tilted_box(degrees), cells, rows, cols)
+    box = _tilted_box(degrees)
+    if cut:                                        # 기울기 전 크기의 상자
+        x, y = (box.x0 + box.x1) / 2, (box.y0 + box.y1) / 2
+        half_w, half_h = (TILT_BOX[2] - TILT_BOX[0]) / 2, (TILT_BOX[3] - TILT_BOX[1]) / 2
+        box = fitz.Rect(x - half_w, y - half_h, x + half_w, y + half_h)
+    return raster_table_grid(doc[0], box, cells, rows, cols)
 
 
 @pytest.mark.parametrize(
@@ -211,14 +216,14 @@ def _tilt_grid(doc, degrees: float, box=None):
     [(rule_pt, dpi) for rule_pt in (0.3, 0.5, 1.5) for dpi in (150, 200, 300)] + [(2.0, 72)],
 )
 @pytest.mark.parametrize("degrees", [0.3, 1.3, -1.3, 2.2])
-@pytest.mark.parametrize("box", [None, fitz.Rect(TILT_BOX)], ids=["enclosing", "upright"])
-def test_tilted_ruled_table_is_resolved_and_mapped_back_to_the_page(box, degrees, rule_pt, dpi):
+@pytest.mark.parametrize("cut", [False, True])
+def test_tilted_ruled_table_is_resolved_and_mapped_back_to_the_page(cut, degrees, rule_pt, dpi):
     """기운 괘선은 픽셀 행을 길게 잇지 못해 글자로 섞였고, 괘선 있는 표가 늘 보존됐다.
 
-    표 상자는 기운 표를 다 감싸거나(enclosing), 기울기 전 크기라 괘선 끝을 자른다(upright).
+    표 상자는 기운 표를 다 감싸거나, 더 낮아서 바깥 괘선의 끝을 자른다(`cut`).
     """
     doc = _scan_of(_draw_tilt_table(rule_pt), degrees, dpi)
-    grid = _tilt_grid(doc, degrees, box)
+    grid = _tilt_grid(doc, degrees, cut=cut)
     doc.close()
 
     assert grid is not None
@@ -236,7 +241,7 @@ def test_tilted_ruled_table_is_resolved_and_mapped_back_to_the_page(box, degrees
         assert grid.baseline(index, start.x) == pytest.approx(start.y, abs=1.0), text
         # 셀 사각형도 덮개도 기운 괘선에 닿지 않는다. 상자가 잘라 내 보이지 않는 괘선 끝은
         # 셀 사각형이 알 수 없다.
-        cell_rect = (grid.cell_rects[index],) if box is None else ()
+        cell_rect = () if cut else (grid.cell_rects[index],)
         for rect in (*cell_rect, *grid.cover_rects[index]):
             for x in (rect.x0, rect.x1):
                 above, below = (
@@ -246,6 +251,21 @@ def test_tilted_ruled_table_is_resolved_and_mapped_back_to_the_page(box, degrees
                 )
                 assert rect.y0 >= above + rule_pt / 2 - 0.1, (text, rect)
                 assert rect.y1 <= below - rule_pt / 2 + 0.1, (text, rect)
+
+
+@pytest.mark.parametrize("degrees", [3.0, -3.0])
+def test_box_much_lower_than_the_tilted_table_still_finds_every_row(degrees):
+    """상자가 바깥 행까지 비스듬히 자른 표 — 괘선이 보이는 데까지는 표다."""
+    doc = _scan_of(_draw_tilt_table(1.0), degrees, 200)
+    grid = _tilt_grid(doc, degrees, cut=True)
+    doc.close()
+
+    assert grid is not None
+    for index, text in enumerate(text for row in TILT_ROWS for text in row):
+        row, col = divmod(index, 3)
+        length = fitz.get_text_length(text, fontsize=10)
+        middle = _tilted(TILT_XS[col] + 6 + length / 2, TILT_YS[row] + 10.5, degrees)
+        assert any(strip.contains(middle) for strip in grid.cover_rects[index]), text
 
 
 @pytest.mark.parametrize(

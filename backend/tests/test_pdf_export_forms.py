@@ -1,0 +1,308 @@
+"""양식 필드(AcroForm)가 있는 페이지 — 필드의 글자는 번역하지 않고 필드 위에는 아무것도 놓지 않는다.
+
+필드의 모양은 페이지 내용이 아니라 annotation이라 텍스트 리댁션으로 지워지지 않는다. 예전에는
+필드 값을 번역한 블록이 '교체'로 집계되면서 그대로 보이는 영어 값 밑에 한국어가 겹쳐 찍혔다.
+"""
+from __future__ import annotations
+
+import pymupdf as fitz
+import pytest
+
+from app.pipeline.pdf_export.fonts import _resolve_font
+from app.pipeline.pdf_export.spans import _page_fields, _source_span_records
+from test_pdf_export_backgrounds import EN, KO, _build, _ink, _korean_spans
+
+LABEL = "Reason for the request"
+LABEL_KO = "요청 사유"
+VALUE = "Please describe the reason for your request here"
+VALUE_KO = "요청하는 이유를 여기에 설명해 주세요"
+FIELD = fitz.Rect(60, 105, 400, 127)
+
+
+@pytest.fixture(autouse=True)
+def _korean_font():
+    if _resolve_font("")[0] is None:
+        pytest.skip("한글 폰트 파일 없음")
+
+
+def _field(page, name, rect, kind=fitz.PDF_WIDGET_TYPE_TEXT, **options):
+    widget = fitz.Widget()
+    widget.field_type, widget.field_name, widget.rect = kind, name, fitz.Rect(rect)
+    if kind == fitz.PDF_WIDGET_TYPE_TEXT:
+        widget.text_fontsize = 11
+    for key, value in options.items():
+        setattr(widget, key, value)
+    page.add_widget(widget)
+
+
+def _reopened(doc):
+    return fitz.open("pdf", doc.tobytes())
+
+
+def _pixels(page, rect):
+    return page.get_pixmap(dpi=100, clip=rect).samples
+
+
+def _warnings(result) -> list[str]:
+    return [warning for warning in result.warnings if "양식 필드" in warning]
+
+
+@pytest.mark.parametrize("fill", [None, (0.85, 0.9, 1)])
+def test_field_value_is_kept_and_its_label_is_translated(tmp_path, fill):
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((60, 98), LABEL, fontsize=11)
+    page.insert_textbox((60, 150, 535, 190), EN, fontsize=11)
+    _field(page, "reason", FIELD, field_value=VALUE, fill_color=fill)
+    doc = _reopened(doc)
+    before = _pixels(doc[0], FIELD)
+    result, exported = _build(tmp_path, doc, [
+        ("text", (60, 87, 180, 102), LABEL, LABEL_KO),
+        ("text", (60, 107, 330, 125), VALUE, VALUE_KO),
+        ("text", (60, 151, 535, 181), EN, KO),
+    ])
+
+    out = exported[0]
+    text = out.get_text().replace("\xa0", " ")
+    assert (result.replaced, result.kept) == (2, 1), result.report()
+    assert result.kept_reasons == {"form_field": 1}
+    assert len(_warnings(result)) == 1 and _warnings(result)[0].startswith("p1: ")
+    assert LABEL_KO in text and LABEL not in text
+    assert VALUE in text and "설명해" not in text
+    assert _pixels(out, FIELD) == before          # 값도 바탕도 그대로, 위에 찍힌 것 없음
+
+
+def test_field_still_works_in_the_exported_file(tmp_path):
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((60, 98), LABEL, fontsize=11)
+    _field(page, "reason", FIELD, field_value=VALUE)
+    _result, exported = _build(tmp_path, _reopened(doc), [
+        ("text", (60, 87, 180, 102), LABEL, LABEL_KO),
+        ("text", (60, 107, 330, 125), VALUE, VALUE_KO),
+    ])
+
+    out = exported[0]
+    [widget] = out.widgets()
+    assert (widget.field_name, widget.field_type_string, widget.field_value) == (
+        "reason", "Text", VALUE,
+    )
+    widget.field_value = "A new answer"
+    widget.update()
+    edited = _reopened(exported)[0]
+    assert "A new answer" in edited.get_text() and VALUE not in edited.get_text()
+
+
+def test_label_and_value_read_as_one_block_are_kept(tmp_path):
+    """값이 라벨과 한 줄로 이어져 한 블록이 되면 값을 지울 수 없으므로 블록째 남긴다."""
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((60, 120), "Name:", fontsize=11)
+    _field(page, "name", (92, 108, 300, 124), field_value="John Smith")
+    result, exported = _build(tmp_path, _reopened(doc), [
+        ("text", (60, 109, 150, 123), "Name: John Smith", "이름: 존 스미스"),
+    ])
+
+    assert (result.replaced, result.kept_reasons) == (0, {"form_field": 1})
+    assert len(_warnings(result)) == 1
+    text = exported[0].get_text()
+    assert "Name:" in text and "John Smith" in text and not _korean_spans(exported[0])
+
+
+@pytest.mark.parametrize("kind, checked", [
+    (fitz.PDF_WIDGET_TYPE_CHECKBOX, True),
+    (fitz.PDF_WIDGET_TYPE_CHECKBOX, False),
+    (fitz.PDF_WIDGET_TYPE_RADIOBUTTON, False),
+])
+def test_checkbox_label_is_translated_beside_the_box(tmp_path, kind, checked):
+    """체크 표시는 값이 아니다 — 블록이 체크 상자까지 감싸도 라벨은 번역하고 상자는 비켜 놓는다."""
+    box = fitz.Rect(60, 140, 72, 152)
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((78, 150), "I agree to the terms of service", fontsize=11)
+    _field(page, "agree", box, kind, field_value=checked, border_width=1, border_color=(0, 0, 0))
+    doc = _reopened(doc)
+    before = _pixels(doc[0], box)
+    result, exported = _build(tmp_path, doc, [
+        ("text", (59, 139, 232, 153), "I agree to the terms of service", "서비스 약관에 동의합니다"),
+    ])
+
+    assert (result.replaced, result.kept, result.warnings) == (1, 0, [])
+    out = exported[0]
+    assert "I agree" not in out.get_text()
+    spans = _korean_spans(out)
+    assert spans and all(span["bbox"][0] >= box.x1 for span in spans)
+    assert all(abs(span["origin"][1] - 150) < 3 for span in spans), spans
+    assert spans[0]["bbox"][0] == pytest.approx(78, abs=1)      # 원문이 시작하던 자리
+    assert _pixels(out, box) == before
+
+
+def test_check_mark_read_as_text_is_not_printed_beside_the_live_box(tmp_path):
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((78, 150), "I agree", fontsize=11)
+    _field(page, "agree", (60, 140, 72, 152), fitz.PDF_WIDGET_TYPE_CHECKBOX, field_value=True)
+    result, exported = _build(tmp_path, _reopened(doc), [
+        ("text", (59, 139, 120, 153), "☑ I agree", "☑ 동의합니다"),
+    ])
+
+    assert (result.replaced, result.warnings) == (1, [])
+    assert "☑" not in exported[0].get_text()
+
+
+@pytest.mark.parametrize("rotation", [0, 90])
+@pytest.mark.parametrize("label, translated", [("도시", True), ("현재 거주하고 있는 도시의 이름", False)])
+def test_label_on_the_line_under_its_field(tmp_path, label, translated, rotation):
+    """'City: ____' 밑줄 위의 필드 — 라벨이 필드 앞에 들어가면 제자리에서 바꾸고 아니면 남긴다."""
+    doc = fitz.open()
+    page = doc.new_page(width=600, height=600)
+    page.set_rotation(rotation)
+    matrix = page.derotation_matrix
+    page.insert_text(
+        fitz.Point(60, 166) * matrix, "City: ______________________", fontsize=11, rotate=rotation,
+    )
+    field = fitz.Rect(88, 152, 235, 169) * matrix
+    field.normalize()
+    _field(page, "city", field)
+    # 바로 위 문단과 한 흐름으로 묶이면 필드를 피하느라 함께 밀려났다
+    page.insert_text(fitz.Point(60, 148) * matrix, "Address", fontsize=11, rotate=rotation)
+    result, exported = _build(tmp_path, _reopened(doc), [
+        ("text", (60, 137, 105, 151), "Address", "주소"),
+        ("text", (60, 155, 212, 169), "City: ______________________",
+         f"{label}: ______________________"),
+    ])
+
+    out = exported[0]
+    if not translated:
+        assert (result.replaced, result.kept_reasons) == (1, {"form_field": 1})
+        assert "City:" in out.get_text()
+        return
+    assert (result.replaced, result.kept, result.warnings) == (2, 0, [])
+    [span] = [span for span in _korean_spans(out) if label in span["text"]]
+    x, y = fitz.Point(span["origin"]) * out.rotation_matrix
+    assert (x, y) == pytest.approx((60, 166), abs=3)
+
+
+def test_boxes_and_lines_printed_on_a_scan_survive_under_their_fields(tmp_path):
+    """스캔 양식 — 체크 상자와 밑줄은 스캔에 인쇄돼 있고 필드에는 테두리가 없다."""
+    drawn = fitz.open()
+    page = drawn.new_page()
+    page.draw_rect((60, 140, 72, 152))
+    page.insert_text((78, 150), "I agree to the terms of service", fontsize=11)
+    page.insert_text((60, 200), "City: ______________________", fontsize=11)
+    pixmap = page.get_pixmap(dpi=150)
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_image(page.rect, pixmap=pixmap)
+    _field(page, "agree", (60, 140, 72, 152), fitz.PDF_WIDGET_TYPE_CHECKBOX)
+    _field(page, "city", (88, 186, 235, 204))
+    doc = _reopened(doc)
+    printed = [(59, 139, 72.5, 152.5), (88, 186, 235, 204)]
+    before = [_pixels(doc[0], rect) for rect in printed]
+    result, exported = _build(tmp_path, doc, [
+        ("text", (59, 139, 232, 153), "I agree to the terms of service", "서비스 약관에 동의합니다"),
+        ("text", (60, 189, 212, 203), "City: ______________________", "도시: ______________________"),
+    ])
+
+    assert (result.replaced, result.raster_blocks_erased) == (2, 2), result.report()
+    assert [_pixels(exported[0], rect) for rect in printed] == before
+    assert "도시:" in exported[0].get_text() and "_" not in exported[0].get_text()
+
+
+def test_translation_does_not_grow_over_an_empty_field(tmp_path):
+    field = fitz.Rect(60, 82, 535, 160)
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_textbox((60, 50, 535, 80), EN, fontsize=11)
+    _field(page, "answer", field)
+    result, exported = _build(tmp_path, _reopened(doc), [
+        ("text", (60, 51, 535, 80), EN, KO + " " + KO),
+    ])
+
+    assert result.replaced + result.kept == 1
+    for span in _korean_spans(exported[0]):
+        assert not _ink(span).intersects(field), span
+
+
+def test_field_drawn_over_page_text_does_not_block_that_text(tmp_path):
+    """글자 위에 얹은 투명한 버튼(슬라이드의 이동 버튼)은 그 글자의 자리를 막지 않는다."""
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_textbox((60, 50, 535, 90), EN, fontsize=11)
+    _field(page, "next", (50, 40, 545, 100), fitz.PDF_WIDGET_TYPE_BUTTON)
+    result, exported = _build(tmp_path, _reopened(doc), [("text", (60, 51, 535, 80), EN, KO)])
+
+    assert (result.replaced, result.kept) == (1, 0), result.report()
+    assert "Machine" not in exported[0].get_text()
+    assert abs(_korean_spans(exported[0])[0]["bbox"][1] - 50) < 5
+
+
+def test_table_cells_with_a_field_are_kept_and_the_others_translated(tmp_path):
+    doc = fitz.open()
+    page = doc.new_page()
+    xs, ys = (60, 200, 420), (100, 124, 148)
+    for x in xs:
+        page.draw_line((x, ys[0]), (x, ys[-1]))
+    for y in ys:
+        page.draw_line((xs[0], y), (xs[-1], y))
+    page.insert_text((66, 116), "Applicant", fontsize=11)
+    page.insert_text((66, 140), "Occupation", fontsize=11)
+    first, second = fitz.Rect(204, 103, 416, 121), fitz.Rect(204, 127, 416, 145)
+    _field(page, "applicant", first, field_value="John Smith")
+    _field(page, "occupation", second, field_value="Software engineer")
+    doc = _reopened(doc)
+    before = [_pixels(doc[0], rect) for rect in (first, second)]
+    html = "<table><tr><td>{}</td><td>{}</td></tr><tr><td>{}</td><td>{}</td></tr></table>"
+    result, exported = _build(tmp_path, doc, [(
+        "table", (60, 100, 420, 148),
+        html.format("Applicant", "John Smith", "Occupation", "Software engineer"),
+        html.format("신청인", "존 스미스", "직업", "소프트웨어 엔지니어"),
+    )])
+
+    out = exported[0]
+    text = out.get_text()
+    assert (result.table_cells_replaced, result.kept) == (2, 2), result.report()
+    assert result.kept_reasons == {"form_field": 2} and len(_warnings(result)) == 1
+    assert "신청인" in text and "직업" in text and "Applicant" not in text
+    assert "John Smith" in text and "스미스" not in text and "엔지니어" not in text
+    assert [_pixels(out, rect) for rect in (first, second)] == before
+
+
+def test_field_under_part_of_a_cell_keeps_only_that_cell(tmp_path):
+    doc = fitz.open()
+    page = doc.new_page()
+    for y in (100, 124, 148):
+        page.draw_line((60, y), (420, y))
+    page.insert_text((66, 116), "Applicant", fontsize=11)
+    page.insert_text((246, 116), "Occupation", fontsize=11)
+    page.insert_text((66, 140), "Signature", fontsize=11)
+    page.insert_text((246, 140), "Date: ____________", fontsize=11)
+    _field(page, "date", (274, 127, 416, 145))
+    html = "<table><tr><td>{}</td><td>{}</td></tr><tr><td>{}</td><td>{}</td></tr></table>"
+    result, exported = _build(tmp_path, _reopened(doc), [(
+        "table", (60, 100, 420, 148),
+        html.format("Applicant", "Occupation", "Signature", "Date: ____________"),
+        html.format("신청인", "직업", "서명", "날짜: ____________"),
+    )])
+
+    assert (result.table_cells_replaced, result.kept_reasons) == (3, {"form_field": 1})
+    text = exported[0].get_text()
+    assert "Date:" in text and "날짜" not in text and "서명" in text
+
+
+@pytest.mark.parametrize("rotation", [0, 90, 180, 270])
+def test_field_rects_share_the_coordinates_of_the_text(rotation):
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((200, 300), "Label", fontsize=11)
+    _field(page, "value", (240, 288, 400, 304), field_value="Value")
+    page.set_cropbox((100, 150, 500, 700))
+    page.set_rotation(rotation)
+    page = _reopened(doc)[0]
+
+    label, value = _source_span_records(fitz, page)
+    [(rect, is_mark)] = _page_fields(fitz, page)
+    assert (label.text, label.field, value.text, value.field) == ("Label", False, "Value", True)
+    assert rect == fitz.Rect(140, 138, 300, 154) and not is_mark
+    assert rect.contains((value.rect.tl + value.rect.br) / 2)
+    assert label.origin == pytest.approx((100, 150), abs=0.01)

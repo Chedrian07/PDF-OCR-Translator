@@ -170,15 +170,21 @@ Uploaded PDFs, and the text an OCR model produces from them, are treated as host
 - CI (`dependency-audit` job) runs `pip-audit` on the backend `uv.lock` (the same CPU set
   the image ships) and the SGLang service lock. `make audit` (`scripts/dependency_audit.sh`)
   runs the same checks locally. The SGLang audit verifies the upstream and OCR build
-  hashes and has no ignored advisories. The [OCR build](docs/UNLIMITED_OCR_2.md#dependency-audit)
+  hashes. It ignores only the advisories listed in `accepted_risks` of
+  `services/unlimited_ocr2/audit-policy.json`, and never one in the SGLang wheel itself.
+  The [OCR build](docs/UNLIMITED_OCR_2.md#dependency-audit)
   uses msgspec for JSON and omits orjson, Outlines, and DiskCache. The release workflow
   refuses to push an image while `trivy` reports a HIGH or CRITICAL vulnerability that has a fix.
 - Accepted advisories are listed with a reason and a review date: pip-audit IDs in
-  `.github/workflows/ci.yml` (mirrored in `scripts/dependency_audit.sh`), image-scan IDs
-  in `.github/trivyignore.yaml`. They all come from the model-card pins
-  (`transformers==4.57.1`, `torch==2.10.0`) and cover code paths the application does not
-  use. The lists expire on 2027-04-01; after that the gates fail until someone reviews
-  them again.
+  `.github/workflows/ci.yml` (mirrored in `scripts/dependency_audit.sh`), SGLang service
+  IDs in `services/unlimited_ocr2/audit-policy.json`, image-scan IDs in
+  `.github/trivyignore.yaml`. They cover code paths the application does not use. All but
+  one come from fixed pins: `transformers==4.57.1` and `torch==2.10.0` in the backend, and
+  `transformers==5.12.1`, which the official SGLang wheel requires. The exception is
+  CVE-2026-137940 in Pillow's `ImageMath`, which has no fixed release; upgrade Pillow when
+  one is published. An SGLang entry also stops applying when its locked version changes.
+  The lists expire on 2027-04-01; after that the gates fail until someone reviews them
+  again.
 - `backend/tests/test_dependency_floor.py` checks the installed backend packages and
   enforces the filelock and opentelemetry-api floors in both service locks.
 - Base images are pinned by digest and rebuilt with `apt-get upgrade`. The SGLang

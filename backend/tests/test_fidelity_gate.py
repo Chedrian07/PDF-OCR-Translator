@@ -1200,3 +1200,80 @@ def test_gate_breaker_stops_partial_retries_but_keeps_recovering_lost_pages(tmp_
     assert any("재처리를 멈춥니다" in n for n in job.notices), job.notices
     assert not any("측정 한계" in w for w in job.warnings), job.warnings
     assert page_truth(7) in (job.dir / "result.md").read_text(encoding="utf-8")
+
+
+def test_pages_skipped_after_the_breaker_are_named_with_their_scores(tmp_path):
+    """재처리를 멈춘 뒤의 열화 페이지도 어느 쪽인지 남는다 — 측정 한계라 참고로."""
+    engine = PartialDroppingEngine(
+        partial=dict.fromkeys(range(1, 9), 0.5), single_keeps_partial=True,
+    )
+    job, _events = run_job(
+        tmp_path, engine, pages=10, pages_per_chunk=4, ocr_fidelity_max_retry_ratio=1.0,
+    )
+
+    assert engine.single_calls == [1, 2, 3]
+    named = [n for n in job.notices if "다시 읽지 않은 페이지" in n]
+    assert len(named) == 1, job.notices
+    pages = named[0].split("페이지: ")[1].split(", ")
+    assert [p.split(" (")[0] for p in pages] == ["4", "5", "6", "7", "8"]
+    assert all(0.3 < float(p.split("(")[1].rstrip(")")) < 0.7 for p in pages), named
+    assert job.warnings == []
+
+
+def test_crashed_retries_do_not_count_as_a_measurement_limit(tmp_path):
+    """단독 재처리가 예외로 끝난 것은 지표를 재 본 것이 아니다 — 뒤쪽 페이지는 계속 복구한다."""
+    engine = PartialDroppingEngine(
+        partial=dict.fromkeys((1, 2, 3, 9, 10, 11, 12), 0.45), single_raises={1, 2, 3},
+    )
+    job, _events = run_job(tmp_path, engine, pages=40, pages_per_chunk=8)
+
+    assert engine.single_calls == [1, 2, 3, 9, 10, 11, 12]
+    assert job.warnings == [
+        f"{n}페이지: 재처리 실패(RuntimeError) — 원래 결과 유지" for n in (1, 2, 3)
+    ]
+    assert not any("재처리를 멈춥니다" in n for n in job.notices), job.notices
+    result = (job.dir / "result.md").read_text(encoding="utf-8")
+    assert all(page_truth(n) in result for n in range(9, 13))
+
+
+def test_pages_skipped_for_budget_after_crashes_are_a_warning_with_scores(tmp_path):
+    engine = PartialDroppingEngine(
+        partial=dict.fromkeys((1, 2, 5, 6), 0.45), single_raises={1, 2},
+    )
+    job, _events = run_job(tmp_path, engine, pages=8, pages_per_chunk=4)  # 예산 2쪽
+
+    assert engine.single_calls == [1, 2]
+    skipped = [w for w in job.warnings if "건너뛴 페이지" in w]
+    assert len(skipped) == 1 and "건너뛴 페이지: 5 (0.4" in skipped[0], job.warnings
+    assert ", 6 (0.4" in skipped[0]
+    assert not any("다시 읽지 않은" in n for n in job.notices)
+
+
+def test_pages_skipped_for_budget_at_the_measurement_limit_are_a_notice(tmp_path):
+    engine = PartialDroppingEngine(
+        partial={1: 0.4, 2: 0.45, 3: 0.55, 4: 0.6}, single_keeps_partial=True, drop_pages={7, 8, 9},
+    )
+    engine.single_also_bad = {7}
+    job, _events = run_job(tmp_path, engine, pages=9, pages_per_chunk=6)  # 예산 2쪽
+
+    assert engine.single_calls == [1, 2]
+    named = [n for n in job.notices if "다시 읽지 않은 페이지: 3 (0." in n and ", 4 (0." in n]
+    assert len(named) == 1, job.notices
+    # 통째로 유실된 페이지는 지표의 한계가 아니다
+    assert len(job.warnings) == 1, job.warnings
+    assert "건너뛴 페이지: 7 (0.0" in job.warnings[0] and ", 9 (0.0" in job.warnings[0]
+
+
+def test_skipped_pages_are_named_when_the_job_ends_early(tmp_path):
+    class Fails(PartialDroppingEngine):
+        def run_multi(self, image_paths, out_dir, sink, cancel):
+            if self.multi_calls == 1:
+                cancel.set()
+                raise RuntimeError("취소 중의 실패")
+            return super().run_multi(image_paths, out_dir, sink, cancel)
+
+    engine = Fails(partial=dict.fromkeys((1, 2, 3), 0.45))
+    job, _events = run_job(tmp_path, engine, pages=6, pages_per_chunk=3)
+
+    assert job.status == "canceled"
+    assert any("건너뛴 페이지: 3 (0.4" in w for w in job.warnings), job.warnings

@@ -47,7 +47,9 @@ _REF_BLOCK = re.compile(
     re.DOTALL,
 )
 _DET_INLINE = re.compile(r"<\|det\|>\s*([A-Za-z_][\w-]*)\s*\[([^\]]+)\]\s*<\|/det\|>")
-_SPECIAL = re.compile(r"<\|[^|>]{0,64}\|>")
+# 모델이 구조를 표시하는 데 쓰는 제어 태그만 지운다. `<|im_start|>`·`<|endoftext|>` 같은 다른
+# `<|…|>`는 LLM 논문·매뉴얼이 설명하는 본문이다(merge._clean도 이 목록을 쓴다).
+CONTROL_TAG = re.compile(r"<\|(?:/?ref|/?det|grounding)\|>")
 _SAFE_TYPE = re.compile(r"^[a-z][a-z0-9_-]{0,24}$")
 # 좌표 숫자 하나의 최대 자릿수. 정상 좌표는 0–999(3자리)이고 여유를 둬도 6자리면
 # 충분하다. 퇴화한 모델 출력이 det 괄호에 수천 자리 숫자를 내면 int()가 ValueError
@@ -183,7 +185,7 @@ def parse_page_blocks(raw: str) -> list[dict]:
     blocks: list[dict] = []
     for i, e in enumerate(events):
         content_end = events[i + 1]["start"] if i + 1 < len(events) else len(raw)
-        content = _SPECIAL.sub("", raw[e["end"]:content_end]).strip()
+        content = CONTROL_TAG.sub("", raw[e["end"]:content_end]).strip()
         for bi, box in enumerate(e["boxes"]):
             if box is None:
                 continue  # 쓸 수 없는 박스 — crop 번호만 소비하고 블록은 만들지 않는다

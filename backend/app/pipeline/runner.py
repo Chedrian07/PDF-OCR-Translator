@@ -6,13 +6,14 @@ import contextlib
 import errno
 import gc
 import logging
+import os
 import re
 import shutil
 import sys
 import threading
 import time
 import traceback
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
@@ -26,6 +27,7 @@ from ..engine.base import (
 )
 from ..engine.objc_pool import autorelease_pool
 from ..engine.region_rescue import RescueFailed
+from ..storage import atomic_json
 from .fidelity import (
     _INFLATION_SLACK,
     InkCoverage,
@@ -42,7 +44,7 @@ from .merge import (
     keep_leading_pages,
     split_pages,
 )
-from . import pdf_worker
+from . import artifacts, pdf_worker, rerun
 from .page_index import read_markdown_text, read_pages
 from .pdf import render_pdf_pages, storage_error
 
@@ -341,6 +343,24 @@ class _GateState:
     over_budget: dict[int, _PageCheck] = field(default_factory=dict)
     after_breaker: dict[int, _PageCheck] = field(default_factory=dict)
     scanned: list[int] = field(default_factory=list)
+    cut_short: bool = False  # 검사를 끝내지 못한 청크가 있다(서비스·저장 장치 중단)
+
+    @classmethod
+    def restore(cls, saved: dict) -> "_GateState":
+        """asdict로 저장한 상태를 되살린다(JSON을 거쳐 페이지 번호 키는 문자열이다)."""
+        def checks(pages: dict) -> dict[int, _PageCheck]:
+            return {
+                int(page): _PageCheck(
+                    PageFidelity(**check["fidelity"]),
+                    InkCoverage(**check["ink"]) if check["ink"] else None, check["blank"],
+                )
+                for page, check in pages.items()
+            }
+
+        return cls(
+            _GateTally(**saved["text"]), _GateTally(**saved["ink"]),
+            checks(saved["over_budget"]), checks(saved["after_breaker"]), saved["scanned"],
+        )
 
     def tally(self, check: _PageCheck) -> _GateTally:
         return self.text if check.measured else self.ink
@@ -610,10 +630,6 @@ class BrokerSink:
         self._last_flush = time.monotonic()
 
 
-def _chunked(items: list[Path], size: int) -> list[list[Path]]:
-    return [items[i : i + size] for i in range(0, len(items), size)]
-
-
 # multi 프롬프트 길이 = 쪽당 이미지 토큰(1024px 전역 뷰: (16+1)×16+1 = 273) × 쪽 수 + 텍스트
 # 5토큰(BOS + "Multi page parsing."). 실토크나이저로 1·2·4·8쪽 = 278·551·1097·2189 실측.
 _MULTI_IMAGE_TOKENS_PER_PAGE = 273
@@ -781,7 +797,7 @@ def _add_failed_chunk(
         md = _FAILED_PAGE_MD
     else:
         md = "<PAGE>\n" + "\n<PAGE>\n".join([_FAILED_PAGE_MD] * num_pages)
-    merger.add_chunk(ChunkResult(work_dir, start_page, num_pages, md, single=single))
+    merger.add_failed_page(ChunkResult(work_dir, start_page, num_pages, md, single=single))
     if sink is not None:
         for offset in range(1 if single else num_pages):
             sink.emit_page(start_page + offset, _FAILED_PAGE_MD)
@@ -790,6 +806,49 @@ def _add_failed_chunk(
     merger.warnings.append(
         f"{span}: {_failure_reason(err)}로 플레이스홀더 삽입 ({_error_summary(err)}{extra})"
     )
+
+
+def _page_input(job: "Job", page: int, settings: "Settings", cancel: threading.Event) -> Path:
+    """다시 읽을 페이지의 이미지 — 없거나 렌더에 실패해 흰 페이지였으면 다시 렌더한다."""
+    pages_dir = job.dir / "pages"
+    path = pages_dir / f"page_{page:04d}.png"
+    failures = artifacts.render_failures(pages_dir)
+    if path.is_file() and page not in failures:
+        return path
+    fresh_dir = job.dir / "work" / "render"
+    render_pdf_pages(
+        job.dir / "source.pdf", fresh_dir, job.dpi, settings.max_pages,
+        should_cancel=cancel.is_set, only_pages={page}, retry_page=page,
+    )
+    if page not in artifacts.render_failures(fresh_dir):
+        os.replace(fresh_dir / path.name, path)
+        atomic_json(pages_dir / "render_failures.json", sorted(failures - {page}))
+    return path
+
+
+def _finish_reread(
+    job: "Job", store: "JobStore", merger: "rerun.FailedPagesMerger | None",
+    status: str, message: str,
+) -> tuple[str, str | None]:
+    """실패한 페이지만 다시 읽던 잡을 마감한다 — 끝까지 읽은 페이지까지는 결과에 반영한다."""
+    if merger is not None and not job.delete_requested:
+        try:
+            job.apply_reread(merger.publish(job.warnings, job.notices))
+        except (OSError, ValueError) as error:
+            logger.exception("다시 읽은 페이지를 결과에 옮기지 못함: %s", job.id)
+            moved = None
+            # 확정한 뒤에 멈췄으면 한 번 더 — 그래도 안 되면 다음 시도나 다음 기동이 마저 옮긴다
+            with contextlib.suppress(OSError):
+                moved = rerun.roll_forward(job.dir)
+            if moved:
+                job.apply_reread(moved)
+            elif status != "error":
+                status = "error"
+                message = f"다시 읽은 페이지를 저장하지 못했습니다 ({_error_summary(error)})"
+    try:
+        return store.finish(job, status, message)
+    except OSError as error:
+        return store.finish(job, "error", str(error))
 
 
 def execute_job(
@@ -803,15 +862,19 @@ def execute_job(
     sink = BrokerSink(job, store, broker)
     merger: IncrementalMerger | None = None
     gate = _GateState()
+    # 완료된 결과에서 실패한 페이지만 다시 읽는가 — 어떻게 끝나도 잡은 완료로 돌아간다
+    rereads = job.rereads
+    single_pages = rereads or job.mode == "per_page"
     try:
         # 엔진/모델 메타 확정 — 업로드 시점에는 sidecar health(revision 등)를 모를 수
         # 있으므로, 엔진이 로드된 실행 시작 시점에 실제 사용값으로 갱신한다.
         start_caps = engine.capabilities()
-        job.engine = engine.name
-        job.model_id = start_caps.model_id or job.model_id
-        job.model_revision = start_caps.model_revision or job.model_revision
-        job.provider = start_caps.provider
-        job.runtime = start_caps.runtime
+        if not rereads:  # 일부만 다시 읽는 결과는 대부분을 읽은 모델의 이름을 지킨다
+            job.engine = engine.name
+            job.model_id = start_caps.model_id or job.model_id
+            job.model_revision = start_caps.model_revision or job.model_revision
+            job.provider = start_caps.provider
+            job.runtime = start_caps.runtime
         job.progress.pop("note", None)
         job.progress.update(phase="render", current_page=0, chunk=0, total_chunks=0)
         store.start(job)
@@ -830,16 +893,25 @@ def execute_job(
         # 시간 상한). should_cancel은 렌더 중인 페이지의 워커까지 끝내 취소가 페이지 하나를 다
         # 기다리지 않게 한다 — 예전에는 적대적 페이지 하나가 렌더 콜백에 영영 닿지 않아 취소·
         # 삭제가 무시됐다(감사 security-2).
-        pages = render_pdf_pages(
-            job.dir / "source.pdf", job.dir / "pages", job.dpi, settings.max_pages, _render_cb,
-            should_cancel=cancel.is_set,
-        )
+        if rereads:
+            moved = rerun.roll_forward(job.dir)
+            if moved:  # 앞선 시도가 확정하고 다 옮기지 못한 결과
+                job.apply_reread(moved)
+                store.save(job)
+            merger = rerun.FailedPagesMerger(job.dir, settings.page_separator, job.failed_pages)
+            shutil.rmtree(job.dir / "work", ignore_errors=True)
+            total = len(merger.pages_md)
+        else:
+            pages = render_pdf_pages(
+                job.dir / "source.pdf", job.dir / "pages", job.dpi, settings.max_pages, _render_cb,
+                should_cancel=cancel.is_set,
+            )
+            total = len(pages)
         if cancel.is_set():
             raise JobCanceled()
 
-        total = len(pages)
         caps = engine.capabilities()
-        if job.mode == "per_page":
+        if single_pages:
             chunk_size = 1
         else:
             # 엔진 capability가 청크 크기를 결정한다: 페이지 단위 sidecar 엔진은
@@ -850,19 +922,46 @@ def execute_job(
         # MAX_LENGTH와 청크 최악 예산의 조합은 설정의 성질이라 잡마다 알리지 않는다 — 기동 시
         # 1회 안내(chunk_length_budget_note)로 충분하다. 실제로 잘린 청크는 아래 페이지별
         # 복구가 그 잡의 참고(notices)로 남긴다.
-        chunks = _chunked(pages, chunk_size)
-        job.progress.update(total_pages=total, total_chunks=len(chunks), current_page=0)
+        done_pages = done_chunks = 0  # 앞선 실행이 끝낸 앞부분
+        resumed: dict | None = None
+        # 이 값들이 같아야 끝난 앞 페이지에 이어 붙일 수 있다
+        identity = {
+            "engine": job.engine, "model_id": job.model_id, "model_revision": job.model_revision,
+            "dpi": job.dpi, "separator": settings.page_separator, "mode": job.mode,
+            "page_count": total,
+        }
+        if rereads:
+            chunks = [(page, [_page_input(job, page, settings, cancel)]) for page in job.failed_pages]
+        else:
+            # 다 채운 뒤에만 merger로 둔다 — 여기서 디스크가 막혀도 앞선 실행의 결과를 덮지 않는다
+            kept = IncrementalMerger(job.dir, settings.page_separator)
+            resumed = rerun.resume(kept, identity)
+            if resumed is None:
+                rerun.start_over(job.dir)
+                kept = IncrementalMerger(job.dir, settings.page_separator)
+            else:
+                gate = _GateState.restore(resumed["gate"])
+                done_pages, done_chunks = len(kept.pages_md), resumed["chunks"]
+            merger = kept
+            # 앞선 실행의 메시지는 여기까지다 — 실행 중에 죽어도 지금 결과의 것이 남는다
+            job.warnings, job.notices, job.failed_pages = merger.warnings, merger.notices, []
+            chunks = [
+                (done_pages + 1 + at, pages[done_pages + at:done_pages + at + chunk_size])
+                for at in range(0, total - done_pages, chunk_size)
+            ]
+        total_chunks = done_chunks + len(chunks)
+        job.progress.update(total_pages=total, total_chunks=total_chunks, current_page=0)
         store.save_progress(job)
 
-        merger = IncrementalMerger(job.dir, settings.page_separator)
         # 충실도 게이트의 단독 재처리 예산. 스캔·손상 문서에서 전 페이지를 다시
         # 돌려 런타임이 폭발하지 않게 막는다. 짧은 문서도 복구할 수 있게 최소 2쪽.
         retry_budget = [
-            max(2, int(total * max(0.0, settings.ocr_fidelity_max_retry_ratio)))
+            resumed["retry_budget"] if resumed is not None
+            else max(2, int(total * max(0.0, settings.ocr_fidelity_max_retry_ratio)))
         ]
         engine.drain_warnings()  # 이전 잡의 잔여 경고 폐기 (엔진은 잡 간 공유된다)
         engine.drain_notices()
-        if job.mode != "per_page" and not caps.supports_multi_page:
+        if not single_pages and not caps.supports_multi_page and resumed is None:
             # 페이지 단위 모델 안내 — 한 번만 기록 (multi를 선택해도 정상 처리되지만
             # 내부적으로는 페이지별 추론이며 오류도 페이지 단위로 격리된다 — 여러 쪽
             # 청크가 실패하면 청크 재시도 없이 페이지별 처리로 내린다). 결과 품질과 무관한
@@ -878,8 +977,9 @@ def execute_job(
         def _service_lost(
             cause: Exception, what: str = "모델 서비스가 돌아오지 않아",
         ) -> _ServiceLost:
+            kept = "끝내지 못한 페이지는 그대로 두었습니다" if rereads else _kept_pages(merger.pages_md)
             return _ServiceLost(
-                f"{what} 변환을 중단했습니다. {_kept_pages(merger.pages_md)}. "
+                f"{what} 변환을 중단했습니다. {kept}. "
                 f"모델 서비스 상태를 확인한 뒤 다시 변환하세요 ({_error_summary(cause)})"
             )
 
@@ -985,7 +1085,8 @@ def execute_job(
         # 페이지가 영역을 여러 번 부르므로(엔진 상한 RESCUE_MAX_CALLS) 병적인 문서의 런타임이
         # 폭발하지 않게 충실도 재처리와 같은 비율로 막는다. 짧은 문서도 몇 쪽은 살리게 최소 4쪽.
         rescue_budget = [
-            max(4, int(total * max(0.0, settings.ocr_fidelity_max_retry_ratio)))
+            resumed["rescue_budget"] if resumed is not None
+            else max(4, int(total * max(0.0, settings.ocr_fidelity_max_retry_ratio)))
         ]
 
         def _rescue_render(page_number: int, out_dir: Path) -> Path | None:
@@ -1129,13 +1230,25 @@ def execute_job(
                 merger.notices.append(f"{recovered} ({how})")
             return True, ""
 
-        done_pages = 0
+        shown_pages = 0
+
+        def _show_kept_pages(before: int) -> None:
+            """다시 읽지 않는 페이지도 라이브에 내보낸다 — 화면은 k번째 마커를 k페이지로 센다."""
+            nonlocal shown_pages
+            job.progress["phase"] = "ocr"
+            for page in range(shown_pages + 1, before):
+                if cancel.is_set():
+                    raise JobCanceled()
+                sink.emit_page(page, _relive_text(page))
+            shown_pages = before
+
         failed_chunks = 0
         last_chunk_error: Exception | None = None
-        for ci, chunk in enumerate(chunks):
+        for ci, (start_page, chunk) in enumerate(chunks, done_chunks):
             if cancel.is_set():
                 raise JobCanceled()
-            start_page = done_pages + 1
+            if rereads or ci == done_chunks:
+                _show_kept_pages(start_page)
             job.progress.update(phase="ocr", chunk=ci + 1, current_page=start_page)
             store.save_progress(job)
             broker.publish_progress(job)
@@ -1147,10 +1260,10 @@ def execute_job(
                 # 페이지 프레이밍(진행률·박스 귀속·프리뷰 경계)이 유지된다.
                 sink.set_chunk(
                     start_page,
-                    expect_markers=job.mode != "per_page",
-                    num_pages=1 if job.mode == "per_page" else len(chunk),
+                    expect_markers=not single_pages,
+                    num_pages=1 if single_pages else len(chunk),
                 )
-                if job.mode == "per_page":
+                if single_pages:
                     return engine.run_single(chunk[0], work_dir, sink, cancel)
                 return engine.run_multi(chunk, work_dir, sink, cancel)
 
@@ -1380,7 +1493,7 @@ def execute_job(
                 나을 때만** 채택하므로 오탐의 대가는 정확성이 아니라 시간이다.
                 """
                 threshold = settings.ocr_fidelity_threshold
-                if threshold <= 0 or job.mode == "per_page":
+                if threshold <= 0 or single_pages:
                     return
                 if cancel.is_set():
                     # 취소된 잡은 평가·되감기·예산 경고를 하지 않는다(헛된 MuPDF 분석과
@@ -1526,6 +1639,7 @@ def execute_job(
                     except _JobStopped as stopped:
                         # 이 청크는 이미 병합됐다. 결과를 그대로 두고 게이트만 끝낸다 — 남은
                         # 청크가 있으면 그 첫 요청이 잡을 끝내고, 없으면 잡은 정상 완료다.
+                        gate.cut_short = True
                         shutil.rmtree(page_dir, ignore_errors=True)
                         sink.rewind_to(pno, "재처리 중단")
                         _refill(pno)
@@ -1833,10 +1947,10 @@ def execute_job(
                         return True
                 logger.warning(
                     "청크 %d/%d 최종 실패 (%s) — 플레이스홀더로 보정 후 계속",
-                    ci + 1, len(chunks), _error_summary(page_error),
+                    ci + 1, total_chunks, _error_summary(page_error),
                 )
                 _add_failed_chunk(
-                    merger, work_dir, start_page, len(chunk), job.mode == "per_page",
+                    merger, work_dir, start_page, len(chunk), single_pages,
                     page_error, sink, detail=detail,
                 )
                 return False
@@ -1850,7 +1964,7 @@ def execute_job(
             try:
                 md = _run_with_retry(
                     _run_engine,
-                    f"청크 {ci + 1}/{len(chunks)}",
+                    f"청크 {ci + 1}/{total_chunks}",
                     span=_page_span(start_page, len(chunk)),
                     reset_output=lambda: shutil.rmtree(work_dir, ignore_errors=True),
                     rewind_page=start_page,
@@ -1870,7 +1984,7 @@ def execute_job(
                 _detach(chunk_error)
                 gc.collect()
                 _empty_device_cache()
-                if job.mode == "per_page" or (
+                if single_pages or (
                     len(chunk) == 1 and not isinstance(chunk_error, RepetitiveOutputError)
                 ):
                     # 다시 나눌 페이지가 없다(반복 생성은 multi 모드면 아래 single 재처리)
@@ -1902,6 +2016,8 @@ def execute_job(
                     merger.notices.append(f"{span}: {notice}")
                 else:
                     logger.info("잡 %s 참고(생략됨): %s: %s", job.id, span, notice)
+            if md is not None and cancel.is_set() and rereads:
+                raise JobCanceled()  # 끝까지 읽지 못했다 — 자리표시자를 그대로 둔다
             if md is not None and cancel.is_set():
                 # 엔진은 취소돼도 그때까지의 부분 출력을 정상 반환한다. 그 부분까지만
                 # 병합하고 곧바로 끝낸다 — 모자란 마커를 채우면(finish_chunk) 진행률이
@@ -1910,8 +2026,8 @@ def execute_job(
                 sink.flush()
                 merger.add_chunk(
                     ChunkResult(work_dir, start_page,
-                                1 if job.mode == "per_page" else len(chunk),
-                                md, single=job.mode == "per_page"),
+                                1 if single_pages else len(chunk),
+                                md, single=single_pages),
                     warn=False,
                 )
                 merger.warnings.append(
@@ -1925,38 +2041,58 @@ def execute_job(
                 # 병합은 엔진 성공 시 1회만 — 병합 실패는 잡 레벨 IO 오류로 취급한다.
                 merger.add_chunk(
                     ChunkResult(work_dir, start_page,
-                                1 if job.mode == "per_page" else len(chunk),
-                                md, single=job.mode == "per_page")
+                                1 if single_pages else len(chunk),
+                                md, single=single_pages)
                 )
                 _gate(start_page, chunk)
             sink.flush()
+            shown_pages = start_page + len(chunk) - 1
+            if not rereads:
+                job.failed_pages = sorted(merger.failed_pages)
             # 취소돼도 이 청크의 부분 출력까지는 병합 후에 중단한다
             if cancel.is_set():
                 raise JobCanceled()
 
-            done_pages += len(chunk)
+            if not rereads and not merger.failed_pages and not gate.cut_short:
+                # 자리표시자나 검사를 못 끝낸 청크부터는 다시 시도할 때 처음부터 읽는다
+                rerun.save_checkpoint(merger, identity, {
+                    "chunks": ci + 1, "gate": asdict(gate),
+                    "retry_budget": retry_budget[0], "rescue_budget": rescue_budget[0],
+                })
             # 단조 가드 — 마커 과잉 생성으로 sink가 선행시킨 진행률을 되돌리지 않는다
             job.progress["current_page"] = max(
-                job.progress.get("current_page", 0), done_pages
+                job.progress.get("current_page", 0), shown_pages
             )
             store.save_progress(job)
             broker.publish_progress(job)
 
         # 전 청크 실패면 부분 성공이 없으므로 기존대로 잡 오류로 마감
-        if chunks and failed_chunks == len(chunks):
+        if not rereads and failed_chunks and failed_chunks == total_chunks:
             raise EngineError(
-                f"모든 청크({len(chunks)}개) 변환에 실패했습니다: {last_chunk_error}"
+                f"모든 청크({total_chunks}개) 변환에 실패했습니다: {last_chunk_error}"
             ) from last_chunk_error
 
         job.progress["phase"] = "merge"
         broker.publish_progress(job)
-        gate.report(merger)
-        merger.finalize()
-        job.warnings = merger.warnings
-        job.notices = merger.notices
-        if cancel.is_set() or job.delete_requested:
-            raise JobCanceled()
-        store.finish(job, "done")
+        if rereads:
+            if cancel.is_set() or job.delete_requested:
+                raise JobCanceled()
+            model = " · ".join(filter(None, (engine.name, start_caps.model_id)))
+            if merger.replaced and model != " · ".join(filter(None, (job.engine, job.model_id))):
+                merger.notices.append(
+                    f"{_page_ranges(sorted(merger.replaced))}: 지금 설정된 모델({model})로 다시 읽었습니다"
+                )
+            ended, reason = _finish_reread(job, store, merger, "done", "")
+            if ended != "done":
+                broker.publish(job.id, "error", {"message": reason})
+                return
+        else:
+            gate.report(merger)
+            merger.finalize()
+            if cancel.is_set() or job.delete_requested:
+                raise JobCanceled()
+            store.finish(job, "done")
+            rerun.forget_checkpoint(job.dir)
         broker.publish(
             job.id,
             "done",
@@ -1973,30 +2109,38 @@ def execute_job(
         # 취소·오류로 끝나도 그때까지 쌓인 경고(플레이스홀더·재처리 등)는
         # 남긴다 — 부분 결과는 보존되는데 왜 그런지가 사라지면
         # 사용자는 정상 변환된 부분과 구분할 수 없다.
-        if merger is not None:
-            gate.report(merger)
-            job.warnings = merger.warnings
-            job.notices = merger.notices
-        try:
-            store.finish(job, "canceled", "사용자에 의해 취소되었습니다")
-        except OSError as exc:
-            store.finish(job, "error", str(exc))
+        message = "사용자에 의해 취소되었습니다"
+        if rereads:
+            ended, reason = _finish_reread(job, store, merger, "canceled", message)
+        else:
+            if merger is not None:
+                gate.report(merger)
+                job.failed_pages = sorted(merger.failed_pages)
+            try:
+                ended, reason = store.finish(job, "canceled", message)
+            except OSError as exc:
+                ended, reason = store.finish(job, "error", str(exc))
         if not job.delete_requested:
-            broker.publish(job.id, "error", {"message": job.error, "canceled": job.status == "canceled"})
+            broker.publish(job.id, "error", {"message": reason, "canceled": ended == "canceled"})
         logger.info("잡 취소: %s", job.id)
     except Exception as e:  # noqa: BLE001 — 잡 단위 격리
         sink.flush()
         logger.exception("잡 실패: %s", job.id)
         message = str(e) or e.__class__.__name__
         broken = storage_error(e)
-        if broken is not None:
-            message = _stop_on_storage_error(job.dir, merger, broken, settings.page_separator)
-        if merger is not None:
-            gate.report(merger)
-            job.warnings = merger.warnings
-            job.notices = merger.notices
-        store.finish(job, "error", message[:2000])
-        broker.publish(job.id, "error", {"message": job.error})
+        if rereads:
+            if broken is not None:
+                message = f"{_storage_reason(broken)} 변환을 중단했습니다"
+                shutil.rmtree(job.dir / "work", ignore_errors=True)
+            _, reason = _finish_reread(job, store, merger, "error", message[:2000])
+        else:
+            if broken is not None:
+                message = _stop_on_storage_error(job.dir, merger, broken, settings.page_separator)
+            if merger is not None:
+                gate.report(merger)
+                job.failed_pages = sorted(merger.failed_pages)
+            _, reason = store.finish(job, "error", message[:2000])
+        broker.publish(job.id, "error", {"message": reason})
     finally:
         if job.delete_requested:
             store.delete_dir(job)

@@ -5,11 +5,13 @@
 // 지키는 계약:
 //  · 디스크 부족·모델 서비스 중단·서버 재시작으로 끝난 작업도 이미 변환한 페이지는 남는다.
 //    GET /api/jobs/{id}/markdown이 비어 있지 않을 때만 취소한 작업처럼 부분 결과를 보인다.
-//  · 남은 페이지가 없으면 예전 화면 그대로다 — 빈 탭을 그리지 않는다.
+//  · 남은 페이지가 없으면 예전 화면 그대로다 — 빈 탭을 그리지 않는다. 실패 표시만 남은
+//    본문도 남은 페이지가 없는 것이다(오류 문구가 '변환된 페이지가 없습니다'라고 말한다).
 //  · 본문은 열린 작업에 대해 한 번만 받는다. 5초 목록 폴링은 이미 아는 답을 다시 묻지 않는다.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import { openJob, refreshJobs, renderJob } from '../js/jobs.js';
 import { onJobError, teardownConnections } from '../js/sse.js';
@@ -102,6 +104,50 @@ for (const [name, body] of [['빈 본문', ''], ['공백뿐인 본문', '\n\n']]
   });
 }
 
+const runner = readFileSync(new URL('../../backend/app/pipeline/runner.py', import.meta.url), 'utf8');
+const FAILED = runner.match(/^_FAILED_PAGE_MD = "(.+)"$/m)[1];
+const SEP = '\n\n---\n\n';
+const saved = (pages, sep = SEP) => `${pages.join(sep)}\n`; // merge.py가 result.md를 쓰는 모양
+
+for (const [name, body] of [
+  ['한 쪽', saved([FAILED])],
+  ['두 쪽', saved([FAILED, FAILED])],
+  ['여러 쪽', saved(Array(5).fill(FAILED))],
+  ['다른 페이지 구분자', saved([FAILED, FAILED], '\n\n<!-- page -->\n\n')],
+  ['글자 없는 페이지 구분자', saved([FAILED, FAILED, FAILED], '\n\n')],
+]) {
+  test(`실패 표시만 남은 본문(${name})은 부분 결과로 보이지 않는다`, async (t) => {
+    const { bodies } = setup(t, { markdown: () => reply(200, body) });
+    renderJob(job('error'));
+    const hint = el.errorHint.textContent;
+    await flush();
+    await refreshJobs();
+    await flush();
+    assert.equal(el.resultSection.hidden, true);
+    assert.equal(activeTab(), undefined);
+    assert.equal(el.errorHint.textContent, hint);
+    assert.equal(bodies().length, 1);
+  });
+}
+
+for (const [name, pages] of [
+  ['실패한 쪽 사이', [FAILED, '본문', FAILED]],
+  ['실패한 쪽 사이마다', [FAILED, '본문', FAILED, '본문', FAILED]],
+  ['실패한 쪽 앞', ['본문', FAILED, FAILED]],
+  ['실패한 쪽 뒤', [FAILED, FAILED, '본문']],
+  ['실패 표시와 같은 글을 담은 쪽', [`${FAILED}\n\n본문`]],
+]) {
+  test(`실패 표시가 섞여도 변환한 쪽이 있으면(${name}) 부분 결과를 보인다`, async (t) => {
+    const body = saved(pages);
+    setup(t, { markdown: () => reply(200, body) });
+    renderJob(job('error'));
+    await flush();
+    assert.equal(el.resultSection.hidden, false);
+    assert.equal(el.mdCode.textContent, body);
+    assert.match(el.errorHint.textContent, /부분 결과/);
+  });
+}
+
 for (const [kept, retryable, has, hasNot] of [
   [true, false, [/부분 결과를 아래 Markdown 탭/, /다시 업로드/], [/이어서 처리/]],
   [true, true, [/부분 결과를 아래 Markdown 탭/, /이어서 처리/], [/업로드/]],
@@ -184,6 +230,33 @@ test('본문을 받지 못하면 목록 폴링 때 몇 번만 더 묻고, 받으
   await flush();
   assert.equal(el.resultSection.hidden, false);
   assert.equal(bodies().length, 2);
+});
+
+test('요청이 많아 잠시 거절돼도(429) 다음 폴링에서 남은 페이지를 보인다', async (t) => {
+  let first = true;
+  const { bodies } = setup(t, {
+    markdown: () => {
+      if (!first) return reply(200, '본문');
+      first = false;
+      return reply(429, '');
+    },
+  });
+  renderJob(job('error'));
+  await flush();
+  assert.equal(el.resultSection.hidden, true);
+  await refreshJobs();
+  await flush();
+  assert.equal(el.resultSection.hidden, false);
+  assert.equal(bodies().length, 2);
+});
+
+test('서버에 없는 작업(404)의 본문은 다시 묻지 않는다', async (t) => {
+  const { bodies } = setup(t, { markdown: () => reply(404, '') });
+  renderJob(job('error'));
+  await flush();
+  for (let i = 0; i < 3; i += 1) { await refreshJobs(); await flush(); }
+  assert.equal(bodies().length, 1);
+  assert.equal(el.resultSection.hidden, true);
 });
 
 test('본문을 계속 받지 못해도 요청이 폴링마다 쌓이지 않는다', async (t) => {

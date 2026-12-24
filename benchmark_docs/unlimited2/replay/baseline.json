@@ -1,7 +1,7 @@
 {
   "description": "Expected output of scripts/replay_unlimited2.py --check. README.md in this folder says when it may be rewritten.",
   "input": "OCR output recorded in ../results/2026-10-31 (candidate), pages at 100 DPI, offline mock translation",
-  "minimums_note": "Quality floors, edited by hand only; --update never writes them. Set on 2026-12-25 from the scores of that day. Margins: character error rate +0.005 (the input is fixed, so this only leaves room for a deliberate change of a few characters), figure overlap about -0.015 (a small change of the crop refinement). Counts (cells, tables, equations, formulas, figure links in the Markdown, headings, landmarks) and the reading order have no margin: each of them is a whole item that was there or is lost. Scores that are zero or cannot be measured on a document have no floor.",
+  "minimums_note": "Quality floors, edited by hand only; --update never writes them. Set on 2026-12-25 from the scores of that day. Margins: character error rate +0.005, and +0.0005 on long-32, which is about sixteen times as long (the input is fixed, so this only leaves room for a deliberate change of a few characters), figure overlap about -0.015 (a small change of the crop refinement). Counts (cells, tables, equations, formulas, figure links in the Markdown, headings, landmarks) and the reading order have no margin: each of them is a whole item that was there or is lost. Scores that are zero or cannot be measured on a document have no floor.",
   "expected": {
     "en-mixed": {
       "pages": 2,
@@ -116,7 +116,7 @@
       "min_headings": 1
     },
     "long-32": {
-      "max_normalized_alphanumeric_cer": 0.005,
+      "max_normalized_alphanumeric_cer": 0.0005,
       "min_correct_cells": 192,
       "min_exact_numeric_cells": 64,
       "min_exact_tables": 16,

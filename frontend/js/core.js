@@ -1561,6 +1561,27 @@ export function fmtJobTime(iso, now = new Date()) {
   return d.getMonth() === now.getMonth() && d.getDate() === now.getDate() ? time : `${day} ${time}`;
 }
 
+// 실패 표시로 남은 쪽 번호(1부터). 필드가 없는 서버·옛 작업은 빈 목록.
+export function failedPages(job) {
+  const pages = job && Array.isArray(job.failed_pages) ? job.failed_pages : [];
+  return [...new Set(pages.filter((n) => Number.isInteger(n) && n >= 1))].sort((a, b) => a - b);
+}
+
+const FAILED_PAGES_SHOWN = 10;
+
+export function failedPagesText(pages) {
+  const rest = pages.length - FAILED_PAGES_SHOWN;
+  return `${pages.slice(0, FAILED_PAGES_SHOWN).join(', ')}쪽${rest > 0 ? ` 외 ${rest}쪽` : ''}을 읽지 못했습니다.`;
+}
+
+// 다시 시도 버튼 문구. 서버가 받아 주지 않는 작업(retryable 아님·필드 없음)이면 ''.
+export function jobRetryLabel(job) {
+  if (!job || job.retryable !== true) return '';
+  if (job.status === 'error' || job.status === 'canceled') return '이어서 다시 시도';
+  const count = job.status === 'done' ? failedPages(job).length : 0;
+  return count ? `실패한 ${count}쪽 다시 읽기` : '';
+}
+
 export function fmtFullTime(iso) {
   const d = iso ? new Date(iso) : null;
   if (!d || isNaN(d.getTime())) return '';

@@ -412,6 +412,23 @@ def test_an_empty_region_is_read_again_only_after_every_other_region(limit, budg
     assert result.unreadable == lost and result.calls == budget
 
 
+def test_a_part_that_comes_back_empty_during_the_extra_read_is_not_dropped():
+    image, geometry = _glyph_page()
+
+    class Nested(FakeRegionOCR):
+        def __call__(self, crop, rect, pad):
+            output = super().__call__(crop, rect, pad)
+            inside = [n for n, box in geometry if box[1] >= rect.y0 and box[3] <= rect.y1]
+            if len(inside) == 12 or inside == ["L2", "L3", "L4", "L5"]:
+                return RegionOutput(False, "<PAGE>", "loop")
+            empty = inside in ([f"L{i}" for i in range(6)], ["L2", "L3"])
+            return RegionOutput(True, "<PAGE>") if empty else output
+
+    result = rescue_page(image, Nested(geometry), max_calls=20)
+    assert _texts(result) == [name for name, _ in geometry]
+    assert result.unreadable == 0 and result.calls == 9
+
+
 @pytest.mark.parametrize("later", [True, False], ids=["read-later", "never-read"])
 def test_an_isolated_loop_block_that_comes_back_empty_is_not_dropped(later):
     image, geometry = _glyph_page()

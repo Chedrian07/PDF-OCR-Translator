@@ -244,6 +244,19 @@ def test_refuses_while_a_container_uses_the_volume(host, command):
     assert not any("src=folder_ocr-data" in arg for call in host.calls() for arg in call)
 
 
+@pytest.mark.parametrize("select", ["folder", "-p", "COMPOSE_PROJECT_NAME"])
+def test_stop_hint_targets_the_project_that_uses_the_volume(host, select):
+    """안내한 명령을 그대로 붙여 넣어도 다른 프로젝트의 웹을 멈추지 않는다."""
+    project = "folder" if select == "folder" else "mine"
+    host.volume(project, JOBS)
+    host.state(running={f"{project}_ocr-data": [f"{project}-ocr-cuda-1"]})
+    args = ["-p", "mine"] if select == "-p" else []
+    env = {"COMPOSE_PROJECT_NAME": "mine"} if select == "COMPOSE_PROJECT_NAME" else {}
+    out = host.script(*args, "backup", str(host.backups), **env)
+    assert out.returncode == 1, out.stderr
+    assert f"docker compose -p {project} --profile cuda stop ocr-cpu ocr-cuda" in out.stderr
+
+
 @pytest.mark.parametrize("command", ["backup", "restore"])
 def test_refuses_when_a_server_owns_the_job_store(host, command):
     """확인과 실행 사이에 웹이 떠도 반쪽 백업이나 실행 중 교체가 되지 않는다."""

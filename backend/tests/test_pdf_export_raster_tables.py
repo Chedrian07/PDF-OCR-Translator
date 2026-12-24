@@ -2,16 +2,23 @@
 
 분석 배율(2px/pt)과 같은 해상도로 그린 전면 이미지라 행·열 빈 띠와 괘선 위치를 픽셀까지
 정할 수 있다. 글자는 괘선으로 오인되지 않게 좁은 막대(6px) 여러 개로 그린다.
+
+기울어진 스캔은 벡터로 그린 표를 이미지로 만들고 돌려서 만든다 — 괘선만·셀 하나만 그린 같은
+쪽을 겹쳐 보면 무엇이 지워졌고 무엇이 남았는지 픽셀로 갈린다.
 """
 
 from __future__ import annotations
 
 import io
+import json
+import math
 
 import fitz
+import numpy as np
 import pytest
 from PIL import Image, ImageDraw
 
+from app.pipeline.pdf_export import build_translated_pdf, raster_tables
 from app.pipeline.pdf_export.raster_tables import raster_table_grid
 from app.pipeline.pdf_export.tables import _table_cells
 
@@ -101,3 +108,268 @@ def test_grid_finds_columns_and_rows_from_the_pixels():
     ink = grid.ink_rects[0]
     assert ink is not None and ink.contains(fitz.Rect(70, 104, 92, 112))
     assert ink.y1 <= 122                       # 아래 행 글자(132pt~)를 덮지 않는다
+
+
+# ── 기울어진 스캔 ────────────────────────────────────────────────────────────
+TILT_ROWS = (
+    ("Method", "Dataset", "Accuracy"),
+    ("Baseline", "ImageNet", "71.25"),
+    ("Ours small", "CIFAR", "96.40"),
+)
+TILT_KO = (
+    ("방법", "데이터셋", "정확도"),
+    ("기준선", "ImageNet", "칠십일"),
+    ("제안 소형", "CIFAR", "96.40"),
+)
+TILT_CHANGED = {(0, 0), (0, 1), (0, 2), (1, 0), (1, 2), (2, 0)}
+TILT_XS = (72, 220, 380, 510)
+TILT_YS = (200, 220, 240, 260)
+TILT_BOX = (72, 200, 510, 260)
+NEIGHBOURS = (
+    (72, 194, "Table 2. Results of every method on both datasets."),
+    (72, 273, "The next paragraph starts right below the table."),
+)
+
+
+def _draw_tilt_table(rule_pt: float, *, cells=None, rules=True, neighbours=False, grid=False):
+    """`cells`에 든 셀(없으면 전부)과 괘선을 벡터로 그린 쪽."""
+    doc = fitz.open()
+    page = doc.new_page(width=PAGE_W, height=PAGE_H)
+    for row, values in enumerate(TILT_ROWS):
+        for col, text in enumerate(values):
+            if cells is None or (row, col) in cells:
+                page.insert_text((TILT_XS[col] + 6, TILT_YS[row] + 14), text, fontsize=10)
+    if neighbours:
+        for x, y, text in NEIGHBOURS:
+            page.insert_text((x, y), text, fontsize=10)
+    if rules:
+        for y in TILT_YS:
+            page.draw_line((TILT_XS[0], y), (TILT_XS[-1], y), width=rule_pt)
+        for x in TILT_XS if grid else ():
+            page.draw_line((x, TILT_YS[0]), (x, TILT_YS[-1]), width=rule_pt)
+    return doc
+
+
+def _scan_of(doc, degrees: float, dpi: int, *, noisy: bool = False):
+    """첫 쪽을 `degrees`만큼(반시계) 돌려 찍은 JPEG 스캔 쪽. `noisy`면 그늘진 누런 종이와 잡음."""
+    pixmap = doc[0].get_pixmap(dpi=dpi, colorspace=fitz.csGRAY)
+    doc.close()
+    image = Image.frombytes("L", (pixmap.width, pixmap.height), pixmap.samples)
+    image = image.rotate(degrees, resample=Image.BICUBIC, fillcolor=255)
+    if noisy:
+        pixels = np.asarray(image, dtype=float) * (238 / 255)
+        pixels *= 1 - 0.1 * np.linspace(0, 1, pixels.shape[1])
+        pixels += np.random.default_rng(7).normal(0, 8, pixels.shape)
+        image = Image.fromarray(np.clip(pixels, 0, 255).astype(np.uint8))
+    buffer = io.BytesIO()
+    image.save(buffer, "JPEG", quality=85)
+    out = fitz.open()
+    page = out.new_page(width=PAGE_W, height=PAGE_H)
+    page.insert_image(page.rect, stream=buffer.getvalue(), keep_proportion=False)
+    return out
+
+
+def _tilted(x: float, y: float, degrees: float) -> fitz.Point:
+    """돌리기 전 점이 돌린 쪽에서 놓이는 자리."""
+    angle = math.radians(degrees)
+    dx, dy = x - PAGE_W / 2, y - PAGE_H / 2
+    return fitz.Point(
+        dx * math.cos(angle) + dy * math.sin(angle) + PAGE_W / 2,
+        dy * math.cos(angle) - dx * math.sin(angle) + PAGE_H / 2,
+    )
+
+
+def _tilted_box(degrees: float, box=TILT_BOX) -> fitz.Rect:
+    """기운 표를 감싸는 똑바른 상자 — 레이아웃 모델이 내는 bbox."""
+    corners = [_tilted(x, y, degrees) for x in (box[0], box[2]) for y in (box[1], box[3])]
+    return fitz.Rect(
+        min(c.x for c in corners), min(c.y for c in corners),
+        max(c.x for c in corners), max(c.y for c in corners),
+    )
+
+
+def _html(rows) -> str:
+    return "<table>" + "".join(
+        "<tr>" + "".join(f"<td>{cell}</td>" for cell in row) + "</tr>" for row in rows
+    ) + "</table>"
+
+
+def _tilt_grid(doc, degrees: float):
+    cells, rows, cols = _table_cells(_html(TILT_ROWS))
+    return raster_table_grid(doc[0], _tilted_box(degrees), cells, rows, cols)
+
+
+@pytest.mark.parametrize("dpi", [150, 200, 300])
+@pytest.mark.parametrize("rule_pt", [0.5, 1.5])
+@pytest.mark.parametrize("degrees", [0.3, 1.3, -1.3])
+def test_tilted_ruled_table_is_resolved_and_mapped_back_to_the_page(degrees, rule_pt, dpi):
+    """기운 괘선은 픽셀 행을 길게 잇지 못해 글자로 섞였고, 괘선 있는 표가 늘 보존됐다."""
+    doc = _scan_of(_draw_tilt_table(rule_pt), degrees, dpi)
+    grid = _tilt_grid(doc, degrees)
+    doc.close()
+
+    assert grid is not None
+    slope = -math.tan(math.radians(degrees))
+    for index, text in enumerate(text for row in TILT_ROWS for text in row):
+        row, col = divmod(index, 3)
+        start_x, baseline_y = TILT_XS[col] + 6, TILT_YS[row] + 14
+        length = fitz.get_text_length(text, fontsize=10)
+        start = _tilted(start_x, baseline_y, degrees)
+        middle = _tilted(start_x + length / 2, baseline_y - 3.5, degrees)
+        # 번역이 앉을 자리는 원문이 시작하던 곳이고, 덮개는 원문 글자 위에 있다.
+        assert grid.cell_rects[index].x0 == pytest.approx(start.x, abs=1.5), text
+        assert grid.cell_rects[index].contains(middle), text
+        assert any(strip.contains(middle) for strip in grid.cover_rects[index]), text
+        assert grid.baseline(index, start.x) == pytest.approx(start.y, abs=1.0), text
+        # 셀 사각형도 덮개도 기운 괘선에 닿지 않는다.
+        for rect in (grid.cell_rects[index], *grid.cover_rects[index]):
+            for x in (rect.x0, rect.x1):
+                above, below = (
+                    (corner := _tilted(TILT_XS[0], TILT_YS[row + side], degrees)).y
+                    + (x - corner.x) * slope
+                    for side in (0, 1)
+                )
+                assert rect.y0 >= above + rule_pt / 2 - 0.1, (text, rect)
+                assert rect.y1 <= below - rule_pt / 2 + 0.1, (text, rect)
+
+
+@pytest.mark.parametrize(
+    ("rule_pt", "noisy"),
+    [(0.0, False), (0.0, True), (0.4, False), (1.0, False), (1.0, True), (2.0, False), (2.0, True)],
+)
+def test_straight_table_never_takes_the_tilted_path(monkeypatch, rule_pt, noisy):
+    """바른 표는 기울기 0이다 — 결과가 기울기를 재지 않은 것과 완전히 같다."""
+    doc = _scan_of(
+        _draw_tilt_table(rule_pt or 1.0, rules=bool(rule_pt)), 0.0, 200, noisy=noisy,
+    )
+    grid = _tilt_grid(doc, 0.0)
+    monkeypatch.setattr(raster_tables, "_rule_slope", lambda shade: 0.0)
+    reference = _tilt_grid(doc, 0.0)
+    doc.close()
+
+    assert grid is not None and grid.tilt is None
+    assert grid == reference
+
+
+@pytest.mark.parametrize("degrees", [0.0, 0.3, 1.3, -1.3])
+@pytest.mark.parametrize("kind", ["chart", "photo"])
+def test_tilted_picture_does_not_become_a_table(kind, degrees):
+    """축선·눈금선이 있는 기운 그림은 바로 세워도 HTML 셀 구조와 맞지 않는다."""
+    scale = 200 / 72
+    image = Image.new("L", (int(PAGE_W * scale), int(PAGE_H * scale)), 250)
+    draw = ImageDraw.Draw(image)
+    left, top, right, bottom = (value * scale for value in TILT_BOX)
+    if kind == "chart":
+        for step in range(5):
+            y = top + step * (bottom - top) / 4
+            draw.line([(left, y), (right, y)], fill=90, width=1)
+        draw.line([
+            (left + step * (right - left) / 20, (top + bottom) / 2 + 60 * math.sin(step))
+            for step in range(21)
+        ], fill=0, width=4)
+    else:
+        blocks = np.random.default_rng(3).integers(20, 240, (6, 40)).astype(np.uint8)
+        photo = Image.fromarray(blocks).resize(
+            (int(right - left), int(bottom - top)), Image.BICUBIC,
+        )
+        image.paste(photo, (int(left), int(top)))
+    image = image.rotate(degrees, resample=Image.BICUBIC, fillcolor=250)
+    buffer = io.BytesIO()
+    image.save(buffer, "PNG")
+    doc = fitz.open()
+    page = doc.new_page(width=PAGE_W, height=PAGE_H)
+    page.insert_image(page.rect, stream=buffer.getvalue(), keep_proportion=False)
+
+    assert _tilt_grid(doc, degrees) is None
+    doc.close()
+
+
+def _dark(page) -> np.ndarray:
+    pixmap = page.get_pixmap(dpi=144, colorspace=fitz.csGRAY, alpha=False)
+    pixels = np.frombuffer(pixmap.samples, dtype=np.uint8)
+    return pixels.reshape(pixmap.height, pixmap.stride)[:, :pixmap.width] < 120
+
+
+def _export_tilted(tmp_path, source, degrees: float, rotation: int = 0, ko=TILT_KO):
+    job_dir = tmp_path / "job"
+    job_dir.mkdir()
+    if rotation:                                    # 화면은 그대로, /Rotate만 건 쪽
+        turned = fitz.open()
+        page = turned.new_page(width=PAGE_H, height=PAGE_W)
+        page.show_pdf_page(page.rect, source, 0, rotate=rotation)
+        page.set_rotation(rotation)
+        source = turned
+    source.save(job_dir / "source.pdf")
+    box = _tilted_box(degrees)
+    bbox = [
+        box.x0 / PAGE_W * 999, box.y0 / PAGE_H * 999, box.x1 / PAGE_W * 999, box.y1 / PAGE_H * 999,
+    ]
+    for name, rows in (("layout.json", TILT_ROWS), ("layout.ko.json", ko)):
+        block = {"type": "table", "bbox": bbox, "content": _html(rows)}
+        layout = [{"page": 1, "width": PAGE_W, "height": PAGE_H, "blocks": [block]}]
+        (job_dir / name).write_text(json.dumps(layout, ensure_ascii=False), encoding="utf-8")
+    return job_dir, build_translated_pdf(job_dir, "ko")
+
+
+@pytest.mark.parametrize(
+    ("degrees", "rule_pt", "dpi", "noisy", "grid", "rotation"),
+    [
+        (0.3, 0.5, 200, False, False, 0),
+        (1.3, 1.5, 150, False, False, 0),
+        (-1.3, 1.0, 300, False, True, 0),
+        (1.3, 1.0, 200, True, True, 0),
+        (1.3, 1.0, 200, False, False, 90),
+    ],
+)
+def test_tilted_scan_table_is_translated_in_place(
+    tmp_path, degrees, rule_pt, dpi, noisy, grid, rotation,
+):
+    """원문 글자(숫자 포함)는 사라지고, 괘선·바뀌지 않은 셀·이웃 문단은 픽셀까지 남는다."""
+    source = _scan_of(
+        _draw_tilt_table(rule_pt, neighbours=True, grid=grid), degrees, dpi, noisy=noisy,
+    )
+    job_dir, result = _export_tilted(tmp_path, source, degrees, rotation)
+
+    assert result.table_cells_replaced == len(TILT_CHANGED), result.report()
+    assert result.raster_blocks_erased == 1, result.report()
+    assert not [text for text in result.warnings if text.startswith("p1")], result.warnings
+
+    def layer(**parts):
+        with _scan_of(_draw_tilt_table(rule_pt, **parts), degrees, dpi) as doc:
+            return _dark(doc[0])
+
+    kept_cells = {(row, col) for row in range(3) for col in range(3)} - TILT_CHANGED
+    kept = layer(cells=kept_cells, neighbours=True, grid=grid)
+    erased = layer(cells=TILT_CHANGED, rules=False)
+    with fitz.open(job_dir / "source.pdf") as before, fitz.open(result.path) as after:
+        original, exported = _dark(before[0]), _dark(after[0])
+        page = after[0]
+        words = {
+            word[4]: fitz.Rect(word[:4]) * page.rotation_matrix for word in page.get_text("words")
+        }
+        for info in page.get_images(full=True):
+            page.delete_image(info[0])
+        translation = _dark(page)
+    assert (kept & original).sum() > 2000 and (erased & original).sum() > 500
+    lost = (kept & original & ~exported).sum()
+    left = (erased & exported & ~translation).sum()
+    assert lost <= (kept & original).sum() * 0.005, lost
+    assert left == 0, left
+    # 번역은 원문이 있던 칸에서 시작해, 줄 가운데가 기운 baseline에 얹힌다.
+    for row, col in ((0, 0), (1, 0), (0, 1), (0, 2), (1, 2)):
+        word = words[TILT_KO[row][col]]
+        start = _tilted(TILT_XS[col] + 6, TILT_YS[row] + 14, degrees)
+        assert word.x0 == pytest.approx(start.x, abs=2.0), (row, col, word)
+        assert word.y0 < start.y - 5 and word.y1 > start.y, (row, col, word)
+
+
+def test_tilted_table_keeps_the_original_when_a_translation_cannot_fit(tmp_path):
+    """기운 칸에 똑바로 들어갈 수 없는 긴 번역 — 괘선을 뚫지 않고 표 전체를 남긴다."""
+    ko = (TILT_KO[0], ("기준선이 되는 방법에 관한 매우 길고 자세한 설명", *TILT_KO[1][1:]), TILT_KO[2])
+    source = _scan_of(_draw_tilt_table(1.0), 2.5, 200)
+    job_dir, result = _export_tilted(tmp_path, source, 2.5, ko=ko)
+
+    assert result.table_cells_replaced == 0, result.report()
+    assert any("원문 보존" in warning for warning in result.warnings), result.warnings
+    with fitz.open(job_dir / "source.pdf") as before, fitz.open(result.path) as after:
+        assert (_dark(before[0]) == _dark(after[0])).all()

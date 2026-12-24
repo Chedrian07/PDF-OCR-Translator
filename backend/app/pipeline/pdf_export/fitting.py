@@ -36,7 +36,7 @@ from .geometry import (
     _textbox_ink_rect,
 )
 from .models import _FlowCandidate, _LineSegment, _Replacement, _SourceSpan, _TextFitPlan
-from .spans import _span_redaction_band
+from .spans import _dominant_paint, _span_redaction_band
 from .text import _TULU_MICROFIX
 
 _TEXT_ORIGIN_RE = re.compile(
@@ -212,6 +212,8 @@ def _plan_listing_lines(
                 # span bbox가 아니라 baseline 띠 — 줄 단위 조판은 행간이 촘촘한 리스팅에서
                 # 쓰이므로 위·아래 줄(보존되는 줄 포함) 글리프를 함께 지우기 쉽다.
                 tuple(_span_redaction_band(fitz, span) for span in segment.spans),
+                # 평탄화된 표의 머리행처럼 줄마다 색이 다를 수 있다.
+                _dominant_paint(segment.spans),
             ))
             break
     return planned, changed
@@ -272,6 +274,7 @@ def _microfix_plan(
         fontfile,
         rect,
         redact_rects=bands,
+        paint=_dominant_paint(spans),
     )
 
 
@@ -1066,6 +1069,7 @@ def _plan_flow_group(
     scales: tuple[float, ...] = _SHRINK_STEPS,
     min_pt: float = _MIN_BODY_FONT_PT,
     decorative_rects: list[object] | None = None,
+    bounds: object | None = None,
 ) -> list[_Replacement] | None:
     """인접 블록을 순차 reflow하고 전부 성공할 때만 계획을 확정한다.
 
@@ -1076,6 +1080,9 @@ def _plan_flow_group(
     `fixed_rects`는 반드시 피해야 하는 장애물(남는 원문 span·그림·이미 계획된
     번역 잉크)이고, `decorative_rects`는 벡터 도형에서 온 장애물이다. 블록 안쪽을
     가로지르는 전폭 띠를 '피할 수 없는 장식'으로 빼 주는 예외는 도형에만 적용한다.
+
+    `bounds`는 원문이 들어 있던 상자의 안쪽이다. 주면 번역문은 그 밖으로 자라거나 옮겨 가지
+    않는다 — 안 들어가면 줄이고, 그래도 안 되면 실패한다.
     """
     if not candidates:
         return []
@@ -1117,6 +1124,8 @@ def _plan_flow_group(
     )
     page_area_bounds = _page_bounds(page)
     lower_bound = page_area_bounds.y0 + _BLOCK_GAP_PT
+    if bounds is not None:
+        lower_bound = max(lower_bound, bounds.y0)
     for obstacle in relevant_fixed:
         if obstacle.y1 <= original_start + 0.5:
             lower_bound = max(lower_bound, obstacle.y1 + _FLOW_OBSTACLE_GAP_PT)
@@ -1130,6 +1139,8 @@ def _plan_flow_group(
         starts.append(shifted_start)
 
     end = page_area_bounds.y1 - _BLOCK_GAP_PT
+    if bounds is not None:
+        end = min(end, bounds.y1)
     for obstacle in relevant_fixed:
         if obstacle.y0 > original_bottom + 0.5:
             end = min(end, obstacle.y0 - _FLOW_OBSTACLE_GAP_PT)
@@ -1181,6 +1192,9 @@ def _plan_flow_group(
                         failed = True
                         break
                     placement = +candidate.rect
+                    if bounds is not None:
+                        placement.x0 = max(placement.x0, bounds.x0)
+                        placement.x1 = min(placement.x1, bounds.x1)
                     delta = y0 - placement.y0
                     placement.y0 = y0
                     placement.y1 = min(end, placement.y1 + delta)
@@ -1283,6 +1297,7 @@ def _plan_flow_group(
                         candidate.block_index,
                         candidate.bold_prefix if rich_prefix_applied else None,
                         candidate.redact_rects,
+                        candidate.paint,
                     ))
                     reserved.append(plan.ink_rect)
                     cursor = plan.ink_rect.y1

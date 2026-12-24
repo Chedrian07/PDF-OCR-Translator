@@ -1597,11 +1597,15 @@ def _lines(page: int, count: int = 14) -> list[str]:
 class MisplacedMarkerEngine(PageDroppingEngine):
     """쪽의 줄마다 블록 하나를 내고, chunk[쪽]이 있으면 청크에서는 그 줄들을 그 쪽에 낸다.
 
-    어긋나게 낸 줄의 좌표는 실제 모델처럼 그 줄이 인쇄된 쪽의 것이다."""
+    어긋나게 낸 줄의 좌표는 실제 모델처럼 그 줄이 인쇄된 쪽의 것이다. fixed는 어느 쪽에서나 같은
+    자리에 인쇄되는 줄의 좌표."""
 
-    def __init__(self, pages: dict[int, list[str]], chunk: dict[int, list[str]]):
+    def __init__(
+        self, pages: dict[int, list[str]], chunk: dict[int, list[str]],
+        fixed: dict[str, list[int]] | None = None,
+    ):
         super().__init__()
-        self.pages, self.chunk = pages, chunk
+        self.pages, self.chunk, self.fixed = pages, chunk, fixed or {}
 
     def _blocks(self, page: int, lines: list[str]) -> str:
         out = []
@@ -1610,8 +1614,9 @@ class MisplacedMarkerEngine(PageDroppingEngine):
                 (known for known in self.pages.values() if line in known), lines,
             )
             y = 40 + 40 * home.index(line)
+            box = self.fixed.get(line, [60, y, 930, y + 30])
             label = "title<LEVEL1>" if line.startswith("Part ") else "text"
-            out.append(f"<BLOCK>{label}[60, {y}, 930, {y + 30}]<FORK>{line}")
+            out.append(f"<BLOCK>{label}{box}<FORK>{line}")
         return "\n".join(out)
 
     @staticmethod
@@ -1637,7 +1642,7 @@ class MisplacedMarkerEngine(PageDroppingEngine):
         return save_results_single(raw, Image.open(image_path).convert("RGB"), str(out_dir))
 
 
-def _misplaced(tmp_path, chunk, *, pages=None, printed=None, scanned=()):
+def _misplaced(tmp_path, chunk, *, pages=None, printed=None, scanned=(), fixed=None):
     """printed는 원본 PDF에 글자로 있는 줄(기본: 쪽의 줄 전부) → (잡, 엔진, 쪽마다의 줄)."""
     pages = {n: _lines(n) for n in range(1, 5)} | (pages or {})
     doc = pymupdf.open()
@@ -1653,7 +1658,7 @@ def _misplaced(tmp_path, chunk, *, pages=None, printed=None, scanned=()):
             )
     data = doc.tobytes()
     doc.close()
-    engine = MisplacedMarkerEngine(pages, chunk)
+    engine = MisplacedMarkerEngine(pages, chunk, fixed)
     job, events = run_job(tmp_path, engine, pdf=data)
     layout = json.loads((job.dir / "layout.json").read_text(encoding="utf-8"))
     held = [[b["content"] for b in entry["blocks"]] for entry in layout]
@@ -1748,4 +1753,47 @@ def test_a_line_printed_as_an_image_is_not_taken_for_the_neighbours(tmp_path, re
 
     assert engine.single_calls == [reread]
     assert held == [_lines(1), pages[2], pages[3], _lines(4)]
+    assert len([w for w in job.warnings if "겹쳐 있는 것 같습니다" in w]) == 1, job.warnings
+
+
+_RUNNING = "Annual report of the evaluation consortium, internal use only"
+
+
+@pytest.mark.parametrize("place, box, sheet", [
+    ("footer", [60, 912, 900, 940], [_RUNNING]),
+    ("footer", [60, 912, 900, 940], [_RUNNING, "Sheet 3"]),
+    ("footer", [60, 622, 900, 650], [_RUNNING, *_lines(9)[1:4]]),  # 마지막 줄의 상자와 조금 겹친다
+    ("header", [60, 10, 900, 36], [_RUNNING]),
+    ("header", [60, 10, 900, 36], ["Sheet 3", _RUNNING]),
+    ("footer", [60, 300, 900, 330], [_RUNNING]),  # 본문 위에 찍힌 줄
+])
+def test_a_running_line_that_is_printed_as_an_image_stays(tmp_path, place, box, sheet):
+    """같은 자리에 그림으로 인쇄돼 원본 글자에는 없는 머리말·꼬리말 — 사이의 스캔 쪽에는 그 줄 말고
+    글이 거의 없어도, 이웃 쪽의 줄을 그 쪽에서 넘어온 것으로 보지 않는다."""
+    pages = {3: sheet} | {
+        n: [*_lines(n), _RUNNING] if place == "footer" else [_RUNNING, *_lines(n)] for n in (2, 4)
+    }
+    printed = {n: _lines(n) for n in (2, 4)}
+    job, engine, held = _misplaced(
+        tmp_path, {3: []}, pages=pages, printed=printed, scanned={3}, fixed={_RUNNING: box},
+    )
+
+    assert engine.single_calls == [3]
+    assert held == [_lines(1), pages[2], pages[3], pages[4]]
+    assert not any("지웠습니다" in n for n in job.notices), job.notices
+    assert [w for w in job.warnings if "겹쳐 있는 것 같습니다" in w]
+
+
+@pytest.mark.parametrize("reread", [2, 3])
+def test_a_line_that_both_pages_print_at_one_place_stays(tmp_path, reread):
+    box = [60, 900, 930, 930]
+    pages = {2: [*_lines(2), _RUNNING], 3: [_RUNNING, *_lines(3)]}
+    lost = {2: pages[2][8:]} if reread == 2 else {3: pages[3][:6]}
+    job, engine, held = _misplaced(
+        tmp_path, lost, pages=pages, printed={2: _lines(2), 3: _lines(3)}, fixed={_RUNNING: box},
+    )
+
+    assert engine.single_calls == [reread]
+    assert held == [_lines(1), pages[2], pages[3], _lines(4)]
+    assert not any("지웠습니다" in n for n in job.notices), job.notices
     assert len([w for w in job.warnings if "겹쳐 있는 것 같습니다" in w]) == 1, job.warnings

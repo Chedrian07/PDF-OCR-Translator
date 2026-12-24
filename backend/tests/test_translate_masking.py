@@ -6,7 +6,9 @@ import pathlib
 
 import pytest
 
-from app.translate.masking import mask, sanitize_translation, should_skip, unmask
+from app.translate.masking import (
+    _url_end, mask, reads_like_prose, sanitize_translation, should_skip, unmask,
+)
 
 
 def _roundtrip(text: str) -> tuple[str, list, list]:
@@ -945,3 +947,30 @@ def test_영향_없는_참조의_마스킹은_그대로다():
     """마스킹문은 캐시 키 재료다 — 닫는 괄호를 삼키던 경우만 바뀌어야 한다."""
     assert mask("Eq. (3a) holds.")[0] == '<f1 v="Eq. (3"/>a) holds.'
     assert mask("See Fig. 2 and Table (3).")[0] == 'See <f1 v="Fig. 2"/> and <f2 v="Table (3)"/>.'
+
+
+def test_URL_뒤에_괄호가_끝없이_반복돼도_한_번만_센다():
+    """OCR 반복 루프 — 한 글자 뺄 때마다 URL 전체를 다시 세면 유닛 하나에서 실행이 멈춘다."""
+    class Counted(str):
+        calls = 0
+
+        def count(self, *args):
+            Counted.calls += 1
+            return super().count(*args)
+
+    url = Counted("https://a.b/c_(d)" + ")" * 500)
+    assert _url_end(url) == len("https://a.b/c_(d)")
+    assert Counted.calls < 20
+
+
+@pytest.mark.parametrize(("text", "prose"), [
+    ("Smith, J., & Doe, A. (2020). Deep learning for the analysis of images. Journal of Imaging, 12(3).", False),
+    ("J. Smith and A. Doe, Learning the things that matter, in Proc. ICML, 2020, pp. 1-10.", False),
+    ("Jane Doe and John Smith. 2020. The effect of these methods on the data. In Proceedings of ACL.", False),
+    ("Department of Physics, Example University, 12 Main Street, Springfield, IL 62701, U.S.A.", False),
+    ("Smith et al. (2020) showed that the loss falls quickly.", True),
+    ("We trained the model in 2020 and it shows that the loss drops.", True),
+    ("WE PROPOSE A NEW MODEL FOR THIS TASK.", True),
+])
+def test_서지_항목과_주소는_문장으로_보지_않는다(text, prose):
+    assert reads_like_prose(text) is prose

@@ -1,149 +1,142 @@
-# 이전 아키텍처와 API 상세 기록
+# 아키텍처와 API 상세
 
-> **현재 계약**은 [서비스 구조와 복구 절차](SERVICE_ARCHITECTURE.md), [Unlimited-OCR-2 운영 문서](UNLIMITED_OCR_2.md) 및 [검증 결과](DEVELOPMENT_REPORT.md)를 참조하세요.
-> 아래는 모델 단일화 전의 기록입니다. 이전 엔진 설치 명령, 서비스 목록, 파일명은 보관용입니다.
-> Apple Silicon 구현·기존 성능 비교와 버전 이력을 보존합니다.
+> API(§5), 설정(§7), 처리 과정과 내부 구조의 **기준 문서**입니다. 코드와 README가 이 문서의 절 번호를 인용합니다.
+> 작업·번역의 저장과 복구 규칙은 [서비스 구조와 복구 절차](SERVICE_ARCHITECTURE.md), 모델 고정값과 설치는
+> [Unlimited-OCR-2 운영 문서](UNLIMITED_OCR_2.md), 검증 기록은 [검증 결과](DEVELOPMENT_REPORT.md)를 함께 보세요.
+>
+> **이력으로만 남긴 절**: §12(로드맵)와 §16(textlayer 엔진)은 지금 코드에 없는 내용이며, 절 제목 아래에 표시했습니다.
+> 본문의 "예전에는 …"은 규칙이 생긴 이유이고 지금 동작이 아닙니다. 모델을 Unlimited-OCR-2로
+> 바꾸기 전(2026-10-30 이전)에 잰 OCR 속도와 메모리는 지금 모델의 성능이 아닙니다.
 
 ## 1. 개요
 
-웹에서 PDF를 업로드하면 [`baidu/Unlimited-OCR`](https://huggingface.co/baidu/Unlimited-OCR)
-(3.3B MoE VLM, DeepSeek-OCR 계열, MIT)로 파싱하여 **이미지(figure)까지 포함된 Markdown**으로
+웹에서 PDF를 업로드하면 [`baidu/Unlimited-OCR-2`](https://huggingface.co/baidu/Unlimited-OCR-2)로 파싱하여 **이미지(figure)까지 포함된 Markdown**으로
 변환해 주는 셀프호스팅 애플리케이션.
 
-- 디바이스 백엔드: **CPU**, **CUDA**, Apple Silicon — **MLX**(in-process MLX 포팅, 기본)와
+- 디바이스 백엔드: **CPU**(torch), **CUDA**(별도 SGLang 서비스), Apple Silicon — **MLX**(in-process MLX 포팅, 기본)와
   **Metal**(torch MPS, 폴백). `OCR_DEVICE=auto`(미설정 기본)가 쓸 수 있는 가장 빠른 것을 고른다(§6)
-- 배포: `docker compose up` 한 번으로 실행 (CPU 기본, GPU는 `docker compose up ocr-cuda`).
+- 배포: `docker compose up` 한 번으로 실행 (CPU 기본, NVIDIA GPU는
+  `docker compose --profile cuda up ocr-cuda`).
   Apple Silicon GPU(MLX·Metal)는 컨테이너 GPU 패스스루가 없어 **로컬(uv) 실행 전용**
 - 신뢰할 수 없는 PDF를 다루는 PyMuPDF 작업은 서버 밖 워커 프로세스에서 시간 상한과 함께 돈다(§18)
 - 개발 스택: Python 3.12 (uv 관리) + C++17 (pybind11 네이티브 모듈)
-- **멀티 엔진 (RTX 5070 Ti 단일 GPU)**: `OCR_ENGINE=ovisocr2|paddleocr_vl`은
-  GPU 전용 sidecar 컨테이너(`services/`)와 HTTP로 통신한다 — backend 프로세스는
-  GPU 미사용, 한 시점에 GPU 모델 하나만 활성. 계약:
-  [OCR_ENGINE_PROTOCOL.md](OCR_ENGINE_PROTOCOL.md), 계획/근거:
-  [CUDA_5070TI_MULTI_OCR_PLAN.md](CUDA_5070TI_MULTI_OCR_PLAN.md)
+- 엔진 계약: [OCR_ENGINE_PROTOCOL.md](OCR_ENGINE_PROTOCOL.md). OCR 모델은 하나이며 다른 모델로 대신
+  변환하지 않는다. 원본 PDF의 텍스트 레이어는 OCR 결과를 **검사하는 데만** 쓰고 결과로 쓰지 않는다(§4)
 
-## 2. 모델 사용 방식 (리서치 결과 요약)
+## 2. 모델 사용 방식
 
 | 항목 | 내용 |
 |---|---|
-| 모델 | `baidu/Unlimited-OCR`, revision `ee63731b6461c8afcdcc7b15352e7d2ffecc2ead` 고정 |
-| 로딩 | 벤더링된 모델 코드(`backend/app/vendor/unlimited_ocr/`)의 `UnlimitedOCRForCausalLM.from_pretrained()` — `trust_remote_code` 불필요. 커밋 해시로 고정한 리비전은 `local_files_only`로 HF 캐시에서 먼저 읽고, 캐시에 없거나 불완전할 때만 Hub에 묻는다(`app/engine/hf_snapshot.py` — 예전에는 캐시가 완전해도 로드마다 선택 파일 HEAD 6회·API 1회로 huggingface.co에 접속했다). 캐시만 보는 시도가 **어떤 예외로든** 실패하면 Hub 호출로 한 번 다시 한다 — 중단된 첫 다운로드(tokenizer.json 누락)는 OSError가 아니라 ImportError(protobuf)·ValueError(trust_remote_code)로 끝나기 때문이다. MLX 경로가 캐시 디렉터리를 바로 쓰는 완전성 판정은 config.json·tokenizer_config.json·토크나이저 본체(tokenizer.json 또는 tokenizer.model)·인덱스의 샤드 전부다. 브랜치·태그 리비전은 갱신을 받도록 예전처럼 Hub에 묻는다 |
-| 단일 이미지 | `model.infer(tokenizer, prompt='<image>document parsing.', ...)` — gundam(1024/640/crop) 또는 base(1024/1024) |
-| PDF/멀티페이지 | `model.infer_multi(tokenizer, prompt='<image>Multi page parsing.', image_files=[...], image_size=1024, max_length=32768, no_repeat_ngram_size=35, ngram_window=1024, save_results=True)` |
+| 모델 | `baidu/Unlimited-OCR-2`, revision `c14071b549f4fcab10909f3c4acc6a2edb366947` 고정 — 다른 값이면 기동을 멈춘다 |
+| 로딩 (torch) | 벤더링된 모델 코드(`backend/app/vendor/unlimited_ocr2/`)의 `UnlimitedOCRForCausalLM.from_pretrained()` — `trust_remote_code` 불필요. 고정 리비전은 `local_files_only`로 HF 캐시에서 먼저 읽고, 캐시에 없거나 불완전할 때만 Hub에 묻는다(`app/engine/hf_snapshot.py`). 캐시만 보는 시도가 **어떤 예외로든** 실패하면 Hub 호출로 한 번 다시 한다 — 중단된 첫 다운로드(tokenizer.json 누락)는 OSError가 아니라 ImportError(protobuf)·ValueError(trust_remote_code)로 끝나기 때문이다 |
+| 로딩 (MLX) | 캐시 디렉터리를 바로 쓰는 완전성 판정은 config.json·tokenizer_config.json·토크나이저 본체(tokenizer.json 또는 tokenizer.model)·인덱스의 샤드 전부다 |
+| 로딩 (CUDA) | 고정한 SGLang 이미지가 같은 리비전의 스냅샷을 연다. 웹은 `/model_info`로 리비전을 확인한다 |
+| 단일 이미지 | 프롬프트 `<image>document parsing.`, 타일링(1024/640/crop), ngram 창 128 |
+| PDF/멀티페이지 | 프롬프트 `<image>Multi page parsing.`, 해상도 1024, no-repeat-ngram 35, 창 1024, `max_length=32768` |
 | 페이지 구분 | 출력 텍스트에 `<PAGE>` 마커 |
-| 이미지(figure) 추출 | 모델이 `<\|ref\|>image<\|/ref\|><\|det\|>[[x1,y1,x2,y2]]<\|/det\|>` (0–999 정규화 좌표) 출력 → 원본 페이지에서 크롭하여 `{out}/images/page_{i}_{k}.jpg` 저장, 마크다운에는 `![](images/page_{i}_{k}.jpg)` 치환 |
-| 레이아웃 시각화 | 페이지별 `result_with_boxes_{i}.jpg` 저장 (GIF 데모의 박스 오버레이) |
-| 고정 의존성 | 모델 README 기준 — torch==2.10.0, torchvision==0.25.0, transformers==4.57.1 등. 벤더 모델 코드가 이 API에 묶여 고정하며, 남은 pip-audit 권고는 수용한 잔여 위험이다(근거는 `backend/pyproject.toml` 고정 옆 주석) |
-| 보안 고정 | 모델 수치와 무관한 I/O 라이브러리는 README 고정에서 이탈 — pymupdf==1.28.2(동봉 MuPDF의 CVE-2026-3308 수정), pillow==13.0.0(native storage·JPEG 디코더 보안 수정). 전이 의존 certifi≥2026.10.18·filelock≥4.2.1·setuptools≥84.1.0·urllib3≥2.8.0·anyio≥4.14.2와 함께 `backend/tests/test_dependency_floor.py`가 하한을 지킨다 |
+| 블록 | 모델은 `<BLOCK>종류<LEVELn>[x1,y1,x2,y2]<FORK>내용`(0–999 정규화 좌표)을 낸다. 스트림과 산출물에는 `<\|ref\|>종류<\|/ref\|><\|det\|>[[x1,y1,x2,y2]]<\|/det\|>`로 바꿔 넣는다(`engine/postprocess.py`·`engine/page_budget.py`) |
+| 이미지(figure) 추출 | image·figure·chart 블록을 원본 페이지에서 크롭하여 `{out}/images/page_{i}_{k}.jpg` 저장, 마크다운에는 `![](images/page_{i}_{k}.jpg)` 치환 |
+| 레이아웃 시각화 | 페이지별 `result_with_boxes_{i}.jpg` 저장 |
+| 고정 의존성 (웹) | torch==2.10.0, torchvision==0.25.0, transformers==4.57.1. 벤더 모델 코드가 이 API에 묶여 고정하며, 남은 pip-audit 권고는 수용한 잔여 위험이다(근거는 `backend/pyproject.toml` 고정 옆 주석). CUDA 모델 서비스의 의존성은 [UNLIMITED_OCR_2.md](UNLIMITED_OCR_2.md)에 있다 |
+| 보안 고정 | pymupdf==1.28.2(동봉 MuPDF의 CVE-2026-3308 수정), pillow==13.0.0(native storage·JPEG 디코더 보안 수정). 전이 의존 certifi≥2026.10.18·filelock≥4.3.0·opentelemetry-api≥1.45.2·setuptools≥84.1.0·urllib3≥2.8.0·anyio≥4.14.2와 함께 `backend/tests/test_dependency_floor.py`가 하한을 지킨다 |
 | MLX extra | `mlx==0.32.3`(darwin-arm64 마커, macOS 14+ 휠) — in-process MLX OCR 엔진(§6)의 런타임. torch와 겹치지 않아 `uv sync --extra metal --extra mlx`(= `make setup-mlx`)로 함께 설치한다. metal 단독·mlx 단독 sync는 서로를(그리고 `uv pip`로 넣은 C++ 모듈을) 지운다 |
-| MLX 포팅 | `backend/app/vendor/unlimited_ocr_mlx/` — mlx-vlm **0.7.4**의 Unlimited-OCR 모델 코드를 벤더링(MIT). mlx-vlm(transformers≥5.14 요구)·torch에 의존하지 않고 transformers 4.57.1은 토크나이저에만 쓴다. torch 경로와 **같은 스냅샷**을 변환 없이 strict 로드한다 |
-| CUDA 휠 | cu129 (README 테스트 환경 CUDA 12.9, Blackwell sm_120 포함) |
-| flash-attn | 선택 사항 (미설치 시 eager attention) — 본 프로젝트는 미사용 |
+| MLX 포팅 | `backend/app/vendor/unlimited_ocr_mlx/` — mlx-vlm **0.7.4**의 비전 인코더·MoE 코드(MIT)에 이 모델의 디코더를 옮겨 붙였다. mlx-vlm·torch에 의존하지 않고 transformers 4.57.1은 토크나이저에만 쓴다. torch 경로와 **같은 스냅샷**을 변환 없이 strict 로드한다 |
 
-### 벤더링 패치 (backend/app/vendor/unlimited_ocr/)
-업스트림 코드는 `.cuda()` 및 `torch.autocast("cuda")`가 하드코딩되어 CPU에서 동작 불가.
-다음 최소 패치를 적용하며, 전체 내역은 `PROVENANCE.md`에 기록:
-1. `.cuda()` → 모델 파라미터 디바이스 기준 `.to(dev)`
-2. `torch.autocast("cuda", bfloat16)` → 디바이스/디타입 조건부 autocast
-3. `masked_scatter_`의 마스크 디바이스 수정 (modeling_unlimitedocr.py:582)
-4. 이미지 텐서 `.to(torch.bfloat16)` 하드코딩 → 모델 dtype 추종
-5. `infer`/`infer_multi`에 `streamer=None`, `stopping_criteria=None` 파라미터 추가 (SSE 스트리밍/취소용, 기본값이면 업스트림과 동일 동작)
-6. 이미지 임베딩 주입을 `masked_scatter_` → bool 인덱싱 대입으로 교체 (torch 2.10 MPS의
-   브로드캐스트 마스크 버그 회피 — CPU/CUDA 결과 동일, PROVENANCE P11)
-7. `_autocast_ctx`는 `mps`에서 항상 no-op — MPS autocast(bf16)의 로짓 오염 회피 (PROVENANCE P12)
-8. 디코드 가속 — P16(SDPA, CUDA 기본·MPS는 eager 유지 — M4 Max 재측정에서 붕괴는 없고
-   15–28% 빨랐지만 출력이 비트 동일하지 않아 `OCR_SDPA=1` 옵트인), P17(융합 MoE — **CUDA·MPS
-   기본**, 엔진이 `.to(device)` **전에** `prebuild_fused_moe`로 expert 가중치를 한 번 스택해
-   뷰로 재지정한다. `OCR_MOE_FUSED=0`이면 프리빌드까지 건너뛰어 legacy 완전 복원), P18(MPS 단일
-   토큰 패스트패스 — 이제 `OCR_MOE_FUSED=0`일 때의 MPS 폴백, 레이어당 동기화가 남아 실측 1.20배),
-   P20(디코드 링 슬롯 — eager는 호스트 int + 슬라이스 `copy_`, CUDA Graph 캡처 때만 텐서 슬롯.
-   MPS의 `index_copy_`가 KV 길이에 비례해 8쪽 청크 디코드를 34 tok/s로 떨어뜨리던 것을 되돌렸다)
-9. P22 — 모델 bbox를 픽셀로 바꾼 뒤 **페이지 안으로 clamp**하고 퇴화 상자는 건너뛰되 크롭 번호는
-   소비한다(마크다운 참조·boxes.json 정렬 유지). 거대·음수 좌표가 페이지보다 큰 크롭이나 Pillow
-   좌표 산술 오버플로에 닿지 않게 하는 보안 패치이며 MLX 포팅도 같은 규칙을 쓴다. 좌표를 못 읽은
-   image 매치(쉼표 누락·이름·정수 자릿수 상한)와 상자 목록이 아닌 det 값(문자열·빈 목록·None)·
-   기형 평평 목록도 image 매치당 번호 1개를 쓰고, image 판정은 마크다운 치환과 같은 기준
-   (`_is_image_ref`, 공백 라벨 포함)이다. layout.json의 `crop_index`도 같은 규칙으로 센다
-   (`pipeline/layout.py::_image_slots`) — 레이아웃 뷰·이동 페이지 재크롭이 벤더 파일과 같은 번호를 쓴다
-10. P23 — `infer_multi`의 페이지 분할은 첫 `<PAGE>` 앞이 **공백일 때만** 버린다(마커 0개면 전체가
-    1쪽) — 업스트림은 늘 버려 선행 마커를 생략한 출력의 1쪽이 사라졌다. `merge.split_pages`와 같은 규칙
-    (MLX 포팅도 같은 규칙)
+### 벤더링 패치 (backend/app/vendor/unlimited_ocr2/)
+
+바꾼 파일은 `modeling_unlimitedocr.py` 하나이고 나머지는 업스트림과 바이트까지 같다. 전체 내역은
+`PROVENANCE.md`, 원본 해시는 `upstream-sha256.json`에 있다.
+
+1. 이미지 임베딩을 디바이스에 맞춘 불리언 인덱스로 넣는다(MPS의 브로드캐스트 마스크 버그 회피).
+2. 이미지 텐서가 모델 dtype을 따른다 — CPU는 fp32, Metal은 지원하면 bf16.
+3. 페이지 토큰 상한으로 넘긴 페이지와 EOS를 `page_limit`과 1부터 센 `capped_pages`로 알린다.
+4. 공식 DASH 생성 루프에 스트리머와 취소 콜백을 더했다. 생성 상태는 `finally`에서 되돌리며 앱이 모델
+   사용을 직렬화한다.
+5. 모델 출력을 평가·크롭하던 함수를 지우고 `engine/postprocess.py`를 쓴다. 좌표는 리터럴로만 읽고
+   **페이지 안으로 clamp**하며, 쓸 수 없는 상자도 크롭 번호는 소비한다 — 마크다운 참조·boxes.json과
+   layout.json의 `crop_index`(`pipeline/layout.py::_image_slots`)가 같은 번호를 쓴다.
+6. 모델에 넣는 이미지는 바랜 종이의 명암을 편다(`engine/image_input.py`). 크롭은 원래 페이지에서 뜬다.
 
 ### MLX 포팅 패치 (backend/app/vendor/unlimited_ocr_mlx/)
 
-mlx-vlm 0.7.4 원본 대비 로컬 패치(전체 내역·sha256·측정은 그 디렉터리의 `PROVENANCE.md`,
-소스에서는 `grep -n "local patch M"`):
+디코더는 이 모델의 희소 어텐션(`sparse.py`)을 옮긴 것이고, 나머지에는 mlx-vlm 0.7.4 원본 대비 다음
+패치가 있다(전체 내역·sha256은 그 디렉터리의 `PROVENANCE.md`, 소스에서는 `grep -n "local patch M"`).
+표의 수치는 예전 모델에서 잰 것이다.
 
 | # | 내용 | 이유 |
 |---|---|---|
 | M1 | CLIP MLP를 `quick_gelu`, LayerNorm eps 1e-5로 | mlx-vlm 버그 — 원본(torch)과 달라 CLIP 출력 상대오차 0.309, 1쪽 det 블록 19 → 11 |
 | M2 | 원샷 프리필(`prefill_length = P`) | mlx-vlm chunked prefill은 P-1을 기록해 마지막 프롬프트 토큰이 링 캐시에서 밀려났다(8쪽 출력이 토큰 105에서 갈림) |
 | M3 | 생성 모듈 — GPU no-repeat-ngram, 토큰 콜백, 토큰마다 취소·반복 확인, `hit_max_length` | 엔진의 스트리밍·취소·반복 감지·`OutputLimitError` 계약 |
-| M4 | torch 없는 후처리(`ast.literal_eval`만 — P9) + torch P22(bbox clamp, 쓸 수 없는 image 상자·좌표를 못 읽은 image ref·상자 목록이 아닌 det 값도 크롭 번호 소비)·P23(첫 `<PAGE>` 앞 보존) | 산출물(마크다운·크롭·boxes.json·raw_pages.json)이 torch 흐름과 바이트 동일 — tests/test_mlx_postprocess.py가 모서리·무작위 입력으로 대조 |
+| M4 | torch 없는 후처리 — 지금은 torch·SGLang 엔진과 같은 `engine/postprocess.py`를 쓴다 | 산출물(마크다운·크롭·boxes.json·raw_pages.json) 규약이 엔진마다 갈리지 않게 한다 |
 | M5 | 인메모리 8비트 양자화 — 디코더만(group 64), 8 이외 비트 거부 | 처리량 약 1.44배·재현율 동일, 4비트는 숫자 오인식(2504 → 2304) |
 | M6 | **기각** — MoE 게이트 fp32 계산 | 측정상 스파이크·MPS 출력에서 오히려 멀어짐 |
 | M7 | gundam 크롭의 위치 임베딩 리샘플을 torch `F.interpolate`와 같은 가중치로 | mlx-vlm이 CLIP 채널 축을 리샘플하고 SAM rel_pos 좌표가 틀렸다 |
 
-M1·M7은 mlx-vlm 업스트림에 알릴 만한 버그다. bf16 MLX 출력은 torch MPS bf16과 토큰 단위로
-같지 않다(1쪽 첫 분기 122번째 토큰 — MPS의 fp16·bf16끼리도 같은 지점에서 갈린다). fp32에서는
-torch CPU와 로짓 상대오차 1e-5 수준으로 맞으므로, 엔진 간 회귀 판정은 토큰 일치가 아니라
-유사도·재현율로 한다.
+M1·M7은 mlx-vlm 업스트림에 알릴 만한 버그다. bf16 MLX 출력은 torch 출력과 토큰 단위로 같지 않으므로,
+엔진 간 회귀 판정은 토큰 일치가 아니라 유사도·재현율로 한다.
 
 ## 3. 디렉터리 구조
 
 ```
-├── docker-compose.yml          # ocr-cpu(기본)·ocr-cuda(cuda)·ocr-ovis+ovisocr2(ovis)·ocr-paddle+paddleocr-vl(paddle)
+├── docker-compose.yml          # ocr-cpu(기본)·ocr-cuda + unlimited-ocr2(cuda 프로필)
 ├── compose.ollama.yaml         # 선택 overlay — Ollama 컨테이너 추가 (§8)
-├── Makefile                    # setup(-mlx/-metal)/dev(-metal/-textlayer)/test(-mps/-mlx-real)/audit/e2e*/verify-e2e/docker-*
+├── Makefile                    # setup(-mlx/-metal/-native)/dev(-metal)/test(-mps/-mlx-real)/audit/e2e*/verify-e2e/replay/docker-*/backup/restore
 ├── .env.example                # 환경변수 템플릿 — 실제 키는 .env에 (커밋되지 않음)
 ├── README.md · SECURITY.md · CHANGELOG.md  # 사용법 / 보안·노출 정책 (§14와 정합) / 변경 이력
 ├── docs/
-│   ├── ARCHITECTURE.md         # 이 문서 (SSOT)
-│   ├── OCR_ENGINE_PROTOCOL.md  # sidecar 프로토콜 v1 계약
-│   └── CUDA_5070TI_MULTI_OCR_PLAN.md · OVISOCR2_CUDA_5070TI.md
-│       · PADDLEOCR_VL_BLACKWELL_5070TI.md · OCR_BENCHMARK.md · AUDIT/ROADMAP 문서
-├── .github/                    # workflows/(ci·release) · dependabot.yml · trivyignore.yaml (§11)
+│   ├── ARCHITECTURE.md         # 이 문서 (API·설정·내부 구조의 기준)
+│   ├── SERVICE_ARCHITECTURE.md # 작업·번역의 저장과 복구
+│   ├── UNLIMITED_OCR_2.md      # 모델 고정값·설치·운영
+│   ├── OCR_ENGINE_PROTOCOL.md  # 엔진 계약
+│   ├── DEVELOPMENT_REPORT.md · UNLIMITED_OCR_2_VALIDATION.md  # 검증 기록
+│   └── CUDA_5070TI_MULTI_OCR_PLAN.md · OVISOCR2_CUDA_5070TI.md · PADDLEOCR_VL_BLACKWELL_5070TI.md
+│       · OCR_BENCHMARK.md · AUDIT/ROADMAP 문서  # 이력
+├── .github/                    # workflows/(ci·model-image·release) · dependabot.yml · trivyignore.yaml (§11)
 ├── backend/
-│   ├── pyproject.toml          # uv 프로젝트, extras: cpu / cu129 / metal / mlx
+│   ├── pyproject.toml          # uv 프로젝트, extras: cpu / metal / mlx
 │   ├── uv.lock                 # CI는 `uv sync --locked`로 lock 드리프트를 실패시킨다 (§11)
-│   ├── Dockerfile              # ARG TORCH_VARIANT=cpu|cu129, digest 고정 베이스, tesseract 포함, 비루트(uid 1000)
-│   ├── e2e_mock_app.py         # 브라우저 E2E 전용 진입점 (Q&A 라우터만 메모리 mock으로 교체)
+│   ├── Dockerfile              # 웹 이미지(torch CPU 휠), digest 고정 베이스, 비루트(uid 1000)
+│   ├── e2e_mock_app.py · e2e_live_app.py  # 브라우저 E2E 전용 진입점 (§11)
 │   ├── app/
-│   │   ├── main.py             # FastAPI 앱 팩토리 + TrustedHost + 보안 헤더(CSP) + 정적 프론트엔드 서빙
+│   │   ├── main.py             # FastAPI 앱 팩토리 + 보안 헤더(CSP) + 본문 상한 + 정적 프론트엔드 서빙
+│   │   ├── trusted_host.py · cross_site.py  # Host 검증 / 다른 사이트의 변경 요청 거절 (§14)
 │   │   ├── config.py           # 환경변수 설정(Settings) + .env 로더 + 알려진 env 키 레지스트리
 │   │   ├── api.py              # REST + SSE 라우트 + 남용 방어(레이트리밋·동시 상한, §5)
 │   │   ├── jobs.py             # Job/JobStore + 단일 워커 큐 + SSE 브로커 + TTL GC (§15)
+│   │   ├── storage.py          # 디스크에 확정하는 쓰기(fsync·원자적 교체)
 │   │   ├── owner_lock.py       # 잡 저장소 단일 소유자 flock (§4)
 │   │   ├── qa.py               # 페이지 텍스트 컨텍스트 추출 (result.md 페이지 인덱스, §17)
 │   │   ├── native_ops.py       # uocr_native 로더 + 순수 파이썬 폴백
 │   │   ├── engine/
-│   │   │   ├── base.py         # OCREngine 프로토콜 + EngineCapabilities + 오류 계약(OutputLimitError 등)
-│   │   │   ├── registry.py     # 디바이스·엔진 선택 (auto 해석 · unlimited/fake/textlayer/ovisocr2/paddleocr_vl)
-│   │   │   ├── unlimited.py    # 실모델 엔진 — torch (cpu/cuda/metal, 벤더링 코드 사용)
-│   │   │   ├── unlimited_mlx.py  # 실모델 엔진 — MLX (Apple Silicon, vendor/unlimited_ocr_mlx 사용)
+│   │   │   ├── base.py         # OCREngine 인터페이스 + EngineCapabilities + 오류 계약
+│   │   │   ├── registry.py     # 디바이스·엔진 선택 (auto 해석, 모델 고정값 확인)
+│   │   │   ├── sglang.py       # CUDA — SGLang 서비스의 HTTP 클라이언트
+│   │   │   ├── unlimited.py    # CPU·Metal — torch (vendor/unlimited_ocr2)
+│   │   │   ├── unlimited_mlx.py  # Apple Silicon — MLX (vendor/unlimited_ocr_mlx)
+│   │   │   ├── region_rescue.py  # 반복 생성으로 실패한 한 쪽을 영역으로 나눠 다시 읽기 (§4)
+│   │   │   ├── page_budget.py · repetition.py  # 페이지 토큰 집계 / 의미 반복·페이지 출력 폭주 감지
+│   │   │   ├── postprocess.py  # 블록 정규화 → 그림 크롭·상자 그림 → 마크다운 (세 엔진 공용)
+│   │   │   ├── figure_geometry.py · math_delimiters.py  # 그림 경계 다듬기 / 수식 구분자 복구
+│   │   │   ├── image_input.py  # 바랜 스캔의 명암 펴기 (모델 입력만)
 │   │   │   ├── hf_snapshot.py  # 커밋 고정 HF 스냅샷 로컬 우선 로딩 + 캐시 완전성 판정 (torch·MLX 공용)
-│   │   │   ├── fast_decode.py  # 커스텀 그리디 디코드 루프 (OCR_FAST_DECODE)
 │   │   │   ├── objc_pool.py    # ObjC 오토릴리스 풀 (Metal 메모리 누적 방지, darwin 외 no-op)
-│   │   │   ├── repetition.py   # 의미 반복·페이지 출력 폭주 감지 (StoppingCriteria)
-│   │   │   ├── textlayer.py    # 텍스트 레이어 우선 + Tesseract 폴백 엔진 (§16)
-│   │   │   ├── sidecar.py      # sidecar 엔진 (HTTP client + materializer 연결)
-│   │   │   └── fake.py         # 테스트/데모용 가짜 엔진 (torch 불필요)
-│   │   ├── sidecar/            # sidecar 공통 계층 (모델 독립)
-│   │   │   ├── protocol.py     # 프로토콜 v1 스키마 + sanitize (OCR_ENGINE_PROTOCOL.md)
-│   │   │   ├── client.py       # 동기 HTTP client (타임아웃/상한/취소/재시도)
-│   │   │   └── materializer.py # normalized 결과 → 기존 청크 산출물 규약
+│   │   │   └── fake.py         # 테스트용 가짜 엔진 (OCR_TEST_MODE=1에서만)
 │   │   ├── pipeline/
-│   │   │   ├── pdf.py          # PDF → 페이지 PNG (pymupdf) · 업로드 검증(probe_pdf) · 텍스트 레이어 복구
+│   │   │   ├── pdf.py          # PDF → 페이지 PNG (pymupdf) · 업로드 검증(probe_pdf)
 │   │   │   ├── pdf_worker.py   # PyMuPDF 격리 워커 프로세스 풀 (ocr·export·probe, §18)
 │   │   │   ├── pdf_complexity.py  # 업로드 복잡도 게이트 — 렌더 없이 페이지 작업량 측정 (§18)
 │   │   │   ├── runner.py       # 잡 실행 오케스트레이션(렌더→청크 OCR→병합) + 실패 격리
+│   │   │   ├── rerun.py        # 다시 시도 — 멈춘 변환 이어 하기, 실패한 페이지만 다시 읽기 (§4)
 │   │   │   ├── fidelity.py     # 페이지 OCR 충실도 게이트(원본 텍스트 레이어 = 정답)
+│   │   │   ├── text_reference.py  # 원본 PDF 텍스트 추출 — 대조용이며 결과로 쓰지 않는다
 │   │   │   ├── merge.py        # <PAGE> 분리, 슬롯 정렬, figure 리넘버링, result.md 페이지 경계 계약 (§4)
-│   │   │   ├── reading_order.py  # 텍스트 레이어 블록의 읽기 순서(다단 감지)·조각 병합 (§16)
+│   │   │   ├── page_index.py   # result.md의 페이지 길이 기록과 검사
 │   │   │   ├── layout.py       # raw_pages.json → layout.json 블록 파싱 + 단독 HTML 내보내기
 │   │   │   ├── artifacts.py    # 잡 산출물 경로 · layout 사용 가능 판정(has_usable_layout)
+│   │   │   ├── publication.py  # 번역 공개본 고르기 — state.json의 last_success (§13)
 │   │   │   ├── pdf_fonts.py    # 원본 텍스트 레이어의 실측 폰트 크기·굵기 주입
-│   │   │   ├── render.py       # markdown → HTML (markdown-it-py) + document.html
+│   │   │   ├── render.py       # markdown → HTML (markdown-it-py)
 │   │   │   ├── derived.py      # 파생 산출물(페이지 raster·export) 락 + 빌드 스탬프 + 전역 빌드 상한 (§5)
 │   │   │   └── pdf_export/     # 레이아웃 보존 번역 PDF (단일/대조) — §5 /pdf. **패키지**
 │   │   │       ├── __init__.py # 공개 API(build_translated_pdf 등) — 외부는 여기만 임포트
@@ -158,21 +151,19 @@ torch CPU와 로짓 상대오차 1e-5 수준으로 맞으므로, 엔진 간 회�
 │   │   │   ├── client.py       # OpenAICompatClient (chat/responses 협상·재시도)
 │   │   │   ├── segment.py      # md/layout → 유닛 분해·재조립·reconcile
 │   │   │   ├── masking.py      # 플레이스홀더 마스킹/복원 + 출력 검증(looks_untranslated)
+│   │   │   ├── numbers.py      # 원문과 번역문의 숫자 대조
 │   │   │   ├── glossary.py     # 문서 용어집, prompts.py # 프롬프트 SSOT
 │   │   │   ├── flight.py       # SingleFlight — 같은 cache key 요청 합치기
 │   │   │   ├── types.py        # TranslateConfig · cache_key · PROMPT_V · reasoning 전달 방식
 │   │   │   └── data/seed_ko.json
 │   │   ├── llm/                # Q&A 공급자 계층 — providers.py + validate.py (§17)
 │   │   └── vendor/
-│   │       ├── unlimited_ocr/      # 벤더링 torch 모델 코드 (Baidu MIT) + PROVENANCE.md (P1–P23)
+│   │       ├── unlimited_ocr2/     # 벤더링 torch 모델 코드 + PROVENANCE.md · upstream-sha256.json
 │   │       └── unlimited_ocr_mlx/  # MLX 포팅 (mlx-vlm 0.7.4 기반, MIT) + PROVENANCE.md (M1–M7)
 │   ├── tools/translate_eval.py # 번역 품질 평가 CLI
 │   └── tests/
-├── services/                   # GPU sidecar 컨테이너 (비루트 uid 1000)
-│   ├── ovisocr2/               # app/(main·model·parser·config·lifecycle) + Dockerfile
-│   │                           #  + requirements.in/.lock(해시 고정 웹 계층 덧씌움) + tests
-│   └── paddleocr_vl/           # app/(main·model·adapter·config·lifecycle) + Dockerfile
-│                               #  + requirements.in/.lock(전이 의존성 해시 잠금) + tests
+├── services/unlimited_ocr2/    # CUDA 모델 서비스 — Dockerfile, launch.py(SGLang 기동),
+│                               #  ocr_wheel.py·ocr_json.py(휠 다시 빌드), requirements.in/.lock, audit-policy.json
 ├── native/                     # C++ pybind11 모듈 (uocr_native)
 │   ├── pyproject.toml          # scikit-build-core
 │   ├── CMakeLists.txt
@@ -181,22 +172,29 @@ torch CPU와 로짓 상대오차 1e-5 수준으로 맞으므로, 엔진 간 회�
 ├── frontend/                   # 정적 SPA (빌드스텝/외부 의존성 0)
 │   ├── index.html · styles.css · layout-fit.js · theme-init.js · katex-guard.js  # theme-init = CSP 아래 테마 부트스트랩, katex-guard = 내려받는 HTML의 KaTeX 크기 가드
 │   ├── app.js                  # **진입점만** — 부트스트랩 + 모듈 배선. 로직 없음
-│   ├── js/                     # ES module 17개 — 실제 로직은 전부 여기 (§10)
-│   │   ├── core.js · state.js · api.js · sse.js · ui.js · constants.js
-│   │   ├── upload.js · jobs.js · live.js · results.js · tabs.js · health.js
-│   │   └── translate.js · qa.js · viewer.js · reader.js · notes.js
+│   ├── js/                     # ES module 27개 — 실제 로직은 전부 여기 (§10)
+│   │   ├── core.js · state.js · api.js · sse.js · ui.js · constants.js · document.js · workflow.js
+│   │   ├── upload.js · jobs.js · live.js · results.js · tabs.js · health.js · downloads.js
+│   │   ├── translate.js · qa.js · qa-history.js · notes.js · viewer.js · reader.js
+│   │   └── reader-{alignment,document,find,notes,render,scroll}.js
 │   ├── vendor/katex/           # 로컬 번들 KaTeX 0.18.10 (외부 CDN 금지 — §10)
-│   └── tests/                  # node --test 단위(+helpers/fake-dom) + tests/e2e/(ui, mock-full-flow)
+│   └── tests/                  # node --test 단위(+helpers/fake-dom) + tests/e2e/
+├── benchmark_docs/             # 평가 PDF와 기록된 모델 출력 — make replay의 기준선 (§11)
+├── sample/                     # 데모·검증용 PDF
 └── scripts/
     ├── make_sample_pdf.py      # 텍스트+표+차트이미지 포함 샘플 PDF 생성
     ├── smoke_e2e.sh            # compose 기동 → 업로드 → 결과 검증
     ├── smoke_image.sh          # 이미지 하드닝 스모크 (ci docker-image · release 공용)
+    ├── job_volume.sh           # = make backup·restore — 작업 볼륨 백업과 복원 (§15.1)
     ├── verify_e2e.py           # 실 PDF 전 구간 검증 하네스 (= make verify-e2e, §11)
+    ├── verify_release.py       # 릴리스 태그·배포 이미지·고정 모델 서비스의 오프라인 확인
+    ├── replay_unlimited2.py    # = make replay — 기록된 모델 출력을 모델 없이 재생 (§11)
     ├── mock_llm.py             # OpenAI 호환 목 서버 (SSE 스트리밍 · 결함 주입 모드 포함)
-    ├── dependency_audit.sh     # = make audit — CI dependency-audit 잡과 같은 pip-audit
+    ├── dependency_audit.sh · audit_unlimited_ocr2.py  # = make audit — CI와 같은 의존성 감사
     ├── require_hf_snapshot.py  # make test-mlx-real 앞단 — .env의 HF 캐시 키로 고정 스냅샷 확인
-    ├── benchmark_ocr_engines.py · _smoke_common.py · check_cuda_environment.py
-    └── smoke_ovisocr2_5070ti.py · smoke_paddleocr_vl_5070ti.py
+    ├── check_cuda_environment.py · _smoke_common.py
+    └── benchmark_unlimited2.py · make_unlimited2_eval.py · score_unlimited2.py
+        · benchmark_ocr_engines.py · benchmark_job_list.py  # 측정 도구
 ```
 
 ## 4. 처리 파이프라인

@@ -1,7 +1,9 @@
 """OpenAI 호환 클라이언트 — Chat Completions·Responses API 양쪽 지원.
 
 로컬 서버(vLLM·Ollama·llama.cpp 등)는 어느 한쪽만 지원하는 경우가 많아 api_mode
-"auto"는 첫 호출에 responses를 시도하고 404/405/501이면 chat으로 영구 래치한다.
+"auto"는 첫 호출에 한쪽을 시도하고 404/405/501이면 다른 쪽으로 영구 래치한다. 원격 서버는
+responses부터, 로컬 서버는 chat부터 시도한다 — 스트리밍과 그에 기대는 반복 루프 차단·
+토큰 단위 시간 제한이 chat에만 있다.
 requests만 쓰며(런타임 기존 의존성), 실제 전송은 _post 한 메서드로 모아 테스트가
 그것만 몽키패치하도록 한다.
 
@@ -63,7 +65,7 @@ from .types import (
 
 logger = logging.getLogger(__name__)
 
-# auto 모드에서 responses → chat 폴백을 유발하는 상태코드
+# auto 모드에서 다른 API로의 폴백을 유발하는 상태코드
 _FALLBACK = frozenset({404, 405, 501})
 # 유닛 하나가 결정적으로 거부되는 상태코드 (입력이 너무 길거나 서버가 처리 불가).
 # 인증(401/403)·엔드포인트(404)처럼 전역 원인인 코드는 여기 넣지 않는다.
@@ -345,7 +347,11 @@ class _RateGate:
 
 
 class _NeedsFallback(Exception):
-    """내부용 — auto 모드에서 responses가 미지원일 때 chat 폴백을 신호."""
+    """내부용 — auto 모드에서 먼저 시도한 API가 미지원임을 알린다. error는 폴백이 없을 때의 오류."""
+
+    def __init__(self, error: TranslateAPIError) -> None:
+        super().__init__(str(error))
+        self.error = error
 
 
 class _RequestCancelled(TranslateCancelled):
@@ -910,22 +916,36 @@ class OpenAICompatClient:
                         self._mode_flight = None
 
     def _negotiate(self, system: str, user: str, max_tokens: int) -> tuple[str, bool]:
-        """auto 협상 1회 — responses를 보내고 404/405/501이면 chat으로 래치한다.
+        """auto 협상 1회 — 먼저 쓸 API를 보내고 404/405/501이면 다른 쪽을 쓴다(모듈 설명 참조).
 
-        responses가 200이면 responses로 래치한다. 유닛 단위 거부(4xx·빈 출력·시간 초과)는
+        200이면 그 API로 래치한다. 유닛 단위 거부(4xx·빈 출력·시간 초과)는
         래치 없이 그대로 올린다 — 다음 호출이 다시 협상한다.
         """
+        if not url_is_local(self.base_url):
+            try:
+                result = self._send("responses", system, user, max_tokens, allow_fallback=True)
+            except _NeedsFallback:
+                self._latch("chat")
+                return self._send("chat", system, user, max_tokens, allow_fallback=False)
+            self._latch("responses")
+            return result
+        mode = "chat"
         try:
-            result = self._send("responses", system, user, max_tokens, allow_fallback=True)
-        except _NeedsFallback:
-            with self._mode_lock:
-                self._latched = "chat"
-                self.api_mode_used = "chat"
-            return self._send("chat", system, user, max_tokens, allow_fallback=False)
-        with self._mode_lock:
-            self._latched = "responses"
-            self.api_mode_used = "responses"
+            result = self._send("chat", system, user, max_tokens, allow_fallback=True)
+        except _NeedsFallback as unsupported:
+            # chat의 404는 모델 ID 오류일 수도 있다 — responses까지 없으면 그 안내를 남긴다.
+            mode = "responses"
+            try:
+                result = self._send("responses", system, user, max_tokens, allow_fallback=True)
+            except _NeedsFallback:
+                raise unsupported.error from None
+        self._latch(mode)
         return result
+
+    def _latch(self, mode: str) -> None:
+        with self._mode_lock:
+            self._latched = mode
+            self.api_mode_used = mode
 
     # ── 내부 ────────────────────────────────────────────────────────
 
@@ -1141,12 +1161,15 @@ class OpenAICompatClient:
                 payload = {k: v for k, v in payload.items() if k != "store"}
                 store_probe = True
                 continue
-            if allow_fallback and status in _FALLBACK:
-                raise _NeedsFallback()
             if status in (401, 403):
                 raise TranslateAPIError("번역 API 인증 실패 — OPENAI_API_KEY를 확인하세요")
-            if status == 404 and mode == "chat":
-                raise TranslateAPIError(_not_found_message(self.cfg.model, body, self._credentials))
+            if status in _FALLBACK:
+                error = TranslateAPIError(
+                    _not_found_message(self.cfg.model, body, self._credentials)
+                    if status == 404 and mode == "chat" else
+                    f"번역 API 오류 (HTTP {status}): {_body_preview(body, self._credentials)}"
+                )
+                raise (_NeedsFallback(error) if allow_fallback else error)
             if status == 429:
                 # 횟수가 아니라 시간으로 센다 — 한도 창은 보통 1분이라 재시도 몇 번으로는 못 넘는다.
                 self._rate_limited(round_, headers, body)

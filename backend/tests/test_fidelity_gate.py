@@ -1216,9 +1216,9 @@ def test_pages_skipped_after_the_breaker_are_named_with_their_scores(tmp_path):
     assert engine.single_calls == [1, 2, 3]
     named = [n for n in job.notices if "다시 읽지 않은 페이지" in n]
     assert len(named) == 1, job.notices
-    pages = named[0].split("페이지: ")[1].split(", ")
-    assert [p.split(" (")[0] for p in pages] == ["4", "5", "6", "7", "8"]
-    assert all(0.3 < float(p.split("(")[1].rstrip(")")) < 0.7 for p in pages), named
+    # 번호만 이어 써야 화면이 각 번호에 그 쪽으로 가는 링크를 건다
+    scores = named[0].split("페이지: 4, 5, 6, 7, 8 (차례로 ")[1].rstrip(")").split(", ")
+    assert len(scores) == 5 and all(0.3 < float(value) < 0.7 for value in scores), named
     assert job.warnings == []
 
 
@@ -1246,8 +1246,7 @@ def test_pages_skipped_for_budget_after_crashes_are_a_warning_with_scores(tmp_pa
 
     assert engine.single_calls == [1, 2]
     skipped = [w for w in job.warnings if "건너뛴 페이지" in w]
-    assert len(skipped) == 1 and "건너뛴 페이지: 5 (0.4" in skipped[0], job.warnings
-    assert ", 6 (0.4" in skipped[0]
+    assert len(skipped) == 1 and "건너뛴 페이지: 5, 6 (차례로 0.4" in skipped[0], job.warnings
     assert not any("다시 읽지 않은" in n for n in job.notices)
 
 
@@ -1259,11 +1258,11 @@ def test_pages_skipped_for_budget_at_the_measurement_limit_are_a_notice(tmp_path
     job, _events = run_job(tmp_path, engine, pages=9, pages_per_chunk=6)  # 예산 2쪽
 
     assert engine.single_calls == [1, 2]
-    named = [n for n in job.notices if "다시 읽지 않은 페이지: 3 (0." in n and ", 4 (0." in n]
+    named = [n for n in job.notices if "다시 읽지 않은 페이지: 3, 4 (차례로 0." in n]
     assert len(named) == 1, job.notices
     # 통째로 유실된 페이지는 지표의 한계가 아니다
     assert len(job.warnings) == 1, job.warnings
-    assert "건너뛴 페이지: 7 (0.0" in job.warnings[0] and ", 9 (0.0" in job.warnings[0]
+    assert "건너뛴 페이지: 7, 8, 9 (차례로 0.0" in job.warnings[0]
 
 
 def test_skipped_pages_are_named_when_the_job_ends_early(tmp_path):
@@ -1278,37 +1277,48 @@ def test_skipped_pages_are_named_when_the_job_ends_early(tmp_path):
     job, _events = run_job(tmp_path, engine, pages=6, pages_per_chunk=3)
 
     assert job.status == "canceled"
-    assert any("건너뛴 페이지: 3 (0.4" in w for w in job.warnings), job.warnings
+    assert any("건너뛴 페이지: 3 (차례로 0.4" in w for w in job.warnings), job.warnings
 
 
 # ── 마커 수는 맞지만 본문이 한 쪽씩 밀린 청크 ────────────────────────────────
 
 
-def _distinct_text(page: int) -> str:
+def _distinct_text(page: int, words: int = 110) -> str:
     """쪽마다 다른 본문 — 어느 쪽의 글인지 원본과 대조할 수 있다."""
-    return " ".join(f"p{page}w{i}x{(page * 37 + i * 11) % 97}" for i in range(110))
+    return " ".join(f"p{page}w{i}x{(page * 37 + i * 11) % 97}" for i in range(words))
 
 
-def _distinct_pdf(pages: int) -> bytes:
+def _page_text(page: int, short=()) -> str:
+    return _distinct_text(page, 18) if page in short else _distinct_text(page)
+
+
+def _distinct_pdf(pages: int, short=(), scanned=()) -> bytes:
     doc = pymupdf.open()
     for number in range(1, pages + 1):
         page = doc.new_page(width=595, height=842)
         # 그림 자리의 색으로 어느 쪽의 이미지에서 잘랐는지 알 수 있다
         page.draw_rect(pymupdf.Rect(60, 650, 240, 780), fill=(min(number, 10) / 10, 0, 0), color=None)
         assert page.insert_textbox(
-            pymupdf.Rect(50, 60, 545, 600), _distinct_text(number), fontsize=11
+            pymupdf.Rect(50, 60, 545, 600), _page_text(number, short), fontsize=11
         ) >= 0
+    for number in scanned:
+        image = doc[number - 1].get_pixmap(dpi=100).tobytes("png")
+        doc.delete_page(number - 1)
+        page = doc.new_page(number - 1, width=595, height=842)
+        page.insert_image(page.rect, stream=image)
     data = doc.tobytes()
     doc.close()
     return data
 
 
 class ShiftingEngine(PageDroppingEngine):
-    """첫 청크에서 2쪽을 건너뛰고 7쪽을 둘로 나눈다. figure=True면 쪽마다 그림이 하나 있다."""
+    """첫 청크에서 2쪽을 건너뛰고 7쪽을 둘로 나눈다. figure=True면 쪽마다 그림이 하나 있다.
 
-    def __init__(self, *, figure=False, keep=None, **kwargs):
+    short의 쪽은 본문이 짧다(점수를 매기기에는 모자란 글자 수)."""
+
+    def __init__(self, *, figure=False, keep=None, short=(), **kwargs):
         super().__init__(**kwargs)
-        self.figure, self.keep = figure, keep
+        self.figure, self.keep, self.short = figure, keep, short
 
     def _emit(self, out_dir, body, name, box=(100, 770, 403, 926)):
         raw = f"<|det|>text [60, 60, 930, 700]<|/det|>{body}"
@@ -1322,7 +1332,7 @@ class ShiftingEngine(PageDroppingEngine):
 
     def run_multi(self, image_paths, out_dir, sink, cancel):
         (out_dir / "images").mkdir(parents=True, exist_ok=True)
-        texts = [_distinct_text(self._page_of(p)) for p in image_paths]
+        texts = [_page_text(self._page_of(p), self.short) for p in image_paths]
         if self.keep is not None:
             texts = [t[: int(len(t) * self.keep.get(n, 1.0))] for n, t in enumerate(texts, 1)]
         elif self._page_of(image_paths[0]) == 1:
@@ -1342,15 +1352,16 @@ class ShiftingEngine(PageDroppingEngine):
         if page in self.single_raises:
             raise RuntimeError("모의 단독 재처리 실패")
         out_dir.mkdir(parents=True, exist_ok=True)
-        md, raw = self._emit(out_dir, _distinct_text(page), "0.jpg")
+        md, raw = self._emit(out_dir, _page_text(page, self.short), "0.jpg")
         self._write_raw_pages(out_dir, [raw])
         sink.on_text(raw)
         return md
 
 
-def _shifted(tmp_path, engine, pages):
+def _shifted(tmp_path, engine, pages, scanned=()):
     job, events = run_job(
-        tmp_path, engine, pages=pages, pages_per_chunk=8, pdf=_distinct_pdf(pages),
+        tmp_path, engine, pages=pages, pages_per_chunk=8,
+        pdf=_distinct_pdf(pages, engine.short, scanned),
     )
     layout = json.loads((job.dir / "layout.json").read_text(encoding="utf-8"))
     held = [
@@ -1377,6 +1388,53 @@ def test_shifted_pages_go_back_to_their_place_without_rereading_them(tmp_path, p
         words = _distinct_text(number).split()
         assert words[0] in body and words[-1] in body, number
         assert words[0] in live and words[-1] in live, number
+
+
+@pytest.mark.parametrize("short", [{2}, {4}, {2, 4, 6}])
+def test_short_pages_inside_a_shift_move_along(tmp_path, short):
+    """글자가 적어 점수가 없는 쪽도 함께 밀렸다 — 비게 된 짧은 쪽은 이미지로 보고 다시 읽는다."""
+    engine = ShiftingEngine(short=short)
+    job, events, held = _shifted(tmp_path, engine, 8)
+
+    assert held == [_page_text(n, short).replace(" ", "") for n in range(1, 9)]
+    assert engine.single_calls == [2]
+    assert job.warnings == []
+    assert len(client_view(events).split(PAGE_MARKER)) == 9
+
+
+def test_a_scan_inside_a_shift_is_not_glued_to_a_neighbour(tmp_path):
+    """글자 레이어가 없는 쪽의 본문은 어디 것인지 알 수 없다 — 옆 쪽에 덧붙이느니 옮기지 않는다."""
+    engine = ShiftingEngine()
+    job, _events, held = _shifted(tmp_path, engine, 8, scanned=[3])
+
+    assert held[0] == _distinct_text(1).replace(" ", "")
+    assert not any("제자리로 옮겼습니다" in n for n in job.notices), job.notices
+
+
+@pytest.mark.parametrize("short", [set(), {2, 4, 6}])
+def test_a_failed_move_loses_no_text(tmp_path, monkeypatch, short):
+    """한 쪽을 옮기다 실패해도 나머지는 마저 옮기고, 못 옮긴 쪽은 다시 읽는다."""
+    import app.pipeline.runner as runner_mod
+
+    real = runner_mod.IncrementalMerger.replace_page
+    calls = []
+
+    def flaky(self, page_number, chunk):
+        calls.append(page_number)
+        if len(calls) == 3:
+            raise PermissionError(13, "Permission denied")
+        return real(self, page_number, chunk)
+
+    monkeypatch.setattr(runner_mod.IncrementalMerger, "replace_page", flaky)
+    engine = ShiftingEngine(short=short)
+    job, events, held = _shifted(tmp_path, engine, 8)
+
+    assert held == [_page_text(n, short).replace(" ", "") for n in range(1, 9)]
+    assert engine.single_calls == [2, 4]
+    assert len(job.warnings) == 1 and job.warnings[0].startswith("4페이지: "), job.warnings
+    assert "제자리로 옮기지 못했습니다" in job.warnings[0]
+    assert "2–3페이지, 5–7페이지: 본문이 이웃 쪽의 자리에" in job.notices[0], job.notices
+    assert len(client_view(events).split(PAGE_MARKER)) == 9
 
 
 def test_figures_of_shifted_pages_are_cut_from_the_right_page(tmp_path):

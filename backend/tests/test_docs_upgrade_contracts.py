@@ -102,7 +102,7 @@ def test_readme_upgrade_section_is_linked_and_stops_every_old_service():
     assert _UPGRADE_ANCHOR in _section(_read("CHANGELOG.md"), "## Unreleased")
     section = _section(_read("README.md"), _UPGRADE_HEADING)
     profiles = {p for spec in _compose()["services"].values() for p in spec.get("profiles", [])}
-    down = re.search(r"^docker compose ((?:--profile \S+ )+)down$", section, re.M)
+    down = re.search(r"^\s*docker compose ((?:--profile \S+ )+)down$", section, re.M)
     assert down, "옛 체크아웃에서 모두 멈추는 명령이 없다(-v를 붙이지 않는다)"
     assert set(down.group(1).split()[1::2]) == profiles | {"ovis", "paddle"}
     assert not re.search(r"down [^\n`]*(-v\b|--volumes)", section), "볼륨을 지우면 작업이 사라진다"

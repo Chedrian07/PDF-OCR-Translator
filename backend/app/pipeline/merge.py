@@ -841,7 +841,7 @@ class IncrementalMerger:
         except Exception:
             pass
         if self.has_layout_data and self.layout_pages:
-            # 텍스트 좌표를 한 번도 받지 못한 잡(figure_only 엔진·전면 스캔)은
+            # 텍스트 좌표를 한 번도 받지 못한 잡(그림 블록뿐인 문서)은
             # layout.json을 만들지 않는다 — has_layout=false로 남아야 레이아웃 뷰/PDF
             # 내보내기가 텍스트 없는 캔버스를 제안하지 않는다.
             # 원자적 교체 — 크래시/재시작 타이밍에 layout.json이 파손된 채 남아
@@ -1062,7 +1062,7 @@ class IncrementalMerger:
                 # 앞부분만으로 대조해 다른 답을 낼 수 있다
                 aligned = (list(given.slots), given.matched)
             elif len(pages) != chunk.num_pages or (
-                # 원출력을 남기지 않는 엔진(figure_only sidecar — raw_pages.json 없음)은 마커
+                # 원출력(raw_pages.json)을 남기지 않는 엔진은 마커
                 # 수만 본다. 빈 원출력을 '개수 불일치'로 세면 마커가 정확한 청크마다 정합(PDF
                 # 워커 호출 N회)이 돌고 거짓 품질 경고가 붙었다(감사 pipeline-7).
                 raw_pages and len(raw_pages) != chunk.num_pages

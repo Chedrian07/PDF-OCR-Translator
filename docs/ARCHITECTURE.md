@@ -633,10 +633,13 @@ layout/page_0001.jpg ...    # 레이아웃 박스 오버레이
 - 클라이언트 IP: `TRUSTED_PROXY_HOPS>0`이어도 `X-Forwarded-For`는 직접 연결 피어가
   `TRUSTED_PROXY_IPS`(IP·CIDR, 비우면 루프백 `127.0.0.0/8`·`::1`)에 있을 때만 믿는다. IP가
   아닌 피어(유닉스 소켓·프로세스 내 하네스)는 로컬 전송이라 믿는다. 목록 밖 피어는 헤더를
-  위조로 보고 피어 IP로 레이트리밋한다(한 번 경고 로그). uvicorn 기본 프록시 헤더 처리
-  (`FORWARDED_ALLOW_IPS`, 기본 127.0.0.1)가 이미 client를 XFF 항목으로 바꾼 요청(포트 0)은 그
-  서버가 믿은 홉으로 보고 같은 홉 수를 헤더 체인 전체에 적용한다 — `--no-proxy-headers` 여부와
-  무관하게 같은 키다. `X-Forwarded-For` 필드 줄이 여럿이면 순서대로 잇는다(RFC 9110).
+  위조로 보고 피어 IP로 레이트리밋한다(한 번 경고 로그). 이 판정만 헤더를 읽도록 Dockerfile과
+  `make dev`·`make dev-metal`은 uvicorn을 `--no-proxy-headers`로 띄운다. uvicorn 기본값은 루프백
+  피어의 헤더로 client를 먼저 바꿔, 헤더를 그대로 넘기는 같은 호스트 프록시 뒤에서는
+  `TRUSTED_PROXY_HOPS=0`이어도 요청마다 다른 키를 고를 수 있다 — uvicorn을 직접 띄울 때도 이 옵션을
+  붙인다. 옵션 없이 띄웠고 `TRUSTED_PROXY_HOPS>0`이면 서버가 이미 바꾼 요청(포트 0)을 그 서버가 믿은
+  홉으로 보고 같은 홉 수를 헤더 체인 전체에 적용하므로 키가 같다. `X-Forwarded-For` 필드 줄이
+  여럿이면 순서대로 잇는다(RFC 9110).
   레이트리밋 429의 `Retry-After`는 남은 윈도우를 올림한 초다 — 그만큼 기다리면 통과한다.
 - 같은 가드가 **`POST /render-preview`**도 묶는다: 크기 가중 비용(16 KiB당 1단위, 잡·IP
   키마다 분당 600단위)과 동시 렌더 4건. 넘으면 429 + `Retry-After`(동시 상한은 1초).
@@ -700,8 +703,10 @@ layout/page_0001.jpg ...    # 레이아웃 박스 오버레이
     "min_free_bytes": 1073741824,   // MIN_FREE_DISK_MB
     "low": false                    // true면 업로드·다시 시도가 507
   },
-  "quarantined_jobs": 0,            // 삭제 결과가 불확실해 따로 둔 작업 수
-  "skipped_jobs": 0                 // 기동할 때 읽지 못해 목록에서 뺀 작업 수
+  "quarantined_jobs": 0,            // jobs/.recovery에 옮겨 둔 작업 수 — meta.json이 없거나 깨졌거나
+                                    //  삭제 결과가 불확실한 작업 (§4)
+  "skipped_jobs": 0                 // 기동할 때 권한·I/O 오류로 읽지 못해 제자리에 두고 목록에서만
+                                    //  뺀 작업 수
 }
 ```
 
@@ -774,13 +779,14 @@ layout/page_0001.jpg ...    # 레이아웃 박스 오버레이
   "finished_at": null,              // 종료 (실행 중·프로세스가 갑자기 죽은 잡·옛 잡은 null)
   "failed_pages": [],               // 자리표시자만 남은 쪽 번호
   "retryable": false,               // 지금 POST …/retry를 받을 수 있는가
+  "rereading": false,               // 선택 — 완료된 잡의 실패 페이지를 다시 읽는 동안만 true (아래 설명)
   // ── 엔진/모델 메타 (추가 필드 — 실행 시작 시 확정, 구버전 잡은 null) ──
   "engine": "unlimited2",
   "model_id": "baidu/Unlimited-OCR-2",
   "model_revision": "c14071b5…",
   "provider": "sglang",
   "runtime": "sglang-0.5.20.dev13+g75b9b06b02",
-  "result": {                       // status=done일 때만
+  "result": {                       // status=done이거나 rereading일 때만
     "markdown_url": "/api/jobs/{id}/markdown",
     "html_url": "/api/jobs/{id}/html",
     "archive_url": "/api/jobs/{id}/archive",
@@ -797,13 +803,19 @@ layout/page_0001.jpg ...    # 레이아웃 박스 오버레이
 - `queue_position`은 **워커 큐 제출 순번(submit_seq)** 기준이다. 제출은 업로드 본문
   수신 완료 직후라 생성 순서와 어긋날 수 있어(큰 파일을 먼저 올려도 작은 파일이 먼저
   제출된다) 생성 순서 대신 실제 처리 순서를 반영한다.
+- `rereading`은 완료된 잡의 실패 페이지를 `POST …/retry`로 다시 읽는 동안만 `true`이고, 그 밖에는
+  `false`이거나 없다. 목록의 행에도 같은 뜻으로 있다. 그동안 `status`는 `queued`·`running`이지만
+  `result`가 채워져 있고, 리더·뷰어 페이지·Markdown·HTML·PDF·ZIP·Q&A는 이미 공개된 결과를 완료된 잡처럼
+  내준다. 번역 시작과 번역 다시 시도만 이유를 담은 409로 거절한다. 다시 읽기가 끝나면 새 페이지로
+  한 번에 바뀌므로, 클라이언트는 페이지 내용을 다시 받는다.
 
 ### POST /api/jobs/{id}/retry — 같은 잡 다시 변환
 - 새 잡을 만들지 않고 같은 `job_id`를 대기열에 다시 넣는다. 본문은 없다. `retryable`이 참일 때만
   받는다: `error`·`canceled`로 끝났고 원본 PDF가 남아 있거나, `done`인데 `failed_pages`가 있다.
 - `error`·`canceled`는 끝낸 청크 다음부터 잇는다. 끝낸 페이지의 기록(`resume.json`)이 지금의
   모델·리비전·DPI·구분자 설정이나 남은 파일과 맞지 않으면 1쪽부터 다시 읽는다(§4).
-- `done`은 실패한 페이지만 다시 읽어 그 자리에 넣는다. 이 실행이 실패·취소·재시작으로 끝나도 잡은
+- `done`은 실패한 페이지만 다시 읽어 그 자리에 넣는다. 그동안 상태에 `rereading: true`가 붙고 전의
+  결과를 계속 쓸 수 있다. 이 실행이 실패·취소·재시작으로 끝나도 잡은
   전의 결과로 `done`에 돌아온다.
 - 202 → `GET /api/jobs/{id}`와 같은 JSON. 404 없는 잡, 409 다시 시도할 수 없는 상태이거나 이 잡의
   번역이 실행 중. 업로드와 같은 디스크·대기열·레이트리밋 상한을 받고, 앞 실행이 아직 정리 중이면
@@ -1417,14 +1429,14 @@ auto·cpu·cuda·metal·mlx)과 엔진 이름(`unlimited2`, 테스트 전용 `fa
 | `OPENAI_MODEL` | (없음) | 번역 모델 ID. `OPENAI_BASE_URL`과 함께 있어야 번역 활성화 |
 | `TRANSLATE_MODEL` | `OPENAI_MODEL` | 번역 전용 모델 오버라이드 |
 | `TRANSLATE_API_MODE` | `auto` | `auto`\|`chat`\|`responses`. auto는 로컬 주소면 chat, 그 밖에는 responses를 먼저 쓰고 서버가 지원하지 않으면(404·405·501) 다른 쪽으로 바꾼다 |
-| `TRANSLATE_CONCURRENCY` | `8` | 잡당 동시 번역 요청 수 (1–8) |
-| `TRANSLATE_GLOBAL_CONCURRENCY` | `TRANSLATE_CONCURRENCY` | 여러 잡을 합친 프로세스 전체 실제 번역 HTTP 상한 (1–8) |
-| `TRANSLATE_TIMEOUT_S` | `180` | 응답 읽기 타임아웃(초). 연결은 `min(10초, 이 값)`으로 별도 제한. 스트리밍(chat 기본)에서는 **토큰 사이 정지 시간** 상한, 비스트리밍(responses·`TRANSLATE_STREAM=0`)에서는 대기열+생성 전체 시간 상한. 읽기 타임아웃은 1번만 다시 시도하고, 그래도 넘으면 그 유닛을 분할 래더로 넘긴다(끝내 실패하면 `timeout` 사유로 원문을 둔다) |
-| `TRANSLATE_MAX_RETRIES` | `3` | 연결 오류와 408·5xx(501·505 제외) 재시도 횟수. 429는 이 횟수에 세지 않고 따로 기다린다(§13.4) |
-| `TRANSLATE_TEMPERATURE` | `0` | `none`이면 temperature 파라미터 자체 생략 |
+| `TRANSLATE_CONCURRENCY` | `8` | 잡당 동시 번역 요청 수 (1–8, 범위 밖이면 가까운 끝값) |
+| `TRANSLATE_GLOBAL_CONCURRENCY` | `TRANSLATE_CONCURRENCY` | 여러 잡을 합친 프로세스 전체 실제 번역 HTTP 상한 (1–8, 범위 밖이면 가까운 끝값) |
+| `TRANSLATE_TIMEOUT_S` | `180` | 응답 읽기 타임아웃(초, 5보다 작으면 5). 연결은 `min(10초, 이 값)`으로 별도 제한. 스트리밍(chat 기본)에서는 **토큰 사이 정지 시간** 상한, 비스트리밍(responses·`TRANSLATE_STREAM=0`)에서는 대기열+생성 전체 시간 상한. 읽기 타임아웃은 1번만 다시 시도하고, 그래도 넘으면 그 유닛을 분할 래더로 넘긴다(끝내 실패하면 `timeout` 사유로 원문을 둔다) |
+| `TRANSLATE_MAX_RETRIES` | `3` | 연결 오류와 408·5xx(501·505 제외) 재시도 횟수. 429는 이 횟수에 세지 않고 따로 기다린다(§13.4). 음수는 0 |
+| `TRANSLATE_TEMPERATURE` | `0` | 0–2 또는 `none`(temperature 파라미터 자체 생략). 그 밖의 값이면 번역만 503 |
 | `TRANSLATE_MAX_TOKENS_PARAM` | `max_tokens` | `max_tokens`\|`max_completion_tokens`\|`none` — `none`은 잘림 2배 재시도를 끄고 경고를 남긴다(mlx_lm은 `max_tokens`가 없으면 512토큰에서 자른다) |
 | `TRANSLATE_STREAM` | `auto` | `auto`\|`1`\|`0` — auto는 chat 모드에서 SSE 스트리밍. 서버가 첫 스트리밍 요청을 400/415/422로 거부하면 비스트리밍으로 바꿔 고정한다. 스트리밍 중 취소는 소켓을 끊어 서버 생성까지 멈춘다 |
-| `TRANSLATE_MAX_RESPONSE_MB` | `32` | 번역 응답 본문 상한(MB, 1–1024) — 선언된 Content-Length와 실제로 읽은 바이트(비스트리밍 본문·SSE 스트림 모두)를 센다. 64KB 조각마다 점진 적용(압축은 풀린 크기); 잘림 뒤 2배 재시도의 상한 초과는 잡 오류가 아니라 유닛 단위 잘림 |
+| `TRANSLATE_MAX_RESPONSE_MB` | `32` | 번역 응답 본문 상한(MB, 1–1024, 범위 밖이면 번역만 503) — 선언된 Content-Length와 실제로 읽은 바이트(비스트리밍 본문·SSE 스트림 모두)를 센다. 64KB 조각마다 점진 적용(압축은 풀린 크기); 잘림 뒤 2배 재시도의 상한 초과는 잡 오류가 아니라 유닛 단위 잘림 |
 | `TRANSLATE_REASONING_STYLE` | `auto` | `TRANSLATE_REASONING`을 보낼 필드: `auto`\|`openrouter`\|`chat_template_kwargs`\|`reasoning_effort`\|`none`. auto는 base URL로 고른다 — 루프백·사설 IP·단일 라벨·`localhost`·`*.localhost`·`*.local`·`*.lan`·`*.home.arpa`·`*.internal`(`host.docker.internal`·`host.containers.internal` 포함) → `chat_template_kwargs`(`enable_thinking`), `openrouter.ai` → `openrouter`(`reasoning.enabled/effort`), `api.openai.com`·`*.api.openai.com` → `reasoning_effort`(off=`none`), 그 밖 공개 호스트 → `openrouter`(종전) (§13) |
 | `TRANSLATE_EXTRA_BODY` | (빈 값) | 모든 번역 요청 본문에 병합할 JSON 객체(4,096자 이하, 객체 값은 한 단계 병합). `model`·`messages`·`input`·`instructions`·`stream`·`stream_options`·`n`·`max_tokens`·`max_completion_tokens`·`max_output_tokens`·`store`는 덮어쓸 수 없다 |
 | `TRANSLATE_REASONING` | (미전송) | reasoning 모델 제어: `off`\|`low`\|`medium`\|`high`\|`xhigh`(`max` 없음 — Q&A의 `LLM_REASONING_EFFORT`와 다르다). 전달 필드는 `TRANSLATE_REASONING_STYLE`. reasoning 모델은 `off` 권장 — 실측 유닛당 37s→1.7s, 출력 토큰 ~1/40. effort별 요청 max_tokens: 8192/10240/20480/40960/81920 (미설정=8192) |
@@ -1436,9 +1448,9 @@ auto·cpu·cuda·metal·mlx)과 엔진 이름(`unlimited2`, 테스트 전용 `fa
 | `UPLOAD_RATE_LIMIT_PER_MIN` | `60` | 클라이언트 IP마다 60초에 접수하는 업로드·다시 시도 수 (0 이하=비활성, §5) |
 | `MAX_QUEUED_JOBS` | `100` | 시작을 기다리는 잡 수 상한 — 차면 503 `Retry-After: 30`. 실행 중인 잡은 세지 않는다 (0 이하=비활성) |
 | `MIN_FREE_DISK_MB` | `1024` | `DATA_DIR` 디스크의 여유가 이보다 적으면 업로드·다시 시도를 507로 거절한다 (0 이하=비활성) |
-| `TRUSTED_PROXY_HOPS` | `0` | 앱 앞단의 **신뢰 프록시 홉 수**. `0`=`X-Forwarded-For` 완전 무시(기본, 위조 방어). 리버스 프록시 뒤에 둘 때만 홉 수를 넣는다 — 그렇지 않으면 위 레이트리밋 키가 프록시 IP 하나로 붕괴한다. 정수가 아니면 경고 후 `0` (§5·§14) |
+| `TRUSTED_PROXY_HOPS` | `0` | 앱 앞단의 **신뢰 프록시 홉 수**. `0`=`X-Forwarded-For` 완전 무시(기본, 위조 방어). uvicorn을 직접 띄우면 `--no-proxy-headers`도 붙인다. 리버스 프록시 뒤에 둘 때만 홉 수를 넣는다 — 그렇지 않으면 위 레이트리밋 키가 프록시 IP 하나로 붕괴한다. 정수가 아니면 경고 후 `0` (§5·§14) |
 | `TRUSTED_PROXY_IPS` | (빈 값 = 루프백) | `X-Forwarded-For`를 믿을 직접 연결 피어의 IP·CIDR 목록(콤마). `TRUSTED_PROXY_HOPS>0`일 때만 쓰인다. 목록 밖 피어의 헤더는 위조로 보고 피어 IP로 레이트리밋(한 번 경고). IP가 아닌 피어(유닉스 소켓)는 로컬이라 믿는다. Docker: 호스트 프록시가 게시 포트로 붙으면 브리지 게이트웨이(예: `172.17.0.1`) (§5) |
-| `TRUSTED_ORIGINS` | (빈 값) | 상태를 바꾸는 요청을 더 받을 출처 목록(콤마, 예: `https://ocr.example.com`). 프록시가 `Host`를 바꿔 정상 접속까지 403이 될 때 쓴다 (§14). 잘못된 항목은 기동 실패 |
+| `TRUSTED_ORIGINS` | (빈 값) | 상태를 바꾸는 요청을 더 받을 출처 목록(콤마, 예: `https://ocr.example.com`). 프록시가 `Host`를 바꿔 정상 접속까지 403이 될 때 쓴다 (§14). 와일드카드(`*`)를 포함해 잘못된 항목은 기동 실패 |
 | `PDF_EXPORT_MAX_CONCURRENT` | `2` | 서로 다른 잡의 PDF 빌드·래스터 **프로세스 전역** 동시 실행 상한이자 **export 워커 프로세스 수** — 빌드 N개가 실제로 병렬이다(§18). 예열은 N-1개 슬롯만 쓰므로 `1`이면 예열하지 않는다. `0` 이하=슬롯 상한 비활성(워커는 최대 min(8, CPU)개). 캐시 적중 경로는 슬롯을 잡지 않는다 (§5 `/pdf`) |
 | `PDF_EXPORT_QUEUE_TIMEOUT_S` | `30` | 위 슬롯 대기 상한(초) — 초과 시 매달리는 대신 503 + `Retry-After` |
 | `OCR_FIDELITY_THRESHOLD` | `0.70` | 페이지 OCR 충실도 게이트 임계값. 원본 PDF 텍스트 레이어와 대조해 이 값 미만인 페이지만 단독 재실행하고, 영역 재처리 결과를 채택할지도 이 값으로 정한다. `0` 이하=비활성. 텍스트 레이어가 없으면 점수 대신 이미지의 글자 줄을 본다 (§4 충실도 게이트) |
@@ -1488,10 +1500,16 @@ auto·cpu·cuda·metal·mlx)과 엔진 이름(`unlimited2`, 테스트 전용 `fa
 - **기동 시 검증**: 숫자 노브는 `Settings.from_env()`에서 검증한다. 정수·숫자가 아니거나
   위 표의 범위 밖이면(NaN·무한대 포함) 변수명과 값을 담은 `ValueError`로 **기동 시**
   실패한다 — 예전에는 기동은 되고 나중에 모든 업로드·페이지가 실패해 요청 쪽 문제로
-  보였다(`RENDER_DPI=600` → dpi 없는 업로드 전부 400). 빈 값은 미설정과 같다(compose가 선택 키를 빈 문자열로 넘긴다). 예외: 남용 방어
+  보였다(`RENDER_DPI=600` → dpi 없는 업로드 전부 400). 빈 값은 미설정과 같다(compose가 선택 키를 빈 문자열로 넘긴다). 예외 1: 남용 방어
   7종(`QA_*`·`TRANSLATE_RATE_LIMIT_PER_MIN`·`TRANSLATE_MAX_ACTIVE`·`UPLOAD_RATE_LIMIT_PER_MIN`·
   `MAX_QUEUED_JOBS`·`MIN_FREE_DISK_MB`)은 오타를 경고 후
-  기본값으로 강등한다 — 운영 중 방어 설정 실수가 기동 실패·500이 되면 안 된다.
+  기본값으로 강등한다 — 운영 중 방어 설정 실수가 기동 실패·500이 되면 안 된다. 예외 2: 번역 설정은
+  기동을 막지 않는다. 범위 밖의 `TRANSLATE_CONCURRENCY`·`TRANSLATE_GLOBAL_CONCURRENCY`는 1–8로,
+  `TRANSLATE_TIMEOUT_S`는 5 이상으로, `TRANSLATE_MAX_RETRIES`는 0 이상으로 **경고 없이 보정**한다.
+  범위 밖의 `TRANSLATE_MAX_RESPONSE_MB`·`TRANSLATE_TEMPERATURE`와 숫자가 아닌 값은 health의
+  `translate_available: false`와 `POST /translate`의 503(사유 포함)으로 드러난다 — 다만
+  `TRANSLATE_GLOBAL_CONCURRENCY`는 정수가 아니면 기동이 실패한다. 예외 3: (cuda)
+  `OCR_SIDECAR_MAX_RESPONSE_MB`와 `OCR_SIDECAR_MODEL_WAIT_S`는 표에 적은 최솟값으로 보정한다.
 - **로컬 `.env` 로딩** (`load_dotenv_file`): 로컬(uv) 실행은 `.env`를 읽어 줄 주체가 없어
   `Settings.from_env()`가 직접 읽는다. 실행 cwd → 저장소 루트 순서로 처음 찾은 `.env`
   **하나만** 읽고, 이미 설정된 환경변수(셸·compose 주입)는 덮지 않는다. 저장소 밖
@@ -2414,12 +2432,14 @@ translations/{lang}/runs/{run_id}/ 실행 하나의 산출물 — 게시된 뒤�
   테스트는 conftest가 테스트 프로세스의 기본 화이트리스트에만 `testserver`를 추가한다.
 - **다른 사이트의 요청 차단** (`cross_site.CrossSiteRequestMiddleware`): 인증이 없으면 사용자가 같은
   브라우저로 연 다른 웹페이지가 업로드·삭제·유료 번역을 시킬 수 있다. `POST`·`PUT`·`PATCH`·`DELETE`는
-  본문을 읽기 전에 헤더로 판정해 거절하면 403이다.
+  본문을 읽기 전에 헤더로 판정해 거절하면 403이다. 아직 보내던 쪽이 연결 리셋으로 안내를 잃지 않도록
+  남은 본문은 저장하지 않고 버린 뒤 연결을 닫는다 — 최대 128 MiB·30초이고, 넘으면 바로 끊는다.
   - `Sec-Fetch-Site`가 `cross-site`면 거절하고 `same-origin`·`none`이면 허용한다.
   - `same-site`이거나 이 헤더가 없으면(평문 HTTP의 LAN 주소) `Origin`이 요청의 `Host`와 포트까지 같거나
     `TRUSTED_ORIGINS`에 있어야 한다. `Origin: null`은 거절한다.
   - 두 헤더가 모두 없으면 브라우저가 아니므로 허용한다(curl·스크립트).
   - 원래 Host를 넘기지 않는 리버스 프록시 뒤에서는 접속 주소를 `TRUSTED_ORIGINS`에 넣는다(§7).
+    와일드카드는 받지 않는다.
   - GET과 SSE는 판정하지 않는다. 인증을 대신하지 않는다.
 - **비용 남용 방어**: 인증이 없는 대신 유료 경로(`/qa`·`/translate`)에 잡·IP 단위
   레이트리밋과 동시 실행 상한을 두고 초과분을 429 + `Retry-After`로 거절한다 (§5).
@@ -2595,7 +2615,8 @@ translations/{lang}/runs/{run_id}/ 실행 하나의 산출물 — 게시된 뒤�
   캐시). 메타데이터가 없거나 손상된 `j_<12hex>` 디렉터리는 지우지 않고 `jobs/.recovery`로 옮긴다.
   health의 `quarantined_jobs`가 그 수다(§4).
 - **더 엄격한 기동 검증**: 범위 밖 숫자 노브(예: `PAGES_PER_CHUNK=0`·
-  음수 `JOB_TTL_DAYS`)는 예전처럼 조용히 보정되지 않고 기동 시 실패한다(§7).
+  음수 `JOB_TTL_DAYS`)는 예전처럼 조용히 보정되지 않고 기동 시 실패한다. 번역 동시성·타임아웃·재시도
+  횟수처럼 계속 보정하는 설정은 §7에 있다.
 
 ## 16. textlayer 엔진 (Localight 통합)
 
@@ -2679,6 +2700,8 @@ UI가 서버(oMLX·LM Studio·mlx_lm.server)를 켜고 `LLM_LOCAL_OPENAI_BASE_UR
     않는다.
 - **local-openai 전용 키**: `LLM_LOCAL_OPENAI_API_KEY`만 보낸다. 번역 `OPENAI_API_KEY`나 Q&A
   `LLM_OPENAI_API_KEY`로 폴백하면 그 키가 로컬 서버 로그 등으로 샌다.
+- **오류 문구의 키 가림**: `/qa`의 503에는 업스트림 오류 문구가 실린다. 서버·게이트웨이가 받은 키를
+  오류에 되울려도 설정된 키 원문은 `<redacted>`로 바꾼다(6자 이상일 때 — 번역 클라이언트와 같다).
 - **Q&A 전용 키 (`LLM_OPENAI_API_KEY`) — 번역 키와 분리, 폴백 없음**:
   `LLM_OPENAI_BASE_URL`이 공식 `api.openai.com`으로 고정돼 있으므로, OpenRouter·로컬
   게이트웨이용 `OPENAI_API_KEY`를 폴백으로 재사용하면 **그 키가 제3자에게 전송된다**

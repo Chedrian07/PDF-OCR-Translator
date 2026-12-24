@@ -87,6 +87,63 @@ def test_title_levels_reach_markdown_html_outline_and_archive(client, monkeypatc
     ]
 
 
+@pytest.mark.parametrize("mode", ["multi", "per_page"])
+def test_outline_uses_the_same_levels_as_the_markdown(client, monkeypatch, mode):
+    job_id = run_job(client, monkeypatch, ["".join([
+        block("title<LEVEL1>", "Part one"), block("title<LEVEL2>", "Section"),
+        block("figure", box="100, 100, 300, 400"), block("title", "No level"),
+        block("title<LEVEL3>", "Detail"), block("title<LEVEL1>", "Part two"),
+    ])], mode)
+    markdown = client.get(f"/api/jobs/{job_id}/markdown").text
+    expected = [(len(marks), text) for marks, text in HEADING.findall(markdown)]
+    assert [level for level, _ in expected] == [1, 2, 2, 3, 1]
+    outline = client.get(f"/api/jobs/{job_id}/outline").json()["items"]
+    assert [(item["level"], item["text"]) for item in outline] == expected
+
+
+def test_outline_of_a_job_without_levels_goes_by_font_size(client, monkeypatch):
+    """깊이가 없는 옛 결과 — 첫 제목은 1단계, 나머지는 글자 크기로 가른다."""
+    job_id = run_job(client, monkeypatch, ["\n".join(
+        f"<|det|>title [10, 10, 900, 60]<|/det|>{text}" for text in ("First", "Large", "Small")
+    )])
+    path = client.app.state.store.get(job_id).dir / "layout.json"
+    layout = json.loads(path.read_text())
+    assert not any("level" in b for page in layout for b in page["blocks"])
+    for b, size in zip(layout[0]["blocks"], (1.0, 2.5, 1.5), strict=True):
+        b["fs"] = size
+    path.write_text(json.dumps(layout))
+    outline = client.get(f"/api/jobs/{job_id}/outline").json()["items"]
+    assert [item["level"] for item in outline] == [1, 2, 3]
+
+
+def test_a_page_read_again_brings_its_own_levels(tmp_path):
+    """한 쪽을 새 결과로 바꾸면 그 쪽의 깊이만 바뀌고, 제목 수가 안 맞는 기록은 쓰지 않는다."""
+    image = Image.new("RGB", (10, 10))
+    merger = IncrementalMerger(tmp_path / "job", SEP)
+    pages = [block("title<LEVEL1>", "One"), block("title<LEVEL3>", "Two") + block("title", "Bare")]
+    merger.add_chunk(ChunkResult(tmp_path / "multi", 1, 2, save_results_multi(
+        "".join("<PAGE>" + page for page in pages), [image] * 2, str(tmp_path / "multi"),
+    )))
+
+    def levels() -> list[list]:
+        return [[b.get("level") for b in page["blocks"]] for page in merger.layout_pages]
+
+    def read_again(raw: str) -> ChunkResult:
+        out = tmp_path / "again"
+        return ChunkResult(out, 1, 1, save_results_single(raw, image, str(out)), single=True)
+
+    assert levels() == [[1], [3, 2]]
+    merger.replace_page(1, read_again(block("title<LEVEL4>", "One")))
+    assert levels() == [[4], [3, 2]]
+    again = read_again(block("title<LEVEL5>", "One"))
+    (tmp_path / "again" / "title_levels.json").write_text("[[1, 2]]")
+    merger.replace_page(1, again)
+    assert levels() == [[None], [3, 2]]
+    merger.replace_page(1, read_again("<|det|>title [10, 10, 900, 60]<|/det|>One"))
+    assert levels() == [[None], [3, 2]]
+    assert not (tmp_path / "again" / "title_levels.json").exists()
+
+
 def test_level_stays_out_of_raw_pages_and_the_live_stream(tmp_path):
     raw = block("title<LEVEL3>", "Deep") + block("text", "body")
     save_results_multi("<PAGE>" + raw, [Image.new("RGB", (10, 10))], str(tmp_path))

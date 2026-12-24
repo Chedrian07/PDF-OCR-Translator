@@ -50,10 +50,7 @@ class MockOpenAIResponsesRouter:
 app = create_app()
 app.state.llm_router = MockOpenAIResponsesRouter()
 
-# The ordinary Korean fixture has zero eligible English sentences. Keep it for
-# the no-target tests, and give the browser translation path one real unit.
+# 기본 데모 출력은 전부 한국어라 번역이 화면·PDF에 닿았는지 볼 수 없다. 1쪽만 영어
+# (sample/sample.pdf 1쪽과 같은 글)로 내고, 2쪽부터는 "번역할 문장 없음" 경우로 남긴다.
 if app.state.engine.name == "fake":
-    app.state.engine.page_template += (
-        "\n\nThis document validates PDF to Markdown conversion, "
-        "including embedded figure extraction and table structure."
-    )
+    app.state.engine.english_pages = frozenset({"page_0001"})

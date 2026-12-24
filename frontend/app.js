@@ -46,7 +46,8 @@ import {
   applyReaderZoom, cancelReaderJump, captureReaderSelection, copyReaderNotes,
   downloadPdfWithReport, exportReaderNotes,
   highlightReaderSelection, onReaderNotesStorage, onReaderPaneScroll, onReaderRailScroll,
-  onReaderStackError, onReaderStackLoad, openReaderQa, previewReaderBlock, readerIsActive, readerTotal,
+  onReaderStackError, onReaderStackLoad, onSelectionChange, onSelectionMouse, openReaderQa,
+  previewReaderBlock, readerIsActive, readerTotal,
   readerViewportFocus, readerZoomBy, remeasureReaderWithAnchor, renderReaderPage,
   saveReaderCitation, setReaderActiveBlock, setReaderPage, setReaderSync,
 } from './js/reader.js';
@@ -263,6 +264,9 @@ function init() {
   el.readerTranslateBtn.addEventListener('click', startTranslate); // 기존 번역 시작 경로에 위임
   el.readerContent.addEventListener('mouseup', captureReaderSelection);
   el.readerContent.addEventListener('keyup', captureReaderSelection);
+  document.addEventListener('selectionchange', onSelectionChange);
+  document.addEventListener('mousedown', onSelectionMouse, true);
+  document.addEventListener('mouseup', onSelectionMouse, true);
   el.readerContent.addEventListener('click', (ev) => {
     const block = ev.target.closest && ev.target.closest('[data-block-id]');
     if (!block || !el.readerContent.contains(block)) return;

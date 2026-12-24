@@ -150,6 +150,19 @@ def test_check_mark_read_as_text_is_not_printed_beside_the_live_box(tmp_path):
     assert "☑" not in exported[0].get_text()
 
 
+def test_bullet_beside_a_text_field_is_not_taken_for_a_check_mark(tmp_path):
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((78, 150), "* Delivery address", fontsize=11)
+    _field(page, "count", (50, 138, 74, 154))
+    result, exported = _build(tmp_path, _reopened(doc), [
+        ("text", (60, 139, 180, 153), "■ Delivery address", "■ 배송 주소"),
+    ])
+
+    assert (result.replaced, result.kept) == (1, 0), result.report()
+    assert "■" in exported[0].get_text()
+
+
 @pytest.mark.parametrize("rotation", [0, 90])
 @pytest.mark.parametrize("label, translated", [("도시", True), ("현재 거주하고 있는 도시의 이름", False)])
 def test_label_on_the_line_under_its_field(tmp_path, label, translated, rotation):

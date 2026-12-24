@@ -3371,6 +3371,8 @@ def _subtract_rect(fitz, rect, hole) -> list:
 # 자리(예: 캡션 덮개가 그림 bbox 옆으로 삐져나온 1.6pt 띠)라 블록 자신의 글자가 아니라
 # 이웃의 가장자리 픽셀(눈금 라벨 끝 등)만 지운다.
 _RASTER_ERASE_MIN_PIECE_PT = 2 * _RASTER_ERASE_PAD_PT + 0.01
+# apply_redactions는 채움과 같은 색의 1pt 테두리도 그어, 덮개가 사방으로 이만큼 번진다.
+_REDACT_FILL_SPREAD_PT = 0.5
 # 스캔에 인쇄된 상자의 테두리가 그 위의 양식 필드보다 바깥에 놓이는 거리.
 _FIELD_BORDER_PT = 1.5
 
@@ -3412,7 +3414,8 @@ def _raster_erase_regions(ctx: _PageContext, targets) -> tuple[list, list, set[i
     바탕색은 덮을 영역에서 고르되, 기운 표의 셀은 잘게 나뉜 조각마다 글자색이 골라지거나
     조각끼리 색이 달라지지 않게 셀 전체에서 하나를 고른다. 표 셀의 `source_rect`는
     셀 사각형이 아니라 그 셀 글자 잉크의 상자다(raster_tables) — 괘선과 이웃 셀 글자를
-    덮지 않으므로 여유를 더하지 않는다.
+    덮지 않으므로 여유를 더하지 않는다. 괘선 바로 앞에서 멈추도록 잰 상자라, 그려질 때
+    번지는 만큼 줄여 낸다. 줄이지 않으면 디센더 아래의 가는 괘선이 지워진다.
 
     OCR bbox는 0–999 격자라 캡션과 그림, 문단과 수식 상자가 몇 pt씩 겹친다. 덮개가 그
     겹침까지 덮으면 이웃 그림의 축 라벨·남는 수식·참고문헌 줄 픽셀이 지워졌다(감사
@@ -3492,7 +3495,8 @@ def _raster_erase_regions(ctx: _PageContext, targets) -> tuple[list, list, set[i
             if key in seen:
                 continue
             seen.add(key)
-            regions.append(piece)
+            spread = _REDACT_FILL_SPREAD_PT if target.kind == "table" else 0.0
+            regions.append(piece + (spread, spread, -spread, -spread))
             samples.append(target.source_rect if sliced else piece)
     return regions, samples, uncovered
 

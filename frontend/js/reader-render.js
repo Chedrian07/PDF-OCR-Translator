@@ -12,7 +12,8 @@ import {
 import { loadReaderAlignmentWindow } from './reader-alignment.js';
 import {
   resyncRailToSource, measureReaderBands, scheduleReaderMeasure, readerScrollBehavior, quietPane,
-  quietRail, scrollReaderToPage, setReaderPage, observeReaderResize,
+  quietRail, scrollReaderToPage, setReaderPage, observeReaderResize, readerViewportFocus,
+  remeasureReaderWithAnchor,
 } from './reader-scroll.js';
 import {
   updateReaderResearchTools, clearReaderSelection, dropReaderSelectionIn, applyStoredHighlights,
@@ -550,7 +551,10 @@ export function renderReaderDocument() {
   hydrateReaderPages();
   observeReaderResize();
   renderReaderPage();
-  if (builtStack || builtRail) {
+  const focus = !builtStack && builtRail && state.readerSync ? readerViewportFocus() : null;
+  if (focus && focus.page === state.readerPage) {
+    remeasureReaderWithAnchor(focus); // 원문 면은 그대로다 — 보던 자리에 새 본문을 맞춘다
+  } else if (builtStack || builtRail) {
     requestAnimationFrame(() => {
       measureReaderBands();
       scrollReaderToPage(state.readerPage, 'auto');

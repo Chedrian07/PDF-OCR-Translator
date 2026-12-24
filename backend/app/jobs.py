@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import errno
 import json
 import logging
 import os
@@ -33,6 +35,9 @@ logger = logging.getLogger(__name__)
 _META_NAME = "meta.json"
 _UNCERTAIN_DELETE = ".delete-uncertain"
 _DELETE_PENDING = ".delete-pending-"
+# 빈 공간이 없을 때의 삭제 표식 — 잡 디렉터리 안에서 meta.json의 이름만 이것으로 바꾼다.
+_DELETED_IN_PLACE = ".deleted"
+_NO_SPACE = (errno.ENOSPC, errno.EDQUOT)
 _EVENT_QUEUE_MAX = 2000
 # EventSource 최초 연결·자동 재연결 전에 생성된 OCR 토큰을 복구한다. 페이지별
 # decoded 문자 상한(16,384) × 최대 200페이지보다 넉넉하고, 단일 OCR 워커라
@@ -505,7 +510,43 @@ class JobStore:
             logger.warning("삭제 표식 동기화 재시도: %s", job_id)
             storage.sync_directory(path.parent)
 
-    def _commit_delete(self, job_id: str) -> None:
+    def _commit_delete(self, job: Job) -> None:
+        try:
+            self._write_delete_markers(job.id)
+        except OSError as exc:
+            if exc.errno not in _NO_SPACE:
+                raise
+            logger.warning("빈 공간이 없어 새 파일 없이 삭제를 기록합니다: %s", job.id)
+            self._mark_deleted_in_place(job.dir)
+
+    @staticmethod
+    def _mark_deleted_in_place(path: Path) -> None:
+        """새 데이터 블록이 필요 없는 삭제 기록 — 꽉 찬 디스크에서도 지워서 공간을 되찾게 한다.
+
+        디렉터리 자체는 옮기지 않는다. 늦게 끝나는 워커가 아직 그 경로에 쓴다. 항목이 많은
+        jobs/에 새 이름을 넣으면 디렉터리 블록이 더 필요할 수도 있다."""
+        meta, marker = path / _META_NAME, path / _DELETED_IN_PLACE
+        meta.rename(marker)
+        try:
+            storage.sync_directory(path)
+        except OSError:
+            try:
+                marker.rename(meta)
+                storage.sync_directory(path)
+            except OSError as exc:
+                raise DeleteUncertainError(path.name) from exc
+            raise
+
+    @staticmethod
+    def _deleted_in_place(path: Path) -> bool:
+        """meta.json이 없는 잡 디렉터리가 지우다 만 것인가 — 내용까지 맞는 표식만 믿는다."""
+        try:
+            record = json.loads((path / _DELETED_IN_PLACE).read_bytes())
+        except (FileNotFoundError, ValueError, RecursionError):
+            return False
+        return isinstance(record, dict) and record.get("id") == path.name
+
+    def _write_delete_markers(self, job_id: str) -> None:
         """삭제 표식과 별개로, 미확정인 동안 원본을 보호하는 표식을 유지한다."""
         guard = self._delete_guard(job_id)
         marker = self._tombstone(job_id)
@@ -542,7 +583,7 @@ class JobStore:
             if self._jobs.get(job.id, job) is not job:
                 raise KeyError(job.id)
             try:
-                self._commit_delete(job.id)
+                self._commit_delete(job)
             except DeleteUncertainError:
                 job.delete_uncertain = job.delete_requested = True
                 self._jobs.pop(job.id, None)
@@ -556,9 +597,24 @@ class JobStore:
             job.delete_requested = True
             self._jobs.pop(job.id, None)
 
+    def _empty_in_place(self, path: Path) -> None:
+        """안쪽 표식만 남기고 비운다 — 도중에 멈춰도 다음 시작이 표식을 보고 이어서 지운다."""
+        for entry in path.iterdir():
+            if entry.name == _DELETED_IN_PLACE:
+                continue
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry)
+            else:
+                entry.unlink(missing_ok=True)
+        # 되찾은 공간에 바깥 표식을 남겨, 안쪽 표식이 사라진 뒤의 마지막 단계까지 보호한다.
+        with contextlib.suppress(OSError):
+            self._write_delete_record(self._tombstone(path.name), path.name)
+
     def _purge(self, path: Path) -> None:
         try:
             if path.exists():
+                if (path / _DELETED_IN_PLACE).exists():
+                    self._empty_in_place(path)
                 shutil.rmtree(path)
             storage.sync_directory(self.jobs_dir)
             self._tombstone(path.name).unlink(missing_ok=True)
@@ -727,8 +783,11 @@ class JobStore:
                     started_at=m.get("started_at"), finished_at=m.get("finished_at"),
                     legacy_warnings=legacy_warnings,
                 )
-            except (OSError, ValueError, KeyError, TypeError, OverflowError):
-                self._quarantine(d)
+            except (OSError, ValueError, KeyError, TypeError, OverflowError) as exc:
+                if isinstance(exc, FileNotFoundError) and self._deleted_in_place(d):
+                    self._purge(d)
+                else:
+                    self._quarantine(d)
                 continue
             try:
                 if job.page_separator is None and default_page_separator is not None:

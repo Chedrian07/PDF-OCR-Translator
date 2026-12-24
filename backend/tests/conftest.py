@@ -93,12 +93,18 @@ def _fresh_pdf_export_slots(monkeypatch):
         derived._PDF_EXPORT_SLOTS_SIZE = 0
         derived._WARM_SLOTS = None
         derived._WARM_SLOTS_SIZE = 0
+    derived._WARM_QUEUE.clear()
     before = _prewarm_threads()
     yield
-    started = _prewarm_threads() - before
     deadline = time.monotonic() + _PREWARM_JOIN_TIMEOUT_S
-    for thread in started:
-        thread.join(max(0.0, deadline - time.monotonic()))
+    # 끝나는 예열이 줄 선 다음 예열을 띄울 수 있다 — 줄을 비우고 더 뜨지 않을 때까지 거둔다.
+    while started := _prewarm_threads() - before:
+        derived._WARM_QUEUE.clear()
+        for thread in started:
+            thread.join(max(0.0, deadline - time.monotonic()))
+        if time.monotonic() >= deadline:
+            break
+    derived._WARM_QUEUE.clear()
     stuck = sorted(t.name for t in started if t.is_alive())
     if stuck:
         pytest.fail(

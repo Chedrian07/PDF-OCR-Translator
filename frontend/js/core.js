@@ -9,7 +9,11 @@ import {
 
 export const PAGE_MARKER = '<PAGE>';
 // literals whose partial prefix at a chunk boundary must be held back
-export const MARKER_LITERALS = ['<PAGE>', '<|ref|>', '<|/ref|>', '<|det|>', '<|/det|>'];
+export const MARKER_LITERALS = ['<PAGE>', '<|ref|>', '<|/ref|>', '<|det|>', '<|/det|>', '<|grounding|>'];
+const MARKER_PREFIX_MAX = Math.max(...MARKER_LITERALS.map((mk) => mk.length)) - 1;
+// 모델이 구조를 표시하는 제어 태그. 다른 <|…|>(<|im_start|> 등)는 LLM 논문·매뉴얼이 설명하는
+// 본문이라 결과에 남는다 — 저장되는 결과의 규칙(backend/app/pipeline/layout.py CONTROL_TAG)과 같다.
+const CONTROL_TAG = /<\|(?:\/?ref|\/?det|grounding)\|>/g;
 export const IMAGE_BLOCK = '> 🖼 그림 감지됨';
 // noise labels dropped from the reading-view preview
 export const DROP_LABELS = new Set(['page_number', 'header', 'footer', 'footnote']);
@@ -45,12 +49,8 @@ export function incompleteTailIndex(s, cap) {
   const lastDet = s.lastIndexOf('<|det|>');
   if (lastDet !== -1 && s.indexOf('<|/det|>', lastDet + 7) === -1) cut = Math.min(cut, lastDet);
 
-  // an unterminated special token: "<|" with no "|>" after it
-  const lastPipe = s.lastIndexOf('<|');
-  if (lastPipe !== -1 && s.indexOf('|>', lastPipe + 2) === -1) cut = Math.min(cut, lastPipe);
-
   // a partial literal prefix at the very tail (e.g. "<PA", "<|de", "<|/re")
-  for (let k = Math.min(7, n); k > 0; k -= 1) {
+  for (let k = Math.min(MARKER_PREFIX_MAX, n); k > 0; k -= 1) {
     const tail = s.slice(n - k);
     let isPrefix = false;
     for (const mk of MARKER_LITERALS) {
@@ -206,7 +206,7 @@ export function structurePreview(raw, final) {
     const key = normalizeLabel(label);
     if (DROP_LABELS.has(key)) return;
     if (key === 'image') { parts.push(IMAGE_BLOCK); return; }
-    const body = String(text).replace(/<\|[^|>]{0,64}\|>/g, '').trim(); // strip stray specials
+    const body = String(text).replace(CONTROL_TAG, '').trim(); // strip stray control tags
     if (!body) return;
     if (key === 'title') parts.push('## ' + body.replace(/\s*\n+\s*/g, ' '));
     else parts.push(body); // text / table(raw html) / equation(LaTeX literal) / unknown

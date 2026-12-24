@@ -999,7 +999,7 @@ button.chip { appearance: none; font-family: inherit; cursor: pointer; }
 .tp-track.indeterminate .tp-fill { width: 40%; animation: indet 1.3s ease-in-out infinite; }
 .tp-cancel { color: var(--text-subtle); }
 .tp-cancel:hover { color: var(--danger); background: var(--danger-weak); }
-.tp-cancel:disabled { opacity: 0.5; cursor: default; }
+.tp-cancel[aria-disabled="true"] { opacity: 0.5; cursor: default; }
 
 /* 직전 번역 실패 사유 칩 — 전문은 title (JS가 채우고 표시/숨김) */
 .translate-error {

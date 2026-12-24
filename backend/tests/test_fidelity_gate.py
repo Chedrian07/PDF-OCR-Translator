@@ -1312,13 +1312,17 @@ def _distinct_pdf(pages: int, short=(), scanned=()) -> bytes:
 
 
 class ShiftingEngine(PageDroppingEngine):
-    """첫 청크에서 2쪽을 건너뛰고 7쪽을 둘로 나눈다. figure=True면 쪽마다 그림이 하나 있다.
+    """첫 청크에서 2쪽을 건너뛰고 7쪽을 둘로 나눈다(order로 바꿀 수 있다: 쪽 또는 쪽의
+    (시작, 끝) 비율 조각을 모델이 낸 순서대로). figure=True면 쪽마다 그림이 하나 있다.
 
-    short의 쪽은 본문이 짧다(점수를 매기기에는 모자란 글자 수)."""
+    short의 쪽은 본문이 짧다(점수를 매기기에는 모자란 글자 수). keep의 쪽은 앞부분만 남고,
+    shift를 따로 켜지 않으면 밀리지 않는다."""
 
-    def __init__(self, *, figure=False, keep=None, short=(), **kwargs):
+    def __init__(self, *, figure=False, keep=None, short=(), shift=None, order=None, **kwargs):
         super().__init__(**kwargs)
+        self.order = order or [1, 3, 4, 5, 6, (7, 0, 0.5), (7, 0.5, 1), 8]
         self.figure, self.keep, self.short = figure, keep, short
+        self.shift = keep is None if shift is None else shift
 
     def _emit(self, out_dir, body, name, box=(100, 770, 403, 926)):
         raw = f"<|det|>text [60, 60, 930, 700]<|/det|>{body}"
@@ -1335,9 +1339,12 @@ class ShiftingEngine(PageDroppingEngine):
         texts = [_page_text(self._page_of(p), self.short) for p in image_paths]
         if self.keep is not None:
             texts = [t[: int(len(t) * self.keep.get(n, 1.0))] for n, t in enumerate(texts, 1)]
-        elif self._page_of(image_paths[0]) == 1:
-            half = len(texts[6]) // 2
-            texts = [texts[0], *texts[2:6], texts[6][:half], texts[6][half:], texts[7]]
+        if self.shift and self._page_of(image_paths[0]) == 1:
+            whole, texts = texts, []
+            for item in self.order:
+                page, start, end = item if isinstance(item, tuple) else (item, 0, 1)
+                text = whole[page - 1]
+                texts.append(text[int(len(text) * start):int(len(text) * end)])
         parts = [
             self._emit(out_dir, text, f"page_{k}_0.jpg") for k, text in enumerate(texts)
         ]
@@ -1409,6 +1416,58 @@ def test_a_scan_inside_a_shift_is_not_glued_to_a_neighbour(tmp_path, short):
     job, _events, held = _shifted(tmp_path, engine, 8, scanned=[3])
 
     assert held[0] == _page_text(1, short).replace(" ", "")
+    assert not any("제자리로 옮겼습니다" in n for n in job.notices), job.notices
+
+
+@pytest.mark.parametrize("short, keep", [
+    (set(), None),
+    ({8}, None),
+    # 앞쪽이 글자를 잃었으면 남의 글을 붙여도 점수가 우연히 조금 오른다
+    ({8}, {7: 0.8}),
+])
+def test_a_scan_after_the_split_page_keeps_its_text(tmp_path, short, keep):
+    """둘로 나뉜 쪽 바로 뒤의 스캔은 이미 제자리다 — 앞쪽에 덧붙이고 비우지 않는다."""
+    engine = ShiftingEngine(short=short, keep=keep, shift=True)
+    job, _events, held = _shifted(tmp_path, engine, 8, scanned=[8])
+
+    seventh = _page_text(7)[: int(len(_page_text(7)) * (keep or {}).get(7, 1.0))]
+    assert held[6] == seventh.replace(" ", "")
+    assert held[7] == _page_text(8, short).replace(" ", "")
+    assert engine.single_calls == [2]
+    assert job.warnings == []
+    assert "2–7페이지: 본문이 이웃 쪽의 자리에" in job.notices[0], job.notices
+
+
+def test_a_part_on_the_place_of_a_scan_still_moves_to_its_page(tmp_path):
+    """건너뛴 스캔의 자리에 앞쪽의 조각이 있으면, 다음 스캔의 본문이 함께 묶여도 제자리로 간다."""
+    parts = [(5, 0, 0.4), (5, 0.4, 0.7), (5, 0.7, 1)]
+    engine = ShiftingEngine(order=[1, 3, 4, *parts, 7, 8])
+    job, _events, held = _shifted(tmp_path, engine, 8, scanned=[6, 7])
+
+    assert held == [_page_text(n).replace(" ", "") for n in range(1, 9)]
+    assert engine.single_calls == [2, 6]  # 모델이 건너뛴 쪽만 다시 읽는다
+    assert job.warnings == []
+    assert "2–6페이지: 본문이 이웃 쪽의 자리에" in job.notices[0], job.notices
+
+
+def test_a_stray_part_does_not_push_a_short_page_out_of_its_place(tmp_path):
+    """짧은 쪽의 본문이 제자리로 가는 길이면, 그 자리에 있던 남의 조각이 자리를 지키지 않는다."""
+    engine = ShiftingEngine(short={6}, order=[1, 2, 3, 4, (5, 0, 0.65), (8, 0, 0.5), 6, 7])
+    job, _events, held = _shifted(tmp_path, engine, 8)
+
+    assert held[5:] == [_page_text(n, {6}).replace(" ", "") for n in (6, 7, 8)]
+    assert engine.single_calls == [8]
+    assert "5–8페이지: 본문이 이웃 쪽의 자리에" in job.notices[0], job.notices
+
+
+def test_one_scored_page_does_not_move_a_chunk(tmp_path):
+    """점수로 확인된 쪽이 하나뿐이면 점수가 없는 이웃 쪽들까지 따라 옮기지 않는다."""
+    short = {2, 3, 4, 5, 6}
+    engine = ShiftingEngine(short=short, keep={8: 0.4}, shift=True)
+    job, _events, held = _shifted(tmp_path, engine, 8)
+
+    assert engine.single_calls == [7, 8]  # 점수가 낮은 두 쪽 — 옮겨서 나아지는 쪽은 7쪽뿐이다
+    assert held[1:5] == [_page_text(n, short).replace(" ", "") for n in range(3, 7)]
     assert not any("제자리로 옮겼습니다" in n for n in job.notices), job.notices
 
 

@@ -341,6 +341,8 @@ class _TranslationRun:
     progress: Callable[[int, int], None] | None = None
     cancel: threading.Event | None = None
     force: bool = False  # True면 유닛 캐시를 읽지 않고 전부 재번역 (쓰기는 함)
+    # True면 원문으로 남은 유닛만 보내는 실행 — 캐시 키가 바뀌지 않게 저장된 용어집을 그대로 쓴다
+    retry_failed: bool = False
     client: object | None = None  # 테스트 주입용 — None이면 cfg로 OpenAICompatClient 생성
 
     # ── 진행률·집계 ──────────────────────────────────────────────────────────
@@ -426,6 +428,7 @@ class _TranslationRun:
     # 캐시 키에도 넣어 같은 문장이 다른 문맥의 번역을 잘못 공유하지 않게 한다.
     context_map: dict[str, str] = field(default_factory=dict)
     glossary: Glossary | None = None
+    glossary_unsaved: bool = False  # 새 용어집을 게시할 때 저장한다
     results: dict[str, str] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
 
@@ -1280,14 +1283,15 @@ class _TranslationRun:
 
         # 용어집 — 있으면 로드(캐시 안정), 없거나 force면 빌드 후 저장.
         # LLM 판정이 실패한 용어집은 '다시 판정할 것' 표식(glossary.incomplete)과 함께
-        # 저장해 다음 실행에서 다시 판정한다. 종전에는 서버를 켜기 전에 번역을 눌러
+        # 저장해 다음 실행에서 다시 판정한다(실패한 문단만 다시 보내는 실행은 그대로 쓴다). 종전에는 서버를 켜기 전에 번역을 눌러
         # 실패하면 시드 전용 용어집이 영구 저장돼, 서버를 켜고 다시 돌려도 용어 일관성과
         # 첫 등장 병기가 force(전량 재과금) 없이는 돌아오지 않았다(translate-llm-6).
         gpath = self.tdir / "glossary.json"
         retry_mark = self.tdir / GLOSSARY_RETRY_MARK
         notes: list[str] = []
         glossary = Glossary() if not self.total else None
-        if gpath.is_file() and not self.force and not retry_mark.is_file():
+        reuse = self.retry_failed or not retry_mark.is_file()
+        if gpath.is_file() and not self.force and reuse:
             try:
                 glossary = Glossary.load(gpath)
             except (OSError, ValueError, KeyError, TypeError) as e:
@@ -1318,14 +1322,19 @@ class _TranslationRun:
         changed = glossary.compute_first_units(
             md_seq, lay_seq, settled=() if built else (*self.md_units, *self.lay_units),
         )
-        if built or changed:
-            glossary.save(gpath)
-        if built and glossary.llm_failed:
-            _atomic_write(retry_mark, "\n".join(glossary.warnings) + "\n")
-            notes.append("용어집 LLM 판정에 실패해 시드 용어집으로 번역했습니다 — 다음 실행에서 다시 판정합니다")
-        elif built:
-            retry_mark.unlink(missing_ok=True)
+        incomplete = glossary.llm_failed if built else retry_mark.is_file()
+        if self.total and incomplete:
+            notes.append("용어집 LLM 판정에 실패해 시드 용어집으로 번역했습니다 — 전체를 다시 번역하면 다시 판정합니다")
         self.glossary = glossary
+        # 전체 다시 번역이 실패·취소되면 읽을 수 있는 번역은 이전 용어집의 것이다 — 게시할 때 바꿔야
+        # 그 뒤의 실패 문단 재시도가 그 번역의 캐시를 그대로 쓴다.
+        self.glossary_unsaved = (
+            built and self.force and self.previous is not None and gpath.is_file()
+        )
+        if built and not self.glossary_unsaved:
+            self._save_glossary()
+        elif changed and not built:
+            glossary.save(gpath)
 
         # 유닛 캐시 (dict: cache_key → 번역문)
         cache: dict[str, str] = {}
@@ -1358,6 +1367,15 @@ class _TranslationRun:
         self.repaired_n = 0
         self.split_n = 0
         self.sanitized_n = 0
+
+    def _save_glossary(self) -> None:
+        """새로 만든 용어집을 저장한다 — LLM 판정이 실패했으면 다시 판정할 표식을 남긴다."""
+        self.glossary.save(self.tdir / "glossary.json")
+        retry_mark = self.tdir / GLOSSARY_RETRY_MARK
+        if self.glossary.llm_failed:
+            _atomic_write(retry_mark, "\n".join(self.glossary.warnings) + "\n")
+        else:
+            retry_mark.unlink(missing_ok=True)
 
     def _write_outputs(self) -> TranslateResult | None:
         """reconcile·2차 패스·조립 후 산출물 기록. 2차 패스에서 취소되면 결과를 돌려준다."""
@@ -1589,6 +1607,8 @@ class _TranslationRun:
         # This can read a large old layout. Keep it outside the commit lock
         # and leave the final cancellation check immediately before publication.
         publication.remember_publication(self.job_dir, self.lang, self.previous)
+        if self.glossary_unsaved:
+            self._save_glossary()
         self.write_state("done", self.total, self.total, success=success)
         if self.standalone:
             # Direct Python callers historically read flat files. API requests
@@ -1660,6 +1680,7 @@ def run_translation(
     progress: Callable[[int, int], None] | None = None,
     cancel: threading.Event | None = None,
     force: bool = False,  # True면 유닛 캐시를 읽지 않고 전부 재번역 (쓰기는 함)
+    retry_failed: bool = False,  # True면 저장된 용어집을 그대로 써 원문으로 남은 유닛만 보낸다
     client=None,  # 테스트 주입용 — None이면 cfg로 OpenAICompatClient 생성
     run_id: str | None = None,
 ) -> TranslateResult:
@@ -1677,6 +1698,7 @@ def run_translation(
         progress=progress,
         cancel=cancel,
         force=force,
+        retry_failed=retry_failed,
         client=client,
         run_id=run_id,
     )

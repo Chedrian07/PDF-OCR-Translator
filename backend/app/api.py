@@ -74,7 +74,7 @@ _ALLOWED_FILE_DIRS = ("pages", "images", "layout", "rendered")
 _UPLOAD_CHUNK = 1024 * 1024
 # /render-preview 본문 상한. 라이브 미리보기는 확정 페이지 하나·미확정 꼬리 하나씩
 # 보낸다(페이지당 decoded 상한 16,384자 — 한글이어도 48KiB). 그 두 배로 잡아 표 태그가
-# 붙은 페이지와 PDF 텍스트 레이어에서 복구한 조밀한 페이지까지 들어간다. 더 크게 열면
+# 붙은 페이지까지 들어간다. 더 크게 열면
 # 인증 없는 요청 한 건이 렌더 스레드를 오래 쥔다 — 일반 마크다운은 96KiB에 0.1초지만
 # `![`만 반복한 본문은 96KiB 1.4초, 256KiB 4.4초다. main.py의 미들웨어 상한과 같은 값이어야 한다.
 _PREVIEW_MAX_BYTES = 96 * 1024
@@ -1640,7 +1640,7 @@ def job_document_download(request: Request, job_id: str, lang: str | None = None
     """주 HTML 내보내기.
 
     완료된 좌표 레이아웃 잡은 PDF와 동일한 facsimile HTML을 내보낸다. 레이아웃이
-    없는 figure_only 잡이나 부분 결과만 기존 읽기용 semantic HTML로 폴백한다.
+    없는 잡(텍스트 좌표가 없는 옛 잡 포함)이나 부분 결과만 기존 읽기용 semantic HTML로 폴백한다.
     크기 상한이나 렌더 실패로 이미지를 뺐으면 X-Html-Fallback: 1을 붙인다.
     """
     from urllib.parse import quote

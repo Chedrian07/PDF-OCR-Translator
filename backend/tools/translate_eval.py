@@ -40,7 +40,6 @@ from app.translate.masking import mask, should_skip
 from app.translate.segment import (
     layout_line_map,
     layout_units,
-    line_runs,
     map_unit_lines,
     settle_references,
     split_markdown,
@@ -254,11 +253,11 @@ def reconstruct(job: Job) -> Recon:
         mapping = layout_line_map(
             job.layout_pages, job.layout_ko_pages, set(rec.found) | set(rec.skipped_ids),
         )
-        runs = line_runs(mapping)
-        rec.layout_derived = [
-            uid for uid in rec.unverified_ids if uid.startswith("md:")
-            and map_unit_lines(rec.by_id[uid].src, mapping, runs=runs) is not None
-        ]
+        for uid in rec.unverified_ids:
+            if uid.startswith("md:"):
+                lines, runs = mapping.on_page(rec.by_id[uid].page + 1)
+                if map_unit_lines(rec.by_id[uid].src, lines, runs=runs) is not None:
+                    rec.layout_derived.append(uid)
         derived = set(rec.layout_derived)
         rec.unverified_ids = [uid for uid in rec.unverified_ids if uid not in derived]
     return rec

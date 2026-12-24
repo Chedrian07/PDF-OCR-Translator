@@ -783,7 +783,7 @@ def test_tiny_model_runs_identically_off_the_loading_thread(monkeypatch, tmp_pat
     image = _page_images(tmp_path, 1, size=(1280, 640))[0]
     loader = threading.Thread(target=eng.load)
     loader.start()
-    loader.join(timeout=120)
+    loader.join(timeout=600)  # 교착만 잡는 상한 — 느린 CPU에서도 실행은 끝나야 한다
     assert eng.loaded
 
     expected = _tiny_run(eng, image, tmp_path / "main")
@@ -800,29 +800,37 @@ def test_tiny_model_runs_identically_off_the_loading_thread(monkeypatch, tmp_pat
     for w in workers:
         w.start()
     for w in workers:
-        w.join(timeout=120)
+        w.join(timeout=600)
     assert not errors
     assert results == {"w0": expected, "w1": expected}
 
 
+class _CancelAfter(threading.Event):
+    """취소 확인을 n번 통과시킨 뒤 켜지는 취소 신호 — 엔진은 토큰마다 한 번 확인한다."""
+
+    def __init__(self, checks: int) -> None:
+        super().__init__()
+        self._checks = checks
+
+    def is_set(self) -> bool:
+        if self._checks == 0:
+            self.set()
+        self._checks -= 1
+        return super().is_set()
+
+
 @needs_mlx
-def test_tiny_model_cancel_returns_promptly(monkeypatch, tmp_path, tiny_model, tok):
-    eng = _tiny_engine(
-        monkeypatch, tiny_model, tok, max_length=20000,
-        max_page_output_chars=None, max_page_output_tokens=None,
-    )
+@pytest.mark.parametrize("tokens", [0, 5], ids=["during-prefill", "while-decoding"])
+def test_tiny_model_generates_nothing_after_cancel(monkeypatch, tmp_path, tiny_model, tok, tokens):
+    # 시간은 재지 않는다 — 프리필 속도는 기기마다 다르고 취소로 줄지 않는다
+    eng = _tiny_engine(monkeypatch, tiny_model, tok, max_length=1000)
     eng.load()
-    cancel = threading.Event()
-    timer = threading.Timer(0.3, cancel.set)
-    timer.start()
-    t0 = time.perf_counter()
-    try:
-        eng.run_multi(_page_images(tmp_path, 1), tmp_path / "out", RecSink(), cancel)
-    finally:
-        timer.cancel()
-    assert time.perf_counter() - t0 < 10
+    md = eng.run_multi(
+        _page_images(tmp_path, 1), tmp_path / "out", RecSink(), _CancelAfter(tokens)
+    )
     gen = eng.last_generation
-    assert gen.finish_reason == "stop" and gen.prompt_length + len(gen.token_ids) < 20000
+    assert (gen.finish_reason, len(gen.token_ids)) == ("stop", tokens)
+    assert isinstance(md, str)
 
 
 # ── 앱 파이프라인 (create_app → 업로드 → done) ──────────────────────

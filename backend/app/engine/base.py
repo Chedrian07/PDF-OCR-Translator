@@ -80,9 +80,8 @@ class OutputLimitError(RepetitiveOutputError):
     문서 내용이므로 메시지(로그·잡 경고에 남는다)에는 넣지 않는다.
 
     limit_label: 닿은 상한의 이름 — runner가 잡 경고·참고·라이브 문구에 '<이름> 도달'로
-    쓴다. 기본 'MAX_LENGTH'(in-process 엔진의 총 길이 상한). 다른 상한에서 잘리는 엔진은
-    하위 클래스에서 바꾼다 — 예: sidecar는 페이지당 출력 토큰 상한이라 MAX_LENGTH를
-    가리키면 효과 없는 설정으로 운영자를 이끈다.
+    쓴다. 기본은 'MAX_LENGTH'(총 길이 상한)이고, 다른 상한에서 잘리는 엔진은 하위 클래스에서
+    바꾼다 — 효과 없는 설정으로 운영자를 이끌지 않게 한다.
     """
 
     limit_label: str = "MAX_LENGTH"

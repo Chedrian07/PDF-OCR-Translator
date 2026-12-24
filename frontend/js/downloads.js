@@ -1,6 +1,6 @@
 import {
   PDF_REPORT_MAX_WARNINGS, PDF_RETRY_MAX, pdfExportState, pdfProgressLabel, pdfReportDetails,
-  pdfReportMessage, pdfReportUrl, pdfRetryDelay, translatedHtmlExportState, withLangUrl,
+  pdfReportMessage, pdfReportUrl, pdfRetryDelay, readableTranslation, translatedHtmlExportState, withLangUrl,
 } from './core.js';
 import { el, state } from './state.js';
 import { h, setDownload, showToast } from './ui.js';
@@ -9,7 +9,8 @@ import { ARTIFACT_TIMEOUT_MS, POLL_TIMEOUT_MS, apiGet, requestSignal } from './a
 /* ── 한국어 HTML / 원문·한국어 대조 PDF 내보내기 (다운로드 행) ── */
 // HTML은 번역 완료만, PDF는 번역 완료 ∧ 레이아웃 있음일 때 노출한다.
 export function applyPdfExport() {
-  const hs = translatedHtmlExportState(state.displayedStatus, state.translateState);
+  const ko = readableTranslation(state);
+  const hs = translatedHtmlExportState(state.displayedStatus, ko);
   el.dlDocKo.hidden = !hs.visible;
   if (hs.visible) {
     const u = state.resultUrls || {};
@@ -20,7 +21,7 @@ export function applyPdfExport() {
     );
   } else setDownload(el.dlDocKo, null);
 
-  const ps = pdfExportState(state.displayedStatus, state.translateState, state.resultHasLayout);
+  const ps = pdfExportState(state.displayedStatus, ko, state.resultHasLayout);
   el.dlPdf.hidden = !ps.visible;
   el.viewerDlPdf.hidden = !ps.visible;
   if (ps.visible) {

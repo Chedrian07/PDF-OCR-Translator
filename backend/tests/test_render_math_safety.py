@@ -1,6 +1,6 @@
 """수식 델리미터 정규화의 비용 상한(보안)과 짝 없는 델리미터 의미 검증.
 
-POST /render-preview(인증 없음, 본문 최대 2MB)가 이 렌더러를 그대로 호출하고,
+POST /render-preview(인증 없음, 본문 최대 96KiB)가 이 렌더러를 그대로 호출하고,
 정규식은 GIL을 놓지 않는다. 예전 패턴은 짝 없는 여는 델리미터마다 문단 끝까지
 다시 훑어 개행 없는 `\\[ a ` 반복 200KiB에 61초 동안 프로세스 전체(SSE·health 포함)를
 멈췄다(크기 2배 → 시간 4배). 아래 입력은 예전 코드로는 각각 수 초~수십 초가 걸린다.
@@ -11,6 +11,7 @@ import time
 import pytest
 
 from app.pipeline.render import (
+    _balance_table_tags,
     _normalize_math_delimiters,
     render_markdown_html,
     text_with_math_html,
@@ -61,6 +62,35 @@ def _render_preview(text: str) -> None:
 @pytest.mark.parametrize("unit", list(_PATHOLOGICAL.values()), ids=list(_PATHOLOGICAL))
 def test_pathological_preview_input_renders_in_linear_time(unit):
     _assert_linear(_render_preview, lambda size: "\\[" + unit * (size // len(unit)))
+
+
+# 표 태그는 열린 태그를 쌓아 두었다가 닫는 태그마다 짝을 찾는다 — 쌓인 수만큼 매번 훑으면
+# 256KiB 한 건이 렌더 스레드를 9초 가까이 붙잡았다.
+_TABLE_PATHOLOGICAL = {
+    "짝 없는 닫는 태그": lambda size: "<td>" * (size // 8) + "</tr>" * (size // 10),
+    "여러 종류로 깊은 중첩": lambda size: "<table><tr><td>" * (size // 23) + "</th>" * (size // 15),
+    "문단마다 다시 열기": lambda size: "<table><tr><td>a\n\n</td></tr>" * (size // 28),
+}
+
+
+@pytest.mark.parametrize("build", list(_TABLE_PATHOLOGICAL.values()), ids=list(_TABLE_PATHOLOGICAL))
+def test_unbalanced_table_tags_render_in_linear_time(build):
+    _assert_linear(_balance_table_tags, build)
+    _assert_linear(_render_preview, build)
+
+
+@pytest.mark.parametrize("html, expected", [
+    ("<table><tr><td>a</td></tr></table>", "<table><tr><td>a</td></tr></table>"),
+    ("<table><tr><td>a</table>b", "<table><tr><td>a</td></tr></table>b"),
+    ("<table><tr></td></th>a</tr></table>", "<table><tr>a</tr></table>"),
+    # 안쪽 표가 바깥의 같은 이름 태그와 섞이지 않는다
+    ("<table><tr><td><table><tr></table></td></td></tr></table>",
+     "<table><tr><td><table><tr></tr></table></td></tr></table>"),
+    # 블록 경계에서 모두 닫고 나면 뒤에 오는 닫는 태그는 짝이 없다
+    ("<p><table><tr><td>a</p><p>b</td></tr>c</p>", "<p><table><tr><td>a</td></tr></table></p><p>bc</p>"),
+])
+def test_table_tags_are_balanced_the_same_way(html, expected):
+    assert _balance_table_tags(html) == expected
 
 
 def test_layout_text_math_spans_are_linear_too():

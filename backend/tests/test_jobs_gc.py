@@ -156,7 +156,7 @@ def test_work_dir_removed_on_error(tmp_path):
 
 def test_재시작_중단_잡의_work_잔여물_정리(tmp_path):
     """재시작으로 error 강등된 잡은 다시 실행되지 않아 runner의 finally가 못 돈다 —
-    복원 시점에 work/를 치운다. 상태가 안 바뀐 터미널 잡은 그대로 둔다."""
+    복원 시점에 work/를 치운다. 완료를 기록한 뒤 work/를 지우기 전에 죽은 잡도 마찬가지다."""
     store = JobStore(tmp_path / "jobs")
     interrupted = _make_job(store, "running")
     (interrupted.dir / "work" / "chunk_00").mkdir(parents=True)
@@ -168,7 +168,8 @@ def test_재시작_중단_잡의_work_잔여물_정리(tmp_path):
     revived.load_existing()
     assert revived.get(interrupted.id).status == "error"
     assert not (interrupted.dir / "work").exists()
-    assert (finished.dir / "work").exists()
+    assert revived.get(finished.id).status == "done"
+    assert not (finished.dir / "work").exists()
 
 
 # ── 워커 루프 내구성 (Worker.run 예외 방벽) ──────────────────────

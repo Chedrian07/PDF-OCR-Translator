@@ -406,8 +406,8 @@ class JobStore:
         self._jobs: dict[str, Job] = {}
         self._submit_seq = 0
         self._last_submit_order = 0
-        # jobs/.recovery에 있는 작업 디렉터리 수(접수 중 중단된 업로드 포함)와, 이번 시작에서
-        # 읽지 못해 제자리에 두고 건너뛴 작업 수 — 둘 다 목록에 보이지 않는 작업이다.
+        # jobs/.recovery에 있는 작업 디렉터리 수와, 이번 시작에서 읽지 못해 제자리에 두고 건너뛴
+        # 작업 수 — 둘 다 목록에 보이지 않는 작업이다. 접수를 마치지 못한 업로드는 세지 않는다.
         self.quarantined_jobs = 0
         self._skipped: set[str] = set()
         # 서버가 종료 중인가 — Worker가 자기 판정(Worker.shutting_down)을 연결한다.
@@ -751,8 +751,14 @@ class JobStore:
             # 두 기록이 모두 남은 경우 재시작 시 guard가 우선한다.
             self._write_delete_record(guard, job_id)
             self._write_delete_record(marker, job_id)
+            # 삭제 표식이 영속화됐다 — 이 확인이 있으면 여기서 죽어도 다음 시작이 삭제를 마친다
+            with contextlib.suppress(OSError):
+                atomic_json(guard, {"id": job_id, "confirmed": True}, durable=False)
             guard.unlink()
         except OSError:
+            if self._delete_confirmed(guard, job_id):
+                logger.warning("삭제 보호 표식을 다음 시작 때 정리합니다: %s", job_id, exc_info=True)
+                return
             if not guard.exists():
                 raise  # 첫 교체 전 실패
             try:
@@ -771,6 +777,14 @@ class JobStore:
             storage.sync_directory(self.jobs_dir)
         except OSError:
             logger.warning("삭제 보호 표식 정리 동기화 실패: %s", job_id, exc_info=True)
+
+    @staticmethod
+    def _delete_confirmed(guard: Path, job_id: str) -> bool:
+        """보호 표식에 삭제가 확정됐다는 확인이 있는가 — 읽을 수 없으면 확정되지 않은 것으로 본다."""
+        try:
+            return json.loads(guard.read_bytes()) == {"id": job_id, "confirmed": True}
+        except (OSError, ValueError, RecursionError):
+            return False
 
     def request_delete(self, job: Job) -> None:
         with self._lock:
@@ -813,6 +827,7 @@ class JobStore:
                     self._empty_in_place(path)
                 shutil.rmtree(path)
             storage.sync_directory(self.jobs_dir)
+            self._delete_guard(path.name).unlink(missing_ok=True)
             self._tombstone(path.name).unlink(missing_ok=True)
         except OSError:
             logger.warning("삭제를 다음 시작 때 재시도합니다: %s", path, exc_info=True)
@@ -831,10 +846,15 @@ class JobStore:
             if target.exists():
                 target = recovery / f"{path.name}-{uuid.uuid4().hex}"
             path.rename(target)
-            self.quarantined_jobs += target.is_dir()
+            self.quarantined_jobs += self._is_lost_job(target)
             logger.warning("복구가 필요한 작업을 격리했습니다: %s", target)
         except OSError:
             logger.exception("작업 격리 실패, 원위치에서 보존합니다: %s", path)
+
+    @staticmethod
+    def _is_lost_job(path: Path) -> bool:
+        """격리된 것이 목록에서 사라진 작업인가 — 접수를 마치지 못한 업로드는 작업이 된 적이 없다."""
+        return path.is_dir() and not path.name.startswith(".incoming-")
 
     @property
     def skipped_jobs(self) -> int:
@@ -851,6 +871,20 @@ class JobStore:
             if not _JOB_DIR_NAME.fullmatch(name):
                 continue
             path = self.jobs_dir / name
+            marker = self._tombstone(name)
+            drafts = [] if marker.exists() else list(self.jobs_dir.glob(f".{marker.name}.*.tmp"))
+            try:
+                if self._delete_confirmed(guard, name) and (marker.exists() or not path.exists()):
+                    guard.unlink()  # 확정된 삭제다 — 아래에서 마저 지운다
+                    continue
+                if drafts and not (path / _UNCERTAIN_DELETE).exists():
+                    # 삭제 표식을 쓰다가 죽었다. 지운 것이 없고 삭제됐다고 답하지도 않았으니 그대로 둔다
+                    guard.unlink()
+                    for draft in drafts:
+                        draft.unlink()
+                    continue
+            except OSError:
+                logger.warning("삭제 보호 표식 정리 실패: %s", name, exc_info=True)
             if path.is_dir():
                 self._quarantine(path)
             if not path.exists():
@@ -973,7 +1007,8 @@ class JobStore:
             return restored
         self._skipped.clear()
         with contextlib.suppress(OSError):
-            self.quarantined_jobs = sum(p.is_dir() for p in (self.jobs_dir / ".recovery").iterdir())
+            self.quarantined_jobs = sum(
+                self._is_lost_job(p) for p in (self.jobs_dir / ".recovery").iterdir())
         self._recover_deletions()
         for d in sorted(self.jobs_dir.iterdir()):
             meta_path = d / _META_NAME

@@ -223,6 +223,12 @@ def _hold_model_wait(app, monkeypatch, finish):
     return entered, release
 
 
+def _stop_worker(app) -> None:
+    """lifespan 종료가 워커를 멈추는 순서 그대로."""
+    app.state.worker.stop()
+    app.state.worker.interrupt()
+
+
 def _raise(exc):
     raise exc
 
@@ -253,12 +259,80 @@ def test_user_cancel_during_shutdown_wins_over_the_restart_reason(settings, monk
     with TestClient(app) as client:
         jid = _upload(client)
         assert entered.wait(_TIMEOUT_S)
-        app.state.worker.stop()
-        app.state.worker.interrupt()
+        _stop_worker(app)
         assert client.post(f"/api/jobs/{jid}/cancel").json()["status"] == "canceling"
         release.set()
     meta = _meta(settings, jid)
     assert (meta["status"], meta["error"]) == ("canceled", USER_CANCELED)
+
+
+def test_user_cancel_is_kept_when_the_model_gets_ready_at_the_same_moment(settings, monkeypatch):
+    """취소 요청이 사유를 남기고 이벤트를 세우기 직전에 워커가 종료를 확인해도 취소가 이긴다."""
+    settings.fake_delay = 0.2
+    app = create_app(settings)
+    store = app.state.store
+    entered, ready = threading.Event(), threading.Event()
+
+    def _wait(cancel, on_wait=None):
+        entered.set()
+        assert ready.wait(_TIMEOUT_S)
+
+    try_cancel_queued = store.try_cancel_queued
+
+    def _overtaken(job, message):
+        canceled = try_cancel_queued(job, message)
+        ready.set()
+        _until(lambda: job.status == "running" or not job.claimed)
+        return canceled
+
+    monkeypatch.setattr(app.state.engine, "wait_until_ready", _wait)
+    monkeypatch.setattr(store, "try_cancel_queued", _overtaken)
+    with TestClient(app) as client:
+        jid = _upload(client, pages=40)
+        assert entered.wait(_TIMEOUT_S)
+        app.state.shutdown.requested = True  # 신호를 받았고 남은 요청을 처리하는 중이다
+        assert client.post(f"/api/jobs/{jid}/cancel").json()["status"] == "canceling"
+    meta = _meta(settings, jid)
+    assert (meta["status"], meta["error"]) == ("canceled", USER_CANCELED)
+
+
+def test_job_picked_up_at_the_moment_of_the_shutdown_stays_queued(settings, monkeypatch):
+    app = create_app(settings)
+    store, claimed = app.state.store, threading.Event()
+    claim, before = store.claim, []
+
+    def _claim(job):
+        result = claim(job)
+        before.append(_meta(settings, job.id))
+        _stop_worker(app)
+        claimed.set()
+        return result
+
+    monkeypatch.setattr(store, "claim", _claim)
+    with TestClient(app) as client:
+        jid = _upload(client)
+        assert claimed.wait(_TIMEOUT_S)
+    assert [_meta(settings, jid)] == before
+    assert before[0]["status"] == "queued"
+    with TestClient(create_app(settings)) as client:
+        assert wait_done(client, jid, timeout=_TIMEOUT_S)["status"] == "done"
+
+
+def test_job_that_completes_while_the_server_stops_stays_done(settings, monkeypatch):
+    app = create_app(settings)
+    store = app.state.store
+    finish = store.finish
+
+    def _finish(job, status, error=None):
+        _stop_worker(app)
+        finish(job, status, error)
+
+    monkeypatch.setattr(store, "finish", _finish)
+    with TestClient(app) as client:
+        jid = _upload(client)
+        body = _finished(client, jid)
+    assert (body["status"], body["error"]) == ("done", None)
+    assert _meta(settings, jid)["status"] == "done"
 
 
 def test_user_cancel_after_the_worker_let_go_is_stored(settings, monkeypatch):
@@ -269,8 +343,7 @@ def test_user_cancel_after_the_worker_let_go_is_stored(settings, monkeypatch):
     with TestClient(app) as client:
         jid = _upload(client)
         assert entered.wait(_TIMEOUT_S)
-        app.state.worker.stop()
-        app.state.worker.interrupt()
+        _stop_worker(app)
         app.state.worker.join(_TIMEOUT_S)
         assert client.post(f"/api/jobs/{jid}/cancel").json()["status"] == "canceled"
     meta = _meta(settings, jid)
@@ -285,6 +358,7 @@ class _StalledClient:
 
     api_mode_used = "chat"
     entered: threading.Event
+    release: threading.Event
 
     def __init__(self, cfg, **_kwargs):
         self.cfg = cfg
@@ -298,19 +372,22 @@ class _StalledClient:
 
         self.entered.set()
         _until(self.halted)
+        assert self.release.wait(_TIMEOUT_S)
         raise TranslateError("중단")
 
     def close(self):
         pass
 
 
-@pytest.mark.parametrize(("canceled_by_user", "expected"), [
-    (False, ("error", TRANSLATION_INTERRUPTED)),
-    (True, ("canceled", None)),
+@pytest.mark.parametrize(("user_cancel", "expected"), [
+    (None, ("error", TRANSLATION_INTERRUPTED)),
+    ("before", ("canceled", None)),
+    ("during", ("canceled", None)),
 ])
 def test_running_translation_keeps_the_reason_it_stopped(
-    settings, monkeypatch, canceled_by_user, expected,
+    settings, monkeypatch, user_cancel, expected,
 ):
+    """user_cancel은 종료가 번역을 멈추기 전이나 멈추는 사이에 들어온 사용자 취소다."""
     import app.api as api
 
     monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:9/v1")
@@ -320,7 +397,7 @@ def test_running_translation_keeps_the_reason_it_stopped(
     monkeypatch.setattr(FakeEngine, "_fake_page", lambda *args: tuple(
         text.replace("본문 텍스트 예시입니다.", english) for text in fake_page(*args)
     ))
-    _StalledClient.entered = threading.Event()
+    _StalledClient.entered, _StalledClient.release = threading.Event(), threading.Event()
     monkeypatch.setattr(api, "OpenAICompatClient", _StalledClient)
     app = create_app(settings)
     with TestClient(app) as client:
@@ -329,15 +406,20 @@ def test_running_translation_keeps_the_reason_it_stopped(
         events = app.state.broker.subscribe(f"{jid}:translate:ko")
         assert client.post(f"/api/jobs/{jid}/translate").status_code == 202
         assert _StalledClient.entered.wait(_TIMEOUT_S)
-        if canceled_by_user:
+        if user_cancel == "during":  # lifespan 종료가 남기는 표시 그대로
+            task = app.state.translate_tasks[(jid, "ko")]
+            task["interrupted"] = True
+            task["cancel"].set()
+        if user_cancel:
             assert client.post(f"/api/jobs/{jid}/translate/cancel").status_code == 202
+        _StalledClient.release.set()
     state = json.loads(
         (settings.jobs_dir / jid / "translations" / "ko" / "state.json").read_text(encoding="utf-8")
     )
     assert (state["status"], state["error"]) == expected
     assert state["finished_at"]
     event, data = [events.get_nowait() for _ in range(events.qsize())][-1]
-    assert event == "error" and data["canceled"] is canceled_by_user
+    assert event == "error" and data["canceled"] is bool(user_cancel)
     with TestClient(create_app(settings)) as client:
         body = client.get(f"/api/jobs/{jid}/translate/state").json()
         assert (body["status"], body["error"]) == expected

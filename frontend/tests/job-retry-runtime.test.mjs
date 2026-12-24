@@ -81,9 +81,9 @@ test('failed_pages는 1 이상의 정수만 순서대로 센다', () => {
     job('error'), job('error', { retryable: 'yes' }), job('done', { retryable: true }),
     job('done', { failed_pages: [3] }), job('running', { retryable: true, failed_pages: [3] }), null,
   ]) assert.equal(jobRetryLabel(none), '');
-  assert.equal(failedPagesText([3, 7]), '3, 7쪽을 읽지 못했습니다.');
+  assert.equal(failedPagesText([3, 7]), '읽지 못한 쪽 번호: 3, 7');
   assert.equal(failedPagesText(Array.from({ length: 14 }, (_, i) => i + 1)),
-    '1, 2, 3, 4, 5, 6, 7, 8, 9, 10쪽 외 4쪽을 읽지 못했습니다.');
+    '읽지 못한 쪽 번호: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 외 4개');
 });
 
 test('버튼은 retryable일 때만 보이고, 그때는 다시 올리라고 하지 않는다', async (t) => {
@@ -100,7 +100,7 @@ test('버튼은 retryable일 때만 보이고, 그때는 다시 올리라고 하
   assert.match(el.errorHint.textContent, /부분 결과/);
   renderJob(job('done', { retryable: true, failed_pages: [3, 7] }));
   assert.equal(el.jobFailedPages.hidden, false);
-  assert.match(el.jobFailedPagesText.textContent, /3, 7쪽/);
+  assert.match(el.jobFailedPagesText.textContent, /3, 7$/);
   assert.equal(el.jobRetryPages.textContent, '실패한 2쪽 다시 읽기');
   renderJob(job('done', { failed_pages: [3, 7] }));
   assert.equal(el.jobFailedPages.hidden, true);

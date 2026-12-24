@@ -208,7 +208,7 @@ export async function apiDelete(path) {
   return true;
 }
 
-// 라이브 프리뷰 렌더 요청 상한 — 서버는 본문 상한(256KiB)을 ~0.3초에 렌더한다. 이보다
+// 라이브 프리뷰 렌더 요청 상한 — 서버는 본문 상한(96KiB)을 보통 0.1초에 렌더한다. 이보다
 // 훨씬 큰 여유를 두되 무한 대기는 막는다: 응답 없이 매달리면 previewInFlight가
 // 영원히 참으로 남아 오른쪽 패널이 잡이 끝날 때까지 멈춰 버린다.
 const PREVIEW_TIMEOUT_MS = 20000;

@@ -1692,6 +1692,19 @@ export function failedPages(job) {
   return [...new Set(pages.filter((n) => Number.isInteger(n) && n >= 1))].sort((a, b) => a - b);
 }
 
+// 서버(runner.py)가 변환하지 못한 쪽 자리에 넣는 줄.
+const FAILED_PAGE_LINE = /^> ⚠️ 이 페이지는 변환에 실패했습니다$/m;
+
+// 원문 Markdown에 변환한 쪽이 하나라도 있는가. 실패 표시와 페이지 구분자뿐이면 거짓이다.
+// 구분자는 설정으로 바뀌고 응답에 실리지 않는다 — 실패 표시 사이가 모두 같고 한 줄을 넘지
+// 않으면 구분자로 본다(사이에 변환한 쪽이 있으면 구분자 두 개와 본문이라 세 줄 이상이다).
+export function hasConvertedPage(markdown) {
+  const gaps = String(markdown || '').split(FAILED_PAGE_LINE).map((gap) => gap.trim());
+  const first = gaps.shift();
+  const last = gaps.pop();
+  return !!first || !!last || gaps.some((gap) => gap !== gaps[0] || gap.includes('\n'));
+}
+
 const FAILED_PAGES_SHOWN = 10;
 
 export function failedPagesText(pages) {

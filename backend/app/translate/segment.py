@@ -8,8 +8,8 @@
   translations가 모든 유닛을 unit.src 그대로 매핑하면
   assemble_markdown 출력은 원본 md와 **바이트 동일**하다.
 
-references 섹션은 skip_reason="references"로 표시해 번역에서 제외한다(문서 끝까지,
-같은 레벨 이하의 다음 heading 전까지).
+references 섹션은 skip_reason="references"로 표시한다(문서 끝까지, 같은 레벨 이하의 다음
+heading 전까지). 그 안의 본문은 settle_references가 다시 번역 대상으로 푼다.
 """
 
 from __future__ import annotations
@@ -19,6 +19,8 @@ import re
 from dataclasses import dataclass
 
 from markdown_it import MarkdownIt
+
+from .masking import has_source_date, is_citation, may_be_citation
 
 # 세그먼트 전용 파서 — commonmark + table (render.py와 별개 인스턴스, dollarmath 불필요:
 # 수식은 마스킹이 처리하고 여기선 블록 줄 범위만 필요).
@@ -653,23 +655,75 @@ def layout_covers_unit(src: str, sources, runs=None) -> bool:
     )
 
 
-def follow_layout_references(md_units: list[Unit], lay_units: list[Unit]) -> None:
-    """layout이 서지 항목(ref_text)을 구분한 문서는 heading 스윕보다 그 구분을 따른다.
+def settle_references(md_units: list[Unit], lay_units: list[Unit]) -> None:
+    """참고문헌 제목 아래에서 서지 항목만 남기고 본문은 번역 대상으로 푼다.
 
-    모델이 준 제목 깊이는 쪽마다 달라, 부록 제목이 References보다 깊으면 스윕이 부록 끝까지
-    이어진다. layout이 본문으로 본 블록의 유닛은 스윕에서 풀어 PDF와 같게 번역한다."""
-    if not any(unit.skip_reason == "references" for unit in lay_units):
-        return
+    제목만 보는 스윕은 `Reference` 장·감사의 글과 그 아래 깊은 제목의 본문까지 원문으로 둔다.
+    layout이 서지 항목(ref_text)을 구분한 문서는 그 구분을 따른다. 아니면 내용으로 판정하고,
+    layout의 같은 항목도 함께 남겨 result.{lang}.md와 PDF가 같은 곳을 번역하게 한다."""
     body: set[str] = set()
     for unit in lay_units:
         if unit.skip_reason != "references":
             # 여러 줄 제목은 Markdown에서 한 줄이다
             body.update((*_nonempty_lines(unit.src), " ".join(unit.src.split())))
-    for unit in md_units:
-        if unit.skip_reason == "references" and all(
-            line in body or _TITLE_MARK_RE.sub("", line) in body for line in _nonempty_lines(unit.src)
+
+    def in_layout_body(unit: Unit) -> bool:
+        lines = _nonempty_lines(unit.src)
+        return bool(lines) and all(
+            line in body or _TITLE_MARK_RE.sub("", line) in body for line in lines
+        )
+
+    swept = [unit for unit in md_units if unit.skip_reason == "references"]
+    if any(unit.skip_reason == "references" for unit in lay_units):
+        for unit in swept:
+            if in_layout_body(unit):
+                unit.skip_reason = ""
+        return
+
+    entries = _bibliography_units(md_units)
+    for n, unit in enumerate(swept):
+        if unit.id in entries:
+            continue
+        # 서지 목록의 제목은 목록과 함께 둔다 — layout이 있으면 그 제목 번역을 쓴다
+        first = next((u for u in swept[n + 1:] if u.kind != "heading"), None)
+        if (
+            _REF_HEADING_RE.match(_TITLE_MARK_RE.sub("", unit.src).strip(" #\n")) and first is not None
+            and first.id in entries and not in_layout_body(unit)
         ):
-            unit.skip_reason = ""
+            continue
+        unit.skip_reason = ""
+
+    kept = {line for unit in swept if unit.id in entries for line in _nonempty_lines(unit.src)}
+    kept -= {line for unit in md_units if unit.id not in entries for line in _nonempty_lines(unit.src)}
+    for unit in lay_units:
+        lines = _nonempty_lines(unit.src)
+        if not unit.skip_reason and lines and (
+            all(line in kept for line in lines) or " ".join(unit.src.split()) in kept
+        ):
+            unit.skip_reason = "references"
+
+
+def _bibliography_units(md_units: list[Unit]) -> set[str]:
+    """참고문헌 제목 아래에서 내용이 서지인 유닛 id — 제목으로 나뉜 구간마다 판정한다."""
+    sections: list[list[Unit]] = []
+    open_section = False
+    for unit in md_units:
+        if unit.skip_reason != "references":
+            open_section = False
+        elif unit.kind == "heading" or not open_section:
+            sections.append([])
+            open_section = True
+        if open_section and unit.kind in ("paragraph", "list", "blockquote"):
+            sections[-1].append(unit)
+    found: set[str] = set()
+    for units in sections:
+        cited = {unit.id for unit in units if is_citation(unit.src)}
+        dated = {unit.id for unit in units if has_source_date(unit.src)}
+        # 저자 꼴을 못 알아본 목록도 연도가 거의 모든 항목에 있으면 서지다
+        if (cited or len(dated) >= 3) and 2 * len(cited | dated) >= len(units):
+            cited |= {unit.id for unit in units if may_be_citation(unit.src)}
+        found |= cited
+    return found
 
 
 def _keep_spacing(line: str, text: str) -> str:

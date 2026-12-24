@@ -83,6 +83,7 @@ function setup(t, { fetchImpl } = {}) {
   const calls = [];
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     calls.push(String(url));
+    if (String(url).endsWith('/markdown')) return new Response(''); // 남은 페이지 없음
     return fetchImpl ? fetchImpl(String(url), init) : response(200, { jobs: [] });
   });
   t.mock.timers.enable({ apis: ['setInterval', 'setTimeout'] });

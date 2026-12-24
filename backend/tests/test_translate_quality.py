@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from app.pipeline import publication
+from app.pipeline.page_index import write_index
 from app.translate.client import OpenAICompatClient
 from app.translate.engine import run_translation
 from app.translate.types import TranslateConfig, TranslateContentRejected, TranslateError
@@ -107,7 +108,43 @@ def test_이전_캐시가_적중한_재실행은_새_거부로_멈추지_않는�
     assert result.status == "done" and result.cached == 5 and len(result.kept_original) == 25
 
 
+@pytest.mark.parametrize("concurrency", [1, 4])
+def test_뒤쪽에_캐시된_번역이_있으면_앞쪽_거부로_멈추지_않는다(tmp_path, cfg, concurrency):
+    """앞 문단들만 원문으로 남았던 작업의 재시도 — 캐시를 읽을 차례가 오기 전에 거부가 임계에 닿는다."""
+    job = _job(tmp_path, *PARAGRAPHS[:35])
+    first = run_translation(
+        job, "ko", cfg, client=FunctionClient(lambda s: koreanize(s) if s in PARAGRAPHS[25:35] else ""),
+    )
+    assert len(first.kept_original) == 25 and first.translated == 10
+
+    result = run_translation(
+        job, "ko", replace(cfg, concurrency=concurrency), client=FunctionClient(lambda s: s),
+    )
+    assert result.status == "done" and result.cached == 10 and len(result.kept_original) == 25
+    report = _report(tmp_path)
+    assert report["cache_reused"] == 10 and report["cache_rejected"] == 0
+
+
+def test_다른_모델이_남긴_캐시는_초반_중단을_막지_않는다(tmp_path, cfg):
+    job = _job(tmp_path, *PARAGRAPHS)
+    run_translation(job, "ko", replace(cfg, model="good-model"), client=EchoClient())
+    client = FunctionClient(lambda src: src)
+    with pytest.raises(TranslateError, match="english-only-model"):
+        run_translation(job, "ko", cfg, client=client)
+    assert client.unit_calls < 60
+
+
+def test_원문_그대로인_제목은_한국어_번역으로_치지_않는다(tmp_path, cfg):
+    client = FunctionClient(lambda src: src)
+    with pytest.raises(TranslateError, match="english-only-model"):
+        run_translation(_job(tmp_path, "# Introduction", *PARAGRAPHS), "ko", cfg, client=client)
+    assert client.unit_calls < 60
+
+
 @pytest.mark.parametrize("blocks", [
+    # 번호 없는 서지 항목뿐인 문서
+    [f"Smith, J., & Doe, A. ({year}). Deep learning for the analysis of images. Journal of Imaging, 12."
+     for year in range(1990, 2020)],
     # 이름·소속뿐인 문서 — 모델이 원문 그대로 돌려주는 것이 맞다
     [f"Jordan Smith{chr(97 + n)}, Example University" for n in range(25)],
     ["result = train(model, data)\nprint(result.loss, result.accuracy)"],
@@ -162,6 +199,35 @@ def test_끝내_숫자가_틀린_표는_원문을_두고_캐시하지_않는다(
     assert result.kept_original == ["md:0:0"] and TABLE in out
     assert report["kept_reasons"] == {"gate-rejected": 1}
     assert "93.2" not in (tmp_path / "translations/ko/units.json").read_text(encoding="utf-8")
+
+
+def test_표의_같은_값_가운데_하나만_바뀌어도_받지_않는다(tmp_path, cfg):
+    table = TABLE.replace("95.1", "92.3")
+    wrong = lambda src: koreanize(src)[::-1].replace("3.29", "2.39", 1)[::-1]  # noqa: E731
+    result, report, out = _run_md(tmp_path, cfg, f"{table}\n\nThe closing paragraph is fine.\n", FunctionClient(wrong))
+    assert result.kept_original == ["md:0:0"] and table in out
+    assert report["gate_reasons"]["number-mismatch"] >= 1
+
+
+@pytest.mark.parametrize(("source", "wrong"), [("100", "900"), ("10,000", "70,000"), ("1e-4", "1e-3")])
+def test_표에_수를_닮은_낱말이_있어도_바뀐_숫자를_잡는다(tmp_path, cfg, source, wrong):
+    table = (
+        "<table><tr><td>Model backbone</td><td>Samples made</td></tr>"
+        f"<tr><td>Proposed method</td><td>{source}</td></tr></table>"
+    )
+
+    def translate(src):
+        for english, text in (
+            ("Model backbone", "모델 백본"), ("Samples made", "만든 표본 수"), ("Proposed method", "제안 방법"),
+            (source, wrong),
+        ):
+            src = src.replace(english, text)
+        return koreanize(src) if "<t" not in src else src
+
+    result, _, out = _run_md(
+        tmp_path, cfg, f"{table}\n\nThe closing paragraph is fine.\n", FunctionClient(translate),
+    )
+    assert result.kept_original == ["md:0:0"] and table in out
 
 
 def test_표기만_달라진_숫자가_있는_표는_번역을_잃지_않는다(tmp_path, cfg):
@@ -245,16 +311,73 @@ def test_표시까지_잃은_목록도_항목별로_나누면_번역된다(tmp_p
     assert result.kept_original == [] and out == _joined(WRAPPED)
 
 
-def test_끝내_문단이_합쳐진_인용문은_원문을_두고_사유를_남긴다(tmp_path, cfg):
-    quote = (
-        "> The first paragraph of the quote explains the method.\n>\n"
-        "> The second paragraph of the quote explains the data.\n"
-    )
+QUOTE = (
+    "> The first paragraph of the quote explains the method.\n>\n"
+    "> The second paragraph of the quote explains the data.\n"
+)
+
+
+@pytest.mark.parametrize("separator", ["\n>\n", "\n\n"])
+def test_문단을_빈_줄로_나눈_인용문_번역을_쓰고_다시_요청하지_않는다(tmp_path, cfg, separator):
+    client = FunctionClient(lambda src: koreanize(src).replace("\n>\n", separator))
+    result, _, out = _run_md(tmp_path, cfg, QUOTE, client)
+    assert result.kept_original == [] and out == koreanize(QUOTE) and client.unit_calls == 1
+    result, _, out = _run_md(tmp_path, cfg, QUOTE, client)
+    assert result.cached == 1 and out == koreanize(QUOTE) and client.unit_calls == 1
+
+
+def test_문단을_합친_인용문은_문단_경계에서_나눠_다시_번역한다(tmp_path, cfg):
     client = FunctionClient(lambda src: koreanize(src).replace("\n>\n", " "))
-    result, report, out = _run_md(tmp_path, cfg, f"{quote}\n{PROSE}\n", client)
-    assert result.kept_original == ["md:0:0"] and out.startswith(quote)
+    result, report, out = _run_md(tmp_path, cfg, QUOTE, client)
+    assert result.kept_original == [] and report["split"] == 1 and out == koreanize(QUOTE)
+
+
+def test_하위_항목을_합친_목록은_하위_항목에서_나눠_다시_번역한다(tmp_path, cfg):
+    md = "- The outer item has two parts.\n  - The first part is here.\n  - The second part is there.\n"
+    client = FunctionClient(lambda src: re.sub(r"\n +- ", " ", koreanize(src)))
+    result, report, out = _run_md(tmp_path, cfg, md, client)
+    assert result.kept_original == [] and report["split"] == 1 and out == koreanize(md)
+
+
+def test_끝내_구조가_다른_인용문은_원문을_두고_사유를_남긴다(tmp_path, cfg):
+    client = FunctionClient(lambda src: koreanize(src) + ("\n>\n> 덧붙인 문단" if ">" in src else ""))
+    result, report, out = _run_md(tmp_path, cfg, f"{QUOTE}\n{PROSE}\n", client)
+    assert result.kept_original == ["md:0:0"] and out.startswith(QUOTE)
     assert report["kept_reasons"] == {"markdown-structure": 1}
     assert "Markdown 구조가 달라진 블록 1개는 원문을 유지했습니다." in report["warnings"]
+
+
+def test_줄을_합친_인용문에_인용_기호가_문장_가운데_남지_않는다(tmp_path, cfg):
+    quote = (
+        "> The quoted sentence explains the method and the data that\n"
+        "> it uses, which is more than the other papers do.\n"
+    )
+    client = FunctionClient(lambda src: koreanize(src).replace("\n", " "))
+    result, _, out = _run_md(tmp_path, cfg, quote, client)
+    assert result.kept_original == [] and out.count(">") == 1
+    assert out == koreanize(quote).replace("\n> ", " ")
+
+
+def test_반만_번역된_인용문은_쓰지_않는다(tmp_path, cfg):
+    """둘째 줄이 통째로 코드 토큰이 된 인용문 — 합친 번역에는 영어 줄이 문장 뒤에 붙는다."""
+    quote = (
+        "> The quoted sentence explains the method and\n"
+        "> continues on a second line here as well.\n"
+    )
+    client = FunctionClient(lambda src: koreanize(src).replace("\n", " "))
+    result, _, out = _run_md(tmp_path, cfg, f"{quote}\n{PROSE}\n", client)
+    assert result.kept_original == ["md:0:0"] and out.startswith(quote)
+
+
+def test_구조가_깨진_캐시된_목록은_다시_번역한다(tmp_path, cfg):
+    _run_md(tmp_path, cfg, WRAPPED, FunctionClient(_joined))
+    units = tmp_path / "translations/ko/units.json"
+    [key] = json.loads(units.read_text(encoding="utf-8"))
+    units.write_text(json.dumps({key: _joined(WRAPPED).replace("\n- ", " ")}), encoding="utf-8")
+    client = FunctionClient(_joined)
+    result, report, out = _run_md(tmp_path, cfg, WRAPPED, client)
+    assert client.unit_calls == 1 and report["cache_rejected"] == 1
+    assert result.kept_original == [] and out == _joined(WRAPPED)
 
 
 def test_layout_번역이_목록_구조를_깨면_md_유닛을_따로_번역한다(tmp_path, cfg):
@@ -282,8 +405,11 @@ def test_layout_번역이_목록_구조를_깨면_md_유닛을_따로_번역한�
     "First paragraph.\n\nleft words\rright words\n\nLast paragraph.",
     "left words\rright words\n\nline one\nline two",
 ])
-def test_CR이_든_기존_작업도_끝까지_번역된다(tmp_path, cfg, source):
+@pytest.mark.parametrize("indexed", [True, False])
+def test_CR이_든_기존_작업도_끝까지_번역된다(tmp_path, cfg, source, indexed):
     (tmp_path / "result.md").write_bytes(source.encode())
+    if indexed:  # 쪽 색인이 있으면 본문을 CR까지 그대로 읽는다
+        write_index(tmp_path / "result.md", [source], "\n\n---\n\n")
     result = run_translation(tmp_path, "ko", cfg, client=EchoClient())
     assert result.status == "done" and result.kept_original == []
     assert (tmp_path / "result.ko.md").read_text(encoding="utf-8") == koreanize(
@@ -345,6 +471,7 @@ def test_사용량_합계가_리포트에_남는다(tmp_path, cfg, server, usage
     assert report["usage"] == {  # 용어집 1 + 유닛 3 + 재시도 2
         "requests": 6, "retries": 2, "input_tokens": tokens[0], "output_tokens": tokens[1],
     }
+    assert client._post == OpenAICompatClient._post.__get__(client)  # 감싼 전송 메서드를 되돌려 둔다
     # 전부 캐시에서 온 재실행은 요청이 없다 — 같은 client를 다시 써도 섞이지 않는다
     _, report, _ = _run_md(tmp_path, cfg, "\n\n".join(PARAGRAPHS[:3]) + "\n", client)
     assert report["usage"] == {

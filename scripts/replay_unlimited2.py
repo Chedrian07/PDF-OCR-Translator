@@ -231,7 +231,9 @@ def replay(root: Path, output: Path | None, data: Path, boxes: Path | None = Non
                 "figure_mean_iou": figure_iou(boxes / name, truth, 8),
                 **{key: annotated[key] for key in (
                     "correct_cells", "exact_numeric_cells", "exact_tables", "matched_equations")},
-                "figures": row["figures"], "headings": row["headings"],
+                # A crop can exist while its link is gone from the text.
+                "figure_links": len(re.findall(r"!\[[^\]]*\]\(images/", source)),
+                "headings": row["headings"],
             }
         return row
 

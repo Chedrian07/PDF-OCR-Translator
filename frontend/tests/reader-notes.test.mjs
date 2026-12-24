@@ -14,24 +14,24 @@
 //  · 목록은 메모 id 기반 증분 렌더다 — 지운 줄의 키보드 포커스는 이웃 줄로 옮긴다(frontend-6).
 //  · 저장 공간이 차면 가장 오래 손대지 않은 다른 잡의 메모부터 지우고 다시 저장하며, 그 사실을
 //    저장 안내에 알린다 — 예전에는 한 번 차면 모든 저장이 계속 실패했다(frontend-8).
+//  · 메모를 남긴 문서 수에는 상한이 없고, 지워진 메모(문서당 상한·작업 삭제)는 몇 개인지 알린다.
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  READER_NOTE_MAX_CHARS, READER_NOTES_MAX, READER_NOTES_MAX_JOBS, readerNotesKey,
+  READER_NOTE_MAX_CHARS, READER_NOTES_MAX, readerNotesKey,
 } from '../js/constants.js';
 import {
-  addReaderNote, normalizeReaderNotes, readerNotesMarkdown, readerNotesPruneKeys,
-  removeReaderNote,
+  addReaderNote, normalizeReaderNotes, readerNotesMarkdown, removeReaderNote,
 } from '../js/core.js';
 import { forgetReaderNotes, loadReaderNotes, saveReaderNotes, storeReaderNotes } from '../js/notes.js';
-import { el, state } from '../js/state.js';
+import { EL_IDS, el, state } from '../js/state.js';
 import {
   copyReaderNotes, deleteReaderNote, onReaderNotesStorage, renderReaderDocument, renderReaderNotes,
   resetReaderForJob, saveReaderCitation,
 } from '../js/reader.js';
-import { deleteJob } from '../js/jobs.js';
+import { closeDeletedJob, deleteJob } from '../js/jobs.js';
 import { assertSameNode, createFakeStorage, installFakeStorage, mount } from './helpers/fake-dom.mjs';
 import { alignment, setupReader } from './helpers/reader-setup.mjs';
 
@@ -108,16 +108,6 @@ test('readerNotesMarkdown: 인용·하이라이트를 페이지 순으로 묶고
   assert.match(readerNotesMarkdown('', []), /저장한 인용·하이라이트가 없습니다/);
 });
 
-test('readerNotesPruneKeys: 지금 잡을 빼고 가장 오래 손대지 않은 잡부터 지운다', () => {
-  const entries = [
-    { key: 'a', updated: 1 }, { key: 'b', updated: 30 }, { key: 'c', updated: 20 },
-    { key: 'cur', updated: 0 },
-  ];
-  assert.deepEqual(readerNotesPruneKeys(entries, 'cur', 3), ['a']);
-  assert.deepEqual(readerNotesPruneKeys(entries, 'cur', 1), ['b', 'c', 'a']);
-  assert.deepEqual(readerNotesPruneKeys(entries, 'cur', 10), []);
-});
-
 /* ---------------- 저장소 ---------------- */
 
 test('saveReaderNotes/loadReaderNotes: 잡별로 왕복하고 손댄 값은 정리해서 읽는다', (t) => {
@@ -139,18 +129,15 @@ test('saveReaderNotes: 저장 공간이 모자라면 false — 호출부가 "저
   assert.equal(saveReaderNotes('job-a', [note({ text: '아주 긴 문장 '.repeat(20) })]), false);
 });
 
-test('saveReaderNotes: 보관 잡 수 상한을 넘으면 가장 오래된 잡의 메모를 지운다', (t) => {
-  const storage = installFakeStorage(t);
-  for (let i = 0; i < READER_NOTES_MAX_JOBS; i += 1) {
-    storage.setItem(readerNotesKey(`old-${i}`), JSON.stringify({ v: 1, updated: 1000 + i, items: [note()] }));
-  }
-  storage.setItem('uocr-theme', 'dark'); // 다른 키는 건드리지 않는다
-  assert.equal(saveReaderNotes('job-new', [note()]), true);
-  const noteKeys = storage.keys().filter((k) => k.startsWith('uocr-reader-notes-'));
-  assert.equal(noteKeys.length, READER_NOTES_MAX_JOBS);
-  assert.ok(!noteKeys.includes(readerNotesKey('old-0')), '가장 오래된 잡이 지워진다');
-  assert.ok(noteKeys.includes(readerNotesKey('job-new')));
-  assert.equal(storage.getItem('uocr-theme'), 'dark');
+test('자리가 있으면 문서가 아무리 많아도 다른 문서의 메모를 지우지 않는다', (t) => {
+  setupNotes(t);
+  for (let i = 0; i < 120; i += 1) saveReaderNotes(`old-${i}`, [note()]);
+  state.readerSelection = '백스물한 번째 문서의 인용';
+  state.readerSelectionPage = 1;
+  saveReaderCitation();
+  assert.equal(loadReaderNotes('job-a').length, 1);
+  for (let i = 0; i < 120; i += 1) assert.equal(loadReaderNotes(`old-${i}`).length, 1, `old-${i}`);
+  assert.doesNotMatch(el.toast.textContent, /지웠습니다/);
 });
 
 test('저장 상한: 잡 하나에 READER_NOTES_MAX개까지만 남긴다', (t) => {
@@ -491,3 +478,42 @@ test('인용 저장: 자리를 만들려고 다른 문서의 메모를 지웠으
   assert.equal(JSON.parse(storage.getItem(readerNotesKey('job-a'))).items.length, 1);
   assert.match(el.toast.textContent, /인용을 저장했습니다.*문서 1개의 메모를 지웠습니다/);
 });
+
+test('문서 하나의 상한을 넘겨 오래된 메모를 지웠으면 저장 안내에 몇 개인지 알린다', (t) => {
+  setupNotes(t);
+  saveReaderNotes('job-a', Array.from({ length: READER_NOTES_MAX }, (_, i) => note({ id: `x${i}`, text: `t${i}` })));
+  state.readerSelection = '하나 더';
+  state.readerSelectionPage = 1;
+  saveReaderCitation();
+  const ids = loadReaderNotes('job-a').map((n) => n.id);
+  assert.equal(ids.length, READER_NOTES_MAX);
+  assert.ok(!ids.includes('x0'));
+  assert.match(el.toast.textContent, /인용을 저장했습니다.*200개.*가장 오래된 메모 1개를 지웠습니다/);
+  assert.ok(el.toast.classList.contains('warn'));
+});
+
+test('자리를 다 비워도 저장하지 못하면 다른 문서의 메모를 되돌려 놓는다', (t) => {
+  setupNotes(t);
+  const storage = fullStorage(t);
+  const before = ['old-a', 'old-b', 'old-c'].map((id) => storage.getItem(readerNotesKey(id)));
+  assert.deepEqual(storeReaderNotes('job-new', Array.from({ length: 5 },
+    (_, i) => note({ id: `n${i}`, text: `${i}${'나'.repeat(1900)}` }))), { ok: false, evicted: 0 });
+  assert.deepEqual(['old-a', 'old-b', 'old-c'].map((id) => storage.getItem(readerNotesKey(id))), before);
+  assert.equal(storage.getItem(readerNotesKey('job-new')), null);
+});
+
+for (const [name, remote] of [['이 탭에서 지운', false], ['다른 곳에서 지운', true]]) {
+  test(`${name} 작업의 메모도 몇 개를 지웠는지 알린다`, (t) => {
+    const { doc } = setupNotes(t);
+    for (const key of Object.keys(EL_IDS)) if (!el[key]) el[key] = mount(doc, 'div');
+    el.qaSuggestions = [];
+    saveReaderNotes('job-a', [note(), note({ id: 'n2', text: '둘' })]);
+    closeDeletedJob('job-a', { remote });
+    assert.deepEqual(loadReaderNotes('job-a'), []);
+    assert.match(el.toast.textContent, /메모 2개를 .*지웠습니다/);
+    if (remote) assert.match(el.toast.textContent, /삭제되었습니다/);
+    el.toast.textContent = '';
+    closeDeletedJob('job-b', { remote });
+    assert.equal(el.toast.textContent, '', '메모가 없으면 알리지 않는다');
+  });
+}

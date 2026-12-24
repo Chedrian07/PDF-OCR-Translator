@@ -33,7 +33,10 @@ from .glossary import Glossary, build_glossary
 from .masking import (
     _TOKEN_RE,
     is_degenerate_repetition,
+    is_table,
     mask,
+    numbers_changed,
+    reads_like_prose,
     sanitize_translation,
     should_skip,
     tidy_cached_translation,
@@ -43,6 +46,7 @@ from .masking import (
 from .segment import (
     apply_layout,
     assemble_pages,
+    join_list,
     layout_covers_unit,
     layout_line_map,
     line_runs,
@@ -50,6 +54,8 @@ from .segment import (
     layout_units,
     map_unit_lines,
     reference_rule_mismatch,
+    restore_structure,
+    split_list,
     split_markdown,
 )
 from .types import (
@@ -128,6 +134,89 @@ def _split_table(src: str) -> tuple[str, str] | None:
     return left, right
 
 
+def _join_table(_left_src: str, left: str, right: str) -> str:
+    return left + right
+
+
+def _gate_reason(src: str, text: str, mapping: dict, kind: str) -> str:
+    """출력 게이트의 거부 사유 — 통과면 "". kind는 md 유닛의 블록 종류다(layout 블록은 "").
+
+    Markdown 구조를 되살릴 수 없는 번역은 조립에서 버려지므로 여기서 거부해 래더가 다시
+    시도하게 한다."""
+    reason = untranslated_reason(src, text, mapping)
+    if not reason and kind and restore_structure(src.rstrip("\n"), text, kind) is None:
+        return "markdown-structure"
+    return reason
+
+
+def _md_kind(u) -> str:
+    return u.kind if u.id.startswith("md:") else ""
+
+
+_HANGUL_RE = re.compile(r"[가-힣]")
+
+
+def _shows_korean(src: str, text: str) -> bool:
+    """번역문에 원문보다 한글이 많은가 — 한 단어 제목·이름은 원문 그대로여도 게이트를 통과한다."""
+    return len(_HANGUL_RE.findall(text)) > len(_HANGUL_RE.findall(src))
+
+
+class _Usage:
+    """한 실행이 쓴 API 사용량 — HTTP 요청 수, 재시도 수, 서버가 알려 준 토큰 수.
+
+    client의 전송 메서드(_post)를 감싸 세므로 재시도·협상·잘림 재요청과 용어집 호출이 모두
+    들어간다. _post가 없는 client는 complete 호출 수를 요청 수로 쓴다. 서버가 usage를 주지
+    않으면 토큰 수는 None이다.
+    """
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self._requests = 0
+        self._tokens: dict[str, int | None] = {"input_tokens": None, "output_tokens": None}
+        self._lock = threading.Lock()
+        self._client = self._post = None
+
+    def attach(self, client) -> None:
+        post = getattr(client, "_post", None)
+        if not callable(post):
+            return
+
+        def counted(*args, **kwargs):
+            with self._lock:
+                self._requests += 1
+            reply = post(*args, **kwargs)
+            self._note(reply)
+            return reply
+
+        client._post = counted
+        self._client, self._post = client, post
+
+    def detach(self) -> None:
+        if self._client is not None:
+            self._client._post = self._post
+            self._client = None
+
+    def add_call(self) -> None:
+        with self._lock:
+            self.calls += 1
+
+    def _note(self, reply) -> None:
+        body = reply[1] if isinstance(reply, tuple) and len(reply) > 1 else None
+        usage = body.get("usage") if isinstance(body, dict) else None
+        if not isinstance(usage, dict):
+            return
+        for name, chat_name in (("input_tokens", "prompt_tokens"), ("output_tokens", "completion_tokens")):
+            count = usage.get(name, usage.get(chat_name))
+            if type(count) is int and count >= 0:
+                with self._lock:
+                    self._tokens[name] = (self._tokens[name] or 0) + count
+
+    def report(self) -> dict:
+        with self._lock:
+            requests = self._requests if self._post is not None else self.calls
+            return {"requests": requests, "retries": max(0, requests - self.calls), **self._tokens}
+
+
 def _rejection_reason(exc: TranslateUnitRejected) -> str:
     """step-0 유닛 거부의 kept_reason — 원문이 영어로 남은 원인을 report에서 구분한다."""
     if isinstance(exc, TranslateOutputTruncated):
@@ -181,6 +270,26 @@ def _source_signature(src: str) -> str:
 # 않고 다시 판정한다(성공하면 지운다). 내용은 실패 사유(문서 원문은 담지 않는다).
 GLOSSARY_RETRY_MARK = "glossary.incomplete"
 
+# 서로 다른 유닛 이만큼이 모두 품질 게이트에 걸리고 한국어 번역이 하나도 없으면 멈춘다 —
+# 한국어를 못 쓰는 모델에 문서 전체를 두 번씩 보내고 영어 문서를 '완료'로 내던 문제.
+_ALL_REJECTED_LIMIT = 20
+
+# report.json number_mismatch.units에 싣는 유닛 수 상한
+_NUMBER_UNITS_MAX = 100
+
+# 번역된 문단이 하나도 없을 때 오류 문구에 쓰는 사유 (화면의 원문 유지 사유와 같은 말)
+_KEPT_LABELS = {
+    "gate-rejected": "번역 품질 기준 미달",
+    "placeholder-mismatch": "수식·인용 표식 불일치",
+    "empty-output": "빈 응답",
+    "api-rejected": "API 거부",
+    "content-policy": "콘텐츠 정책 거부",
+    "truncated": "응답 잘림",
+    "timeout": "응답 시간 초과",
+    "degenerate-output": "같은 응답 반복",
+    "markdown-structure": "Markdown 구조 불일치",
+}
+
 # state.json error 문구 상한(자) — api.py _record_translate_failure와 같은 값.
 _STATE_ERROR_MAX = 500
 
@@ -207,7 +316,11 @@ def _atomic_write_json(path: Path, obj) -> None:
 
 def _zero_stats() -> dict:
     # kept_reason: 래더가 소진돼 원문 유지로 떨어질 때의 최초 패스 실패 사유
-    return {"retried": 0, "repaired": 0, "split": 0, "sanitized": 0, "kept_reason": ""}
+    # name_echo: 이름·코드 조각이라 원문 그대로 나온 것 — 모델이 실패한 증거가 아니다
+    return {
+        "retried": 0, "repaired": 0, "split": 0, "sanitized": 0, "kept_reason": "",
+        "name_echo": False,
+    }
 
 
 @dataclass
@@ -271,6 +384,12 @@ class _TranslationRun:
     # 마지막 API 성공 이후 최초 패스가 시간 초과로 끝난 유닛 수(gate_lock으로 보호) —
     # 성공 없이 임계에 닿으면 엔드포인트 고장으로 보고 잡을 실패시킨다(_note_timeout).
     timeout_streak: int = 0
+    # 한국어 번역이 하나라도 나왔는가(이전 캐시 적중 포함), 그 전에 게이트가 거부한 원문 서명들
+    # (gate_lock으로 보호) — _stop_if_all_rejected 참조
+    korean_seen: threading.Event = field(default_factory=threading.Event)
+    rejected_sources: set[str] = field(default_factory=set)
+    name_echoes: set[str] = field(default_factory=set)  # 원문 그대로가 정상인 kept 유닛 id
+    usage: _Usage = field(default_factory=_Usage)
     # 이전 run이 남긴 캐시 중 현재 출력 게이트를 통과하지 못해 버리고 다시 번역한 수
     # (gate_lock으로 보호). 종전 코드가 채택·캐시한 루프·잘림 흔적·캔드 응답을 재사용하지
     # 않기 위한 재검증이다(probe:MLX-02 — 재실행해도 같은 손상이 재사용됐다).
@@ -412,6 +531,7 @@ class _TranslationRun:
         masked(마스킹된 원문)를 주면 원문 산문에 원래 있던 `<t1`류 문자열을 잔여 플레이스
         홀더로 오인하지 않는다(translate-llm-9).
         """
+        self.usage.add_call()
         raw = self.client.complete(prompts.SYSTEM_TRANSLATE, prompt, max_tokens=max_toks)
         # API 왕복 하나가 성공했다 = 엔드포인트·인증·설정은 정상. step-0의 결정적
         # 4xx를 유닛 단위로 강등해도 되는지 판단하는 신호(워커 안에서 즉시 세운다).
@@ -446,9 +566,12 @@ class _TranslationRun:
                 " TRANSLATE_CONCURRENCY를 줄이세요)"
             ) from exc
 
-    def _accepted(self, src: str, restored: str, missing: list, dup: list, mapping: dict) -> bool:
-        """유닛 출력 채택 판정 — 플레이스홀더 정합 + 비어있지 않음 + 출력 측 검증.
+    def _rejected(
+        self, src: str, restored: str, missing: list, dup: list, mapping: dict, kind: str = "",
+    ) -> str:
+        """유닛 출력을 받지 않을 사유(kept_reasons의 슬러그) — 받으면 "".
 
+        플레이스홀더 정합 + 비어있지 않음 + 출력 측 검증을 모두 통과해야 받는다.
         거부문·요약·영문 echo는 플레이스홀더가 온전해도 통과시키지 않는다.
         거절된 출력은 기존 래더(repair→분할)가 흡수하고, 다 소진되면 "kept"로
         떨어져 report.json에 남는다. publish는 status=="translated"일
@@ -458,14 +581,32 @@ class _TranslationRun:
         성공한 건도 세므로 "오탐이 얼마나 비쌌나"가 report.json에 남는다.
         """
         self._note_output(src, restored)
-        if missing or dup or not restored.strip():
-            return False
-        reason = untranslated_reason(src, restored, mapping)
+        if missing or dup:
+            return "placeholder-mismatch"
+        if not restored.strip():
+            return "empty-output"
+        reason = _gate_reason(src, restored, mapping, kind)
         if reason:
             with self.gate_lock:
                 self.gate_reasons[reason] = self.gate_reasons.get(reason, 0) + 1
-            return False
-        return True
+            return reason if reason == "markdown-structure" else "gate-rejected"
+        if _shows_korean(src, restored):
+            self.korean_seen.set()
+        return ""
+
+    def _stop_if_all_rejected(self) -> None:
+        """래더까지 게이트에 걸린 서로 다른 원문이 임계에 닿도록 한국어 번역이 없으면 멈춘다."""
+        with self.gate_lock:
+            count = len(self.rejected_sources)
+        if count >= _ALL_REJECTED_LIMIT and not self.korean_seen.is_set():
+            raise TranslateError(self._no_korean_message(count))
+
+    def _no_korean_message(self, count: int) -> str:
+        return (
+            f"번역 모델({self.cfg.model})이 문단 {count}개에 쓸 수 있는 한국어 번역을 하나도 내지"
+            " 못했습니다. 한국어를 지원하지 않는 모델일 수 있습니다 — TRANSLATE_MODEL(또는"
+            " OPENAI_MODEL) 설정을 확인하세요."
+        )
 
     def _note_output(self, src: str, out: str) -> None:
         """축퇴 판정 증거 — 게이트 통과 여부와 무관하게 모든 모델 출력을 원문별로 모은다.
@@ -482,7 +623,7 @@ class _TranslationRun:
             self.output_sources.setdefault(norm, set()).add(_source_signature(src))
 
     def _translate_fragment(
-        self, src, pairs, first, ctx, stats, keep=None, unit_kind: str = "",
+        self, src, pairs, first, ctx, stats, keep=None, unit_kind: str = "", md_kind: str = "",
     ) -> str | None:
         """분할된 반쪽 하나를 독립 번역 — mask→complete→sanitize→unmask + repair 1회(추가 분할 없음).
 
@@ -507,7 +648,7 @@ class _TranslationRun:
         except TranslateError:
             return None
         stats["sanitized"] += sc
-        if self._accepted(src, restored, missing, dup, mapping):
+        if not self._rejected(src, restored, missing, dup, mapping, md_kind):
             stats.setdefault("fragments", []).append((src, restored))
             return restored
         if self._halted() or not _repair_worthy(masked, clean, missing, dup):
@@ -516,7 +657,7 @@ class _TranslationRun:
             rprompt = prompts.build_repair_prompt(masked, clean, missing + dup)
             r_restored, r_missing, r_dup, r_sc, _ = self._run_pass(rprompt, max_toks, mapping, masked)
             stats["sanitized"] += r_sc
-            if self._accepted(src, r_restored, r_missing, r_dup, mapping):
+            if not self._rejected(src, r_restored, r_missing, r_dup, mapping, md_kind):
                 stats.setdefault("fragments", []).append((src, r_restored))
                 return r_restored
         except TranslateError:
@@ -530,7 +671,7 @@ class _TranslationRun:
         요약입니다.'는 유닛 원문 전체와 대조하면 길이비로 걸린다(verify_e2e 25쪽 실측
         유출). 정상 반쪽 번역의 결합은 전체 원문 대비 비율도 정상 범위다.
         """
-        return self._accepted(u.src, joined, [], [], mapping)
+        return not self._rejected(u.src, joined, [], [], mapping, _md_kind(u))
 
     def _unit_key(self, u):
         """유닛의 마스킹·용어집 파생값과 캐시 키 (유닛당 ~1.5ms — API 왕복의 0.04%)."""
@@ -562,12 +703,14 @@ class _TranslationRun:
         """
         hit, text = self.flights.read(key)
         if not hit or key not in self.flights.prior_keys:
-            return hit, text
+            return hit, text  # 이번 run의 결과 — korean_seen은 채택할 때 이미 반영됐다
         # 원출력 단계 정리('$…$' 감싸기·한쪽 달러·지어낸 '$'·다시 친 수식)가 생기기 전에 캐시된
         # 번역에는 그 흔적이 남아 있다 — 재번역해도 캐시 적중으로 그대로 쓰였다(delta-pdf-translate-5)
         text = tidy_cached_translation(text, mapping, u.src, masked)
-        reason = untranslated_reason(u.src, text, mapping) if text.strip() else "empty"
+        reason = _gate_reason(u.src, text, mapping, _md_kind(u)) if text.strip() else "empty"
         if not reason:
+            if _shows_korean(u.src, text):
+                self.korean_seen.set()
             return True, text
         self.flights.discard(key)
         with self.gate_lock:
@@ -658,20 +801,19 @@ class _TranslationRun:
             logger.warning("번역 유닛 최초 패스 거부(%s) — 래더로 강등: %s", rejection, u.id)
             restored, missing, dup, sc, clean = "", [], [], 0, ""
         stats["sanitized"] += sc
-        if not rejection and self._accepted(u.src, restored, missing, dup, mapping):
+        reason = rejection or self._rejected(u.src, restored, missing, dup, mapping, _md_kind(u))
+        if not reason:
             return u, restored, "translated", key, stats
 
         # 여기부터 신뢰도 래더 — 태그 누락·중복, 빈 출력, 출력 검증 실패, API 거부
         stats["retried"] = 1
         # 래더가 끝내 실패해 원문 유지로 떨어질 때 보고할 사유(최초 패스 기준).
-        if rejection:
-            stats["kept_reason"] = rejection
-        elif missing or dup:
-            stats["kept_reason"] = "placeholder-mismatch"
-        elif not restored.strip():
-            stats["kept_reason"] = "empty-output"
-        else:
-            stats["kept_reason"] = "gate-rejected"
+        stats["kept_reason"] = reason
+        stats["name_echo"] = (
+            reason == "gate-rejected"
+            and " ".join(restored.split()) == " ".join(u.src.split())
+            and not reads_like_prose(u.src)
+        )
         if self._halted():
             return u, u.src, "canceled", key, stats
 
@@ -683,7 +825,7 @@ class _TranslationRun:
                 rprompt = prompts.build_repair_prompt(masked, clean, missing + dup)
                 r_restored, r_missing, r_dup, r_sc, _ = self._run_pass(rprompt, max_toks, mapping, masked)
                 stats["sanitized"] += r_sc
-                if self._accepted(u.src, r_restored, r_missing, r_dup, mapping):
+                if not self._rejected(u.src, r_restored, r_missing, r_dup, mapping, _md_kind(u)):
                     stats["repaired"] = 1
                     return u, r_restored, "translated", key, stats
             except TranslateError:
@@ -691,31 +833,31 @@ class _TranslationRun:
         if self._halted():
             return u, u.src, "canceled", key, stats
 
-        # 2a) HTML 표 유닛 — </tr> 행 경계 분할 (깊이 2 = 최대 4분할).
-        #     초대형 표는 반쪽도 실패할 수 있어 재귀 한 단계를 더 허용한다.
-        if _is_table_unit(u.src):
-            def _table_part(src: str, depth: int) -> str | None:
-                got = self._translate_fragment(
-                    src, pairs, first, None, stats, keep, u.kind,
-                )
-                if got is not None or depth <= 0:
-                    return got
-                sub = _split_table(src)
-                if sub is None:
-                    return None
-                a = _table_part(sub[0], depth - 1)
-                if a is None:
-                    return None
-                b = _table_part(sub[1], depth - 1)
-                return None if b is None else a + b
+        # 2a) HTML 표는 </tr> 행 경계에서, 목록은 최상위 항목 경계에서 나눈다(깊이 2 = 최대
+        #     4분할). 초대형 표·긴 목록은 반쪽도 실패할 수 있어 재귀 한 단계를 더 허용한다.
+        listed = not _is_table_unit(u.src) and split_list(u.src) is not None
+        if listed or _is_table_unit(u.src):
+            split, join = (split_list, join_list) if listed else (_split_table, _join_table)
 
-            ts = _split_table(u.src)
-            if ts is not None:
-                left = _table_part(ts[0], 1)
-                right = _table_part(ts[1], 1) if left is not None else None
-                if left is not None and right is not None and self._joined_ok(u, left + right, mapping):
-                    stats["split"] = 1
-                    return u, left + right, "translated", key, stats
+            def _part(src: str, depth: int) -> str | None:
+                got = self._translate_fragment(
+                    src, pairs, first, None, stats, keep, u.kind, _md_kind(u),
+                )
+                if got is None:
+                    return _halves(src, depth - 1) if depth > 0 else None
+                # 항목 표시를 잃은 조각은 이어 붙이기 전에 되살려야 항목 수가 맞는다
+                return (restore_structure(src.rstrip("\n"), got, "list") or got) if listed else got
+
+            def _halves(src: str, depth: int) -> str | None:
+                parts = split(src)
+                left = _part(parts[0], depth) if parts else None
+                right = _part(parts[1], depth) if left is not None else None
+                return None if right is None else join(parts[0], left, right)
+
+            joined = _halves(u.src, 1)
+            if joined is not None and self._joined_ok(u, joined, mapping):
+                stats["split"] = 1
+                return u, joined, "translated", key, stats
 
         # 2b) 문장 분할 재시도(깊이 1) — 여러 문장·비구조 유닛만. 양쪽 성공 시 " "로 결합.
         elif _splittable(u.src):
@@ -723,13 +865,13 @@ class _TranslationRun:
             if halves is not None:
                 left_src, right_src = halves
                 left = self._translate_fragment(
-                    left_src, pairs, first, ctx, stats, keep, u.kind,
+                    left_src, pairs, first, ctx, stats, keep, u.kind, _md_kind(u),
                 )
                 if left is not None:
                     # 뒷반 컨텍스트: 앞반 src의 꼬리 200자 (컨텍스트 비활성 시 생략)
                     right_ctx = left_src[-200:] if self.cfg.context else None
                     right = self._translate_fragment(
-                        right_src, pairs, first, right_ctx, stats, keep, u.kind,
+                        right_src, pairs, first, right_ctx, stats, keep, u.kind, _md_kind(u),
                     )
                     if right is not None and self._joined_ok(u, left + " " + right, mapping):
                         stats["split"] = 1
@@ -748,6 +890,7 @@ class _TranslationRun:
         한 실행 안에서는 동일한 요청을 한 번만 보낸다."""
         if self._halted():
             return u, u.src, "canceled", "", _zero_stats()
+        self._stop_if_all_rejected()  # 다른 worker가 이미 임계에 닿았다 — 새 요청을 보내지 않는다
         precomputed = self._unit_key(u)
         key = precomputed[5]
         if not self.force:
@@ -766,6 +909,7 @@ class _TranslationRun:
                     # 재시도 통계는 0(추가 왕복 없음)이지만 사유는 선점 결과를 공유한다.
                     shared = _zero_stats()
                     shared["kept_reason"] = (_stats or {}).get("kept_reason", "")
+                    shared["name_echo"] = (_stats or {}).get("name_echo", False)
                     return u, u.src, "kept", result_key, shared
                 if status == "canceled":
                     return u, u.src, "canceled", result_key, _zero_stats()
@@ -776,6 +920,13 @@ class _TranslationRun:
             result = self.translate_unit(u, precomputed)
             if result[2] == "translated":
                 self.flights.publish(result[3], result[1])  # 대기 중인 중복에게 즉시 공개
+            elif (
+                result[2] == "kept" and result[4]["kept_reason"] == "gate-rejected"
+                and not result[4]["name_echo"]
+            ):
+                with self.gate_lock:
+                    self.rejected_sources.add(_source_signature(u.src))
+                self._stop_if_all_rejected()
             flight.result = result
             return result
         except BaseException as exc:
@@ -848,6 +999,8 @@ class _TranslationRun:
                         self.kept_original.append(u.id)
                         kr = stats.get("kept_reason") or "unknown"
                         self.kept_reasons[kr] = self.kept_reasons.get(kr, 0) + 1
+                        if stats["name_echo"]:
+                            self.name_echoes.add(u.id)
                         # 식별자만 기록 — 문서 원문·번역문 내용은 로그에 남기지 않는다
                         logger.warning(
                             "번역 유닛 원문 유지: %s (lang=%s, unit=%s, 사유=%s)",
@@ -967,7 +1120,9 @@ class _TranslationRun:
                     self.kept_reasons[reason] = self.kept_reasons.get(reason, 0) + 1
                     self.flights.discard(self._unit_key(unit)[5])
             self.flush_cache()
-            self.warnings.append(f"Markdown 구조가 달라진 블록 {len(rejected)}개는 원문을 유지했습니다.")
+        broken = self.kept_reasons.get("markdown-structure", 0) + len(rejected - self.outcomes.keys())
+        if broken:
+            self.warnings.append(f"Markdown 구조가 달라진 블록 {broken}개는 원문을 유지했습니다.")
         target = artifacts.markdown(self.run_dir, self.lang)
         _atomic_write(target, self.page_separator.join(pages))
         write_index(target, pages, self.page_separator)
@@ -1080,6 +1235,7 @@ class _TranslationRun:
         set_cancel_check = getattr(self.client, "set_cancel_check", None)
         if callable(set_cancel_check):
             set_cancel_check(self._halted)
+        self.usage.attach(self.client)
         self.write_state("running", 0, self.total)
         logger.info(
             "번역 시작: %s (lang=%s, 유닛 %d개, 건너뜀 %d)",
@@ -1109,6 +1265,8 @@ class _TranslationRun:
         if built:
             # 취소(TranslateCancelled)는 build_glossary가 삼키지 않는다 → run 취소로 귀결
             glossary = build_glossary(self.md_text, self.md_units, self.client, cfg)
+            if glossary.llm_ok or glossary.llm_failed:
+                self.usage.add_call()
             if glossary.llm_ok:
                 # 용어집 호출 성공도 엔드포인트·인증·모델이 정상이라는 증거다 — 콜드 run의
                 # 첫 유닛이 빠른 400(초대형 표 등)을 받아도 잡 전체를 실패시키지 않는다
@@ -1171,7 +1329,7 @@ class _TranslationRun:
         # 지연된 md 유닛 중 layout 번역으로 덮이지 않는 것(그 블록이 번역에 실패·축퇴)은
         # 지금 번역한다(2단 패스). SSE는 total 증가를 허용한다.
         runs = line_runs(mapping)
-        pending = [u for u in self.deferred if map_unit_lines(u.src, mapping, runs=runs) is None]
+        pending = [u for u in self.deferred if self._mapped(u, mapping, runs) is None]
         if pending:
             self.total += len(pending)
             self.write_state("running", self.done, self.total)
@@ -1210,6 +1368,14 @@ class _TranslationRun:
         final = {uid for uid in lay_trans if uid not in kept} | set(preserved)
         return new_pages, layout_line_map(self.layout_pages, new_pages, final)
 
+    @staticmethod
+    def _mapped(u, mapping: dict[str, str], runs) -> str | None:
+        """md 유닛 전체를 덮는 layout 번역 — 없거나 Markdown 구조를 되살릴 수 없으면 None."""
+        text = map_unit_lines(u.src, mapping, runs=runs)
+        if text is None or restore_structure(u.src.rstrip("\n"), text, u.kind) is None:
+            return None
+        return text
+
     def _md_translations(self, mapping: dict[str, str]) -> dict[str, str]:
         """md 유닛별 최종 번역 — 유닛 단위 reconcile (translate-llm-1).
 
@@ -1225,7 +1391,7 @@ class _TranslationRun:
         for u in self.md_units:
             if u.skip_reason or u.id in self.md_skipped:
                 continue
-            mapped = map_unit_lines(u.src, mapping, runs=runs) if mapping else None
+            mapped = self._mapped(u, mapping, runs) if mapping else None
             if mapped is not None:
                 out[u.id] = mapped
             elif u.id in self.results and u.id not in kept:
@@ -1243,6 +1409,50 @@ class _TranslationRun:
                     out[u.id] = self.results[u.id]
         return out
 
+    def _verify_any_translation(self) -> None:
+        """한국어로 옮긴 유닛이 하나도 없으면 실패시킨다 — 원문뿐인 문서를 '완료'로 내지 않는다.
+
+        이름·코드 조각처럼 원문 그대로가 정상인 유닛만 남은 문서는 실패가 아니다. 실패하면
+        이전에 게시된 번역이 그대로 남는다."""
+        failed = [uid for uid in self.kept_original if uid not in self.name_echoes]
+        if not failed:
+            return
+        for u in (*self.md_units, *self.lay_units):
+            if self.outcomes.get(u.id) in ("translated", "cached") and _shows_korean(
+                u.src, self.results.get(u.id, ""),
+            ):
+                return
+        reasons = {**self.kept_reasons}
+        reasons["gate-rejected"] = reasons.get("gate-rejected", 0) - len(self.name_echoes)
+        reason = max(reasons, key=reasons.__getitem__)
+        if reason == "gate-rejected":
+            raise TranslateError(self._no_korean_message(len(failed)))
+        raise TranslateError(
+            f"번역된 문단이 하나도 없습니다 — 번역할 문단 {len(failed)}개가 모두 실패했습니다"
+            f"(주된 사유: {_KEPT_LABELS.get(reason, reason)}). 번역 모델({self.cfg.model})과 서버"
+            " 설정을 확인한 뒤 다시 시도하세요."
+        )
+
+    def _changed_numbers(self) -> list[dict]:
+        """숫자가 원문과 다를 수 있는 산문 유닛 — [{"unit", "page"}]. 원문은 싣지 않는다.
+
+        표는 게이트가 이미 거부했다. md와 layout에 같은 문단이 있으면 한 번만 센다."""
+        found: list[dict] = []
+        seen: set[tuple[int, str]] = set()
+        for u in (*self.md_units, *self.lay_units):
+            text = self.results.get(u.id)
+            if (
+                text is None or self.outcomes.get(u.id) not in ("translated", "cached")
+                or not re.search(r"\d", u.src) or is_table(u.src)
+                or not numbers_changed(u.src, text, mask(u.src)[1])
+            ):
+                continue
+            page = u.page + 1 if u.id.startswith("md:") else u.page
+            if (page, u.src.strip()) not in seen:
+                seen.add((page, u.src.strip()))
+                found.append({"unit": u.id, "page": page})
+        return found
+
     def _finish(self) -> TranslateResult:
         cfg = self.cfg
         prior_cache_n = self.flights.prior_count
@@ -1259,6 +1469,15 @@ class _TranslationRun:
             )
             self.warnings.append(msg)
             logger.warning("번역 캐시 전량 무효: %s (lang=%s) — %s", self.job_dir.name, self.lang, msg)
+
+        changed_numbers = self._changed_numbers()
+        if changed_numbers:
+            pages = sorted({item["page"] for item in changed_numbers})
+            where = ", ".join(map(str, pages[:10])) + (" 등" if len(pages) > 10 else "")
+            self.warnings.append(
+                f"숫자가 원문과 다를 수 있는 번역 문단이 {len(changed_numbers)}개 있습니다"
+                f"({where}쪽) — 원문과 대조해 확인하세요."
+            )
 
         api_mode = getattr(self.client, "api_mode_used", "") or cfg.api_mode
         self.warnings = list(dict.fromkeys([
@@ -1308,6 +1527,12 @@ class _TranslationRun:
             # 이전 캐시 중 현재 출력 게이트에 걸려 버리고 다시 번역한 유닛 수
             "cache_rejected": self.cache_rejected,
             "reference_rule": self.ref_rule,
+            # 여러 자리 수·소수가 원문과 다를 수 있는 산문 유닛 — 표기만 달라진 경우도 있어
+            # 거부하지 않고 알리기만 한다
+            "number_mismatch": {
+                "count": len(changed_numbers), "units": changed_numbers[:_NUMBER_UNITS_MAX],
+            },
+            "usage": self.usage.report(),
             "cached": self.cached_n,
             "translated": self.translated_n,
             "api_mode": api_mode,
@@ -1383,6 +1608,7 @@ class _TranslationRun:
         early = self._write_outputs()
         if early is not None:
             return early
+        self._verify_any_translation()
         return self._finish()
 
 
@@ -1430,3 +1656,5 @@ def run_translation(
             return run._canceled_result()
         run.write_state("error", run.done, run.total, error=f"번역 중 오류: {e}")
         raise TranslateError(f"번역 중 오류: {e}") from e
+    finally:
+        run.usage.detach()

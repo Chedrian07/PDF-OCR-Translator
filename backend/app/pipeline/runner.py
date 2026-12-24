@@ -6,6 +6,7 @@ import contextlib
 import errno
 import gc
 import logging
+import re
 import shutil
 import sys
 import threading
@@ -32,7 +33,7 @@ from .fidelity import (
     evaluate_raw_page,
     ink_coverage,
 )
-from .layout import blocks_to_raw, parse_page_blocks
+from .layout import blocks_to_raw, figure_slots, parse_page_blocks
 from .merge import (
     ChunkResult,
     CompletedPrefix,
@@ -140,18 +141,22 @@ def _stop_on_storage_error(
     )
 
 
-def _retry_raw(page_dir: Path) -> str | None:
-    """단독 재처리의 원출력(raw_pages.json — 벤더 패치 P14의 `{"pages": ["<|det|>…"]}`).
-    파일이 없거나 깨졌거나 비었으면 None."""
+def _raw_pages(out_dir: Path) -> list[str]:
+    """엔진 원출력(raw_pages.json — 벤더 패치 P14의 `{"pages": ["<|det|>…"]}`). 파일이
+    없거나 깨졌으면 빈 목록."""
     import json
 
-    raw_file = page_dir / "raw_pages.json"
     try:
-        payload = json.loads(raw_file.read_text(encoding="utf-8"))
+        payload = json.loads((out_dir / "raw_pages.json").read_text(encoding="utf-8"))
         pages = payload.get("pages") if isinstance(payload, dict) else payload
-        raw = str(pages[0]) if pages else ""
+        return [str(raw or "") for raw in pages or []]
     except Exception:  # noqa: BLE001 — 판정 불가는 '미채택'으로 흡수된다
-        return None
+        return []
+
+
+def _retry_raw(page_dir: Path) -> str | None:
+    """단독 재처리의 원출력. 없거나 비었으면 None."""
+    raw = next(iter(_raw_pages(page_dir)), "")
     return raw if raw.strip() else None
 
 
@@ -163,6 +168,57 @@ def _retry_fidelity(
     (원래 결과를 지킨다). should_cancel이 참이 되면 JobCanceled(판정 워커를 끝낸다)."""
     raw = _retry_raw(page_dir)
     return None if raw is None else evaluate_raw_page(source_pdf, raw, page, should_cancel)
+
+
+def _page_from_slots(
+    merger: IncrementalMerger, raws: list[str], start_page: int, sources: list[int],
+    page: int, page_dir: Path,
+) -> ChunkResult:
+    """청크의 sources번째 모델 페이지들을 물리 페이지 page의 결과로 꾸린다(없으면 빈 페이지).
+
+    그림은 page의 이미지에서 다시 자른다 — 모델 쪽 크롭은 밀린 자리의 이미지를 자른 것이다."""
+    import json
+
+    from PIL import Image
+
+    from ..engine.figure_geometry import refine_figure_box
+
+    (page_dir / "images").mkdir(parents=True)
+    parts: list[str] = []
+    boxes: dict[str, dict] = {}
+    base = 0
+    with Image.open(merger.job_dir / "pages" / f"page_{page:04d}.png") as raster:
+        image = raster.convert("RGB")
+    width, height = image.size
+    for k in sources:
+        markdown = merger.pages_md[start_page - 1 + k]
+        for block in parse_page_blocks(raws[k]):
+            if "crop_index" not in block:
+                continue
+            x0, y0, x1, y1 = block["bbox"]
+            original = (
+                int(x0 / 999 * width), int(y0 / 999 * height),
+                int(x1 / 999 * width), int(y1 / 999 * height),
+            )
+            if original[2] <= original[0] or original[3] <= original[1]:
+                continue
+            box = refine_figure_box(image, original)
+            name = f"{base + block['crop_index']}.jpg"
+            image.crop(box).save(page_dir / "images" / name)
+            boxes[name] = {
+                "x1": box[0], "y1": box[1], "x2": box[2], "y2": box[3],
+                "image_width": width, "image_height": height,
+                **({"refined": True} if box != original else {}),
+            }
+        parts.append(re.sub(
+            rf"!\[\]\(images/p{start_page + k:04d}_(\d+)\.jpg\)",
+            lambda m, base=base: f"![](images/{base + int(m[1])}.jpg)", markdown,
+        ))
+        base += sum(len(slot) for slot in figure_slots(raws[k]))
+    (page_dir / "boxes.json").write_text(json.dumps(boxes), encoding="utf-8")
+    raw = "\n".join(raws[k] for k in sources)
+    (page_dir / "raw_pages.json").write_text(json.dumps({"pages": [raw]}), encoding="utf-8")
+    return ChunkResult(page_dir, page, 1, "\n\n".join(parts), single=True)
 
 
 @dataclass(frozen=True)
@@ -1137,6 +1193,73 @@ def execute_job(
                     )
                     raise
 
+            def _restore_page_order(
+                start_page: int, chunk_pages: list[Path], work_dir: Path,
+                layout: list[dict], scored: dict[int, _PageCheck],
+            ) -> list[int]:
+                """이웃 쪽의 본문이 들어앉은 페이지들을 제자리로 옮기고, 옮긴 쪽을 돌려준다.
+
+                모델이 한 쪽을 건너뛰고 다른 쪽을 둘로 나누면 마커 수는 맞지만 그 사이가 한
+                칸씩 밀린다. 한 청크에서 여러 쪽의 점수가 낮을 때만 원본과 대조하고, 옮긴 뒤의
+                점수가 실제로 더 높을 때만 바꾼다. scored는 옮긴 쪽의 새 판정으로 갱신한다."""
+                if sum(
+                    c.measured and c.value < settings.ocr_fidelity_threshold
+                    for c in scored.values()
+                ) < 2:
+                    return []
+                raws = _raw_pages(work_dir)
+                at = {int(entry["page"]): entry.get("blocks") or [] for entry in layout}
+                count = len(chunk_pages)
+                if len(raws) != count or len(at) != count or any(
+                    [b.get("content") for b in parse_page_blocks(raw) if "crop_index" not in b]
+                    != [b.get("content") for b in at[start_page + k] if "image" not in b]
+                    for k, raw in enumerate(raws)
+                ):
+                    return []  # 병합기가 이미 원본과 대조해 옮긴 청크다
+                aligned = merger._align_chunk_pages(
+                    ChunkResult(work_dir, start_page, count, ""),
+                    merger.pages_md[start_page - 1:start_page - 1 + count],
+                )
+                if aligned is None:
+                    return []
+                sources = {
+                    slot: [k for k, target in enumerate(aligned[0]) if target == slot]
+                    for slot in range(count)
+                }
+                source_pdf = job.dir / "source.pdf"
+                after: dict[int, _PageCheck] = {}
+                for slot, held in sources.items():
+                    if held != [slot]:
+                        page = start_page + slot
+                        after[page] = _PageCheck(evaluate_raw_page(
+                            source_pdf, "\n".join(raws[k] for k in held), page, cancel.is_set
+                        ))
+                gain = sum(c.value - scored[page].value for page, c in after.items())
+                if not after or not all(
+                    c.measured and scored[page].measured for page, c in after.items()
+                ) or gain < _FIDELITY_ACCEPT_MARGIN * len(after):
+                    return []
+                # 옮길 내용을 모두 읽어 둔 뒤에 바꾼다 — 한 쪽씩 읽고 바꾸면 앞에서 바꾼 쪽을 읽는다
+                pages = [
+                    _page_from_slots(
+                        merger, raws, start_page, sources[page - start_page], page,
+                        work_dir / "order" / f"page_{page:04d}",
+                    )
+                    for page in after
+                ]
+                for chunk_page in pages:
+                    merger.replace_page(chunk_page.start_page, chunk_page)
+                    # 밀린 자리의 이미지에 그려진 박스 그림은 쓰지 않는다
+                    (job.dir / "layout" / f"page_{chunk_page.start_page:04d}.jpg").unlink(
+                        missing_ok=True
+                    )
+                scored.update(after)
+                merger.notices.append(
+                    f"{_page_ranges(list(after))}페이지: 본문이 이웃 쪽의 자리에 들어가 있어 원본 "
+                    "본문과 대조해 제자리로 옮겼습니다"
+                )
+                return sorted(after)
+
             def _repair_low_fidelity_pages(
                 start_page: int, chunk_pages: list[Path], work_dir: Path,
             ) -> None:
@@ -1200,6 +1323,7 @@ def execute_job(
                         source_pdf, layout, should_cancel=cancel.is_set
                     )
                 }
+                moved = _restore_page_order(start_page, chunk_pages, work_dir, layout, scored)
                 gate.scanned.extend(pno for pno, c in scored.items() if c.fidelity.scanned)
                 skipped_checks = sorted(pno for pno, c in scored.items() if c.fidelity.timed_out)
                 if skipped_checks:
@@ -1229,13 +1353,15 @@ def execute_job(
                         (pno, scored[pno]) for pno in ranked[max(0, retry_budget[0]):]
                     )
                     degraded = sorted(ranked[: max(0, retry_budget[0])])
-                if not degraded:
+                if not degraded and not moved:
                     return
-                first = degraded[0]
+                first = min(degraded + moved)
 
                 # 라이브 뷰는 페이지 단위로만 되감을 수 있다. 첫 열화 페이지까지
                 # 물린 뒤, 그 뒤 정상 페이지는 병합된 마크다운으로 다시 내보낸다.
-                sink.rewind_to(first, "충실도 게이트 — 열화 페이지 재처리")
+                sink.rewind_to(
+                    first, "충실도 게이트 — 열화 페이지 재처리" if degraded else "페이지 순서 정정"
+                )
                 end_page = start_page + len(chunk_pages)
 
                 def _refill(from_page: int) -> None:

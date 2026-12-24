@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import re
@@ -67,6 +68,21 @@ _MD_ORDERED_ITEM = re.compile(r"^(\d{1,9})([.)])(?=\s|$)")
 # merge가 승계해 job.warnings(→ quality.state="degraded")에 반영할 수 있다.
 RENDER_WARNINGS_NAME = "render_warnings.json"
 _MAX_LISTED_FAILED_PAGES = 10
+
+
+# 저장 장치가 가득 찼거나(할당량 포함) 쓸 수 없는 상태 — 페이지를 바꿔도 나아지지 않는다.
+_STORAGE_ERRNOS = frozenset({errno.ENOSPC, errno.EDQUOT, errno.EROFS, errno.EIO})
+
+
+def storage_error(error: BaseException | None) -> OSError | None:
+    """예외나 그 원인 사슬에 있는 저장 장치 오류 — 없으면 None."""
+    seen: set[int] = set()
+    while error is not None and id(error) not in seen:
+        if isinstance(error, OSError) and error.errno in _STORAGE_ERRNOS:
+            return error
+        seen.add(id(error))
+        error = error.__cause__ or (None if error.__suppress_context__ else error.__context__)
+    return None
 
 
 def quiet_fitz():
@@ -495,7 +511,8 @@ def render_page_local(
                     "비율 유지 축소 (배율 %.3f→%.3f)",
                     page_index + 1, page_count, target, MAX_RENDER_PIXELS, dpi / 72, scale)
             pix = page.get_pixmap(matrix=fitz.Matrix(scale, scale))
-            pix.save(str(out_path))
+            # MuPDF의 저장 오류에는 errno가 없다 — 파이썬으로 써야 디스크 부족을 구별한다
+            out_path.write_bytes(pix.tobytes("png"))
     finally:
         drain_mupdf_warnings(f"{page_index + 1}페이지 렌더")
 
@@ -518,7 +535,8 @@ def render_pdf_pages(
     않고, 한 페이지가 시간 상한(PDF_PAGE_TIMEOUT_S)을 넘거나 워커를 죽여도 그 페이지만 잃는다.
     한 페이지가 깨져도(예외·상한 초과·워커 비정상 종료) 잡 전체를 죽이지 않는다 — 흰색 페이지로
     대체하고 사용자 경고(render_warnings.json → job.warnings)를 남긴 뒤 계속한다. 전 페이지
-    실패, 또는 상한 초과가 _MAX_RENDER_TIMEOUTS번 쌓이면 ValueError. 페이지당 픽셀 수가
+    실패, 또는 상한 초과가 _MAX_RENDER_TIMEOUTS번 쌓이면 ValueError. 저장 장치 오류(storage_error)는
+    격리하지 않고 그대로 올린다. 페이지당 픽셀 수가
     MAX_RENDER_PIXELS를 넘으면 비율을 유지한 채 축소한다. progress_cb의 예외는 그대로
     전파된다(러너의 페이지 사이 취소). should_cancel이 참이 되면 진행 중인 페이지의 워커까지
     끝내고 JobCanceled — 페이지 하나가 수십 초 걸려도 취소가 기다리지 않는다."""
@@ -560,6 +578,8 @@ def render_pdf_pages(
         except pdf_worker.PdfWorkerCanceled:
             _raise_job_canceled()
         except Exception as e:  # noqa: BLE001 — 페이지 단위 격리(워커 비정상 종료 포함)
+            if storage_error(e) is not None:
+                raise  # 흰 페이지로 바꾸면 남은 쪽이 모두 조용히 비어 버린다
             last_err = e
             if isinstance(e, pdf_worker.PdfWorkerTimeout):  # 격리 메모(PdfPageQuarantined) 포함
                 timed_out.append(i + 1)

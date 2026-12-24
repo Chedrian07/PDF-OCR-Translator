@@ -956,9 +956,11 @@ def list_jobs(
             422, "before에 해당하는 잡이 없습니다 — 목록을 처음부터 다시 조회하세요",
         ) from None
     positions = store.queue_positions() if any(j.status == "queued" for j in jobs) else {}
+    translating = _translating_jobs(_state(request))
     return {
         "jobs": [
-            j.to_dict(queue_position=positions.get(j.id), include_files=False)
+            j.to_dict(queue_position=positions.get(j.id), include_files=False,
+                      translating=j.id in translating)
             for j in jobs
         ],
         "has_more": has_more,
@@ -968,8 +970,66 @@ def list_jobs(
 
 @router.get("/jobs/{job_id}")
 def get_job(request: Request, job_id: str) -> dict:
+    st = _state(request)
     job = _get_job(request, job_id)
-    return job.to_dict(queue_position=_state(request).store.queue_position(job))
+    return job.to_dict(
+        queue_position=st.store.queue_position(job), translating=job_id in _translating_jobs(st),
+    )
+
+
+def _translating_jobs(st) -> set[str]:
+    """지금 번역이 도는 잡들 — 번역이 읽는 원문을 다시 시도가 바꾸지 않게 한다."""
+    with st.translate_lock:
+        return {job_id for job_id, _lang in st.translate_tasks}
+
+
+# 앞선 실행의 뒷정리는 보통 1초 안에 끝난다. 멈춘 채 응답을 붙들지 않게 상한을 둔다.
+_RETRY_RELEASE_WAIT_S = 10.0
+
+
+@router.post("/jobs/{job_id}/retry", status_code=202)
+def retry_job(request: Request, job_id: str) -> dict:
+    """실패·취소한 변환은 멈춘 곳부터, 완료된 변환은 실패한 페이지만 다시 시도한다.
+
+    업로드와 같은 접수 제한을 거쳐 대기열 맨 뒤에 넣고 GET과 같은 JSON을 돌려준다. 다시 시도할
+    수 없는 상태(대기·실행 중, 실패한 페이지 없음, 번역 중)면 409다."""
+    st = _state(request)
+    job = _get_job(request, job_id)
+
+    def _require_retryable() -> None:
+        if job.id in {jid for jid, _lang in st.translate_tasks}:
+            raise HTTPException(409, "번역이 끝난 뒤 다시 시도할 수 있습니다")
+        if not job.retryable():
+            raise HTTPException(409, "지금은 다시 시도할 수 없는 작업입니다")
+
+    with st.translate_lock:
+        _require_retryable()
+    admission = _JobAdmission(st)
+    try:
+        admission.acquire(_client_key(request))
+        busy = HTTPException(
+            503, "앞선 실행을 정리하는 중입니다 — 잠시 후 다시 시도하세요",
+            headers={"Retry-After": "5"},
+        )
+        if not st.worker.wait_released(job_id, _RETRY_RELEASE_WAIT_S):
+            raise busy
+        # 번역 시작도 이 락 안에서 잡의 상태를 본다 — 둘 중 하나만 접수된다
+        with st.translate_lock:
+            if _sse_should_stop(request):
+                raise HTTPException(503, "서버가 종료 중입니다")
+            _require_retryable()
+            try:
+                return st.worker.resubmit(job)
+            except KeyError as exc:
+                raise HTTPException(404, "잡을 찾을 수 없습니다") from exc
+            except ValueError as exc:
+                raise HTTPException(409, "지금은 다시 시도할 수 없는 작업입니다") from exc
+            except RuntimeError as exc:
+                raise busy from exc
+            except OSError as exc:
+                raise HTTPException(507, "작업 정보를 저장하지 못했습니다") from exc
+    finally:
+        admission.release()
 
 
 def _sse_format(event: str, data: dict) -> str:
@@ -1345,6 +1405,8 @@ def _font_backfill_once(job, lang: str | None, st, target: Path) -> None:
         with _job_render_guard(job.id, request=False):
             if job.delete_requested or getattr(getattr(st, "shutdown", None), "requested", False):
                 return
+            if job.status in ("queued", "running"):
+                return  # 다시 변환하는 중이다 — 새 결과를 옛 사본으로 덮지 않는다
             current = target.stat()
             if (current.st_ino, current.st_size, current.st_mtime_ns) != (
                 seen.st_ino, seen.st_size, seen.st_mtime_ns
@@ -2405,20 +2467,25 @@ def cancel_job(request: Request, job_id: str) -> dict:
     """삭제 없이 중단 — 부분 결과(result.md, 완료된 청크의 이미지)는 보존된다.
 
     아직 워커가 맡지 않은 대기 잡은 즉시 canceled로 마감하고 종료 SSE를 발행한다
-    ({"status":"canceled"}). 실행 중(또는 모델 로딩 대기 중) 잡은 취소 이벤트만 세우고
+    ({"status":"canceled"}, 완료된 결과의 실패한 페이지만 다시 읽으려던 잡은 완료로 돌아가
+    {"status":"done"}). 실행 중(또는 모델 로딩 대기 중) 잡은 취소 이벤트만 세우고
     {"status":"canceling"} — 워커가 다음 확인 지점에서 마감한다."""
     st = _state(request)
     job = _get_job(request, job_id)
     if job.status in ("done", "error", "canceled"):
         return {"job_id": job_id, "status": job.status}
+    message = "사용자에 의해 취소되었습니다"
+    # 이 실행의 이벤트를 먼저 잡아 둔다 — 마감한 직후 다시 시도한 실행을 취소하지 않게
+    event = st.cancel_events.setdefault(job_id, threading.Event())
     try:
-        canceled = st.store.try_cancel_queued(job, "사용자에 의해 취소되었습니다")
+        canceled = st.store.try_cancel_queued(job, message)
     except OSError as exc:
         raise HTTPException(507, "취소 상태를 저장하지 못했습니다") from exc
-    st.cancel_events.setdefault(job_id, threading.Event()).set()
+    event.set()
     if canceled:
-        st.broker.publish(job_id, "error", {"message": job.error, "canceled": True})
-        return {"job_id": job_id, "status": "canceled"}
+        status = job.status
+        st.broker.publish(job_id, "error", {"message": message, "canceled": True})
+        return {"job_id": job_id, "status": status}
     return {"job_id": job_id, "status": "canceling"}
 
 
@@ -2496,6 +2563,8 @@ def _start_translation(request: Request, job, body: TranslateRequest) -> JSONRes
             raise HTTPException(503, "서버가 종료 중입니다")
         if job.delete_requested:
             raise HTTPException(404, "삭제된 작업입니다")
+        if job.status != "done":  # 위 확인 뒤에 다시 변환을 시작했다
+            raise HTTPException(409, "변환이 완료된 잡만 번역할 수 있습니다")
         if (job_id, lang) in st.translate_tasks:
             task = st.translate_tasks[(job_id, lang)]
             return JSONResponse(

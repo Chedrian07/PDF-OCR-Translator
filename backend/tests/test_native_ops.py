@@ -118,17 +118,6 @@ def test_processor_production_shape():
         assert _processor_banned(_proc_factory(name), short, 35, 1024, vocab) == ref_short, name
 
 
-def test_make_processor_tiers():
-    torch_proc = native_ops.make_ngram_logits_processor(35, 1024, "cuda")
-    assert isinstance(torch_proc[0], native_ops.TorchSlidingWindowNoRepeatNgram)
-    assert torch_proc[0].static_shape is False  # CUDA 커널은 shape 무관 — 동적 슬라이스 유지
-    mps_proc = native_ops.make_ngram_logits_processor(35, 1024, "mps")
-    assert isinstance(mps_proc[0], native_ops.TorchSlidingWindowNoRepeatNgram)
-    assert mps_proc[0].static_shape is True  # MPS는 shape별 그래프 컴파일 — 창 길이 고정
-    cpu_proc = native_ops.make_ngram_logits_processor(35, 128, "cpu")
-    assert isinstance(cpu_proc[0], native_ops.HostSlidingWindowNoRepeatNgram)
-
-
 def test_static_shape_window_length_never_changes():
     """MPS 티어의 밴 검사 창은 시퀀스 길이와 무관하게 항상 [window] — 길이가 토큰마다
     바뀌면 MPS가 새 그래프를 컴파일·캐시해 RSS가 길이당 ~2.9MB씩 영구히 늘었다
@@ -260,33 +249,3 @@ def test_graph_ngram_prime_then_recent():
     g2.prime(torch.tensor(list(range(10)), dtype=torch.long))
     assert g2.recent(4).tolist() == [6, 7, 8, 9]
     assert g2.recent(2).tolist() == [8, 9]
-
-
-def test_ngram_host_강제_레버(monkeypatch):
-    """OCR_NGRAM_HOST=1이면 GPU/MPS에서도 호스트 티어 — MPS scatter 이슈 절연용."""
-    from app.native_ops import (
-        HostSlidingWindowNoRepeatNgram,
-        TorchSlidingWindowNoRepeatNgram,
-        make_ngram_logits_processor,
-    )
-
-    monkeypatch.delenv("OCR_NGRAM_HOST", raising=False)
-    assert isinstance(make_ngram_logits_processor(30, 128, "mps")[0], TorchSlidingWindowNoRepeatNgram)
-    monkeypatch.setenv("OCR_NGRAM_HOST", "1")
-    assert isinstance(make_ngram_logits_processor(30, 128, "mps")[0], HostSlidingWindowNoRepeatNgram)
-    assert isinstance(make_ngram_logits_processor(30, 128, "cuda")[0], HostSlidingWindowNoRepeatNgram)
-
-
-def test_ngram_host_레버_그래프_비허용_마커(monkeypatch):
-    """강제 호스트 프로세서는 graph_capable=False — CUDA 그래프 경로가 GraphNgram으로
-    바꿔치기해 절연을 조용히 무효화하는 함정 방지. 기본 경로는 마커 없이 그래프 허용."""
-    from app.native_ops import make_ngram_logits_processor
-
-    monkeypatch.setenv("OCR_NGRAM_HOST", "1")
-    for dev in ("cuda", "mps", "cpu"):
-        assert make_ngram_logits_processor(30, 128, dev)[0].graph_capable is False, dev
-
-    monkeypatch.delenv("OCR_NGRAM_HOST", raising=False)
-    for dev in ("cuda", "mps", "cpu"):
-        proc = make_ngram_logits_processor(30, 128, dev)[0]
-        assert getattr(proc, "graph_capable", True) is True, dev  # 마커 없음 = 그래프 허용

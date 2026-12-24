@@ -16,6 +16,7 @@ import shutil
 import threading
 import time
 import typing
+import unicodedata
 import uuid
 import zipfile
 from datetime import datetime, timezone
@@ -715,6 +716,12 @@ def health(request: Request) -> dict:
         # .env에 있지만 이 앱이 읽지 않는 키의 짧은 안내(키 이름·오타 후보만, 값 없음) —
         # 예: REASONING_EFFORT(번역은 TRANSLATE_REASONING). 없으면 빈 목록.
         "config_warnings": list(getattr(st.settings, "config_warnings", ()) or ()),
+        # 데이터 디스크의 빈 공간(free·total·하한·low). 읽지 못하면 null
+        "storage": _storage_for_health(st),
+        # 목록에 보이지 않는 작업 — 손상돼 jobs/.recovery로 옮긴 수와, 이번 시작에서 읽지 못해
+        # 제자리에 두고 건너뛴 수(다음 시작에 다시 읽는다)
+        "quarantined_jobs": st.store.quarantined_jobs,
+        "skipped_jobs": st.store.skipped_jobs,
     }
 
 
@@ -737,6 +744,42 @@ def _storage_status(st) -> dict | None:
         "min_free_bytes": floor,
         "low": usage.free < floor,
     }
+
+
+# 끊긴 네트워크 공유에서는 빈 공간 조회가 돌아오지 않는다. health는 이만큼만 기다리고 null로
+# 답한다. 조회는 앱마다 하나만 돌고, 늦은 조회에 붙는 요청은 기다리지 않는다.
+_STORAGE_PROBE_WAIT_S = 1.0
+_STORAGE_PROBE_GUARD = threading.Lock()
+
+
+class _StorageProbe:
+    __slots__ = ("done", "result", "started")
+
+    def __init__(self) -> None:
+        self.started = time.monotonic()
+        self.done = threading.Event()
+        self.result: dict | None = None
+
+
+def _storage_for_health(st) -> dict | None:
+    def _run(probe: _StorageProbe) -> None:
+        try:
+            probe.result = _storage_status(st)
+        finally:
+            st.storage_probe = None
+            probe.done.set()
+
+    with _STORAGE_PROBE_GUARD:
+        probe = getattr(st, "storage_probe", None)
+        if probe is None:
+            probe = st.storage_probe = _StorageProbe()
+            try:
+                threading.Thread(target=_run, args=(probe,), name="storage-probe", daemon=True).start()
+            except RuntimeError:  # 스레드를 더 만들 수 없다
+                st.storage_probe = None
+                return None
+    probe.done.wait(max(0.0, probe.started + _STORAGE_PROBE_WAIT_S - time.monotonic()))
+    return probe.result
 
 
 class _JobAdmission:
@@ -884,21 +927,29 @@ async def _receive_upload(
 
 
 _JOB_LIST_LIMIT_MAX = 500
+_JOB_SEARCH_MAX_CHARS = 200
 
 
 @router.get("/jobs")
-def list_jobs(request: Request, limit: int = 50, before: str | None = None) -> dict:
+def list_jobs(
+    request: Request, limit: int = 50, before: str | None = None, q: str = "",
+) -> dict:
     """최신순 잡 목록. 기본은 예전과 같은 최신 50건이다.
 
-    선택 쿼리: limit(1–500), before=<잡 ID>(그 잡 다음부터 — '더 보기' 커서).
-    추가 필드: has_more(뒤에 더 있는가), total(전체 잡 수). 커서 잡이 없으면 422."""
+    선택 쿼리: limit(1–500), before=<잡 ID>(그 잡 다음부터 — '더 보기' 커서), q(파일 이름에
+    든 글자 — 대소문자·한글 조합 방식 무시, 공백뿐이면 없는 것과 같다).
+    추가 필드: has_more(뒤에 더 있는가), total(전체 잡 수, q가 있으면 맞는 잡 수). 커서 잡이
+    없으면 422."""
     if not 1 <= limit <= _JOB_LIST_LIMIT_MAX:
         raise HTTPException(422, f"limit은 1–{_JOB_LIST_LIMIT_MAX} 범위여야 합니다")
+    q = unicodedata.normalize("NFC", q).strip()
+    if len(q) > _JOB_SEARCH_MAX_CHARS:
+        raise HTTPException(422, f"검색어는 {_JOB_SEARCH_MAX_CHARS}자까지 입력할 수 있습니다")
     # 목록은 잡별 페이지/이미지 URL 전수 스캔이 필요 없다(프런트는 단건 조회에서 쓴다).
     # 폴링마다 잡×디렉터리 전체를 훑던 비용을 없앤다 — 응답 키는 그대로 유지된다.
     store = _state(request).store
     try:
-        jobs, has_more, total = store.page(limit, before)
+        jobs, has_more, total = store.page(limit, before, q)
     except KeyError:
         raise HTTPException(
             422, "before에 해당하는 잡이 없습니다 — 목록을 처음부터 다시 조회하세요",

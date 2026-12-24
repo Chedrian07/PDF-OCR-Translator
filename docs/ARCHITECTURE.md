@@ -1963,7 +1963,7 @@ OCR로 얻은 **데이터 레이어**(`result.md` + `layout.json`)를 OpenAI 호
 
 ```
 변환 완료(done) 잡 ──► POST /translate ──► 번역 데몬 스레드(잡·lang별, OCR 워커와 별개로 병렬)
-  run_translation(job_dir, lang, cfg, *, page_separator, progress, cancel, force)
+  run_translation(job_dir, lang, cfg, *, page_separator, progress, cancel, force, run_id)
     1. result.md(+layout.json)를 번역 유닛으로 분해, 마스킹(<m1 .../> 플레이스홀더)
        (layout.json에 텍스트 블록이 없으면 — image 블록뿐 — layout 없이 md만 번역하고
         layout.{lang}.json을 쓰지 않는다. 잡 디렉터리가 사라졌으면 다시 만들지 않고 실패)
@@ -1974,17 +1974,19 @@ OCR로 얻은 **데이터 레이어**(`result.md` + `layout.json`)를 OpenAI 호
        - 잡당 최대 8 worker, 프로세스 전역 HTTP 세마포어 기본 8
          (`TRANSLATE_GLOBAL_CONCURRENCY`로 1–8 조정)
        - 같은 cache key는 single-flight로 결과·오류를 공유해 중복 과금/재시도를 차단
-       - auto 모드의 Responses→Chat capability probe도 동시 최초 호출끼리는 single-flight.
+       - auto 모드는 먼저 쓸 API를 보내 보고 404·405·501이면 다른 쪽을 쓴다 — 로컬 주소는 chat,
+         그 밖은 responses가 먼저다. 이 협상도 동시 최초 호출끼리는 single-flight.
          초기 협상이 일시 오류로 실패하면 후속 순차 호출은 재협상 가능. owner 유닛 고유의
          거부(400·413·422·빈 출력·잘림·시간 초과)는 대기자에게 복제하지 않고, 대기자는 각자
          자기 요청으로 협상한다(연결·인증·5xx 같은 전역 원인만 공유)
        - `title` 유닛은 의미·정보량을 유지하고 UI 라벨식 축약을 금지한다
-       - 출력 측 검증 게이트(_accepted)를 통과한 유닛만 채택·캐시된다 (§13.4)
+       - 출력 측 검증 게이트를 통과한 유닛만 채택·캐시된다 (§13.4)
     3. 플레이스홀더 복원 → **유닛 단위 정렬**: layout 블록 번역으로 완전히 덮이는 md 유닛은
        그 번역을 쓴다(PDF·개요·읽기 텍스트의 제목/용어 SSOT, ref_text는 양쪽 모두 원문 유지)
     3b. 덮개가 깨진 deferred 유닛(그 layout 블록이 원문으로 남는 등) → 2차 번역(total 증가) 후 재조립
-    4. result.{lang}.md / layout.{lang}.json 기록
-    5. state.json에 running(current/total) → done|error|canceled 기록, report.json 저장
+    4. runs/{run_id}/에 result.{lang}.md / layout.{lang}.json / report.json 기록
+    5. 페이지 수·블록 대응·집계를 검사한 뒤 state.json의 last_success를 새 실행으로 바꿔 게시
+       (진행 중에는 running(current/total), 실패·취소면 error|canceled — 이전 성공본은 그대로 남는다)
 ```
 
 #### 2단 패스 (deferred md 유닛)
@@ -2036,20 +2038,40 @@ translations/{lang}/glossary.json  문서 용어집 [{"src","ko","policy","first
                                    (first_unit = md 순서, first_unit_lay = layout 순서의 첫 등장)
 translations/{lang}/glossary.incomplete  용어집 LLM 판정이 실패한 채 저장됐다는 표식 — 다음 실행이 다시 판정
 translations/{lang}/units.json     유닛 캐시 {cache_key: 번역문}
-translations/{lang}/report.json    품질 리포트 (아래 키 — GET /translate/report가 그대로 노출)
-result.{lang}.md                   번역 마크다운 — page_separator 구조·페이지 수 보존
-layout.{lang}.json                 blocks[].content만 교체된 layout.json (그 외 필드 동일)
+translations/{lang}/runs/{run_id}/ 실행 하나의 산출물 — 게시된 뒤에는 바뀌지 않는다
+  report.json                      품질 리포트 (아래 키 — GET /translate/report가 그대로 노출)
+  result.{lang}.md                 번역 마크다운 — page_separator 구조·페이지 수 보존
+  result.{lang}.pages.json         물리 페이지 인덱스
+  layout.{lang}.json               blocks[].content만 교체된 layout.json (그 외 필드 동일)
+  export.{lang}.pdf 등             이 번역본의 PDF와 페이지 이미지 캐시 (§5)
+  published.json                   다음 번역에 자리를 넘긴 성공본이라는 기록
 ```
+
+- **게시는 포인터 하나다**: 읽는 쪽은 모두 `state.json`의 `last_success`가 가리키는 실행 디렉터리를
+  본다. 요청은 시작할 때 고른 디렉터리를 끝까지 쓰므로, 다시 번역하는 동안에도 이전 번역본을 읽고
+  내려받을 수 있다. 파일은 `last_success`의 SHA-256과 맞을 때만 쓴다. 맞지 않으면 산출물 요청은
+  409(`번역 성공본 정보를 확인할 수 없습니다`)이고, 다시 번역하면 유닛 캐시로 복구한다.
+- 이전 실행의 PDF는 더 읽는 요청이 없을 때 지운다. 페이지 이미지는 `run_id`로 계속 열 수 있다.
+- **원문이 바뀌면 거둔다**: 읽지 못한 쪽을 다시 변환해 `result.md`가 바뀌면 `last_success`를 비우고 상태를
+  error(`원문의 일부 페이지를 다시 읽어 내용이 바뀌었습니다 — 다시 번역하세요 …`)로 바꾼다. 유닛 캐시는
+  남으므로 바뀐 문단 위주로만 다시 보낸다.
+- 실행 디렉터리가 없던 옛 번역(잡 디렉터리 바로 아래의 `result.{lang}.md`·`layout.{lang}.json`과
+  `translations/{lang}/report.json`)도 그대로 읽는다. `run_translation`을 `run_id` 없이 부르면 같은 자리에
+  사본도 남긴다.
 
 `state.json` 스키마(엔진이 기록):
 ```json
 {
+  "run_id": "…", "last_success": null,   // 지금 읽을 수 있는 성공본(run_id·page_count·sha256·total 등)
   "lang": "ko", "status": "running",   // running|done|error|canceled
   "current": 3, "total": 12,
   "error": null, "model": "gpt-4o-mini", "api_mode": "chat",
   "prompt_v": "6", "context": true,   // prompt_v = types.PROMPT_V 현재값 (§13.4)
   "reasoning_style": "chat_template_kwargs",  // auto를 푼 실제 reasoning 전달 방식
   "request_variant": "",           // 요청 모양이 종전과 다를 때만 값(캐시 키 재료)
+  "temperature": "0", "temperature_omitted": false,   // 서버가 거부해 뺐으면 true
+  "responses_input_list": false,   // 서버가 요구해 input을 목록으로 보냈으면 true
+  "reasoning": "", "warnings": [], "no_targets": false,
   "started_at": "…", "finished_at": null
 }
 ```
@@ -2057,6 +2079,10 @@ layout.{lang}.json                 blocks[].content만 교체된 layout.json (�
 `report.json` 스키마(엔진이 `_finish`에서 1회 기록):
 ```json
 {
+  "run_id": "…", "page_separator": "…", "total": 9,
+  "no_targets": false, "no_target_reason": "",
+  "cache_config": {"model": "…", "prompt_v": "6", "context": true, "temperature": "0",
+                   "reasoning": "", "request_variant": ""},   // retry_failed 판정에 쓴다 (§13.3)
   "kept_original": ["u12", "…"],      // 원문 유지 유닛 id (§13.4)
   "retried": 0, "repaired": 0, "split": 0, "sanitized": 0, "skipped": 4,
   "skip_reasons":  {"references": 3, "non-linguistic": 1},  // 왜 번역 대상에서 빠졌나
@@ -2065,7 +2091,10 @@ layout.{lang}.json                 blocks[].content만 교체된 layout.json (�
   "cache_prior": 120, "cache_reused": 0,                  // 전량 재번역 감지 (§15.1)
   "cache_rejected": 0,                // 예전 캐시 중 지금 게이트를 통과하지 못해 다시 번역한 수
   "reference_rule": "…", "cached": 0, "translated": 8,
-  "api_mode": "chat", "warnings": ["…"]
+  "number_mismatch": {"count": 1, "units": [{"unit": "md:12", "page": 3}]},  // units는 100개까지
+  "usage": {"requests": 12, "retries": 1, "input_tokens": 9000, "output_tokens": 7000},
+  "api_mode": "chat", "temperature": "0", "temperature_omitted": false,
+  "responses_input_list": false, "warnings": ["…"]
 }
 ```
 - `skip_reasons`(입력 측 `should_skip`·segment의 references 표시 —
@@ -2073,14 +2102,20 @@ layout.{lang}.json                 blocks[].content만 교체된 layout.json (�
   `unreadable`)·
   `kept_reasons`(래더 소진 후 원문 유지 —
   `gate-rejected`\|`placeholder-mismatch`\|`empty-output`\|`truncated`\|`timeout`\|`api-rejected`\|
-  `content-policy`\|`degenerate-output`)·
+  `content-policy`\|`degenerate-output`\|`markdown-structure`)·
   `gate_reasons`(출력 측 검증 게이트가 거부한 규칙, §13.4 —
   `refusal`\|`scaffold`\|`repetition`\|`label-sentence`\|`number-mismatch`\|`hangul-ratio`\|
-  `echo`\|`length-ratio`)는
+  `echo`\|`length-ratio`\|`markdown-structure`)는
   **"왜 이 문단이 영어 그대로인가"**의 사유별 집계다.
   총합(`skipped`/`kept_original`)만으로는 원인을 구분할 수 없어서 추가됐다.
   `gate_reasons` 합이 `kept_reasons["gate-rejected"]`보다 **훨씬 크면** 게이트 오탐이
   래더 왕복 비용만 태우고 있다는 신호다(임계값 회귀 감시 지표).
+- `number_mismatch`는 여러 자리 수나 소수가 원문과 다를 수 있는 산문 문단이다. 표기만 달라진 경우도 있어
+  거부하지 않고 쪽 번호와 함께 경고한다. 표의 숫자는 다르면 받지 않는다(§13.4).
+- `usage`는 재시도·협상·용어집 호출까지 센 요청 수와 서버가 알려 준 토큰 수다. 서버가 알려 주지 않으면
+  토큰 수는 null이다.
+- 번역할 영어 본문이 없으면 `no_targets: true`와 사유(`이미 한국어인 문서입니다.` 등)를 남기고 done으로
+  끝난다.
 - `cache_prior > 0`인데 `cache_reused == 0`이면 `PROMPT_V`·모델·샘플링 변경으로 캐시가
   전량 무효화돼 유료 API 전량 재호출이 일어난 것이다 — 같은 내용이 `warnings`에도 남는다(§15.1).
 - `reference_rule`(`{md_only, layout_only, sample_units}`)은 같은 원문 줄이 result.{lang}.md와
@@ -2092,19 +2127,27 @@ layout.{lang}.json                 blocks[].content만 교체된 layout.json (�
 
 ### 13.3 REST / SSE 계약 (번역)
 
-- **POST /api/jobs/{id}/translate** — body `{"lang":"ko","force":false}` (기본 `lang="ko"`).
-  - `400` 지원하지 않는 언어 / `409` 변환이 완료된 잡만 번역 가능 /
+- **POST /api/jobs/{id}/translate** — body `{"lang":"ko","force":false,"retry_failed":false}`
+  (본문이 없으면 이 기본값). `retry_failed`는 번역이 끝났어도 원문으로 남은 문단이 있으면 그 문단만 다시
+  보내고(나머지는 유닛 캐시), `force`는 캐시를 무시하고 모두 다시 보낸다.
+  - `422` 본문 형식 오류 / `400` 지원하지 않는 언어 / `404` 삭제된 작업 /
+    `409` 변환이 완료된 잡만 번역 가능, 또는 번역 설정(모델 등)이 달라 실패한 문단만 다시 보낼 수 없음 /
     `429` 잡·IP 레이트리밋 또는 동시 실행 상한 초과(`Retry-After` 동반 — §5) /
     `503` 프로바이더 미설정(detail=사유, `Retry-After` 없음 — 기다려도 안 된다) /
     `503 + Retry-After: 5` 디스크·스레드 자원 부족으로 시작 실패(재시도 대상 — 실패는 state에도 남긴다)
   - 검사 순서: lang → 잡 상태(409) → 레이트리밋(429) → 프로바이더 구성(503) →
     동시 실행 상한(429, `translate_lock` 안)
-  - 이미 실행 중 → `200 {"status":"running"}`; state가 `done`이고 `force` 아님 → `200 {"status":"done"}`
-  - 그 외 → 데몬 스레드 시작 후 `202 {"job_id","lang","status":"running"}`
-  - 성공 시 `archive.zip` 캐시를 삭제해 다음 `/archive`가 `result.{lang}.md`까지 담아 재생성
+  - 이미 실행 중 → `200 {"status":"running","run_id"}`; 쓸 수 있는 번역본이 있고 다시 보낼 문단이 없음 →
+    `200 {"status":"done","run_id","last_success",…}`
+  - 그 외 → 데몬 스레드 시작 후 `202 {"job_id","lang","status":"running","run_id","last_success"}`
 - **GET /api/jobs/{id}/translate/state?lang=ko** — `state.json` 없으면 `200 {"status":"none","lang"}`.
   있으면 내용 반환하되 **stale 조정** 적용(§13.5).
-  - `report.json`이 있으면 사유별 집계 **`skip_reasons`·`kept_reasons`·`reference_rule`**를
+  - **`counts`** `{total, translated, cached, skipped, kept_original}`은 지금 읽을 수 있는 번역본의
+    집계다. 다시 번역이 실패하거나 취소돼도 남은 이전 번역본의 것이 온다. `kept_original`이 0보다 크면
+    `retry_failed`로 다시 보낼 문단이 있다.
+  - **`needs_repair: true`**는 번역본의 파일이 없거나 바뀌었다는 뜻이다(done이었다면 error로 바꿔
+    알린다). 다시 번역하면 유닛 캐시로 복구한다.
+  - 상태가 done이면 사유별 집계 **`skip_reasons`·`kept_reasons`·`reference_rule`**를
     응답에 덧붙인다(§13.2) — 상태 폴링 한 번으로 "왜 원문이 그대로인가"를 알 수 있게.
     `gate_reasons`는 진단용이라 state에 붙이지 않고 아래 `/translate/report`로만 노출한다.
   - 리포트 경고(용어집 LLM 판정 실패·참고문헌 규칙 불일치·캐시 전량 무효 등)는 **`warnings`**
@@ -2112,7 +2155,8 @@ layout.{lang}.json                 blocks[].content만 교체된 layout.json (�
     같이 **마지막으로 완료된 번역**의 것이다. 프런트는 '번역 참고 사항 N건' 목록으로 보인다.
 - **GET /api/jobs/{id}/translate/report?lang=ko** — `translations/{lang}/report.json`을
   `{"job_id","lang", …report}`로 그대로 반환한다(§13.2의 전 키 — `kept_original` 유닛 id,
-  `skip_reasons`/`kept_reasons`/`gate_reasons`, `cache_prior`/`cache_reused`, `warnings`).
+  `skip_reasons`/`kept_reasons`/`gate_reasons`, `cache_prior`/`cache_reused`, `number_mismatch`,
+  `usage`, `warnings`).
   `400` 미지원 lang / `404` 리포트 없음("먼저 번역을 실행하세요").
 - **POST /api/jobs/{id}/translate/cancel?lang=ko** — 실행 중이면 `202 {"status":"canceling"}`,
   아니면 현재 상태 반환.
@@ -2121,10 +2165,12 @@ layout.{lang}.json                 blocks[].content만 교체된 layout.json (�
   `"{id}:translate:{lang}"`.
   스냅샷: `done`→`done` 1회 후 종료 / `error`·`canceled`→`error` 후 종료 /
   `running`→`progress` 스냅샷 후 구독 루프 / `none`→`404`.
+  - 모든 이벤트에 `run_id`가 있다. `counts`는 진행 중이던 구독자의 done에만 있다.
   - `event: progress` `{"phase":"translate","lang":"ko","current":3,"total":12,"status":"running"}`
-  - `event: done` `{"phase":"translate","lang":"ko","markdown_url":"…?lang=ko","html_url":"…?lang=ko","layout_url":"…?lang=ko","counts":{"total","translated","cached","skipped","kept_original"}}`
+  - `event: done` `{"phase":"translate","lang":"ko","no_targets":false,"markdown_url":"…?lang=ko","html_url":"…?lang=ko","layout_url":"…?lang=ko","counts":{"total","translated","cached","skipped","kept_original"}}`
   - `event: error` `{"message":"…","canceled":false}` (취소 시 `message:"번역이 취소되었습니다"`, `canceled:true`)
 - **기존 라우트의 `?lang=` 쿼리** (미지정이면 원본 동작 그대로, 지원 외 언어는 400):
+  - 게시된 번역본에서 읽는다(§13.2).
   - `/markdown?lang=ko`·`/html?lang=ko` → `result.{lang}.md` 사용(없으면 404 "한국어 번역본이
     없습니다 — 먼저 번역을 실행하세요"), `X-Partial` 헤더 없음.
   - `/layout?lang=ko` → `layout.{lang}.json` 로드(없으면 동일 404).
@@ -2150,13 +2196,16 @@ layout.{lang}.json                 blocks[].content만 교체된 layout.json (�
   비어 있지 않음 + `masking.looks_untranslated(src, out, mapping)`가 False"다.
   입력 측 `should_skip()`과 대칭인 게이트로, **플레이스홀더가 온전해도** 모델 거부문
   ("I cannot translate…")·한 줄 요약·영문 echo가 문단을 통째로 대체하는 것을 막는다.
-  판정 순서: ① 출력에만 있는 거부문 패턴 → 즉시 거절 ② 마스킹 후 잔여 영단어가
-  2개 미만이면 면제(고유명사·짧은 라벨) ③ 복원된 불변 토큰을 뺀 뒤 한글 비율 <15%면
-  거절 ④ 길이비가 범위(마스킹 있으면 0.2–4.0, 없으면 0.3–3.0) 밖이면 거절.
-  오탐은 래더 왕복 비용만 늘리지만 미탐은 내용 손실이므로 보수적으로 잡혀 있다.
+  마스킹 후 잔여 영단어가 2개 미만이면(고유명사·짧은 라벨) 원문 그대로여도 받는다. 그 밖에는 복원된 불변
+  토큰을 뺀 뒤 한글 비율이 5% 미만이거나, 15% 미만이면서 원문 영단어의 90% 이상이 남았으면 거절한다.
+  길이비는 원문 80자 이하면 0.12, 넘으면 0.25가 하한이고 상한은 마스킹이 있으면 4.0, 없으면 3.0이다.
+  거부문·스캐폴딩·반복은 이 면제보다 먼저 본다.
+  오탐은 래더 왕복을 늘리고 끝내 원문을 남기며 미탐은 내용 손실이라, 임계값은 실제 번역 쌍의 분포 밖에
+  둔다.
   추가 규칙: 프롬프트 스캐폴딩 echo(`scaffold`), 반복 루프(`repetition` — 짧은 원문 면제보다
   먼저 본다), 1–2단어 라벨이 합쇼체 문장으로 바뀜(`label-sentence`), 80자 이하 원문의 4자리 이상
-  숫자가 전부 사라짐(`number-mismatch`), 한국어 메타 문장으로 감싼 원문 echo — 8단어 이상
+  숫자가 전부 사라짐이나 표의 숫자가 원문과 다름(`number-mismatch`), 목록·인용문·제목 등의 Markdown
+  구조를 되살릴 수 없음(`markdown-structure`), 한국어 메타 문장으로 감싼 원문 echo — 8단어 이상
   원문의 단어 80% 이상이 같은 순서로 연속해 남음(`echo`, 한글 비율 규칙 뒤에 본다 — 실번역 쌍은
   최대 39%. 연속은 출력의 영단어·한글 어절 토큰열에서 보므로 사이에 낀 한글이 끊는다 — 예전에는
   '대규모 언어 모델(large language models), …'처럼 '역어(원어)' 병기로 옮긴 키워드 목록이 echo로
@@ -2187,13 +2236,17 @@ layout.{lang}.json                 blocks[].content만 교체된 layout.json (�
   패스에서도 퇴화다. 게이트가 거부한 출력과 분할 조각 출력도 증거로 세고, 이어 붙인 분할 결과도
   유닛 전체 기준으로 게이트를 다시 통과해야 한다.
 - **원문 유지 폴백(kept_original 강등)**: 플레이스홀더 복원 실패나 위 검증 거절 유닛은
-  기존 래더(repair → 문장 분할)로 흡수하고, 래더까지 소진되면 **원문을 그대로 둔다**
+  기존 래더(repair → 분할)로 흡수하고, 분할은 표를 행 경계에서, 목록·인용문을 항목·문단 경계에서(최대
+  4조각), 나머지를 문장 경계에서 한다. 래더까지 소진되면 **원문을 그대로 둔다**
   (내용 손실 금지). 해당 유닛 id는 `report.json`의 `kept_original`에 남는다.
   캐시 기록(`publish_cache`)은 `status=="translated"`일 때만 호출되므로 거절된 출력이
   `units.json`을 오염시키지 않는다. 취소로 조기 반환된 유닛은 이 통계에 포함되지 않는다.
+- **한국어가 나오지 않으면 실패한다**: 서로 다른 문단 20개가 모두 품질 기준에 걸리고 한국어 번역이 하나도
+  없으면 더 보내지 않고 멈춘다(`한국어를 지원하지 않는 모델일 수 있습니다` 안내). 문서가 짧아도 한국어로
+  옮긴 문단이 하나도 없으면 원문뿐인 문서를 완료로 내지 않고 error로 끝낸다. 이전 성공본은 그대로 남는다.
 - **유닛 단위 4xx 강등**: 재시도해도 같은 결과인 4xx(`TranslateUnitRejected` — 400·413·422 등,
   429/408 제외)는 잡 전체를 죽이지 않고 래더로 넘긴다. 단 이 실행에서 아직 성공한
-  유닛이 하나도 없으면 엔드포인트·설정 자체 문제이므로 종전대로 전파한다
+  유닛도, 이전 실행의 캐시도 없으면 엔드포인트·설정 자체 문제이므로 종전대로 전파한다
   (전 유닛이 kept로 조용히 done 되는 회귀 방지).
 - **콘텐츠 정책 거부는 상태코드와 무관하게 유닛 거부**: 공급자 안전 필터가 원문을 거부하면
   (`TranslateContentRejected` — 본문의 `ContentPolicyViolationError`·`content_policy_violation`·
@@ -2205,6 +2258,18 @@ layout.{lang}.json                 blocks[].content만 교체된 layout.json (�
   116쪽 논문의 JSON 대화 예시 블록 두 개가 2580개 유닛 번역을 매번 같은 자리에서 죽였다.
   엔드포인트 고장의 증거가 아니므로 성공 이력 없는 콜드 실행에서도 즉시 전파하지 않고 실행 끝
   판정에 맡긴다(모든 요청이 거부돼 성공이 0건이면 그때 잡을 실패시킨다).
+- **429(요청 한도)**: 한 요청이 429를 받으면 그 잡의 모든 요청이 함께 멈췄다가 하나씩 간격을 두고 다시
+  나간다. `Retry-After`(초·HTTP 날짜)를 따르고, 없으면 1·3·9·27·30초로 늘린다. 재시도 횟수
+  (`TRANSLATE_MAX_RETRIES`)로 세지 않고, 성공 없이 기다린 시간이 180초를 넘으면 잡을 끝낸다. 서버가 그보다
+  긴 시간을 요구하면 기다리지 않고 그 시간을 알리며 끝낸다. 다른 요청은 통과하는데 한 원문만 계속 거절되면
+  그 문단만 원문으로 남긴다. 계정 크레딧이 소진된 오류(`insufficient_quota` 등)는 바로 끝낸다. 어느
+  경우든 이미 번역한 문단은 캐시에 남아 다음 실행이 이어 쓴다.
+- **일시 오류**: 연결 끊김·408·5xx(501·505 제외)는 `TRANSLATE_MAX_RETRIES`(기본 3)번까지 같은 간격으로
+  다시 보낸다.
+- **서버에 맞추기**: 서버가 `temperature`를 거부하면 빼고, Responses의 `input` 목록을 요구하면 목록으로
+  바꿔 다시 보낸다. 그 실행에서는 계속 그렇게 보내고 경고로 남긴다.
+- **종료 사유**: 서버마다 다른 표기를 정상(`stop`·`eos`·`end_turn` 등)·잘림(`length`·`max_tokens` 등)·콘텐츠
+  필터·오류로 통일한다. 모르는 값이면 끝까지 생성됐는지 알 수 없으므로 그 문단만 거부한다.
 - **캐시 키 구성**: `sha256(PROMPT_V ∥ model ∥ 정렬된 용어집쌍 ∥ 마스킹된 원문
   ∥ 원문 전체 ∥ 블록 종류 ∥ 직전 문맥 ∥ temperature ∥ reasoning [∥ request_variant])`.
   `request_variant`(reasoning 전달 방식·`TRANSLATE_EXTRA_BODY`)는 요청 모양이 종전과 다를 때만
@@ -2218,11 +2283,11 @@ layout.{lang}.json                 blocks[].content만 교체된 layout.json (�
   올린 뒤 재개해도 이전 설정의 번역이 재사용되지 않는다.
 - **PROMPT_V 상승 = 캐시 전면 무효화**: `PROMPT_V`가 캐시 키의 첫 재료이므로 값이 오르면
   기존 `units.json`은 전부 미스가 된다. 현재 값은 **`"6"`**(v6 = 출력 측 검증 도입 +
-  인라인 수식 통화 오인 수정)이라 **v5 이전에 만들어진 유닛 캐시는 이번 사이클에
+  인라인 수식 통화 오인 수정)이라 **v5 이전에 만들어진 유닛 캐시는 그 버전에서
   무효화된다** — 이미 캐시된 거부문·echo를 강제로 다시 번역시키는 것이 목적이다.
-  `report.json`/`state.json`의 `prompt_v` 필드로 어떤 버전으로 만든 결과인지 확인할 수 있다.
+  `state.json`의 `prompt_v`와 `report.json`의 `cache_config.prompt_v`로 어떤 버전으로 만든 결과인지 확인할 수 있다.
 - **잘린 출력은 채택하지 않는다**: `client.complete()`는 잘린 텍스트를 돌려주지 않는다. chat
-  `finish_reason=="length"` / Responses `status=="incomplete"`를 감지하면 같은 요청을 **max_tokens
+  `finish_reason`의 길이 상한 / Responses `status=="incomplete"`를 감지하면 같은 요청을 **max_tokens
   2배로 1회 재시도**하고(thinking 토큰이 예산을 소진하는 경우 대비), 그래도 잘리면
   `TranslateOutputTruncated`를 낸다. 반복 루프·지나치게 긴 출력(프롬프트의 4배와 2,000자 중 큰
   값 초과)·`TRANSLATE_MAX_TOKENS_PARAM=none`(경고 로그)은 2배 재시도를 하지 않는다. 빈 출력은
@@ -2303,8 +2368,8 @@ layout.{lang}.json                 blocks[].content만 교체된 layout.json (�
 서버가 재시작되면 진행 중이던 번역 스레드는 사라지지만 `state.json`은 `running`으로 남는다.
 `translate_tasks` 레지스트리(키 `(job_id, lang)`)에 태스크가 없는데 `state.json`이 `running`이면,
 `/translate/state`·`/translate/events` 응답 시 **error로 원자적 재기록**한다
-(메시지: "서버가 재시작되어 번역이 중단되었습니다 — 다시 실행하세요"). OCR 잡 복원(§JobStore.
-load_existing)과 같은 사상 — 좀비 running을 사용자에게 보이지 않게 한다.
+(메시지: "서버가 재시작되어 번역이 중단되었습니다 — 다시 실행하세요"). 서버를 정상 종료해 멈춘 번역도 같은
+문구의 error다. OCR 잡 복원(`JobStore.load_existing`)과 같은 사상 — 좀비 running을 사용자에게 보이지 않게 한다.
 
 ## 14. 보안
 

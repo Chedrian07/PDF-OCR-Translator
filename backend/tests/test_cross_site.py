@@ -167,7 +167,12 @@ def test_discarding_a_refused_body_is_bounded(monkeypatch, chunk):
 
 
 def test_refusal_ends_when_the_client_is_gone():
+    calls = 0
+
     async def _gone():
+        nonlocal calls
+        calls += 1
+        assert calls == 1, "끊긴 연결에서 본문을 계속 읽는다"
         return {"type": "http.disconnect"}
 
     assert _refuse(_gone)[0]["status"] == 403

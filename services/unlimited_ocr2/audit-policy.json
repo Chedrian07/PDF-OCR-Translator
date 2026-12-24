@@ -4,5 +4,21 @@
     "version": "0.5.20.dev13+g75b9b06b02",
     "sha256": "576c71dab3cacad843f6870739494e13b2e8169a69cc038f84395d6503e801ea"
   },
-  "evidence": "docs/UNLIMITED_OCR_2.md#dependency-audit"
+  "evidence": "docs/UNLIMITED_OCR_2.md#dependency-audit",
+  "accepted_risks": [
+    {
+      "id": "CVE-2026-137940",
+      "package": "pillow",
+      "version": "13.0.0",
+      "reason": "ImageMath crashes on INT32_MIN divided by -1. No fixed Pillow release exists. The OCR service never calls ImageMath: the SGLang wheel, torchvision and mistral-common, which are the locked packages that require Pillow, contain no reference to it. Upgrade as soon as a fixed release is out.",
+      "review_by": "2027-04-01"
+    },
+    {
+      "id": "CVE-2026-145808",
+      "package": "transformers",
+      "version": "5.12.1",
+      "reason": "Model pin bypass in the 'transformers serve' HTTP server. This service starts sglang.launch_server and never that command. The official SGLang wheel requires transformers==5.12.1 exactly, so 5.25.0 needs a new reviewed wheel.",
+      "review_by": "2027-04-01"
+    }
+  ]
 }

@@ -129,7 +129,10 @@ def test_timeout_kills_the_worker_and_the_next_call_respawns(pdf_worker_processe
 
 @pytest.mark.parametrize(
     ("target", "args", "exitcode"),
-    [("pdf_worker_tasks:exit_now", (3,), 3), ("pdf_worker_tasks:segfault", (), -11)],
+    [
+        ("pdf_worker_tasks:exit_now", (3,), 3), ("pdf_worker_tasks:segfault", (), -11),
+        ("pdf_worker_tasks:close_pipe_then_exit", (3,), 3),
+    ],
 )
 def test_crash_is_isolated_to_the_worker(pdf_worker_processes, target, args, exitcode):
     with pytest.raises(PdfWorkerCrashed) as info:

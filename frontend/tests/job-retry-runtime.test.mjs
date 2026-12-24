@@ -452,6 +452,68 @@ test('숨은 탭에서 다시 시도가 끝난 실패 작업은 완료 화면이
   assert.equal(el.resultSection.hidden, false);
 });
 
+const failed = (hour, error) => job('error', {
+  retryable: true, finished_at: `2026-01-02T0${hour}:00:00Z`, error,
+});
+
+for (const [name, show] of [
+  ['실패한 채 열어 둔', () => renderJob(failed(4, '첫 번째 오류'))],
+  ['지켜보던 중 실패한', async () => {
+    renderJob(job('running'));
+    onJobError('job-a', { message: '첫 번째 오류' });
+    await flush();
+  }],
+]) {
+  test(`${name} 작업이 숨은 탭에서 다시 시도되고 또 실패하면 새 오류를 한 번만 받아 보인다`, async (t) => {
+    let row = failed(4, '첫 번째 오류');
+    const { gets } = setup(t, row, { list: () => [row], detail: () => reply(200, row) });
+    const details = () => gets.filter((path) => path === '/api/jobs/job-a').length;
+    await show();
+    gets.length = 0;
+    await refreshJobs();
+    await flush();
+    assert.equal(details(), 0, '그대로인 실패는 다시 받지 않는다');
+    assert.equal(el.errorMessage.textContent, '첫 번째 오류');
+    row = failed(5, '두 번째 오류');
+    await refreshJobs();
+    await flush();
+    assert.equal(state.displayedStatus, 'error');
+    assert.equal(el.errorMessage.textContent, '두 번째 오류');
+    assert.equal(details(), 1);
+    await refreshJobs();
+    await flush();
+    assert.equal(details(), 1, '이미 보인 실패를 되풀이해 받지 않는다');
+  });
+}
+
+test('본문을 스스로 다시 받는 동안 쪽 번호를 적던 포커스를 빼앗지 않는다', async (t) => {
+  let row = finished();
+  let html = null;
+  const { doc } = openResult(t, {
+    list: () => [row], detail: () => reply(200, row),
+    get: (path) => (path.endsWith('/html') ? html : path.includes('/translate/state') ? reply(200, KO) : null),
+  });
+  await flush();
+  let answer;
+  html = new Promise((resolve) => { answer = () => resolve(reply(404, { detail: '없음' })); });
+  const tab = mount(doc, 'button');
+  tab.dataset.tab = 'reader';
+  tab.classList.add('active');
+  el.tabs = [tab];
+  state.readerPages = { orig: [{ page: 1 }], ko: null };
+  el.readerPageInput.focus();
+  row = finished({ failed_pages: [7], finished_at: '2026-01-02T05:00:00Z' });
+  await refreshJobs();
+  await flush();
+  assert.equal(el.viewerRoot.getAttribute('aria-busy'), 'true', '본문을 기다리는 중이다');
+  assert.equal(el.readerPageInput.disabled, false);
+  assert.ok(doc.activeElement === el.readerPageInput);
+  answer();
+  await flush();
+  assert.equal(el.viewerRoot.hasAttribute('aria-busy'), false);
+  assert.ok(doc.activeElement === el.readerPageInput);
+});
+
 test('작업이 끝나며 사라지는 [정지]의 키보드 포커스는 작업 제목이 받는다', async (t) => {
   const { doc } = setup(t, job('running'), { detail: () => reply(200, job('done')) });
   renderJob(job('running'));

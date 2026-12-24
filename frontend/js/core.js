@@ -586,6 +586,82 @@ export function extractDocPages(html) {
   return out;
 }
 
+/* ── 본문에서 찾기 ─────────────────────────────────────────────── */
+
+// 문단·칸·수식의 경계. 검색어에는 나올 수 없어 경계를 건너뛴 일치가 생기지 않는다.
+export const SEARCH_BREAK = '\u0000';
+// 합쳐지는 글자 묶음 — 풀린 한글 자모, 결합 문자. 묶음 단위로 바꿔야 원래 자리로 되짚을 수 있다.
+const SEARCH_CLUSTER = /\s+|[\u1100-\u115f]+[\u1160-\u11a7]*[\u11a8-\u11ff]*\p{M}*|[\uac00-\ud7a3][\u11a8-\u11ff]*\p{M}*|[^\s]\p{M}*/gu;
+
+// NFC·소문자·공백 한 칸으로 맞춘다. 단어 끝의 그리스어 ς는 σ와 같은 글자다.
+export function foldSearchText(text) {
+  return String(text == null ? '' : text).normalize('NFC').toLowerCase()
+    .replace(/ς/g, 'σ').replace(/\s+/g, ' ');
+}
+
+// 맞춘 글자와, 그 글자마다 원문에서 차지하는 범위 [starts[i], ends[i]).
+export function foldSearchMap(raw) {
+  const starts = [];
+  const ends = [];
+  let text = '';
+  for (const { 0: cluster, index } of raw.matchAll(SEARCH_CLUSTER)) {
+    const folded = foldSearchText(cluster);
+    text += folded;
+    for (let i = 0; i < folded.length; i += 1) {
+      starts.push(index);
+      ends.push(index + cluster.length);
+    }
+  }
+  return { text, starts, ends };
+}
+
+const SEARCH_INLINE_TAGS = new Set(['a', 'abbr', 'b', 'cite', 'code', 'del', 'em', 'i', 'ins', 'kbd', 'mark',
+  'q', 's', 'small', 'span', 'strong', 'sub', 'sup', 'u']);
+
+// 서버가 만든 본문 조각에서 찾을 글자만 — 문서를 DOM으로 만들지 않아 긴 논문도 한 번에 훑는다.
+// 화면의 수식은 조판된 그림이라 TeX 명령은 뺀다.
+export function htmlSearchText(html) {
+  const text = String(html == null ? '' : html)
+    .replace(/<(div|span) class="math-(?:display|inline)"[^>]*>[^<]*<\/\1>/gi, SEARCH_BREAK)
+    .replace(/<\/?([a-z][a-z0-9]*)(?:"[^"]*"|'[^']*'|[^'">])*>/gi, (tag, name) => {
+      const key = name.toLowerCase();
+      if (key === 'br') return ' ';
+      return SEARCH_INLINE_TAGS.has(key) ? '' : SEARCH_BREAK;
+    });
+  return foldSearchText(decodeHtmlEntities(text));
+}
+
+export function searchMatches(text, needle) {
+  const out = [];
+  if (!needle) return out;
+  for (let at = text.indexOf(needle); at >= 0; at = text.indexOf(needle, at + needle.length)) out.push(at);
+  return out;
+}
+
+const SEARCH_CONTEXT = 24;
+
+// 원문(source)의 sourceAt에 있는 결과가 화면 글자(shown)의 몇 번째 일치인가. 좌표 카드와 본문은
+// 글자나 순서가 조금 다를 수 있어 앞뒤 글자가 가장 많이 같은 곳을 고르고, 같으면 순서로 고른다.
+export function closestSearchMatch(shown, shownAt, source, sourceAt, ordinal, length) {
+  const same = (a, b, step) => {
+    let n = 0;
+    while (n < SEARCH_CONTEXT && shown[a + n * step] !== undefined
+      && shown[a + n * step] === source[b + n * step]) n += 1;
+    return n;
+  };
+  let best = -1;
+  let bestScore = -1;
+  shownAt.forEach((at, i) => {
+    const score = same(at - 1, sourceAt - 1, -1) + same(at + length, sourceAt + length, 1);
+    if (score > bestScore
+      || (score === bestScore && Math.abs(i - ordinal) < Math.abs(best - ordinal))) {
+      best = i;
+      bestScore = score;
+    }
+  });
+  return best;
+}
+
 // 리더 페이지 번호 보정 — clampQaPage와 동일 규칙(1 이상, total을 알면 그 이하,
 // total 미상(0·비수치)이면 하한만). 별도 이름으로 노출해 소비처를 명확히 한다.
 export function clampReaderPage(n, total) {

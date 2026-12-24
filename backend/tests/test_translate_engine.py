@@ -2463,7 +2463,7 @@ def test_progress_durably_preserves_success_pointer(tmp_path, cfg, monkeypatch):
         write(path, value, durable=durable)
 
     monkeypatch.setattr(engine, "atomic_json", observe)
-    _run_md(tmp_path, cfg, md, EchoClient())
+    run_translation(tmp_path, "ko", cfg, client=EchoClient(), force=True)
     assert any(status == "running" and current > 0 for status, current, _ in writes)
     assert all(durable for _, _, durable in writes)
 

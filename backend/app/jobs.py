@@ -13,6 +13,7 @@ import re
 import shutil
 import threading
 import time
+import unicodedata
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
@@ -292,6 +293,11 @@ def _created_order(created_at: str) -> int:
         return 0
 
 
+def _search_key(text: str) -> str:
+    """파일 이름 검색의 비교 형태 — macOS가 분해해 올린 한글(NFD)과 대소문자를 구분하지 않는다."""
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", text).casefold())
+
+
 class JobStore:
     def __init__(self, jobs_dir: Path) -> None:
         self.jobs_dir = jobs_dir
@@ -343,22 +349,32 @@ class JobStore:
             jobs = sorted(self._jobs.values(), key=lambda j: j.created_at, reverse=True)
         return jobs[:limit]
 
-    def page(self, limit: int = 50, before: str | None = None) -> tuple[list[Job], bool, int]:
+    def page(
+        self, limit: int = 50, before: str | None = None, q: str = "",
+    ) -> tuple[list[Job], bool, int]:
         """최신순 목록의 한 쪽 — (잡들, 뒤에 더 있는가, 전체 수).
 
         예전 목록은 최신 50건 고정이라 51번째부터의 잡은 UI에서 보이지도 지워지지도
         않았다(TTL 기본 0 — 디스크만 계속 는다). before(잡 ID)를 주면 그 잡 **다음**
         부터 이어 준다. 순서는 list()와 같다(created_at 내림차순, 같은 초는 생성 순서).
-        커서 잡이 없으면(그 사이 삭제) KeyError — 처음부터 다시 받으면 된다."""
+        커서 잡이 없으면(그 사이 삭제) KeyError — 처음부터 다시 받으면 된다.
+        q를 주면 파일 이름에 그 글자가 든 잡만 돌려주고, 전체 수도 그 잡만 센다. 커서는 검색과
+        무관한 목록의 위치다."""
         with self._lock:
             jobs = sorted(self._jobs.values(), key=lambda j: j.created_at, reverse=True)
-        total = len(jobs)
+        start = 0
         if before is not None:
-            ids = [job.id for job in jobs]
             try:
-                jobs = jobs[ids.index(before) + 1:]
+                start = [job.id for job in jobs].index(before) + 1
             except ValueError:
                 raise KeyError(before) from None
+        if q:
+            wanted = _search_key(q)
+            matches = [wanted in _search_key(job.filename) for job in jobs]
+            total = sum(matches)
+            jobs = [job for job, match in zip(jobs[start:], matches[start:], strict=True) if match]
+        else:
+            total, jobs = len(jobs), jobs[start:]
         return jobs[:limit], len(jobs) > limit, total
 
     def queue_positions(self) -> dict[str, int]:

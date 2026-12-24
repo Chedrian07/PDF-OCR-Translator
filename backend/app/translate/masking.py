@@ -1007,6 +1007,55 @@ _CITATION_RE = re.compile(
 )
 
 
+# 서지 항목 앞의 목록 표시·번호 — `- `, `[3]`, `[Knu97]`, `3.`
+_CITATION_MARK_RE = re.compile(r"\s*(?:[-*+•]\s+)?(?:\[[^\]\n]{1,24}\]|\(?\d{1,3}[.)](?=\s))?\s*")
+_NAME = r"(?:[^\W\d_a-zß-öø-ÿ][\w'’.-]*|(?:van|von|de|der|den|di|da|del|la|le)(?=\s))"
+_FULL_NAME = rf"{_NAME}(?:\s{_NAME}){{0,4}}"
+# 이름을 다 적은 저자 여럿, `Smith J, Doe A.`, `Brown et al.`, `Smith, J.`, `J. Smith,`
+_AUTHORS_RE = re.compile(
+    rf"{_FULL_NAME}(?:,\s*(?:(?:and|&)\s+)?|\s+(?:and|&)\s+)(?:{_FULL_NAME}|et al)"
+    rf"|{_FULL_NAME}\s+(?:et al\.|[A-Z]{{1,3}}[,.])"
+    rf"|{_FULL_NAME},\s*[A-Z]\.|(?:[A-Z]\.[ -]?)+{_FULL_NAME}(?:[,.]|\s+and\b)"
+)
+_ONE_AUTHOR_RE = re.compile(rf"{_FULL_NAME}\.\s")  # `OpenAI. GPT-4 technical report. 2023.`
+# 서지에 쓰는 꼴의 연도·쪽·식별자 — `(2020)`, `, 2020.`, `2017;30:59`. 문장 속 `in 2019`는 아니다
+_SOURCE_DATE_RE = re.compile(
+    r"[,.(]\s*(?:[A-Z][a-z]{2,8}\.?\s+(?:\d{1,2},\s*)?)?(?:19|20)\d{2}[a-z]?\s*(?:[).,;:]|\Z)"
+    r"|\b(?:19|20)\d{2}\s*[;:]\s*\d|\barXiv\b|\bdoi\b|\bpp\.\s*\d"
+)
+_STATEMENT_RE = re.compile(
+    r"\b(?:is|are|was|were|be|been|has|have|had|can|must|should|will|may|we|our|you|your|it"
+    r"|this|these|they|their)\b", re.I,
+)
+
+
+def is_citation(text: str) -> bool:
+    """서지 항목으로 시작하는 글인가 — 번호·저자·연도 표기의 모양으로 본다."""
+    body = _CITATION_MARK_RE.sub("", text, count=1)
+    if _looks_reference_list(text) or _CITATION_RE.match(body):
+        return True
+    if not _SOURCE_DATE_RE.search(body):
+        return False
+    statement = len(_STATEMENT_RE.findall(body))
+    return bool(
+        (statement < 3 and _AUTHORS_RE.match(body)) or (not statement and _ONE_AUTHOR_RE.match(body))
+    )
+
+
+def has_source_date(text: str) -> bool:
+    """서지 꼴의 연도·식별자가 있고 문장의 동사·대명사는 없는 글 — 제목부터 적은 서지 항목."""
+    return bool(_SOURCE_DATE_RE.search(text)) and not _STATEMENT_RE.search(text)
+
+
+def may_be_citation(text: str) -> bool:
+    """서지 목록 안에 있을 때 서지로 볼 글인가 — 연도가 없는 항목(`… In press.`)과 쪽에 걸쳐 잘린
+    항목은 남기고, 이어지는 본문 문단만 가른다."""
+    return (
+        not reads_like_prose(text) or bool(_SOURCE_DATE_RE.search(text))
+        or bool(_AUTHORS_RE.match(_CITATION_MARK_RE.sub("", text, count=1)))
+    )
+
+
 def _name_line(line: str) -> bool:
     """주소·소속처럼 거의 모든 낱말이 대문자로 시작하는 줄 — `…, U.S.A.`의 마침표는 문장 끝이 아니다."""
     words = _WORD.findall(line)

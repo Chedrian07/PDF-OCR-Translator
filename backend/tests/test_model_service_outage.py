@@ -5,6 +5,7 @@
 """
 
 import base64
+import hashlib
 import json
 import logging
 import threading
@@ -519,10 +520,10 @@ def _worded_pdf(pages: int, text_layer: bool = True) -> bytes:
     return data
 
 
-def _looping(before):
+def _looping(before, tail=(_LOOP,) * 200):
     """여러 쪽 요청은 before를 낸 뒤 반복에 빠지고, 한 쪽 요청은 제대로 읽는다."""
     def behave(pages, single, handler):
-        return [_spoken(p) for p in pages] if single else [*before, *[_LOOP] * 200]
+        return [_spoken(p) for p in pages] if single else [*before, *tail]
 
     return behave
 
@@ -599,6 +600,23 @@ def test_a_loop_never_loses_or_moves_a_page(
     assert "1234567890" not in "".join(_segments(job))
     first = first_reread if text_layer else 1
     assert fake.requests == [list(range(1, 9))] + [[p] for p in range(first, 9)]
+
+
+@pytest.mark.parametrize("text_layer, first_reread", [(True, 3), (False, 1)])
+def test_a_character_limit_after_a_split_page_never_loses_or_moves_a_page(
+    tmp_path, fake_service, text_layer, first_reread,
+):
+    """반복 없이 글자 수 상한에서 멈춘 출력도 같은 기준으로 앞 쪽을 남긴다."""
+    before = [_spoken(1), _spoken(2), _spoken(3, range(10)), _spoken(3, range(10, 20)), _spoken(4)]
+    varied = [hashlib.sha256(str(i).encode()).hexdigest() + "\n" for i in range(100)]
+    fake = fake_service(_looping(before, varied))
+    job, _engine, _events = _run(
+        tmp_path, fake, pdf=_worded_pdf(8, text_layer), max_page_output_chars=3000,
+    )
+
+    assert any("문자 상한(3,000)" in n for n in job.notices), job.notices
+    _assert_every_page_in_place(job, 8)
+    assert fake.requests == [list(range(1, 9))] + [[p] for p in range(first_reread, 9)]
 
 
 # ── 잡 시작 전 대기 ──────────────────────────────────────────────────────────

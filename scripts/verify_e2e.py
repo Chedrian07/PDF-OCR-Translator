@@ -278,6 +278,7 @@ def d1_unit_plan(
     """
     from app.translate.masking import mask, should_skip
     from app.translate.segment import (
+        follow_layout_references,
         layout_line_map,
         layout_line_sources,
         layout_units,
@@ -287,6 +288,7 @@ def d1_unit_plan(
 
     md_units = split_markdown(md_text, page_separator)
     lay_units = layout_units(source_pages) if source_pages else []
+    follow_layout_references(md_units, lay_units)
     targets = []
     preserved: set[str] = set()   # 번역하지 않기로 한 layout 블록 — 원문 그대로가 정답이다
     for u in (*md_units, *lay_units):

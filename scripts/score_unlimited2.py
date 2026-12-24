@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Diagnostic quality metrics for the generated evaluation set (no hidden pass rule)."""
+"""Diagnostic quality metrics for OCR results (no hidden pass rule).
+
+--truth scores a document of the generated evaluation set against its reference file.
+--pdf scores any document with a text layer page by page, without manual truth.
+"""
 
 import argparse
 import hashlib
@@ -7,9 +11,11 @@ import html
 import json
 import re
 import unicodedata
+from collections import Counter
 from html.parser import HTMLParser
 from pathlib import Path
 
+from _smoke_common import count_markers
 from benchmark_ocr_engines import edit_distance
 
 
@@ -150,18 +156,34 @@ def _cell_text(text):
     return re.sub(r"\s+", "", text)
 
 
+_NUMBER = re.compile(r"[+-]?\d[\d.,]*%?")
+
+
+def _number_text(text):
+    """A cell as shown, without math delimiters. Spaces inside the number are kept."""
+    return re.sub(r"\\[()[\]]|\$", "", unicodedata.normalize("NFKC", text)).strip()
+
+
+def split_pages(text):
+    """Pages of a model output (<PAGE> markers) or of Markdown downloaded from the app."""
+    if not text.strip():
+        return []
+    if "<PAGE>" not in text:
+        return text.split("\n\n---\n\n")
+    parts = text.split("<PAGE>")
+    return parts[1:] if not parts[0].strip() else parts
+
+
 def annotated_quality(text, annotations):
     """Independent page/cell annotations supplement the frozen legacy metrics."""
     if annotations.get("schema_version") != 1:
         raise ValueError("Unsupported evaluation annotation schema")
-    parts = text.split("<PAGE>")
-    pages = parts[1:] if not parts[0].strip() else parts
-    if not text.strip():
-        pages = []
+    pages = split_pages(text)
     expected_pages = annotations["pages"]
     totals = {
         "expected_tables": 0, "predicted_tables": 0, "exact_tables": 0,
-        "correct_cells": 0, "expected_cells": 0, "matched_equations": 0, "expected_equations": 0,
+        "correct_cells": 0, "expected_cells": 0,
+        "exact_numeric_cells": 0, "expected_numeric_cells": 0, "matched_equations": 0, "expected_equations": 0,
     }
     details = []
     structures_match = len(pages) == len(expected_pages)
@@ -189,6 +211,14 @@ def annotated_quality(text, annotations):
                 and _cell_text(cell) == _cell_text(predicted[row][column])
                 for column, cell in enumerate(values)
             ] for row, values in enumerate(cells)]
+            for row, values in enumerate(cells):
+                for column, cell in enumerate(values):
+                    if _NUMBER.fullmatch(_number_text(cell)):
+                        totals["expected_numeric_cells"] += 1
+                        totals["exact_numeric_cells"] += (
+                            row < len(predicted) and column < len(predicted[row])
+                            and _number_text(cell) == _number_text(predicted[row][column])
+                        )
             correct = sum(sum(row) for row in matches)
             count = sum(shape)
             totals["correct_cells"] += correct
@@ -205,11 +235,12 @@ def annotated_quality(text, annotations):
                         "unexpected_tables": max(0, len(parser.tables) - len(tables))})
     return {
         "annotation_schema_version": 1,
-        "limits": "Cells use NFKC, case folding and whitespace normalization while retaining punctuation. Equations compare exact operator-preserving token transcriptions after supported LaTeX presentation normalization; matches do not establish semantic equivalence. Unsupported notation is a mismatch.",
+        "limits": "Cells use NFKC, case folding and whitespace normalization while retaining punctuation. Numeric cells are also counted with their inner whitespace, so 1, 2 3 4 is not 1,234. Equations compare exact operator-preserving token transcriptions after supported LaTeX presentation normalization; matches do not establish semantic equivalence. Unsupported notation is a mismatch.",
         "page_count_match": len(pages) == len(expected_pages),
         "table_structure_exact_match": bool(structures_match),
         **totals,
         "cell_accuracy": totals["correct_cells"] / totals["expected_cells"] if totals["expected_cells"] else None,
+        "numeric_cell_accuracy": totals["exact_numeric_cells"] / totals["expected_numeric_cells"] if totals["expected_numeric_cells"] else None,
         "equation_transcription_accuracy": totals["matched_equations"] / totals["expected_equations"] if totals["expected_equations"] else None,
         "pages": details,
     }
@@ -261,13 +292,82 @@ def figure_iou(folder, truth, chunk_size):
     return sum(scores) / len(scores) if scores else None
 
 
+def unique_page_count(texts):
+    """Pages that differ in more than digits: a repeated page with a new page number is one."""
+    return len({"".join(c for c in text if c.isalpha()) for text in texts})
+
+
+# Runs of this many words that occur this much more often than in the PDF mark a loop.
+_LOOP_WORDS = 6
+_LOOP_REPEATS = 4
+
+
+def _words(text):
+    """Words of three or more letters: numbers, symbols and markup are written differently.
+
+    Notices of the app are dropped: they can quote PDF text that the model did not read."""
+    text = re.sub(r"(?m)^> ⚠️.*$", " ", text)
+    text = re.sub(r"!\[[^]]*\]\([^)]*\)|</?[A-Za-z][^<>\n]*>|\\[A-Za-z]+", " ", text)
+    text = unicodedata.normalize("NFKC", html.unescape(text)).casefold()
+    return re.findall(r"[^\W\d_]{3,}", text)
+
+
+def _word_runs(words):
+    return Counter(tuple(words[i:i + _LOOP_WORDS]) for i in range(len(words) - _LOOP_WORDS + 1))
+
+
+def pdf_page_texts(pdf):
+    import pymupdf
+
+    flags = pymupdf.TEXTFLAGS_TEXT | pymupdf.TEXT_DEHYPHENATE
+    with pymupdf.open(pdf) as doc:
+        return [page.get_text("text", flags=flags) for page in doc]
+
+
+def text_layer_quality(text, references):
+    """Page recall, loops and placeholders against the text layer of a born-digital PDF."""
+    pages = split_pages(text)
+    details = []
+    for index, reference in enumerate(references):
+        page = pages[index] if index < len(pages) else ""
+        expected, found = _words(reference), _words(page)
+        surplus = _word_runs(found) - _word_runs(expected)
+        details.append({
+            "page": index + 1,
+            "word_recall": round((Counter(expected) & Counter(found)).total() / len(expected), 4)
+            if expected else None,
+            "word_ratio": round(len(found) / len(expected), 4) if expected else None,
+            "empty": not page.strip(),
+            "placeholder": count_markers(page)["failed_pages"] > 0,
+            "loop": max(surplus.values(), default=0) >= _LOOP_REPEATS,
+        })
+    recalls = [page["word_recall"] for page in details if page["word_recall"] is not None]
+    return {
+        "page_count_match": len(pages) == len(references),
+        "output_pages": len(pages),
+        "pages_without_text_layer": len(details) - len(recalls),
+        "mean_page_recall": round(sum(recalls) / len(recalls), 4) if recalls else None,
+        "min_page_recall": min(recalls, default=None),
+        **{f"{kind}_pages": [page["page"] for page in details if page[kind]]
+           for kind in ("empty", "placeholder", "loop")},
+        "pages": details,
+    }
+
+
+def output_text(result):
+    """Text of a benchmark result folder, or of a Markdown file."""
+    if result.is_file():
+        return result.read_text()
+    path = result / "run-1/document.md"
+    if not path.exists():
+        path = result / "run-1/result.md"
+    if not path.exists():
+        path = result / "output.md"
+    return path.read_text()
+
+
 def score(folder, truth, annotations=None):
-    path = folder / "run-1/document.md"
-    if not path.exists():
-        path = folder / "run-1/result.md"
-    if not path.exists():
-        path = folder / "output.md"
-    text = path.read_text()
+    text = output_text(folder)
     ref = "\n".join(truth["reference_text"])
     a, b = normalized(text), normalized(ref)
     # Long fixture repeats the same known pages; report the complete document,
@@ -307,12 +407,31 @@ def score(folder, truth, annotations=None):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--truth", type=Path, required=True)
-    ap.add_argument("--baseline", type=Path, required=True)
-    ap.add_argument("--candidate", type=Path, required=True)
+    reference = ap.add_mutually_exclusive_group(required=True)
+    reference.add_argument("--truth", type=Path, help="Reference file of the generated evaluation set")
+    reference.add_argument("--pdf", type=Path, help="Recognized PDF; its text layer is the reference")
+    ap.add_argument("--baseline", type=Path, help="Result folder (or Markdown file with --pdf)")
+    ap.add_argument("--candidate", type=Path, required=True, help="Result folder (or Markdown file with --pdf)")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--annotations", type=Path, help="Optional versioned table/equation annotation sidecar")
     args = ap.parse_args()
+    if args.pdf:
+        if args.annotations:
+            ap.error("--annotations needs --truth")
+        texts = pdf_page_texts(args.pdf)
+        result = {
+            "metric_limits": "Word recall compares words of three or more letters with the PDF text layer and ignores their order. Text inside figures counts as missing, so compare two results instead of expecting 1.0. Loops made only of numbers or symbols are not found.",
+            "document": args.pdf.name,
+            "input_sha256": hashlib.sha256(args.pdf.read_bytes()).hexdigest(),
+            "document_pages": len(texts),
+            "unique_pages": unique_page_count(texts),
+            **{name: text_layer_quality(output_text(path), texts)
+               for name, path in (("baseline", args.baseline), ("candidate", args.candidate)) if path},
+        }
+        args.out.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
+        return
+    if args.baseline is None:
+        ap.error("--truth needs --baseline")
     truth = json.loads(args.truth.read_text())
     annotations = json.loads(args.annotations.read_text()) if args.annotations else None
     if annotations is not None:
@@ -321,6 +440,8 @@ def main():
             raise ValueError("Evaluation annotation does not match the frozen input PDF")
     result = {
         "metric_limits": "CER ignores whitespace, punctuation and common LaTeX wrappers. It is a diagnostic, not a formula-semantic or full layout score. Synthetic reference text includes text within drawn figures. Full quality non-regression needs visual review and additional annotations.",
+        "document_pages": len(truth["reference_text"]),
+        "unique_pages": unique_page_count(truth["reference_text"]),
         "baseline": score(args.baseline, truth, annotations),
         "candidate": score(args.candidate, truth, annotations),
     }

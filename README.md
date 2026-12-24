@@ -9,6 +9,7 @@ CPU·Metal은 torch, Apple Silicon 기본 경로는 MLX입니다.
 **CPU와 CUDA 중 하나만 실행하세요.** 두 웹 백엔드는 `ocr-data`의 같은 작업을 읽습니다.
 동시에 실행하면 두 번째 백엔드가 저장소 소유권을 얻지 못합니다. `.env`가 없을 때만
 `cp -n .env.example .env`로 예시를 복사하세요. 로컬 전용 설정은 아래 보안 절에 있습니다.
+**v0.1.0을 쓰고 있었다면 시작하기 전에 [0.1.0에서 업그레이드](#010에서-업그레이드)를 따르세요.**
 
 ### CPU를 쓰려면
 
@@ -34,6 +35,23 @@ docker compose --profile cuda logs -f unlimited-ocr2
 `ocr-cuda`가 모델 서비스 `unlimited-ocr2`를 함께 시작합니다. 전환 시 작업을 보관하려면
 같은 Compose 프로젝트를 사용하고 볼륨을 지우는 `down -v`는 피하세요.
 
+### 작업이 저장되는 곳
+
+작업(원본 PDF·결과·번역)은 Docker 볼륨 `<프로젝트 이름>_ocr-data`에 있습니다. 프로젝트 이름은
+기본적으로 폴더 이름이라, 폴더를 옮기거나 이름을 바꾸거나 `-p`를 다르게 주면 **작업 목록이 비어
+보입니다**. 작업은 예전 볼륨에 그대로 있습니다. `.env`에 `COMPOSE_PROJECT_NAME=<예전 이름>`
+(`docker volume ls`에서 `_ocr-data` 앞부분)을 적으세요.
+
+```bash
+docker compose --profile cuda stop ocr-cpu ocr-cuda
+make backup BACKUP_DIR=/백업/폴더                       # 이미 있는 폴더
+make restore ARCHIVE=/백업/폴더/<파일>.tar.gz           # 볼륨에 작업이 있으면 REPLACE=1 추가
+```
+
+백업에는 업로드한 원본 PDF가 들어 있고(소유자만 읽기) 모델 캐시는 들어 있지 않습니다. 웹
+이미지가 로컬에 있어야 합니다. `REPLACE=1`은 기존 작업을 지우지 않고 볼륨 안
+`before-restore-<시각>` 폴더로 옮깁니다.
+
 ### Apple Silicon에서 로컬 실행
 
 ```bash
@@ -56,11 +74,100 @@ docker compose exec -T ocr-cpu python -c 'import sys; from dotenv import dotenv_
 PDF → Markdown ZIP 작업도 지원합니다. 업로드에서 해당 워크플로를 선택하면 페이지별
 Markdown과 그림을 ZIP으로 내려받습니다. 기존 작업 API와 결과 다운로드 경로는 유지됩니다.
 
+## 0.1.0에서 업그레이드
+
+OCR 모델, CUDA 실행 방식, 서비스 구성이 바뀌었습니다(전체 목록은
+[CHANGELOG](CHANGELOG.md#breaking-changes)). 아래는 Compose로 설치한 경우의 순서입니다.
+
+1. **새 코드를 받기 전에 예전 체크아웃에서 모두 멈춥니다.** `-v`는 붙이지 마세요. 작업 볼륨이
+   지워집니다.
+
+   ```bash
+   docker compose --profile ovis --profile paddle --profile cuda down
+   ```
+
+   0.1.0 백엔드는 저장소 잠금을 모르므로, 같은 `ocr-data`를 쓰는 예전 백엔드가 남아 있으면 새
+   서버가 그대로 시작해 예전 서버가 처리 중인 작업을 '중단'으로 기록합니다. 이미 새 코드를
+   받았다면 `docker compose --profile cuda down --remove-orphans`로 멈춥니다(새 compose에 없는
+   `ocr-ovis`·`ocr-paddle` 등의 컨테이너까지 지웁니다).
+
+2. **같은 폴더에 새 코드를 받습니다**(`git switch main && git pull`). 다른 폴더에 받으면
+   [작업 목록이 비어 보입니다](#작업이-저장되는-곳).
+
+3. **작업 볼륨을 백업합니다.** `make backup`은 새 코드에 있고, 서버가 멈춘 상태에서 실행합니다.
+
+   ```bash
+   mkdir -p "$HOME/ocr-backup"
+   make backup BACKUP_DIR="$HOME/ocr-backup"
+   ```
+
+4. **`.env`를 확인합니다.** Docker에서 시작을 막는 예전 설정은 아래 세 키뿐입니다. 나오는 줄은
+   지우거나 주석 처리하세요.
+
+   ```bash
+   grep -nE '^[[:space:]]*(export[[:space:]]+)?(OCR_ENGINE|MODEL_ID|MODEL_REVISION)[[:space:]]*=' .env
+   ```
+
+   네이티브 실행은 `OCR_FAST_DECODE`·`OVIS_*`·`PADDLEOCR_*` 같은 다른 은퇴 설정도 기동을
+   막습니다(CHANGELOG의 목록). 리버스 프록시를 쓰면 [Host 전달](#리버스-프록시-뒤에-둘-때)도
+   확인하세요.
+
+5. **시작합니다.** 새 모델을 `hf-cache-v2` 볼륨에 내려받고 CUDA는 모델 서비스 이미지를 새로
+   빌드하므로 첫 기동이 오래 걸립니다. 둘 중 하나만 실행합니다.
+
+   ```bash
+   docker compose up -d --build ocr-cpu                    # CPU → :8000
+   docker compose --profile cuda up -d --build ocr-cuda    # CUDA → :8001
+   ```
+
+6. **기존 작업과 번역은 그대로 열립니다.** 번역 PDF는 처음 받을 때 한 번 다시 만듭니다. 제목
+   표시 같은 변환 개선은 새로 변환한 문서에만 적용되고, 예전에 끝난 작업에는 실패한 쪽 기록이
+   없어 그 쪽만 다시 읽을 수 없습니다. 8002·8003 포트의 서비스는 없어졌습니다. 예전 모델 캐시
+   `hf-cache`·`ovis-hf-cache`·`paddle-hf-cache`·`paddle-x-cache` 볼륨은 남아 있습니다. 되돌릴 일이
+   없으면 `docker volume ls`에서 이름을 확인해 `docker volume rm <프로젝트 이름>_hf-cache`처럼
+   지웁니다.
+
+### 0.1.0으로 되돌리기
+
+업그레이드한 뒤에 만든 번역은 0.1.0에서 보이지 않습니다. 그때 처음 번역한 문서는 '완료'로
+표시되는데 본문이 없고 화면에서 다시 번역할 수도 없으므로, 백업을 복원하세요. **복원은 새
+코드에서, 예전 코드로 옮기기 전에** 실행합니다. 업그레이드 뒤에 만든 작업·번역은 목록에서 빠지고
+볼륨 안 `before-restore-<시각>` 폴더에 남습니다.
+
+```bash
+docker compose --profile cuda down
+make restore ARCHIVE="$HOME/ocr-backup/<백업파일>.tar.gz" REPLACE=1
+git switch --detach v0.1.0
+docker compose up -d --build ocr-cpu    # CUDA였다면 ocr-cuda
+```
+
+### 릴리스 이미지나 네이티브로 쓰던 경우
+
+- **`docker run` 릴리스 이미지**: 작업이 compose 볼륨이 아니라 `pdf-ocr-translator-data`에
+  있습니다. 새 코드 폴더에서 아카이브로 꺼내 compose 볼륨에 복원합니다. 0.1.0 README의
+  `docker run`은 루프백에만 열었지만 compose 기본값은 외부 노출이므로, 로컬에서만 쓰려면 먼저
+  `.env`에 [로컬 전용 두 값](#보안)을 적으세요.
+
+  ```bash
+  docker stop pdf-ocr-translator
+  mkdir -p "$HOME/ocr-backup"
+  (umask 077; docker run --rm -v pdf-ocr-translator-data:/data:ro --entrypoint tar \
+    ghcr.io/chedrian07/pdf-ocr-translator:0.1.0-cpu -C /data -czf - ./jobs \
+    > "$HOME/ocr-backup/v0.1.0-jobs.tar.gz")
+  docker compose build ocr-cpu
+  make restore ARCHIVE="$HOME/ocr-backup/v0.1.0-jobs.tar.gz"
+  docker compose up -d ocr-cpu
+  ```
+
+- **네이티브(uv)**: 작업은 `backend/data/`(또는 `DATA_DIR`)에 있습니다. 서버를 끄고 폴더를
+  복사해 둔 뒤 `make setup-mlx`(Apple Silicon) 또는 `make setup`을 다시 실행합니다.
+
 ## 보안
 
 이 서비스는 **인증이 없습니다** — 접근 가능한 사람은 누구나 문서 열람·삭제·변환·(설정 시)
-유료 번역 트리거가 가능합니다. CSRF 방어도 없으므로 같은 브라우저에서 연 다른 웹페이지가
-이 인스턴스로 요청을 보낼 수 있습니다. 아래 신뢰 네트워크·인증 프록시 전제가 그대로 적용됩니다.
+유료 번역 트리거가 가능합니다. 다른 사이트가 사용자의 브라우저를 시켜 보내는 업로드·번역·삭제
+같은 요청은 403으로 거절하지만(`Sec-Fetch-Site`, 없으면 `Origin`과 `Host` 비교), 인증을 대신하지는
+않습니다. 아래 신뢰 네트워크·인증 프록시 전제가 그대로 적용됩니다.
 
 compose 기본값은 **외부 노출**입니다: 포트를 `0.0.0.0`에 바인딩하고
 `ALLOWED_HOSTS` 기본이 `*`(모든 Host 허용)입니다. 이 기본값은 **신뢰
@@ -92,10 +199,21 @@ IP로 레이트리밋합니다. 호스트의 프록시가 Docker 게시 포트�
 게이트웨이(예: `172.17.0.1`)로 보이므로 그 주소를 넣고, `BIND_HOST=127.0.0.1`로 백엔드
 포트도 닫으세요.
 
+프록시는 브라우저가 보낸 `Host`를 **포트까지** 넘겨야 합니다. 평문 HTTP 프록시가 `Host`를 바꾸거나
+포트를 빼면 업로드·번역·삭제가 403이 됩니다(nginx는 `proxy_set_header Host` 줄이 없으면 upstream
+주소를 보내고, `$host`는 포트를 뺍니다).
+
+```nginx
+proxy_set_header Host $http_host;
+```
+
+프록시를 고칠 수 없으면 `.env`의 `TRUSTED_ORIGINS`에 브라우저 주소창의 출처를 적습니다
+(콤마로 여러 개, 예: `http://ocr.lan:8080,https://ocr.example.com`). 잘못된 항목은 기동 실패입니다.
+
 ### 남용 방어 (레이트리밋) — 인증의 대체가 아님
 
 Q&A·번역 엔드포인트에는 잡·클라이언트 IP 단위 슬라이딩 윈도우(60초) 레이트리밋과
-동시 실행 상한이 있습니다. 초과하면 `429`와 `Retry-After` 헤더로 거절합니다.
+동시 실행 상한이, 새 작업(업로드·다시 시도)에는 접수 상한이 있습니다.
 
 | 환경변수 | 기본 | 적용 대상 | 초과 시 |
 |---|---|---|---|
@@ -103,18 +221,20 @@ Q&A·번역 엔드포인트에는 잡·클라이언트 IP 단위 슬라이딩 �
 | `QA_MAX_CONCURRENT` | 4 | 동시에 처리 중인 질문 수 | 429 + `Retry-After: 5` |
 | `TRANSLATE_RATE_LIMIT_PER_MIN` | 12 | `POST /api/jobs/{id}/translate` 분당 요청 | 429 + `Retry-After`(남은 창 초) |
 | `TRANSLATE_MAX_ACTIVE` | 4 | 동시에 실행 중인 번역 잡 수 | 429 + `Retry-After: 30` |
+| `UPLOAD_RATE_LIMIT_PER_MIN` | 60 | 클라이언트 IP마다 접수하는 새 작업/분 | 429 + `Retry-After` |
+| `MAX_QUEUED_JOBS` | 100 | 시작을 기다리는 잡 수 | 503 + `Retry-After: 30` |
+| `MIN_FREE_DISK_MB` | 1024 | 데이터 디스크에 남겨야 하는 빈 공간 | 507 |
 
 0 이하로 두면 해당 상한이 비활성화되고, 정수가 아닌 값은 경고 로그와 함께 기본값으로
 강등됩니다. 기본값은 1인 로컬 사용을 방해하지 않는 수준입니다. 이 밖에 라이브 미리보기
-렌더(`POST /render-preview`, 본문 256 KiB 상한·분당 상한·동시 4건)와 SSE 구독(잡당 8개·
+렌더(`POST /render-preview`, 본문 96 KiB 상한·분당 상한·동시 4건)와 SSE 구독(잡당 8개·
 전체 64개, 넘으면 503 + `Retry-After: 5`)에도 고정 상한이 있습니다.
 
 이 상한은 **실수와 경미한 남용**(운영자의 유료 LLM 키 소진, 200페이지 번역 반복
 트리거)의 비용 상한일 뿐 **인증의 대체가 아닙니다** — 여전히 누구나 문서를 열람·삭제할
 수 있습니다. 신뢰 네트워크 밖에 두려면 인증 리버스 프록시가 필요합니다.
 
-네 변수는 `docker-compose.yml`의 모든 backend 서비스에 전달되므로 `.env`에서
-조정할 수 있습니다.
+표의 변수는 `docker-compose.yml`의 두 웹 서비스에 전달되므로 `.env`에서 조정할 수 있습니다.
 
 ### 브라우저·업로드 방어
 
@@ -138,9 +258,9 @@ Q&A·번역 엔드포인트에는 잡·클라이언트 IP 단위 슬라이딩 �
 ### 컨테이너 하드닝
 
 `docker-compose.yml`의 모든 서비스는 비루트(uid 1000)·`no-new-privileges`·`cap_drop: [ALL]`로
-돌고, 두 웹 백엔드에는 프로세스 수 상한(1024)이 있습니다. `ocr-cpu`는
+돌고, 두 웹 백엔드에는 프로세스 수 상한(1024)이 있습니다. `ocr-cpu`와 `ocr-cuda`는
 루트 파일시스템이 읽기 전용이라 쓰기는 `/data` 볼륨과 `/tmp` tmpfs(2 GB — `MAX_UPLOAD_MB`를
-크게 올리면 함께 올린다)뿐입니다. `ocr-cuda`와 GPU sidecar는 아직 읽기 전용이 아닙니다(GPU
+크게 올리면 함께 올린다)뿐입니다. 모델 서비스 `unlimited-ocr2`는 아직 읽기 전용이 아닙니다(GPU
 호스트 검증 필요). 이미지 안 앱 코드는 root 소유·읽기 전용이고 바이트코드를 미리 컴파일하며,
 uvicorn은 종료 시 열린 SSE를 5초 안에 정리합니다(`--timeout-graceful-shutdown 5`). 예외: 선택
 overlay `compose.ollama.yaml`의 `ollama`는 `no-new-privileges`만 걸려 있고 공식 이미지 그대로
@@ -197,11 +317,17 @@ cp -n .env.example .env   # 기존 설정이 있으면 그대로 둡니다
 잡 하나의 번역 요청 동시성은 기본 8이며 `TRANSLATE_CONCURRENCY`를 1–8 범위에서
 조정할 수 있습니다. 여러 잡을 합친 실제 upstream HTTP 요청 상한은
 `TRANSLATE_GLOBAL_CONCURRENCY`이며, 생략하면 잡당 값과 같은 수를 사용합니다.
-로컬 vLLM/Ollama나 429가 잦은 공급자는 두 값을 4 이하로 낮추는 편이 안전합니다.
+로컬 vLLM/Ollama 같은 작은 서버는 두 값을 4 이하로 낮추는 편이 안전합니다.
+
+공급자가 요청 한도(429)로 답하면 그 잡의 요청이 함께 멈췄다가 차례로 재개합니다. `Retry-After`를
+3분까지 따르고, 성공 없이 약 3분이 지나면 잡을 끝냅니다. 더 긴 대기를 요구하거나 크레딧이 소진된
+계정(`insufficient_quota` 등)은 기다리지 않고 바로 알립니다. 이미 번역한 부분은 다시 번역할 때
+이어서 씁니다. 동시성을 낮추는 것은 거절되는 요청을 줄일 뿐 분당 한도를 넘기는 해결책은 아닙니다.
 
 - **스트리밍 기본**: chat 모드 요청은 SSE로 스트리밍합니다(`TRANSLATE_STREAM=auto`). 그래서
   `TRANSLATE_TIMEOUT_S`는 '토큰 사이 정지 시간' 상한이 되어 느린 로컬 생성도 끊지 않고, 번역을
-  취소하면 수신 중인 연결을 닫습니다. 응답 헤더를 기다리는 연결도 실제 전송이 끝나야 전역 슬롯을 반납합니다. 서버가 스트리밍을 거부하면(400/415/422)
+  취소하면 수신 중인 연결을 닫습니다. 응답 헤더를 기다리는 연결도 바로 끊고 전역 슬롯을
+  반납합니다(아직 연결 중인 요청만 최대 10초). 서버가 스트리밍을 거부하면(400/415/422)
   자동으로 비스트리밍으로 바꾸고, `TRANSLATE_STREAM=0`이면 예전 방식입니다.
 - **reasoning 제어**: `TRANSLATE_REASONING`(`off`|`low`|`medium`|`high`|`xhigh`)을 어떤 필드로
   보낼지는 `TRANSLATE_REASONING_STYLE`(기본 `auto`)이 base URL로 고릅니다 — 루프백·사설 IP·
@@ -213,12 +339,23 @@ cp -n .env.example .env   # 기존 설정이 있으면 그대로 둡니다
 - **잘린 출력은 쓰지 않습니다**: 응답이 출력 상한에서 잘리거나 비었거나 시간 초과면 그 문단은
   분할 재시도를 거쳐 끝내 원문으로 남고(캐시하지 않음), 사유가 `report.json`에 남습니다.
   번역 품질 경고는 결과 화면의 흐린 접이식 '번역 참고 사항 N건' 목록에 보입니다.
+- **숫자·언어 검사**: 표의 숫자가 원문과 다르면 다시 시도하고 끝내 다르면 원문 표를 둡니다. 본문
+  문단은 숫자가 다를 수 있는 쪽을 경고로 알립니다. 모델이 한국어를 쓰지 못하면 초반에 멈추고 모델
+  이름을 담은 오류를 보이며, 이전 번역은 그대로 남습니다.
+- **프록시**: 루프백·사설 IP·단일 라벨·`*.local`·`*.lan`·`*.internal`·`*.home.arpa` 같은 로컬
+  서버로 보내는 번역 요청은 `HTTP_PROXY`·`HTTPS_PROXY`·`ALL_PROXY`를 거치지 않습니다
+  (`REQUESTS_CA_BUNDLE`은 적용). 원격 서버는 환경의 프록시를 씁니다.
 
 번역 대상은 영어 문장입니다. 대상이 없으면 원문을 유지하고 이유와 대상 수를 표시합니다.
 `POST /api/jobs/{id}/translate`의 본문을 생략하거나 `{"lang":"ko","force":false}`로 보내면
 사용할 수 있는 성공본을 재사용합니다. `force`는 JSON 불리언만 받습니다. `true`는 전체 재번역을
 요청하므로 추가 비용이 들 수 있습니다. 현재 시도는 `run_id`, 마지막으로 공개된 버전은
 `last_success.run_id`로 확인합니다. 재번역 실패·취소 후에도 이전 성공본을 다운로드할 수 있습니다.
+
+화면에서는 번역이 끝난 문서에 **'미번역 N곳 다시 번역'**(원문으로 남은 문단만 보냅니다 —
+API의 `retry_failed: true`)과 **'전체 다시 번역'**(비용 확인 뒤 전부 다시 — `force: true`)
+버튼이 있습니다. 모델·프롬프트·샘플링 설정이 그 번역 때와 다르면 `retry_failed`는 409이고, 그때는
+전체를 다시 번역합니다.
 
 ### 로컬 MLX 서버로 번역 (oMLX · LM Studio · mlx_lm.server)
 
@@ -254,15 +391,16 @@ curl http://127.0.0.1:8080/v1/models                                  # 떠 있�
   5.8초 동안 4,075자를 생각하다 잘렸습니다. 서버가 이 인자를 무시하면
   서버 쪽에서 끕니다: `mlx_lm.server --chat-template-args '{"enable_thinking":false}'`,
   oMLX·LM Studio는 모델별 thinking 설정 또는 비-thinking(Instruct) 모델.
-- `TRANSLATE_API_MODE=chat` — 로컬 서버(mlx_lm)에는 `/v1/responses`가 없어 auto 모드는 잡마다
-  404 확인 요청을 한 번 보냅니다.
+- `TRANSLATE_API_MODE`는 `auto`로 두어도 됩니다 — 로컬 서버에는 스트리밍되는 chat부터
+  시도합니다.
 - `TRANSLATE_MAX_TOKENS_PARAM=none`은 쓰지 마세요 — mlx_lm은 `max_tokens`가 없으면 512토큰에서
   자릅니다.
 - 동시성: 요청을 모아 처리하는(연속 배칭) 서버는 8이 맞습니다(실측 mlx_lm 0.32: 동시 1/4/8/16
   요청에 합계 208/503/808/878 tok/s). 요청을 하나씩 처리하는 서버는
   `TRANSLATE_CONCURRENCY`·`TRANSLATE_GLOBAL_CONCURRENCY`를 1–2로 낮추세요.
 - 모델: 0.8B급은 출력 게이트를 자주 통과하지 못해(프롬프트 echo·반복) 원문이 많이 남습니다 —
-  4B 이상의 비-thinking Instruct 모델을 권장합니다.
+  4B 이상의 비-thinking Instruct 모델을 권장합니다. 번역이 하나도 통과하지 못하면 모델 이름을
+  담은 오류로 끝납니다.
 - OCR(MLX)과 로컬 번역 모델은 같은 GPU를 씁니다. 큰 문서는 OCR이 끝난 뒤 번역하세요.
 
 `.env` 예시 (mlx_lm.server 기준 — 다른 서버는 base URL과 모델 id만 바꾼다):
@@ -276,8 +414,8 @@ OPENAI_API_KEY=
 # mlx_lm.server는 default_model(= --model로 띄운 모델).
 # oMLX·LM Studio는 서버 /v1/models가 보고하는 id를 그대로 쓴다.
 OPENAI_MODEL=default_model
-# 로컬 서버에는 /v1/responses가 없다 — 잡마다 한 번 하던 404 확인 요청을 없앤다
-TRANSLATE_API_MODE=chat
+# auto는 로컬 서버에 chat부터 시도한다
+TRANSLATE_API_MODE=auto
 # thinking 끄기 — 루프백 주소면 chat_template_kwargs enable_thinking=false로 전달된다
 TRANSLATE_REASONING=off
 # reasoning 전달 방식 — auto는 루프백·사설 IP·단일 라벨·localhost·*.localhost·*.local·*.lan·
@@ -322,12 +460,17 @@ LLM_PROVIDER=local-openai
 - 페이지 요약, 선택 문장 설명, 하이라이트, 인용 저장을 연구 레일에서 실행
 - **하이라이트·인용 저장**: 이 브라우저(localStorage)에 잡별로 남고, [선택 문장 도구] 아래
   목록에서 페이지로 이동·삭제·Markdown 복사/내보내기(`<파일명>.notes.md`)를 할 수 있습니다.
-  잡을 삭제하면 함께 지워집니다. 잡당 200개, 브라우저당 50개 잡까지 보관합니다(오래 손대지
-  않은 잡부터 정리). 수식을 가로지른 하이라이트는 새로고침 뒤 목록에만 남을 수 있습니다.
+  잡을 삭제하면 함께 지우고 몇 개를 지웠는지 알립니다. 잡마다 200개까지 보관하며(넘으면 그
+  잡의 가장 오래된 메모부터 지우고 알립니다) 메모를 두는 문서 수에는 제한이 없습니다. 수식을
+  가로지른 하이라이트는 새로고침 뒤 목록에만 남을 수 있습니다.
   같은 논문을 여러 탭에서 열어도 서로의 메모를 덮어쓰지 않고 다른 탭의 변경이 바로 목록에
   반영됩니다. 저장 공간이 차면 가장 오래 손대지 않은 다른 문서의 메모부터 지우고 저장 안내에
   알립니다.
 - **지원 브라우저**: 최신 Chrome·Edge·Firefox, Safari 16 이상.
+- **본문에서 찾기**: 리더 도구 막대에서 현재 언어의 본문 전체를 찾습니다(수식 제외).
+  Enter·Shift+Enter로 다음·이전 결과로 이동합니다. 좌표 카드에 실리지 않은 글자는 결과 수에는
+  들지만 '카드에 없음'으로 표시되며 미리보기 탭에서 읽을 수 있습니다.
+- **좁은 화면(900px 이하)**: 연 작업으로 화면이 이동하고, [목록으로]를 누르면 연 줄로 돌아갑니다.
 - 'AI 질문'과 선택 설명은 기존 질문 탭으로 현재 페이지와 문장을 전달합니다. 안내를 포함해 최대 2,000자이고 질문 전송에 실패하면 초안을 복원합니다.
 
 ## 결과 화면 — 품질 경고와 참고
@@ -340,12 +483,25 @@ LLM_PROVIDER=local-openai
   `started_at`·`finished_at`.
 - **번역 참고 사항 N건**: 마지막 번역의 경고(캐시 전량 무효화·용어집 판정 실패 등)를 결과
   툴바 아래 흐린 접이식 목록으로 보여 줍니다.
-- **잡 목록**: 탭이 보일 때 최신 50건을 5초마다 갱신하고, 더 오래된 잡은 사이드바 아래 '더 보기 (50/132)'로
+- **다시 시도**: 실패하거나 취소한 변환은 **'이어서 다시 시도'**로 끝낸 앞부분 다음부터 이어서
+  변환합니다. 모델이나 저장된 결과가 바뀌었거나 0.1.0에서 멈춘 작업은 1쪽부터 다시 합니다. 완료된
+  변환에 읽지 못한 쪽이 있으면 **'실패한 N쪽 다시 읽기'**가 그 쪽만 다시 읽으며, 끝날 때까지 기존
+  결과를 읽을 수 있습니다. 원문이 바뀌면 기존 번역은 내려가므로 다시 번역합니다(바뀌지 않은 문단은
+  캐시에서 가져옵니다). 번역 중인 잡은 번역이 끝난 뒤 다시 시도할 수 있습니다.
+- **부분 결과와 원본 이미지**: 실패·취소한 작업도 변환을 마친 쪽은 Markdown 탭에서 보고
+  `.partial.md`·`.partial.html`로 받을 수 있습니다. 반복 생성 페이지를 영역으로 나눠 읽고도
+  끝내 읽지 못한 줄이나 영역은 원본 이미지와 안내로 결과에 들어갑니다(MLX는 아직 영역 읽기가
+  없어 그 쪽이 실패로 남습니다).
+- **업로드 제한**: 여러 파일을 올릴 때 서버가 잠시 받지 못하면(429·503) 기다렸다 이어서 보내고,
+  저장 공간이 부족하면(507) 멈추고 이유를 알립니다.
+- **잡 목록**: 파일 이름으로 검색할 수 있고, 오늘이 아닌 작업에는 날짜가 표시됩니다. 탭이 보일
+  때 최신 50건을 5초마다 갱신하고, 더 오래된 잡은 사이드바 아래 '더 보기 (50/132)'로
   50건씩 이어 받습니다. 다른 탭에서 지운 잡은 다음 갱신 때 닫히며 '열려 있던 작업이
   삭제되었습니다.'를 알립니다. 대기 중인 잡을 취소하면 즉시 '취소됨'으로 마감됩니다.
 - **상태 배지**: health를 30초마다(로딩·실패 중에는 10초, 숨긴 탭에서는 멈춤) 확인해 디바이스
   (`MLX · M4 Max`처럼 칩 이름 포함)·'모델 로드 실패'(사유는 툴팁)·'작업 처리기 중지됨'을
-  표시합니다. 바뀐 배지만 갱신하므로 스크린리더가 같은 배지를 폴링마다 다시 읽지 않습니다.
+  표시합니다. 저장 공간이 부족하거나 읽지 못한 작업이 있으면 배지로 알립니다. 바뀐 배지만
+  갱신하므로 스크린리더가 같은 배지를 폴링마다 다시 읽지 않습니다.
 
 ## 내보내기
 
@@ -359,7 +515,8 @@ LLM_PROVIDER=local-openai
 기존 `/layout.html` 주소는 같은 파일을 중복 생성하지 않고 정식
 `/document.html` 내보내기로 리다이렉트합니다. 내려받은 HTML은 모든 자원(KaTeX·폰트·페이지
 이미지)을 품은 파일 하나라 디스크에서 그대로 열리고, 자체 CSP로 외부 요청을 하나도 내지
-않습니다.
+않습니다. 쪽 이미지 합계가 64 MB를 넘는 긴 문서는 큰 쪽을 JPEG로 줄여 넣고, 그래도 빠지는 것이
+있으면 파일 첫머리에 알립니다(`X-Html-Fallback: 1`).
 
 PDF 내보내기 UI는 `GET /api/jobs/{id}/pdf?lang=ko&view=dual`로 원문·한국어
 대조본을 만듭니다. 기존 단일 한국어판 API(`view=single`, 기본값)도 호환성을 위해
@@ -384,6 +541,18 @@ Noto Sans CJK를 임베드합니다. macOS의 Apple 계열 폰트는 네이티�
 'PDF 생성 리포트 · 주의 N건' 목록에 원문 보존 사유(예: '원문 줄 위치 정렬 실패(그 줄만
 원문)')와 'N페이지: …' 주의 문장을 보여 줍니다(`GET /api/jobs/{id}/pdf/report`).
 참고문헌은 저자·학술지·URL의 서지 형식과 원문 조판을 그대로 보존합니다.
+
+번역문은 색 배경·테두리 상자·진한 표 머리 안의 제자리에 원문 글자색으로 놓입니다(그 색으로
+읽을 수 없으면 검정·흰색). 기울어진 스캔(약 ±3도)의 괘선 표도 셀 단위로 번역합니다.
+
+- **입력 양식**: 필드에 채운 값은 번역하지 않고 옆의 라벨만 번역하며, 내보낸 파일에서도 필드에
+  입력할 수 있습니다. 한 줄의 필드·체크 상자 사이를 나눌 수 없으면 원문을 둡니다.
+- **원문으로 남는 것**: 윤곽선·그림으로 된 글자와 `UserUnit` 배율 쪽은 원문 그대로 두고 리포트에
+  알립니다. 번역 글꼴에 없는 글자도 리포트가 알려 줍니다(`PDF_EXPORT_FONT`로 글꼴 지정).
+- **첨부와 실행 내용**: 번역 PDF에서는 첨부 파일, 문서 JavaScript, 자동 실행 동작, XFA 양식,
+  외부 파일·프로그램을 여는 링크를 지웁니다(원본 PDF에는 남습니다). 내부 링크·URL 링크·개요는
+  유지합니다.
+
 한국어 HTML은 이 번역 PDF를 같은 DPI로 렌더한 페이지를 기준면으로 사용하므로
 HTML과 PDF의 제목·단·그림·수식 위치가 서로 달라지지 않습니다.
 읽기 패널의 흐름형 Markdown도 원문 줄과 레이아웃 블록이 대응하면 같은 블록
@@ -392,7 +561,8 @@ HTML과 PDF의 제목·단·그림·수식 위치가 서로 달라지지 않습�
 
 번역 PDF 빌드는 서버 밖 워커 프로세스에서 돌아(`PDF_EXPORT_MAX_CONCURRENT`개가 실제로
 병렬) OCR을 느리게 하지 않습니다. 빌드가 몰리면 다운로드가 503 + `Retry-After`를 받는데,
-UI는 최대 4번까지 기다렸다가 다시 받습니다. 빌드가 `PDF_EXPORT_BUILD_TIMEOUT_S`(900초)를
+UI는 최대 4번까지 기다렸다가 다시 받고, 처음 만드는 데
+오래 걸리는 PDF는 15분까지 다시 확인합니다. 빌드가 `PDF_EXPORT_BUILD_TIMEOUT_S`(900초)를
 넘거나 입력이 손상되면 409와 사유가 돌아옵니다.
 
 Compose에서 사용자 폰트를 쓸 때 `PDF_EXPORT_FONT`는 호스트 경로가 아니라
@@ -449,6 +619,8 @@ AI에게 물을 수 있습니다 (Localight에서 이식). 공급자는 넷 중 
   `LLM_LOCAL_OPENAI_API_KEY`만 씁니다(다른 키로 폴백하지 않음). 서버가 꺼져 있으면 UI가
   서버를 켜고 두 설정을 확인하라고 안내합니다. 위 §로컬 MLX 서버의 `.env` 예시 참조.
 - 지원 effort는 모델마다 다르므로 API가 거부하는 조합은 UI 오류로 그대로 안내합니다.
+- 문답은 서버에 저장하지 않습니다. 이 브라우저 탭을 닫을 때까지 작업별로 최근 30개(최근 20개
+  작업)를 기억하며, 답변마다 [복사]·[메모에 저장]을 할 수 있습니다.
 
 **프라이버시 약속** (Localight에서 승계):
 
@@ -494,6 +666,7 @@ E2E_BASE_URL=http://127.0.0.1:8001 npm --prefix frontend run test:e2e
 기록된 37쪽을 외부 요청 없이 재생하려면 저장소 루트에서 아래 명령을 사용하세요.
 
 ```bash
+make replay   # 결과를 커밋한 기준과 비교한다(CI도 실행, 한글 글꼴 필요)
 backend/.venv/bin/python scripts/replay_unlimited2.py --out /tmp/ocr-replay.json
 REF_TYPE=tag RELEASE_TAG=v0.1.0 python3 scripts/verify_release.py
 ```

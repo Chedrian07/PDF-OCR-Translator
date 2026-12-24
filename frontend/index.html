@@ -179,10 +179,12 @@
 
       <!-- Active job -->
       <div id="job-view" class="job-view" hidden>
+        <!-- 좁은 화면에서만 보인다 — 목록이 작업 위에 쌓여 멀리 떨어진다 -->
+        <button id="job-back" class="btn btn-small job-back" type="button">↑ 목록으로</button>
         <div class="job-head">
           <div class="job-head-info">
             <span id="job-status-chip" class="chip"></span>
-            <h2 id="job-filename" class="job-filename"></h2>
+            <h2 id="job-filename" class="job-filename" tabindex="-1"></h2>
             <span id="job-time" class="muted"></span>
             <span id="job-model" class="chip chip-model" hidden></span>
             <!-- 잡 품질 경고 칩 — 누르면 아래 목록을 펼친다 (JS가 표시/숨김) -->

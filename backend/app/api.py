@@ -452,6 +452,10 @@ def _write_translate_state(job, lang: str, state: dict) -> None:
         atomic_json(artifacts.translate_state(job.dir, lang), state)
 
 
+# 재시작이 진행 중이던 번역을 마감하는 사유 — 정상 종료와 다음 기동의 조회가 함께 쓴다.
+_TRANSLATE_INTERRUPTED = "서버가 재시작되어 번역이 중단되었습니다 — 다시 실행하세요"
+
+
 def _stale_adjusted_state(request: Request, job, lang: str) -> dict | None:
     """state.json을 읽되 stale-running을 조정한다: status=="running"인데 레지스트리에
     태스크가 없으면(서버 재시작 등) error로 원자적 재기록 후 반환. 파일이 없으면 None.
@@ -469,7 +473,7 @@ def _stale_adjusted_state(request: Request, job, lang: str) -> dict | None:
             return None
         if not alive and state.get("status") == "running":
             state["status"] = "error"
-            state["error"] = "서버가 재시작되어 번역이 중단되었습니다 — 다시 실행하세요"
+            state["error"] = _TRANSLATE_INTERRUPTED
             try:
                 _write_translate_state(job, lang, state)
             except OSError:
@@ -501,6 +505,25 @@ def _record_translate_failure(st, job, lang: str, run_id: str, message: str) -> 
             logger.warning("번역 실패 상태 기록 실패: %s (lang=%s)", job.id, lang, exc_info=True)
 
 
+def _record_translate_interruption(st, job, lang: str, run_id: str) -> bool:
+    """서버 종료로 멈춘 번역의 '취소' 상태를 재시작 중단으로 바꾼다. 종료로 멈췄으면 True.
+
+    번역 엔진은 취소 이벤트만 보므로 사용자 취소와 종료를 구분하지 못한다."""
+    with st.translate_lock:
+        task = st.translate_tasks.get((job.id, lang)) or {}
+        if task.get("run_id") != run_id or not task.get("interrupted"):
+            return False
+        state = _read_translate_state(job, lang)
+        if state and state.get("run_id") == run_id and state.get("status") == "canceled":
+            try:
+                _write_translate_state(job, lang, {
+                    **state, "status": "error", "error": _TRANSLATE_INTERRUPTED,
+                })
+            except OSError:
+                logger.warning("번역 중단 상태 기록 실패: %s (lang=%s)", job.id, lang, exc_info=True)
+        return True
+
+
 def _run_translate_thread(
     st, job, lang: str, cfg: TranslateConfig,
     cancel: threading.Event, force: bool, page_separator: str, run_id: str,
@@ -530,8 +553,10 @@ def _run_translate_thread(
             client=client, run_id=run_id,
         )
         if getattr(result, "status", None) == "canceled":
+            interrupted = _record_translate_interruption(st, job, lang, run_id)
             broker.publish(channel, "error", {
-                "message": "번역이 취소되었습니다", "canceled": True, "run_id": run_id,
+                "message": _TRANSLATE_INTERRUPTED if interrupted else "번역이 취소되었습니다",
+                "canceled": not interrupted, "run_id": run_id,
             })
         else:
             # New output directories have their own PDF and page caches.
@@ -2430,6 +2455,7 @@ def translate_cancel(request: Request, job_id: str, lang: str = "ko") -> JSONRes
         task = st.translate_tasks.get((job_id, lang))
         state = _read_translate_state(job, lang) or {}
         if task is not None and state.get("status") == "running":
+            task["interrupted"] = False  # 종료와 겹쳐도 사용자 취소로 남긴다
             task["cancel"].set()
             return JSONResponse(
                 {"job_id": job_id, "lang": lang, "status": "canceling"}, status_code=202

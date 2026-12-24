@@ -101,6 +101,29 @@ def test_outline_uses_the_same_levels_as_the_markdown(client, monkeypatch, mode)
     assert [(item["level"], item["text"]) for item in outline] == expected
 
 
+def test_a_title_with_its_own_marks_keeps_the_level_of_the_marks(client, monkeypatch):
+    """본문이 이미 `#`으로 시작하는 제목은 본문 그대로 나간다 — 개요도 그 `#` 수를 따른다."""
+    job_id = run_job(client, monkeypatch, ["".join([
+        block("title<LEVEL1>", "Part one"), block("title<LEVEL1>", "### Own marks"),
+        block("title<LEVEL3>", "#hashtag"),
+    ])])
+    markdown = client.get(f"/api/jobs/{job_id}/markdown").text
+    assert [len(marks) for marks, _ in HEADING.findall(markdown)] == [1, 3, 3]
+    outline = client.get(f"/api/jobs/{job_id}/outline").json()["items"]
+    assert [item["level"] for item in outline] == [1, 3, 3]
+
+
+def test_outline_shows_deep_titles_at_the_deepest_level_of_the_reader(client, monkeypatch):
+    """리더의 목차는 세 단계로 들여 쓴다 — 더 깊은 제목이 맨 왼쪽에 서지 않는다."""
+    job_id = run_job(client, monkeypatch, ["".join(
+        block(f"title<LEVEL{n}>", f"Depth {n}") for n in range(1, 7)
+    )])
+    outline = client.get(f"/api/jobs/{job_id}/outline").json()["items"]
+    assert [item["level"] for item in outline] == [1, 2, 3, 3, 3, 3]
+    layout = json.loads((client.app.state.store.get(job_id).dir / "layout.json").read_text())
+    assert [b["level"] for b in layout[0]["blocks"]] == [1, 2, 3, 4, 5, 6]
+
+
 def test_outline_of_a_job_without_levels_goes_by_font_size(client, monkeypatch):
     """깊이가 없는 옛 결과 — 첫 제목은 1단계, 나머지는 글자 크기로 가른다."""
     job_id = run_job(client, monkeypatch, ["\n".join(

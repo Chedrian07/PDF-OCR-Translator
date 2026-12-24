@@ -347,10 +347,14 @@ def test_each_ocr_request_rechecks_identity(
     assert not engine.loaded
 
 
-@pytest.mark.parametrize("failure", [httpx.ConnectError, SGLangUnavailable, ValueError])
-def test_stream_unavailability_invalidates_readiness(
-    sglang_service, monkeypatch, tmp_path, failure
+@pytest.mark.parametrize("failure, unavailable", [
+    (httpx.ConnectError, True), (httpx.RemoteProtocolError, True), (SGLangUnavailable, True),
+    (httpx.ReadTimeout, False), (ValueError, False),
+])
+def test_only_a_lost_service_invalidates_readiness(
+    sglang_service, monkeypatch, tmp_path, failure, unavailable
 ):
+    """읽기 시간 초과와 잘못된 응답은 살아 있는 서비스의 실패다 — 복구를 기다릴 일이 아니다."""
     engine, _, _ = sglang_service
 
     async def stream(payload, sink, cancel, repetition):
@@ -359,10 +363,11 @@ def test_stream_unavailability_invalidates_readiness(
     monkeypatch.setattr(engine, "_stream", stream)
     image = tmp_path / "page.png"
     Image.new("RGB", (20, 20)).save(image)
-    with pytest.raises(SGLangUnavailable):
+    with pytest.raises(EngineError) as error:
         engine.run_single(image, tmp_path / "out", NullSink(), threading.Event())
-    assert not engine.loaded
-    assert engine._health["status"] == "unavailable"
+    assert isinstance(error.value, SGLangUnavailable) is unavailable
+    assert engine.loaded is not unavailable
+    assert engine._health["status"] == ("unavailable" if unavailable else "ready")
 
 
 def test_server_page_guard_cannot_hide_truncated_pages():

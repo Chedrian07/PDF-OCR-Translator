@@ -43,10 +43,14 @@ _TOKEN_RE = re.compile(
     r"|(?P<t1></?[a-zA-Z][a-zA-Z0-9:-]*"
     r"(?:[ \t]+[a-zA-Z_:][\w:.-]*[ \t]*=[ \t]*"
     r"(?:\"[^\"\n<>]*\"|'[^'\n<>]*'|[^\s\"'=<>`]+))*[ \t]*/?>)"
-    r"|(?P<u1>https?://\S+|\b10\.\d{4,}/\S+|[\w.+%-]+@[\w-]+\.[\w.-]+)"  # 7 URL/DOI/이메일
+    # 7 URL/DOI/이메일 — `<url>`은 통째로, 나머지는 공백·꺾쇠·따옴표·표 구분선에서 끝난다.
+    #   끝에 붙은 문장 부호는 _repl이 문장에 돌려준다(_url_end).
+    r"|(?P<u1><https?://[^\s<>]+>|(?:https?://|\b10\.\d{4,}/)(?:[^\s<>\"'“”‘’|]|['’](?!s?(?:\W|$)))+"
+    r"|[\w.+%-]+@[\w-]+\.[\w.-]+)"
     r"|(?P<c1>\[\d+(?:\s*[,–-]\s*\d+)*\])"             # 8 인용 [1] [1, 2] [3-5]
     r"|(?P<f1>\b(?:Figure|Fig\.?|Table|Tab\.?|Equation|Eqs?\.?|Section|Sec\.?"
-    r"|Appendix|Algorithm|Alg\.?)\s*\(?\d+(?:\.\d+)*\)?)"  # 9 Fig/Table/Eq/Sec 참조
+    # 9 Fig/Table/Eq/Sec 참조 — 닫는 괄호는 여는 괄호가 있을 때만(`(see Figure 2)`)
+    r"|Appendix|Algorithm|Alg\.?)\s*(?:\(\d+(?:\.\d+)*\)?|\d+(?:\.\d+)*))"
     # 10 셸 프롬프트 줄 · 11 단계 마커 · 12 `ls -l` 타임스탬프.
     # 부록의 에이전트 트랜스크립트는 명령과 산문이 한 유닛에 섞여 있어 블록 단위
     # skip(should_skip)이 (오탐을 피하려고 올바르게) 거부한다. 그러면 명령까지
@@ -96,6 +100,24 @@ _K3_HEAD = re.compile(r"^([ \t]*[$%][ \t]+\S+)([ \t]+.*)?$")
 _K3_MARK = re.compile(r"^([ \t]*>)([ \t]+.*)?$")
 
 
+_CLOSING_BRACKETS = {")": "(", "]": "[", "}": "{"}
+
+
+def _url_end(url: str) -> int:
+    """URL·DOI·이메일 토큰에서 끝에 붙은 문장 부호를 뺀 길이.
+
+    닫는 괄호는 URL 안에 짝이 있으면(`…/Foo_(bar)`) URL의 일부다. 부호까지 토큰에 넣으면
+    번역문에서 토큰이 문장 가운데로 옮겨질 때 마침표·괄호도 따라갔다.
+    """
+    end = len(url)
+    while end and url[end - 1] in ".,;:!?*)]}":
+        opener = _CLOSING_BRACKETS.get(url[end - 1])
+        if opener and url.count(url[end - 1], 0, end) <= url.count(opener, 0, end):
+            break
+        end -= 1
+    return end
+
+
 def mask(text: str) -> tuple[str, dict[str, str]]:
     """비언어 토큰을 플레이스홀더로 치환. (masked, {placeholder_id → 원문}) 반환."""
     mapping: dict[str, str] = {}
@@ -124,6 +146,9 @@ def mask(text: str) -> tuple[str, dict[str, str]]:
                     return out + _TOKEN_RE.sub(_repl, tail)
                 finally:
                     depth[0] -= 1
+        if m.lastgroup == "u1":
+            end = _url_end(original)
+            return _place(kind, original[:end]) + original[end:]
         return _place(kind, original)
 
     # 여러 줄 JSON·채팅 요청 리스팅은 통째로 코드 토큰 하나 — 그 사이 산문만 스캔한다.

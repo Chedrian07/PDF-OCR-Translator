@@ -580,29 +580,31 @@ def _page_byte_limit(sizes: list[int]) -> int:
     return _FACSIMILE_MAX_TOTAL_BYTES
 
 
-def _page_jpeg(png: bytes, limit: int, first_step: int) -> tuple[bytes | None, int]:
+def _page_jpeg(png: bytes, limit: int, first_steps: dict[int, int]) -> bytes | None:
     """페이지 PNG를 limit 바이트 안의 JPEG로 — 어느 단계로도 안 되거나 깨진 PNG면 None.
-    다음 쪽이 시작할 단계도 함께 준다: 한 문서의 쪽들은 비슷해서, 매번 처음부터 시도하면
-    수백 쪽 문서의 인코딩 시간이 몇 배가 된다. 몫이 절반 넘게 남으면 한 단계 되돌린다."""
+    first_steps는 다음 쪽이 시작할 단계다: 한 문서의 쪽들은 비슷해서, 매번 처음부터 시도하면
+    수백 쪽 문서의 인코딩 시간이 몇 배가 된다. 큰 쪽이 고른 단계는 작은 쪽에 맞지 않으므로
+    쓸 수 있는 단계 수가 같은 쪽끼리만 잇는다. 몫이 절반 넘게 남으면 한 단계 되돌린다."""
     from PIL import Image
 
     try:
         with Image.open(io.BytesIO(png)) as opened:
             page = opened.convert("RGB")
-        for step, (side, quality) in enumerate(_PAGE_JPEG_STEPS[first_step:], first_step):
+        steps = [step for step in _PAGE_JPEG_STEPS if step[0] is None or step[0] < max(page.size)]
+        for index in range(first_steps.get(len(steps), 0), len(steps)):
+            side, quality = steps[index]
             image = page
             if side is not None:
-                if side >= max(page.size):
-                    continue
                 image = page.copy()
                 image.thumbnail((side, side), Image.Resampling.LANCZOS)
             out = io.BytesIO()
             image.save(out, "JPEG", quality=quality)
             if out.tell() <= limit:
-                return out.getvalue(), max(0, step - 1) if out.tell() * 2 < limit else step
+                first_steps[len(steps)] = max(0, index - 1) if out.tell() * 2 < limit else index
+                return out.getvalue()
     except Exception as exc:  # noqa: BLE001 — 한 쪽의 깨진 이미지가 내려받기를 막지 않게 본문으로 둔다
         logger.warning("페이지 이미지를 줄이지 못했습니다: %s", exc)
-    return None, first_step
+    return None
 
 
 class _FacsimileImages:
@@ -616,7 +618,7 @@ class _FacsimileImages:
         self.limit = _page_byte_limit(sizes)
         # 크롭은 페이지 몫을 뺀 나머지와, 줄인 쪽·뺀 쪽이 남긴 몫을 쓴다.
         self.spare = _FACSIMILE_MAX_TOTAL_BYTES - sum(min(size, self.limit) for size in sizes)
-        self.jpeg_step = 0
+        self.jpeg_first_steps: dict[int, int] = {}
         self.dropped_pages = self.dropped_crops = 0
 
     def page(self, number: int) -> str | None:
@@ -630,7 +632,7 @@ class _FacsimileImages:
             data = b""
         if size <= self.limit:
             return f"data:image/png;base64,{base64.b64encode(data).decode()}" if data else None
-        jpeg, self.jpeg_step = _page_jpeg(data, self.limit, self.jpeg_step)
+        jpeg = _page_jpeg(data, self.limit, self.jpeg_first_steps)
         self.spare += self.limit - len(jpeg or b"")
         if jpeg is None:
             self.dropped_pages += 1

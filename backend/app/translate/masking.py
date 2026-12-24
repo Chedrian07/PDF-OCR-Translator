@@ -1014,10 +1014,11 @@ _FULL_NAME = rf"{_NAME}(?:\s{_NAME}){{0,4}}"
 # 이름을 다 적은 저자 여럿, `Smith J, Doe A.`, `Brown et al.`, `Smith, J.`, `J. Smith,`
 _AUTHORS_RE = re.compile(
     rf"{_FULL_NAME}(?:,\s*(?:(?:and|&)\s+)?|\s+(?:and|&)\s+)(?:{_FULL_NAME}|et al)"
-    rf"|{_FULL_NAME}\s+(?:et al\.|[A-Z]{{1,3}}[,.])"
+    rf"|{_FULL_NAME}\s+(?:et al\.|[A-Z]{{1,3}}[,.](?!\d))"
     rf"|{_FULL_NAME},\s*[A-Z]\.|(?:[A-Z]\.[ -]?)+{_FULL_NAME}(?:[,.]|\s+and\b)"
 )
-_ONE_AUTHOR_RE = re.compile(rf"{_FULL_NAME}\.\s")  # `OpenAI. GPT-4 technical report. 2023.`
+# `OpenAI. GPT-4 technical report. 2023.` — `T. Brown acknowledges …`의 이니셜만으로는 저자가 아니다
+_ONE_AUTHOR_RE = re.compile(rf"{_FULL_NAME}(?<=\w\w)\.\s")
 # 서지에 쓰는 꼴의 연도·쪽·식별자 — `(2020)`, `, 2020.`, `2017;30:59`. 문장 속 `in 2019`나
 # 변경 이력의 `. Released 2019.`는 아니다
 _SOURCE_DATE_RE = re.compile(
@@ -1029,16 +1030,21 @@ _STATEMENT_RE = re.compile(
     r"\b(?:may|(?i:is|are|was|were|be|been|has|have|had|can|must|should|will|we|our|you|your|it"
     r"|this|these|they|their))\b"
 )
-# 저자로 시작하지만 문장인 글(`J. Smith and A. Doe contributed …`)과 변경 이력(`Version 1.0. …`)
-_WRITTEN_NAME = r"(?:(?:[A-Z]\.-?)+|[A-Z][\w'’-]*)(?:\s(?:(?:[A-Z]\.-?)+|[A-Z][\w'’-]*)){1,4}"
+# 저자로 시작하지만 문장인 글(`J. Smith and A. Doe contributed …`, `Brown et al. (2020) show …`)과
+# 변경 이력(`Version 1.0. …`)
+_WRITTEN_NAME = r"(?:(?:[A-Z]\.-?)+|[A-Z][\w'’-]*)(?:\s(?:(?:[A-Z]\.-?)+|[A-Z][\w'’-]*)){0,4}"
 _NOT_ENTRY_RE = re.compile(
-    rf"{_WRITTEN_NAME}(?:,\s*{_WRITTEN_NAME})*,?\s+(?:and|&)\s+{_WRITTEN_NAME}"
+    rf"(?:{_WRITTEN_NAME}(?:,\s*{_WRITTEN_NAME})*,?\s+(?:and|&)\s+{_WRITTEN_NAME}"
+    rf"|{_FULL_NAME}(?:(?:,\s*(?:(?:and|&)\s+)?|\s+(?:and|&)\s+){_FULL_NAME})*(?:,?\s+et al\.?)?"
+    r",?\s*\((?:19|20)\d{2}[a-z]?\),?)"
     r"\s+(?!(?:eds?|et|in|of|on|for|with|to|from|at|by|van|von|de|der|den|di|da|del|la|le"
     r"|unpublished|private|personal)\b)[a-z]{2,}\b"
     r"|(?i:version|revision|release|rev\.|v\.?)\s*\d"
 )
 # 연도 없이 기관·표준 이름부터 적은 항목 — `ISO 4301-1:2016. Cranes: …`, `OpenAI. ChatGPT. https://…`
 _SOURCE_NAME_RE = re.compile(r"[A-Z][\w'’:/&.-]*(?:\s[A-Z\d][\w'’:/&.-]*){0,6}\.\s+\S")
+# 항목이 끝나는 꼴의 마지막 낱말 — 마침표·닫는 괄호·숫자·주소
+_CITATION_END_RE = re.compile(r"[.!?)\]>/\d][\"'”’*_`]*\Z|://|\bwww\.|\bdoi\b", re.IGNORECASE)
 
 
 def _entry_body(text: str) -> str:
@@ -1051,6 +1057,12 @@ def starts_citation(line: str) -> bool:
     """서지 항목의 첫 줄인가 — 번호나 저자로 시작한다."""
     mark = _CITATION_MARK_RE.match(line)[0]
     return bool(mark.strip() or _AUTHORS_RE.match(line))
+
+
+def ends_citation(line: str) -> bool:
+    """서지 항목의 마지막 줄일 수 있는가 — 줄 끝에서 잘린 이름의 이니셜(`S.`)은 항목의 끝이 아니다."""
+    last = line.split()[-1:]
+    return bool(last) and not re.fullmatch(r"\W*[A-Z]\.", last[0]) and bool(_CITATION_END_RE.search(last[0]))
 
 
 def is_citation(text: str) -> bool:

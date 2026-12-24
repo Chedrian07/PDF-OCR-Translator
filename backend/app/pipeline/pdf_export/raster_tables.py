@@ -17,14 +17,24 @@
 
 덮개는 셀 사각형이 아니라 **셀 안 글자 잉크의 bbox(+여유)** 다. 괘선 픽셀은 잉크에서
 빠져 있고 덮개도 괘선을 넘지 않게 자르므로, 바뀐 셀의 글자만 지워진다.
+
+평판·급지 스캐너의 페이지는 0.2~1.5도쯤 기울어 있다. 기운 괘선은 픽셀 행 하나를 길게
+잇지 못해 글자 잉크로 남고 행 띠를 모두 이어 버렸다. 그래서 표의 기울기를 먼저 재고,
+기울었으면 **바로 세워 다시 렌더한 사본**에서 같은 분석을 한 뒤 결과를 페이지로 되돌린다.
+번역은 똑바로 찍으므로 셀 사각형은 기운 셀 안에 드는 것만 쓰고(`place`), 덮개는 기운
+글자 띠를 따라가는 짧은 사각형 여러 장으로 나눈다.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, replace
 from statistics import median
 
 from ..pdf import quiet_fitz
-from .models import _TableCell
+from .constants import _MIN_FONT_PT, _SINGLE_LINE_SCALES
+from .fitting import _plan_single_line
+from .fonts import _metrics_font
+from .models import _TableCell, _TextFitPlan
 from .text import _plain_text
 
 # 분석 렌더 배율. 144dpi면 8pt 글자도 획이 2px 이상이라 빈 띠와 잉크가 갈린다.
@@ -61,6 +71,8 @@ _INK_PAD_PT = 1.0
 # 0.5pt 넓혀 보므로 그보다 커야 괘선 바로 아래 셀이 늘 '충돌'로 떨어지지 않는다.
 _RULE_TEXT_GAP_PT = 0.75
 _CELL_EDGE_PAD_PT = 2.0
+# 기운 표의 셀 사각형은 기울기만큼 높이를 이미 내줬고 괘선을 장애물로 세지 않는다.
+_TILT_RULE_TEXT_GAP_PT = 0.25
 # baseline: 줄 띠에서 가로 투영이 정점의 이 비율 이상인 마지막 픽셀 줄. 그 아래는
 # 디센더(g·p·y의 가는 획)뿐이라 투영이 뚝 떨어진다.
 _BASELINE_DENSITY = 0.35
@@ -68,6 +80,24 @@ _BASELINE_DENSITY = 0.35
 # 144dpi 분석의 번짐(≈0.25pt)을 더하면 0.71em이다. 띠 전체 높이는 디센더가 있는 행과
 # 없는 행이 0.68em/0.9em로 갈려 크기 추정에 쓰지 않는다(실측: 같은 표에서 ±15%).
 _ASCENT_EM = 0.71
+# 기울기 탐색 범위(±3도)와 투영을 모으는 세로 조각의 폭.
+_MAX_TILT = math.tan(math.radians(3.0))
+_TILT_STRIP_PX = 8
+# 바탕의 이 비율보다 밝으면 종이(와 스캔 잡음)다. 기울기는 흐린 괘선의 농도 중심으로
+# 재므로 잉크 문턱(_DARK_RATIO)보다 옅은 픽셀까지 센다.
+_PAPER_RATIO = 0.85
+# 괘선이 표 폭에서 이만큼(px) 넘게 어긋나야 기운 것이다. 바른 스캔의 실측은 0.02px 이하다.
+_TILT_MIN_DRIFT_PX = 0.4
+# 괘선 하나를 따라가는 창의 반높이(px).
+_TILT_WINDOW_PX = 4
+# 괘선으로 재지 못해 투영만 볼 때: 날카로움(제곱합)이 바른 투영보다 이만큼 높아야 한다.
+_TILT_MIN_GAIN = 1.05
+# 기운 띠를 똑바른 사각형으로 나눠 덮을 때 한 장이 띠 밖으로 나가도 되는 높이. 글자가
+# 괘선에 이보다 가까우면 그 틈만큼으로 줄인다(하한까지) — 덮개는 괘선에 닿지 않는다.
+_TILT_STEP_PT = 0.4
+_TILT_MIN_STEP_PT = 0.15
+# 이웃한 덮개 조각이 겹치는 폭 — 딱 맞대면 안티앨리어싱된 이음매로 원문이 비친다.
+_TILT_LAP_PT = 0.5
 
 
 @dataclass(frozen=True)
@@ -80,13 +110,119 @@ class RasterTableGrid:
     ink_rects: tuple
     # 0=왼쪽, 1=가운데, 2=오른쪽 — 원문 잉크가 그 열 안에서 놓인 자리.
     aligns: tuple
-    # 래스터 괘선 — 번역이 그 위에 찍히지 않게 장애물로 쓴다.
+    # 래스터 괘선 — 번역이 그 위에 찍히지 않게 장애물로 쓴다. 기운 표에서는 비어 있다:
+    # 기운 선의 똑바른 상자는 옆 행까지 막으므로 `place`가 괘선 안쪽만 내준다.
     rule_rects: tuple
     # 원문 글자 크기 추정(pt). 모르면 None.
     font_pt: float | None
     # 셀 첫 줄의 원문 baseline — **표시 공간** y(pt). 한 줄 번역을 같은 행의 남는 영어와
     # 같은 높이에 앉힐 때 쓴다. 잉크가 없는 셀은 None.
     baselines: tuple = ()
+    # 기운 표에서만: 셀마다 기운 원문 잉크를 덮는 사각형들(`ink_rects`는 그 합의 상자다).
+    cover_rects: tuple = ()
+    # 기운 표에서만: 바로 세운 좌표의 (x0, y0, x1, y1) 셀 상자와 그 좌표계.
+    tilted_cells: tuple = ()
+    tilt: "_Tilt | None" = None
+
+    def place(self, index: int, width: float = math.inf):
+        """폭 `width`pt인 글이 들어갈 셀 안 사각형(기본은 셀 전체 폭). 높이가 없으면 빈 사각형.
+
+        글은 똑바로 찍히고 셀은 기울어 있으므로, 넓게 쓸수록 쓸 수 있는 높이가 준다 —
+        필요한 폭만큼만 잘라야 넓은 셀에서도 높이가 남는다.
+        """
+        if self.tilt is None:
+            return self.cell_rects[index]
+        return self.tilt.inner_rect(self.tilted_cells[index], self.aligns[index], width)
+
+    def baseline(self, index: int, x: float) -> float | None:
+        """셀 첫 줄의 원문 baseline이 표시 공간 x에서 지나는 y."""
+        base = self.baselines[index] if self.baselines else None
+        if base is None or self.tilt is None:
+            return base
+        return self.tilt.line_y(base, x)
+
+
+@dataclass(frozen=True)
+class _Tilt:
+    """기운 표를 바로 세운 분석 픽셀 좌표와 페이지 좌표 사이의 변환."""
+
+    cos: float
+    sin: float
+    origin_x: int
+    origin_y: int
+    to_page: object                     # page.derotation_matrix
+
+    def shown(self, x: float, y: float) -> tuple[float, float]:
+        """바로 세운 px → 표시 공간 pt."""
+        u, v = (self.origin_x + x) / _ZOOM, (self.origin_y + y) / _ZOOM
+        return u * self.cos - v * self.sin, u * self.sin + v * self.cos
+
+    def line_y(self, v: float, x: float) -> float:
+        """바로 세운 좌표에서 높이 `v`pt인 가로줄이 표시 공간 x에서 지나는 y."""
+        return (v + x * self.sin) / self.cos
+
+    def _page_rect(self, x0, y0, x1, y1):
+        rect = quiet_fitz().Rect(x0, y0, x1, y1) * self.to_page
+        rect.normalize()
+        return rect
+
+    def inner_rect(self, box, align: int, width: float):
+        """기운 상자 안에 완전히 드는, 정렬 쪽에 붙은 폭 `width`pt의 똑바른 사각형."""
+        x0, y0, x1, y1 = box
+        span = min(x1 - x0, max(1.0, width * _ZOOM / self.cos))
+        if align == 1:
+            x0, x1 = (x0 + x1 - span) / 2, (x0 + x1 + span) / 2
+        elif align == 2:
+            x0 = x1 - span
+        else:
+            x1 = x0 + span
+        top_left, top_right = self.shown(x0, y0), self.shown(x1, y0)
+        low_left, low_right = self.shown(x0, y1), self.shown(x1, y1)
+        # 좌우는 기운 변의 가운데다 — 셀 높이만큼의 가로 어긋남(18pt·1.3도에 0.4pt)은
+        # 열 여백 안이고, 폭을 줄이면 딱 맞는 한 줄이 들어가지 못한다.
+        top, bottom = max(top_left[1], top_right[1]), min(low_left[1], low_right[1])
+        if bottom <= top:
+            return quiet_fitz().Rect()
+        return self._page_rect(
+            (top_left[0] + low_left[0]) / 2, top, (top_right[0] + low_right[0]) / 2, bottom,
+        )
+
+    def strips(self, box, step: float) -> tuple:
+        """기운 상자를 덮는 똑바른 사각형들. 한 장은 상자를 `step`px까지만 넘는다."""
+        out = []
+        for y0, y1 in self._slices(box[1], box[3], step):
+            for x0, x1 in self._slices(box[0], box[2], step):
+                corners = [self.shown(x, y) for x in (x0, x1) for y in (y0, y1)]
+                xs, ys = [c[0] for c in corners], [c[1] for c in corners]
+                out.append(self._page_rect(min(xs), min(ys), max(xs), max(ys)))
+        return tuple(out)
+
+    def _slices(self, low: float, high: float, step: float) -> list[tuple[float, float]]:
+        """[low, high)를 기울기로 `step`px 안팎만 어긋나는, 조금씩 겹친 구간으로 나눈다."""
+        count = max(1, math.ceil((high - low) * abs(self.sin) / step))
+        size, lap = (high - low) / count, _TILT_LAP_PT * _ZOOM / 2
+        return [
+            (
+                low + index * size - (lap if index else 0.0),
+                low + (index + 1) * size + (lap if index < count - 1 else 0.0),
+            )
+            for index in range(count)
+        ]
+
+
+@dataclass(frozen=True)
+class _TablePixels:
+    """표 영역의 잉크·괘선 픽셀. 기울었으면 바로 세운 좌표다."""
+
+    dark: object
+    shade: object                       # 종이보다 짙은 만큼의 농도(uint8)
+    hrule: object
+    vrule: object
+    # 픽셀 좌표의 표 상자 (x0, y0, x1, y1)
+    table: tuple[int, int, int, int]
+    origin_x: int
+    origin_y: int
+    tilt: _Tilt | None = None
 
 
 def raster_table_grid(
@@ -108,6 +244,63 @@ def raster_table_grid(
     if cache is not None and key is not None:
         cache[cache_key] = grid
     return grid
+
+
+def plan_tilted_cell(
+    page, grid: RasterTableGrid, index: int, text: str, base_pt: float,
+    fontname: str, fontfile: str | None, *, align: int, bold: bool,
+) -> tuple[object, _TextFitPlan | None]:
+    """기운 표의 셀에 글을 똑바로 앉힐 `(사각형, 한 줄 계획)`.
+
+    넓게 쓸수록 남는 높이가 줄므로 글자 크기마다 그 줄 폭만큼만 잘라 본다. 사각형이
+    기운 괘선과 이웃 셀을 이미 피하므로 장애물은 따로 보지 않는다. 한 줄로 안 되면
+    계획은 None이고 사각형은 여러 줄 조판에 쓸 것이다(높이가 없으면 빈 사각형).
+    """
+    font = _metrics_font(fontfile, fontname)
+
+    def line_width(line: str, size: float) -> float:
+        if fontfile:
+            return font.text_length(line, fontsize=size)
+        return quiet_fitz().get_text_length(line, fontname=fontname, fontsize=size)
+
+    if "\n" in text:
+        # 가장 긴 줄이 원래 크기로 들어가는 폭 — 조판 반올림으로 접히지 않게 1pt 더 준다.
+        return grid.place(
+            index, max(line_width(line, base_pt) for line in text.splitlines()) + 1.0,
+        ), None
+    for scale in _SINGLE_LINE_SCALES:
+        size = max(_MIN_FONT_PT, base_pt * scale)
+        rect = grid.place(index, line_width(text, size))
+        plan = None if rect.is_empty else _plan_single_line(
+            page, rect, text, base_pt, fontname, fontfile,
+            max_rect=rect, align=align, bold=bold, scales=(scale,),
+        )
+        if plan is not None:
+            return rect, _on_tilted_baseline(page, grid, index, plan, rect, text, font)
+    return grid.place(index), None
+
+
+def _on_tilted_baseline(page, grid, index: int, plan, rect, text: str, font) -> _TextFitPlan:
+    """계획을 줄 가운데에서 원문 baseline에 맞춘다 — 글자 잉크가 `rect` 안에 남는 만큼만."""
+    fitz = quiet_fitz()
+    to_display, to_page = page.rotation_matrix, page.derotation_matrix
+    ink, limit = plan.ink_rect * to_display, rect * to_display
+    ink.normalize()
+    limit.normalize()
+    wanted = grid.baseline(index, (ink.x0 + ink.x1) / 2)
+    if wanted is None:
+        return plan
+    origin = fitz.Point(*plan.origin) * to_display
+    glyphs = [font.glyph_bbox(ord(char)) for char in set(text) if not char.isspace()]
+    highest = limit.y0 + max(box.y1 for box in glyphs) * plan.fontsize
+    lowest = limit.y1 + min(box.y0 for box in glyphs) * plan.fontsize
+    if highest > lowest:
+        return plan
+    shift = min(max(wanted, highest), lowest) - origin.y
+    moved = (ink + (0, shift, 0, shift)) * to_page
+    moved.normalize()
+    point = tuple(fitz.Point(origin.x, origin.y + shift) * to_page)
+    return replace(plan, origin=point, first_origin=point, ink_rect=moved)
 
 
 def _runs(mask) -> list[tuple[int, int]]:
@@ -173,6 +366,186 @@ def _choose_gaps(
     return sorted(list(forced) + [index for _width, index in picked])
 
 
+def _grown(mask):
+    """위아래로 1px 키운 마스크."""
+    out = mask.copy()
+    out[1:] |= mask[:-1]
+    out[:-1] |= mask[1:]
+    return out
+
+
+def _rule_slope(shade) -> float:
+    """표 잉크의 기울기(표시 공간 dy/dx). 바르거나 알 수 없으면 0. `shade`는 픽셀 농도다.
+
+    후보 기울기마다 농도를 그 방향으로 투영해 가장 날카로운(제곱합이 큰) 것을 고른다 —
+    괘선은 맞는 기울기에서만 한 줄에 모인다. 그다음 가장 짙은 괘선을 따라가며 조각마다
+    농도 중심을 재어 직선을 맞춘다(1px 아래의 기울기까지 갈린다). 세로 조각별 투영을 한 번
+    만들어 밀어 더하므로 비용은 어두운 픽셀 수와 무관하다.
+    """
+    import numpy as np
+
+    height, width = shade.shape
+    edges = np.arange(0, width, _TILT_STRIP_PX)
+    profiles = np.add.reduceat(shade, edges, axis=1, dtype=np.int64).T
+    centers = np.minimum(edges + _TILT_STRIP_PX / 2, width) - width / 2
+    pad = int(math.ceil(_MAX_TILT * width)) + _TILT_WINDOW_PX + 2
+
+    def shifts(slope: float) -> list[int]:
+        return np.rint(centers * slope).astype(int).tolist()
+
+    def project(slope: float):
+        total = np.zeros(height + 2 * pad, dtype=np.int64)
+        for shift, profile in zip(shifts(slope), profiles):
+            total[pad - shift:pad - shift + height] += profile
+        return total
+
+    def sharpness(slope: float, blur: bool = False) -> float:
+        total = project(slope).astype(np.float64)
+        if blur:
+            total = total[1:] + total[:-1]
+        return float((total * total).sum())
+
+    def best(candidates, blur: bool = False) -> float:
+        # 같은 점수면 덜 기운 쪽 — 바른 표가 반올림 때문에 기운 표가 되지 않는다.
+        return max(candidates, key=lambda slope: (sharpness(slope, blur), -abs(slope)))
+
+    coarse, fine = 2.0 / width, 0.25 / width
+    reach = int(_MAX_TILT / coarse)
+    guess = best([index * coarse for index in range(-reach, reach + 1)], blur=True)
+    guess = best([guess + index * fine for index in range(-12, 13)])
+
+    # 가장 짙은 줄이 위아래가 빈 얇은 선(괘선)이면 그 농도 중심에 직선을 맞춘다.
+    offsets = np.arange(-_TILT_WINDOW_PX, _TILT_WINDOW_PX + 1)
+    row = int(project(guess).argmax()) - pad
+    lines = row + np.array(shifts(guess))[:, None] + offsets
+    seen = (lines >= 0) & (lines < height)
+    window = np.where(
+        seen, np.take_along_axis(profiles, np.clip(lines, 0, height - 1), axis=1), 0,
+    )
+    weight = window.sum(axis=1)
+    typical = float(np.median(weight[weight > 0])) if weight.any() else 0.0
+    on_rule = (weight > typical * 0.4) & (window[:, 0] + window[:, -1] <= weight * 0.05)
+    if typical > 0 and int(on_rule.sum()) >= max(6, len(centers) / 3):
+        middle = (lines * window).sum(axis=1)[on_rule] / weight[on_rule]
+        slope = float(np.polyfit(centers[on_rule], middle, 1)[0])
+        return slope if abs(slope) * width >= _TILT_MIN_DRIFT_PX else 0.0
+    if abs(guess) * width < 1.0 or sharpness(guess) < sharpness(0.0) * _TILT_MIN_GAIN:
+        return 0.0
+    return guess
+
+
+def _rule_ink(dark, shade, background: int):
+    """바로 세운 렌더에서 가로 괘선 후보 — 1px 키운 잉크와, 두 행에 번져 옅어진 가는 선.
+
+    0.4pt 괘선은 분석 배율에서 1px이 안 된다. 두 행에 반씩 걸치면 둘 다 잉크 문턱 아래로
+    내려가 괘선이 토막 나고, 남은 토막이 글자로 섞인다. 두 행의 농도를 더하면 잉크이면서
+    그 위아래가 빈 곳만 더한다(셀 음영·글자 획은 위아래가 비어 있지 않다).
+    """
+    import numpy as np
+
+    out = _grown(dark)
+    if dark.shape[0] < 6:
+        return out
+    dense = shade.astype(np.int32)
+    faint = background * (_PAPER_RATIO - _DARK_RATIO)   # 잉크 문턱에 걸치는 농도
+    pair = dense[2:-3] + dense[3:-2] >= faint
+    pair &= (dense[:-5] < faint / 4) & (dense[5:] < faint / 4)
+    out[2:-3] |= pair
+    out[3:-2] |= pair
+    return out
+
+
+def _table_pixels(page, shown, slope: float = 0.0) -> _TablePixels | None:
+    """표 영역을 렌더해 잉크와 괘선을 가른다. `slope`가 있으면 그만큼 바로 세워 렌더한다."""
+    import numpy as np
+
+    fitz = quiet_fitz()
+    clip = +shown
+    clip += (-_CLIP_PAD_PT, -_CLIP_PAD_PT, _CLIP_PAD_PT, _CLIP_PAD_PT)
+    clip &= page.rect
+    if clip.is_empty or clip.width < 4 or clip.height < 4:
+        return None
+    cos = 1.0 / math.hypot(1.0, slope)
+    sin = slope * cos
+    pixmap = page.get_pixmap(
+        matrix=(
+            fitz.Matrix(_ZOOM * cos, -_ZOOM * sin, _ZOOM * sin, _ZOOM * cos, 0, 0)
+            if slope else fitz.Matrix(_ZOOM, _ZOOM)
+        ),
+        clip=clip, colorspace=fitz.csGRAY, alpha=False,
+    )
+    height, width = pixmap.height, pixmap.width
+    if height < 4 or width < 4:
+        return None
+    gray = np.frombuffer(pixmap.samples, dtype=np.uint8).reshape(
+        height, pixmap.stride,
+    )[:, :width]
+    origin_x, origin_y = pixmap.x, pixmap.y
+    tilt = None
+    inside = None
+    if slope:
+        # 돌린 렌더의 네 귀퉁이에는 표 상자 밖(위 캡션·아래 본문)이 들어온다 — 뺀다.
+        tilt = _Tilt(cos, sin, origin_x, origin_y, page.derotation_matrix)
+        xs, ys = tilt.shown(np.arange(width)[None, :] + 0.5, np.arange(height)[:, None] + 0.5)
+        inside = (xs >= clip.x0) & (xs < clip.x1) & (ys >= clip.y0) & (ys < clip.y1)
+        # 기운 표를 감싼 상자에서 표 자신의 폭·높이를 되찾는다.
+        double = cos * cos - sin * sin
+        half_w = (shown.width * cos - shown.height * abs(sin)) / double * _ZOOM / 2
+        half_h = (shown.height * cos - shown.width * abs(sin)) / double * _ZOOM / 2
+        mid_x, mid_y = (shown.x0 + shown.x1) / 2, (shown.y0 + shown.y1) / 2
+        center_x = (mid_x * cos + mid_y * sin) * _ZOOM - origin_x
+        center_y = (mid_y * cos - mid_x * sin) * _ZOOM - origin_y
+        bounds = (center_x - half_w, center_y - half_h, center_x + half_w, center_y + half_h)
+    else:
+        bounds = (
+            shown.x0 * _ZOOM - origin_x, shown.y0 * _ZOOM - origin_y,
+            shown.x1 * _ZOOM - origin_x, shown.y1 * _ZOOM - origin_y,
+        )
+    table_x0 = max(0, int(round(bounds[0])))
+    table_x1 = min(width, int(round(bounds[2])))
+    table_y0 = max(0, int(round(bounds[1])))
+    table_y1 = min(height, int(round(bounds[3])))
+    if table_x1 - table_x0 < 4 or (table_y1 - table_y0 < 4 and tilt is None):
+        return None
+
+    # 1) 바탕(가장 흔한 밝기)과 잉크. 어두운 바탕(흰 글자 표)은 다루지 않는다.
+    background = int(np.bincount(
+        gray.ravel() if inside is None else gray[inside], minlength=256,
+    ).argmax())
+    if background < 128:
+        return None
+    dark = gray < background * _DARK_RATIO
+    shade = int(background * _PAPER_RATIO) - np.minimum(gray, int(background * _PAPER_RATIO))
+    if inside is not None:
+        dark &= inside
+        shade[~inside] = 0
+    if not dark.any():
+        return None
+
+    # 2) 괘선을 떼어 낸다 — 글자 잉크의 투영을 흐리고, 덮개가 지워서는 안 되는 픽셀이다.
+    #    바로 세운 렌더의 괘선은 픽셀 행 두셋에 번져 있다. 1px 키워 이어 붙이고, 키운
+    #    채로 떼어 내야 가장자리의 옅은 픽셀이 글자로 남지 않는다.
+    hrule = _long_runs(dark if tilt is None else _rule_ink(dark, shade, background), max(
+        int(round(_HRULE_MIN_PT * _ZOOM)),
+        int(round((table_x1 - table_x0) * _HRULE_MIN_FRACTION)),
+    ))
+    vrule = _long_runs(dark.T if tilt is None else _rule_ink(dark.T, shade.T, background), max(
+        int(round(_VRULE_MIN_PT * _ZOOM)),
+        int(round((table_y1 - table_y0) * _VRULE_MIN_FRACTION)),
+    )).T
+    if tilt is not None:
+        # OCR 상자가 기운 표를 다 감싸지 못하면 되찾은 높이가 실제보다 낮다 — 괘선이
+        # 놓인 데까지는 표다.
+        rule_rows = np.flatnonzero(hrule.any(axis=1))
+        if len(rule_rows):
+            table_y0 = min(table_y0, int(rule_rows[0]))
+            table_y1 = max(table_y1, int(rule_rows[-1]) + 1)
+    return _TablePixels(
+        dark, shade, hrule, vrule, (table_x0, table_y0, table_x1, table_y1),
+        origin_x, origin_y, tilt,
+    )
+
+
 def _estimate_grid(page, table_rect, cells, rows: int, cols: int) -> RasterTableGrid | None:
     import numpy as np
 
@@ -182,21 +555,21 @@ def _estimate_grid(page, table_rect, cells, rows: int, cols: int) -> RasterTable
     # 분석은 표시 공간에서 한다 — 회전 페이지에서도 HTML의 행·열이 화면의 가로·세로다.
     shown = table_rect * page.rotation_matrix
     shown.normalize()
-    clip = +shown
-    clip += (-_CLIP_PAD_PT, -_CLIP_PAD_PT, _CLIP_PAD_PT, _CLIP_PAD_PT)
-    clip &= page.rect
-    if clip.is_empty or clip.width < 4 or clip.height < 4:
+    pixels = _table_pixels(page, shown)
+    if pixels is None:
         return None
-    pixmap = page.get_pixmap(
-        matrix=fitz.Matrix(_ZOOM, _ZOOM), clip=clip, colorspace=fitz.csGRAY, alpha=False,
-    )
-    height, width = pixmap.height, pixmap.width
-    if height < 4 or width < 4:
-        return None
-    gray = np.frombuffer(pixmap.samples, dtype=np.uint8).reshape(
-        height, pixmap.stride,
-    )[:, :width]
-    origin_x, origin_y = pixmap.x, pixmap.y
+    left, top, right, bottom = pixels.table
+    slope = _rule_slope(pixels.shade[top:bottom, left:right])
+    if slope:
+        upright = _table_pixels(page, shown, slope)
+        # 바로 세워도 괘선이 없으면 기울기의 근거가 없다(괘선 없는 표는 기운 채로도 풀린다).
+        if upright is not None and (upright.hrule.any() or upright.vrule.any()):
+            pixels = upright
+    tilt = pixels.tilt
+    dark, hrule, vrule = pixels.dark, pixels.hrule, pixels.vrule
+    table_x0, table_y0, table_x1, table_y1 = pixels.table
+    origin_x, origin_y = pixels.origin_x, pixels.origin_y
+    height, width = dark.shape
 
     def to_rect(x0: float, y0: float, x1: float, y1: float):
         """px 상자 → 비회전 PDF 좌표 Rect."""
@@ -208,30 +581,6 @@ def _estimate_grid(page, table_rect, cells, rows: int, cols: int) -> RasterTable
         rect.normalize()
         return rect
 
-    table_x0 = max(0, int(round(shown.x0 * _ZOOM - origin_x)))
-    table_x1 = min(width, int(round(shown.x1 * _ZOOM - origin_x)))
-    table_y0 = max(0, int(round(shown.y0 * _ZOOM - origin_y)))
-    table_y1 = min(height, int(round(shown.y1 * _ZOOM - origin_y)))
-    if table_x1 - table_x0 < 4 or table_y1 - table_y0 < 4:
-        return None
-
-    # 1) 바탕(가장 흔한 밝기)과 잉크. 어두운 바탕(흰 글자 표)은 다루지 않는다.
-    background = int(np.bincount(gray.ravel(), minlength=256).argmax())
-    if background < 128:
-        return None
-    dark = gray < background * _DARK_RATIO
-    if not dark.any():
-        return None
-
-    # 2) 괘선을 떼어 낸다 — 글자 잉크의 투영을 흐리고, 덮개가 지워서는 안 되는 픽셀이다.
-    hrule = _long_runs(dark, max(
-        int(round(_HRULE_MIN_PT * _ZOOM)),
-        int(round((table_x1 - table_x0) * _HRULE_MIN_FRACTION)),
-    ))
-    vrule = _long_runs(dark.T, max(
-        int(round(_VRULE_MIN_PT * _ZOOM)),
-        int(round((table_y1 - table_y0) * _VRULE_MIN_FRACTION)),
-    )).T
     ink = dark & ~hrule & ~vrule
     hrules = _rule_boxes(hrule, horizontal=True)
     vrules = _rule_boxes(vrule, horizontal=False)
@@ -250,6 +599,8 @@ def _estimate_grid(page, table_rect, cells, rows: int, cols: int) -> RasterTable
         (y0, y1) for y0, y1 in merged
         if table_y0 <= (y0 + y1) / 2 <= table_y1
         and int(row_counts[y0:y1].sum()) >= _MIN_BAND_INK_PX
+        # 표 상자가 기운 괘선을 비스듬히 자르면 뾰족해진 끝이 괘선에서 떨어져 줄처럼 남는다.
+        and not (tilt is not None and any(y0 >= rule[1] and y1 <= rule[3] for rule in hrules))
     ]
     if len(bands) < rows:
         return None
@@ -380,11 +731,14 @@ def _estimate_grid(page, table_rect, cells, rows: int, cols: int) -> RasterTable
             aligns.append(0)
 
     # 9) 조판 사각형과 덮개. 괘선은 셀 안쪽으로 들어온 것만 잘라 낸다.
-    rule_gap = _RULE_TEXT_GAP_PT * _ZOOM
+    # 바로 세운 분석의 괘선 상자는 이미 1px 키운 것이다.
+    rule_gap = (_RULE_TEXT_GAP_PT if tilt is None else _TILT_RULE_TEXT_GAP_PT) * _ZOOM
     edge = _CELL_EDGE_PAD_PT * _ZOOM
     pad = _INK_PAD_PT * _ZOOM
     cell_rects = []
     ink_rects = []
+    cover_rects = []
+    tilted_cells = []
     for cell, box, align in zip(cells, boxes, aligns):
         x0, x1 = col_bounds[cell.col], col_bounds[cell.col + cell.colspan]
         y0, y1 = row_bounds[cell.row], row_bounds[cell.row + cell.rowspan]
@@ -426,31 +780,65 @@ def _estimate_grid(page, table_rect, cells, rows: int, cols: int) -> RasterTable
             lo_x, hi_x = center_x - half, center_x + half
         if hi_x - lo_x < 2 or hi_y - lo_y < 2:
             return None
-        cell_rects.append(to_rect(lo_x, lo_y, hi_x, hi_y))
+        if tilt is None:
+            cell_rects.append(to_rect(lo_x, lo_y, hi_x, hi_y))
+        else:
+            inner = (lo_x, lo_y, hi_x, hi_y)
+            # 대표 사각형 — 원문 글자 폭만큼. 긴 글이면 높이가 절반은 남는 폭까지만.
+            source_width = box[2] - box[0] if box else 0
+            widest = (hi_y - lo_y) / 2 / abs(tilt.sin)
+            tilted_cells.append(inner)
+            cell_rects.append(tilt.inner_rect(inner, align, min(source_width, widest) / _ZOOM))
         if box is None:
             ink_rects.append(None)
+            cover_rects.append(())
             continue
         cover = [
             max(float(x0), box[0] - pad), max(float(y0), box[1] - pad),
             min(float(x1), box[2] + pad), min(float(y1), box[3] + pad),
         ]
+        # 기운 덮개 조각은 띠를 `step`만큼 넘으므로 괘선 앞에서 그만큼 먼저 멈춘다.
+        step = 0.0
+        if tilt is not None:
+            step = min([_TILT_STEP_PT * _ZOOM] + [
+                max(gap, _TILT_MIN_STEP_PT * _ZOOM)
+                for rx0, ry0, rx1, ry1 in hrules
+                if rx1 > cover[0] and rx0 < cover[2]
+                for gap in (box[1] - ry1, ry0 - box[3])
+                if gap > -(ry1 - ry0)
+            ])
         for rx0, ry0, rx1, ry1 in hrules:
-            if rx1 <= cover[0] or rx0 >= cover[2] or ry1 <= cover[1] or ry0 >= cover[3]:
+            if (
+                rx1 <= cover[0] or rx0 >= cover[2]
+                or ry1 + step <= cover[1] or ry0 - step >= cover[3]
+            ):
                 continue
             if (ry0 + ry1) / 2 < center_y:
-                cover[1] = max(cover[1], float(ry1))
+                cover[1] = max(cover[1], float(ry1) + step)
             else:
-                cover[3] = min(cover[3], float(ry0))
+                cover[3] = min(cover[3], float(ry0) - step)
         for rx0, ry0, rx1, ry1 in vrules:
-            if rx1 <= cover[0] or rx0 >= cover[2] or ry1 <= cover[1] or ry0 >= cover[3]:
+            if (
+                rx1 + step <= cover[0] or rx0 - step >= cover[2]
+                or ry1 <= cover[1] or ry0 >= cover[3]
+            ):
                 continue
             if (rx0 + rx1) / 2 < center_x:
-                cover[0] = max(cover[0], float(rx1))
+                cover[0] = max(cover[0], float(rx1) + step)
             else:
-                cover[2] = min(cover[2], float(rx0))
-        ink_rects.append(
-            to_rect(*cover) if cover[2] > cover[0] and cover[3] > cover[1] else None
-        )
+                cover[2] = min(cover[2], float(rx0) - step)
+        if cover[2] <= cover[0] or cover[3] <= cover[1]:
+            ink_rects.append(None)
+            cover_rects.append(())
+        elif tilt is None:
+            ink_rects.append(to_rect(*cover))
+        else:
+            strips = tilt.strips(cover, step)
+            bounds = +strips[0]
+            for strip in strips[1:]:
+                bounds.include_rect(strip)
+            ink_rects.append(bounds)
+            cover_rects.append(strips)
 
     def baseline_px(y0: int, y1: int, x0: int, x1: int) -> int:
         """줄 띠 [y0, y1)·열 [x0, x1)에서 투영이 짙은 마지막 픽셀 줄의 아랫변."""
@@ -472,8 +860,13 @@ def _estimate_grid(page, table_rect, cells, rows: int, cols: int) -> RasterTable
             baselines.append(None)
             continue
         baselines.append((origin_y + baseline_px(band[0], band[1], box[0], box[2])) / _ZOOM)
-    rules = tuple(to_rect(*box) for box in hrules + vrules)
+    if tilt is None:
+        rules = tuple(to_rect(*box) for box in hrules + vrules)
+        return RasterTableGrid(
+            tuple(cell_rects), tuple(ink_rects), tuple(aligns), rules, font_pt,
+            tuple(baselines),
+        )
     return RasterTableGrid(
-        tuple(cell_rects), tuple(ink_rects), tuple(aligns), rules, font_pt,
-        tuple(baselines),
+        tuple(cell_rects), tuple(ink_rects), tuple(aligns), (), font_pt,
+        tuple(baselines), tuple(cover_rects), tuple(tilted_cells), tilt,
     )

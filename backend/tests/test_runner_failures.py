@@ -181,7 +181,7 @@ class PageFailingEngine(FakeEngine):
 
 
 def test_one_deterministically_failing_page_does_not_take_its_chunk_down(tmp_path):
-    """한 페이지만 결정적으로 실패하면 그 페이지만 텍스트 레이어로 복구되고 나머지는
+    """한 페이지만 결정적으로 실패하면 그 페이지만 플레이스홀더가 되고 나머지는
     OCR 결과를 지킨다 — 4쪽 단일 청크 문서가 잡 전체 error로 끝나던 회귀 방지."""
     engine = PageFailingEngine(fail_single_pages={3})
     job = _run_job(tmp_path, engine, pages=4, pages_per_chunk=4)
@@ -197,10 +197,9 @@ def test_one_deterministically_failing_page_does_not_take_its_chunk_down(tmp_pat
     assert any("플레이스홀더" in w for w in job.warnings)
 
 
-def test_single_page_multi_chunk_tries_the_text_layer_first(tmp_path):
-    """1쪽 청크(sidecar 엔진의 기본 구성)는 재시도까지 실패하면 플레이스홀더 대신
-    텍스트 레이어부터 시도한다 — 무거운 페이지가 타임아웃을 두 번 내면 텍스트
-    레이어가 있는데도 빈 페이지가 됐다."""
+def test_failed_single_page_chunk_becomes_a_placeholder(tmp_path):
+    """1쪽 청크(sidecar 엔진의 기본 구성)는 재시도까지 실패하면 그 쪽만 플레이스홀더가
+    된다 — OCR을 못 한 자리를 PDF의 글자로 조용히 메우지 않는다."""
     engine = FlakyEngine(fail_calls={1, 2})
     job = _run_job(tmp_path, engine, pages=2, pages_per_chunk=1)
 
@@ -225,7 +224,7 @@ def test_retry_recovers_without_placeholder(tmp_path):
 
 
 def test_all_chunks_failed_is_error(tmp_path):
-    """복구할 길이 하나도 없으면(페이지별 single도 실패, 텍스트 레이어 없음) 부분
+    """복구할 길이 하나도 없으면(페이지별 single도 실패) 부분
     성공이 없으므로 기존대로 status=error."""
     engine = FlakyEngine(fail_all=True)
     job = _run_job(tmp_path, engine, embedded_text=False)
@@ -245,8 +244,8 @@ def test_job_canceled_is_not_swallowed(tmp_path):
     assert engine.calls == 1  # 재시도 없이 즉시 취소 처리
 
 
-def test_per_page_mode_failed_page_recovers_from_embedded_text(tmp_path):
-    """per_page single 최종 실패도 원본 PDF 텍스트 레이어로 복구한다."""
+def test_per_page_mode_failed_page_is_not_filled_with_embedded_text(tmp_path):
+    """per_page single이 끝내 실패하면 텍스트 레이어가 있어도 플레이스홀더를 남긴다."""
     engine = FlakyEngine(fail_calls={1, 2})
     job = _run_job(tmp_path, engine, pages=2, mode="per_page")
 
@@ -258,7 +257,7 @@ def test_per_page_mode_failed_page_recovers_from_embedded_text(tmp_path):
     assert job.warnings and all("텍스트 레이어로 복구" not in w for w in job.warnings)
 
 
-def test_per_page_mode_without_text_layer_still_uses_placeholder(tmp_path):
+def test_per_page_mode_without_text_layer_uses_a_placeholder(tmp_path):
     engine = FlakyEngine(fail_calls={1, 2})
     job = _run_job(
         tmp_path,
@@ -290,7 +289,7 @@ def test_repetitive_multi_chunk_falls_back_to_single_pages(tmp_path):
     assert job.warnings == []  # 페이지별 single로 모두 복구 — 남은 품질 저하 없음
 
 
-def test_single_fallback_failure_recovers_only_that_page_from_pdf_text(tmp_path):
+def test_single_fallback_failure_replaces_only_that_page(tmp_path):
     engine = LoopFallbackEngine(fail_single_pages={2})
     job = _run_job(tmp_path, engine, pages=4, pages_per_chunk=2)
 
@@ -306,14 +305,14 @@ def test_single_fallback_failure_recovers_only_that_page_from_pdf_text(tmp_path)
     assert not (job.dir / "images" / "p0002_99.jpg").exists()
     assert not (job.dir / "layout" / "page_0002.jpg").exists()
     layout = json.loads((job.dir / "layout.json").read_text(encoding="utf-8"))
-    # 복구된 페이지도 layout.json에 자리를 유지한다(좌표는 없으므로 blocks는 비운다).
+    # 실패한 페이지도 layout.json에 자리를 유지한다(좌표는 없으므로 blocks는 비운다).
     # 통째로 빠지면 facsimile 내보내기에서 페이지가 사라지고 /page/2가 404가 되며
     # pdf_export의 원문↔번역 페이지 정렬 불변식이 깨진다.
     assert {page["page"] for page in layout} == {1, 2, 3, 4}
     assert layout[1]["blocks"] == []
 
 
-def test_single_fallback_repetition_goes_directly_to_pdf_text_without_retry(tmp_path):
+def test_single_fallback_repetition_is_not_retried(tmp_path):
     engine = LoopFallbackEngine(loop_single_pages={2})
     job = _run_job(tmp_path, engine, pages=2, pages_per_chunk=2)
 
@@ -339,7 +338,7 @@ def test_single_fallback_retry_discards_first_attempt_artifacts(tmp_path):
     assert not (job.dir / "images" / "p0002_99.jpg").exists()
 
 
-def test_all_single_fallback_pages_can_all_recover_from_pdf_text(tmp_path):
+def test_all_single_fallback_pages_failing_is_an_error_despite_a_text_layer(tmp_path):
     engine = LoopFallbackEngine(fail_single_pages={1, 2})
     job = _run_job(tmp_path, engine, pages=2, pages_per_chunk=2)
 
@@ -363,7 +362,7 @@ def test_all_single_fallback_pages_without_text_keep_all_failed_contract(tmp_pat
     assert engine.single_calls == {1: 2, 2: 2}
 
 
-def test_per_page_repetition_goes_directly_to_embedded_text_without_retry(tmp_path):
+def test_per_page_repetition_is_not_retried(tmp_path):
     engine = LoopFallbackEngine(loop_single_pages={1})
     job = _run_job(tmp_path, engine, pages=2, mode="per_page")
 
@@ -403,7 +402,7 @@ def test_canceled_job_keeps_the_warnings_it_accumulated(tmp_path):
             raise JobCanceled()
 
         def run_single(self, image_path, out_dir, sink, cancel):
-            if Path(image_path).stem.endswith("_0002"):  # 2쪽은 텍스트 레이어로 복구(경고)
+            if Path(image_path).stem.endswith("_0002"):  # 2쪽은 플레이스홀더(경고)
                 raise RuntimeError("모의 페이지 실패")
             return super().run_single(image_path, out_dir, sink, cancel)
 
@@ -616,8 +615,8 @@ def test_output_limit_without_partial_output_reprocesses_every_page(tmp_path):
 
 
 def test_output_limit_in_per_page_mode_names_the_cause(tmp_path):
-    """single 호출이 MAX_LENGTH에 닿아도 잘린 출력을 채택하지 않고 텍스트 레이어로
-    복구하며, 경고에 원인(MAX_LENGTH 도달)을 밝힌다."""
+    """single 호출이 MAX_LENGTH에 닿아도 잘린 출력을 채택하지 않고 실패로
+    남기며, 경고에 원인(MAX_LENGTH 도달)을 밝힌다."""
     from app.engine.base import OutputLimitError
 
     class SingleLimitEngine(FakeEngine):
@@ -927,7 +926,7 @@ def test_no_same_page_retry_errors_go_straight_to_page_isolation(tmp_path):
 
     assert job.status == "done"
     assert engine.multi_calls == 2                 # 1쪽(실패, 재시도 없음) + 2쪽
-    assert engine.single_calls == {}               # 1쪽 청크는 텍스트 레이어로 바로 간다
+    assert engine.single_calls == {}               # 1쪽 청크는 바로 플레이스홀더가 된다
     md = (job.dir / "result.md").read_text(encoding="utf-8")
     assert "Sample page 1" not in md
 

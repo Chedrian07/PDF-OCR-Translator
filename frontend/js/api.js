@@ -109,11 +109,19 @@ export async function apiGet(path, options = {}) {
   return data;
 }
 
+// 실패 응답의 {"detail": "문장"} — 저장 공간 부족처럼 사용자가 풀 수 있는 이유가 담긴다.
+export async function errorDetail(res) {
+  let data = null;
+  try { data = safeParse(await res.text()); } catch (_) { /* 본문을 읽지 못함 */ }
+  return data && typeof data.detail === 'string' ? data.detail.trim() : '';
+}
+
 export async function apiDelete(path) {
   const res = await fetch(path, { method: 'DELETE', signal: requestSignal(POLL_TIMEOUT_MS) });
   if (!res.ok) {
     const err = new Error(`삭제 실패 (${res.status})`);
     err.status = res.status;
+    err.detail = await errorDetail(res);
     throw err;
   }
   return true;

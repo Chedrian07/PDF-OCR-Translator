@@ -364,7 +364,7 @@ def test_merge_without_raw_pages_is_fine(tmp_path):
 
 
 def test_merge_recovery_page_kept_in_layout(tmp_path):
-    """raw_pages.json이 없는 복구 페이지(텍스트 레이어 폴백)도 layout.json에 남는다.
+    """raw_pages.json이 없는 페이지(실패 플레이스홀더)도 layout.json에 남는다.
 
     빠지면 facsimile document.html 내보내기에서 그 페이지가 통째로 사라지고
     layout 페이지 번호와 result.md 페이지 인덱스가 어긋난다."""
@@ -374,7 +374,7 @@ def test_merge_recovery_page_kept_in_layout(tmp_path):
     (c0 / "images").mkdir(parents=True)
     (c0 / "raw_pages.json").write_text(json.dumps({"pages": [RAW]}), encoding="utf-8")
     m.add_chunk(ChunkResult(c0, 1, 1, "<PAGE>\n1쪽"))
-    # 2쪽: single OCR 실패 후 PDF 내장 텍스트로 복구 — 산출물이 없는 빈 디렉터리
+    # 2쪽: OCR에 실패한 페이지 — 산출물이 없는 빈 디렉터리
     c1 = tmp_path / "work" / "recover_02"
     c1.mkdir(parents=True)
     m.add_chunk(ChunkResult(c1, 2, 1, "2쪽 복구 텍스트", single=True))

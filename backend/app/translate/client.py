@@ -87,8 +87,11 @@ _RATE_LIMIT_MIN_WAIT_S = 1.0
 # 429 대기가 끝난 뒤 요청을 하나씩 내보내는 최소 간격(실제 간격은 1–2배로 흩는다).
 _RESUME_SPACING_S = 0.5
 # 아무도 나아가지 못하는 동안 한 요청이 맨 앞에서 이만큼 기다려도 거절되면 줄 맨 뒤로 보낸다.
-# 분당 한도라면 그 전에 풀린다. 이후 다른 요청만 성공하면 한도가 아니라 그 원문의 문제로 본다.
+# 분당 한도라면 그 전에 풀린다.
 _HEAD_WAIT_LIMIT_S = 60.0
+# 물러난 뒤의 거절 직후에 다른 요청이 받아들여진 일이 이만큼 쌓이면 한도가 아니라 그 원문의 문제로
+# 본다. 한 번은 마침 그때 한도가 풀린 것일 수 있다.
+_PASSED_OVER_LIMIT = 3
 
 # 잘린 출력이 '쓸 수 없을 만큼 길다'고 보는 최소 길이(문자) — _hopeless_truncation 참조.
 _OVERLONG_MIN_CHARS = 2000
@@ -298,12 +301,13 @@ def _unknown_finish(field: str, reason) -> TranslateUnitRejected:
 class _Refusals:
     """요청 하나가 429로 거절된 이력 — 요청 한도와 그 원문만의 문제를 가르는 데 쓴다."""
 
-    __slots__ = ("waited", "progress", "yielded_at")
+    __slots__ = ("waited", "progress", "yielded", "rounds")
 
     def __init__(self) -> None:
         self.waited = 0.0    # 아무도 나아가지 못하는 동안 이 요청의 429로 기다린 시간
         self.progress = 0    # waited를 세기 시작한 때의 _RateGate._progress
-        self.yielded_at: int | None = None  # 줄 맨 뒤로 물러난 때의 성공 수
+        self.yielded = False  # 줄 맨 뒤로 물러났는가
+        self.rounds: list[int] = []  # 물러난 뒤 이 요청의 429로 시작한 round
 
 
 class _RateGate:
@@ -320,6 +324,7 @@ class _RateGate:
         self._workers = max(1, workers)
         self._lock = threading.Lock()
         self._waited = [0.0]     # round마다, 그 round가 시작될 때까지 기다린 시간의 합
+        self._accepting = [False]  # round마다, 그때 떠난 요청이 성공했는가
         self._progress = 0       # 성공한 요청이 떠난 round 중 가장 늦은 것
         self._until = 0.0        # 이 시각 전에는 새 요청을 보내지 않는다
         self._next_start = 0.0   # 재개 중 다음 요청의 출발 시각
@@ -328,7 +333,6 @@ class _RateGate:
         self._waits = 0          # 성공 없이 이어진 대기 횟수
         self._queued = 0         # 출발을 기다리는 요청 수
         self._active = 0         # 응답을 기다리는 요청 수
-        self._accepted = 0       # 성공한 요청 수
 
     def enqueue(self) -> None:
         with self._lock:
@@ -342,10 +346,9 @@ class _RateGate:
             if self._resuming <= 0:
                 return round_, max(0.0, self._until - now)
             self._resuming -= 1
-            last = refusals.yielded_at is not None
-            start = max(now, self._next_last if last else self._next_start)
+            start = max(now, self._next_last if refusals.yielded else self._next_start)
             following = start + _RESUME_SPACING_S * (1 + random.random())
-            if last:
+            if refusals.yielded:
                 self._next_last = following
             else:
                 self._next_start = following
@@ -371,7 +374,7 @@ class _RateGate:
 
     def succeeded(self, round_: int) -> None:
         with self._lock:
-            self._accepted += 1
+            self._accepting[round_] = True
             if round_ > self._progress:
                 self._progress = round_
                 self._waits = 0
@@ -385,8 +388,8 @@ class _RateGate:
         TranslateUnitRejected.
         """
         with self._lock:
-            passed_over = 0 if refusals.yielded_at is None else self._accepted - refusals.yielded_at
-            if passed_over >= 2 * self._workers:
+            passed_over = sum(self._accepting[r] for r in refusals.rounds)
+            if passed_over >= _PASSED_OVER_LIMIT:
                 raise _only_this_limited(detail)
             if asked is not None and asked > _SERVER_WAIT_BUDGET_S:
                 raise _wait_too_long(429, asked)
@@ -396,8 +399,8 @@ class _RateGate:
                 return None  # 이미 시작한 대기가 이 거절도 덮는다
             if refusals.progress != self._progress:
                 refusals.progress, refusals.waited = self._progress, 0.0
-            if refusals.yielded_at is None and refusals.waited >= _HEAD_WAIT_LIMIT_S:
-                refusals.yielded_at = self._accepted
+            if not refusals.yielded and refusals.waited >= _HEAD_WAIT_LIMIT_S:
+                refusals.yielded = True
                 wait = max(_RATE_LIMIT_MIN_WAIT_S, asked or 0.0)  # 다른 요청을 바로 보내 본다
             elif asked is None:
                 wait = min(_MAX_BACKOFF_S, _RATE_LIMIT_MIN_WAIT_S * 3 ** min(self._waits, 9))
@@ -412,6 +415,9 @@ class _RateGate:
                 raise _wait_exhausted(429, asked, detail)
             # else: 429는 곧바로 오므로 아직 답이 없는 요청은 받아들여졌을 수 있다 — 결과를 기다린다.
             self._waited.append(self._waited[-1] + wait - pending)
+            self._accepting.append(False)
+            if refusals.yielded:
+                refusals.rounds.append(len(self._waited) - 1)
             self._waits += 1
             if self._active <= 0:  # 응답 중인 요청이 있으면 그것이 한도를 채우고 있을 수 있다
                 refusals.waited += wait - pending

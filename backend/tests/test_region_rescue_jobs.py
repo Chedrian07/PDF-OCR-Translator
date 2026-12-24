@@ -121,8 +121,8 @@ def test_an_upper_half_that_stays_empty_is_a_warning_with_its_original_image(tmp
     assert not any(RECOVERED in n for n in job.notices)
 
 
-def test_a_page_that_lost_too_much_text_is_reported_as_failed(tmp_path, monkeypatch):
-    """못 읽은 줄의 높이가 페이지의 10%를 넘으면 자리표시자다 — 조용히 줄지도, 복구됐다고 하지도 않는다."""
+def test_a_half_read_page_keeps_its_text_whatever_the_font_size(tmp_path, monkeypatch):
+    """글자가 커서 못 읽은 줄이 높아도 읽은 절반을 버리지 않는다 — 복구됐다고 하지도 않는다."""
     def answer(colors, _number):
         if len(colors) == 2:
             return LOOP
@@ -130,8 +130,11 @@ def test_a_page_that_lost_too_much_text_is_reported_as_failed(tmp_path, monkeypa
 
     engine, settings, _ = _sglang(tmp_path, monkeypatch, answer)
     job, markdown = _run_scan_job(tmp_path, engine, settings, pages=2, fontsize=16)
-    assert job.status == "done" and markdown.count(FAILED) == 1 and "BLUE TEXT" in markdown
-    assert any("인식하지 못한 줄이 많음 (6줄)" in w for w in job.warnings)
+    assert job.status == "done" and FAILED not in markdown and markdown.count("BLUE TEXT") == 2
+    assert markdown.index("![](") < markdown.index("BLUE TEXT")
+    assert any(
+        w.startswith("1페이지") and "일부만 복구했습니다 — 끝내 읽지 못한 6줄은" in w for w in job.warnings
+    )
     assert not any(RECOVERED in text for text in [*job.notices, *job.warnings])
 
 

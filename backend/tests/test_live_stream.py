@@ -185,18 +185,18 @@ def test_chunk_retry_rewinds_the_partial_stream(tmp_path):
     assert_framing(stream_text(events), 4)
 
 
-def test_embedded_text_recovery_keeps_one_segment_per_page(tmp_path):
-    """텍스트 레이어 복구 페이지도 라이브 스트림에 자기 세그먼트를 갖는다 —
+def test_failed_page_with_a_text_layer_keeps_one_segment_per_page(tmp_path):
+    """텍스트 레이어가 있는 실패 페이지도 라이브 스트림에 자기 세그먼트를 갖는다 —
     건너뛰면 이후 페이지의 프리뷰 경계·박스 귀속이 한 칸씩 밀린다."""
     engine = LoopFallbackEngine(fail_single_pages={2})
     job, _broker, events = run_with_events(tmp_path, engine, pages=4, pages_per_chunk=2)
     assert job.status == "done"
     text = stream_text(events)
-    assert len(segments(text)) - 1 == 4, "복구 페이지 세그먼트가 빠졌다"
+    assert len(segments(text)) - 1 == 4, "실패 페이지 세그먼트가 빠졌다"
 
 
 def test_failed_page_placeholder_keeps_one_segment_per_page(tmp_path):
-    """OCR·텍스트 레이어 둘 다 실패한 페이지도 세그먼트를 차지한다."""
+    """텍스트 레이어가 없는 실패 페이지도 세그먼트를 차지한다."""
     engine = LoopFallbackEngine(fail_single_pages={2})
     job, _broker, events = run_with_events(
         tmp_path, engine, pages=4, pages_per_chunk=2, embedded_text=False

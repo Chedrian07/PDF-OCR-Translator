@@ -348,7 +348,10 @@ test('다시 읽는 중인 작업을 열면 이전 결과가 열린다', async (
   assert.equal(state.displayedStatus, 'done');
   assert.equal(el.resultSection.hidden, false);
   assert.equal(el.jobReread.hidden, false);
+  assert.equal(el.jobRereadTranslate.hidden, false);
   assert.equal(streams.length, 0);
+  renderJob(splitReread(rereading('running', { workflow: 'markdown_zip' })));
+  assert.equal(el.jobRereadTranslate.hidden, true, '번역이 없는 작업에는 번역 이야기를 하지 않는다');
 });
 
 test('새로 읽은 쪽이 생기면 보던 쪽에서 본문과 번역 상태만 다시 받는다', async (t) => {

@@ -201,7 +201,7 @@ def load_dotenv_file(path: Path | None = None) -> list[str]:
     (compose v5로 대조 확인). 따옴표 없는 값은 '공백+#'부터 인라인 주석, 따옴표
     값은 짝이 맞는 따옴표까지(안쪽 '#' 보존, 큰따옴표 안은 \\n 등 이스케이프 해석),
     `export ` 접두사, CRLF, BOM을 처리한다. 예전 자체 파서는 주석까지 값에 넣어
-    .env.example 줄의 '#'만 지우면 PRELOAD_MODEL=1이 False로 뒤집히고
+    .env.example 줄의 '#'만 지우면 불리언 설정의 1이 False로 뒤집히고
     OCR_DEVICE=metal이 기동에 실패했다. 이름만 있고 '='가 없는 줄은 건너뛴다.
     ⚠ `KEY=   # 설명`처럼 값 없이 주석만 두면 compose와 똑같이 주석이 값이 된다 —
     그래서 .env.example은 설명을 별도 줄에 둔다.

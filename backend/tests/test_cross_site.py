@@ -81,20 +81,20 @@ def test_cross_site_upload_is_refused_before_the_body_is_read(settings, sample_p
 @pytest.fixture
 def refusing_port(settings):
     """실제 uvicorn 소켓 — 다 읽지 않은 본문을 두고 닫는 연결의 리셋은 서버에서만 드러난다."""
-    from app.main import create_app
-
-    app = create_app(dataclasses.replace(settings, allowed_hosts=["*"]))
-    running = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, log_config=None))
-    thread = threading.Thread(target=running.run, daemon=True)
-    thread.start()
-    while not running.started:
-        assert thread.is_alive()
-        time.sleep(0.01)
-    try:
-        yield running.servers[0].sockets[0].getsockname()[1]
-    finally:
-        running.should_exit = running.force_exit = True
-        thread.join(30)
+    with _client(settings) as client:
+        running = uvicorn.Server(uvicorn.Config(
+            client.app, host="127.0.0.1", port=0, lifespan="off", log_config=None,
+        ))
+        thread = threading.Thread(target=running.run, daemon=True)
+        thread.start()
+        while not running.started:
+            assert thread.is_alive()
+            time.sleep(0.01)
+        try:
+            yield running.servers[0].sockets[0].getsockname()[1]
+        finally:
+            running.should_exit = running.force_exit = True
+            thread.join(30)
 
 
 def _evil_upload(port: int, declared: int, sent: int) -> tuple[socket.socket, http.client.HTTPResponse]:

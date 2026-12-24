@@ -1072,10 +1072,10 @@ def test_scanned_row_with_marks_after_the_blank_is_kept(
 ):
     """빈칸 뒤의 마침표·붙임표는 스캔에서 티끌만 하지만 읽은 글이 빈칸에서 나뉜다."""
     end += start - 88
-    doc, page = _scanned_form([((60, 200), label), ((end + 3, 200), tail)], [(start, end, 202)])
+    doc, page = _scanned_form([((60, 200), label), ((end + 5, 200), tail)], [(start, end, 202)])
     _field(page, "blank", (start, 186, start + 62, 204))
     result, exported = _build(tmp_path, _reopened(doc), [
-        ("text", (60, 189, end + 10, 204), text, translated),
+        ("text", (60, 189, end + 12, 204), text, translated),
     ])
 
     assert (result.replaced, result.kept_reasons) == (0, {"form_field": 1}), result.report()
@@ -1115,3 +1115,17 @@ def test_scanned_box_after_one_line_of_a_block_does_not_squeeze_the_block(
 
     assert (result.replaced, result.kept) == (1, 0), result.report()
     assert len(_korean_spans(exported[0])) <= 3
+
+
+def test_scanned_label_above_its_field_may_grow(tmp_path):
+    """필드와 같은 줄에 글자가 없으면 라벨 칸이 아니다 — 필드 줄의 높이에 가두지 않는다."""
+    doc, page = _scanned_form([((60, 186), "Describe the reason for the request")], [(60, 150, 204)])
+    _field(page, "reason", (60, 190, 150, 206))
+    result, exported = _build(tmp_path, _reopened(doc), [(
+        "text", (60, 175, 250, 206), "Describe the reason for the request",
+        "이 요청을 하게 된 사유를 되도록 구체적으로 설명하십시오",
+    )])
+
+    assert (result.replaced, result.kept) == (1, 0), result.report()
+    lines = _korean_spans(exported[0])
+    assert lines and all(line["size"] > 10 for line in lines)

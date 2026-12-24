@@ -125,10 +125,19 @@ test('"N페이지" 링크는 읽기 탭을 열고 그 페이지로 간다', (t) 
   const { readerTab } = setup(t);
   renderJobWarnings({ job_id: 'job-a', status: 'done', warnings: WARNINGS });
   toggleJobWarnings();
+  const calls = [];
+  const focus = el.readerPagePane.focus;
+  el.readerPagePane.focus = function record(options) {
+    calls.push(options);
+    return focus.call(this, options);
+  };
+  el.readerPagePane.scrollIntoView = (options) => calls.push(options);
   el.jobWarningsList.querySelectorAll('.warning-page-link')[1].click(); // '7'
   assert.equal(state.readerPage, 7);
   assert.ok(readerTab.classList.contains('active'), '읽기 탭이 활성화된다');
   assertSameNode(assert, document.activeElement, el.readerPagePane, '포커스가 리더 원문 면으로 간다');
+  // 스크롤하는 포커스는 방금 시작한 쪽 이동을 끊는다
+  assert.deepEqual(calls, [{ preventScroll: true }, { block: 'nearest' }]);
 });
 
 test('완료 전 잡의 경고는 평문으로 보인다 (리더가 없으므로 링크 없음)', (t) => {

@@ -138,8 +138,16 @@ export function renderThumbGrid(grid, arr, emptyMsg) {
 
 /* ============================ Error rendering ============================ */
 
+// 목록 줄에는 쪽 번호가 없을 수 있다 — 그때는 같은 작업의 상세가 알려 준 번호를 이어 쓴다.
+let knownFailedPages = { id: null, pages: [] };
+
 // 다시 시도 버튼 — 실패·취소는 오류 상자에, 읽지 못한 쪽이 남은 완료 작업은 결과 위에.
 export function renderRetry(job) {
+  if (job && job.status === 'done' && !Array.isArray(job.failed_pages)
+      && knownFailedPages.id === job.job_id) {
+    job = { ...job, failed_pages: knownFailedPages.pages };
+  }
+  knownFailedPages = { id: job ? job.job_id : null, pages: failedPages(job) };
   const label = jobRetryLabel(job);
   const done = !!job && job.status === 'done';
   el.jobRetry.hidden = !label || done;

@@ -520,6 +520,12 @@ def _assemble_one(source: str, translated: str) -> tuple[str, set[str]]:
     ("> A quoted sentence that\n> wraps twice\n> in the source.\n", "> 인용문 한 줄.", "> 인용문 한 줄.\n"),
     ("> A quoted sentence that\n> wraps.\n", "인용문 한 줄.", "> 인용문 한 줄.\n"),
     ("- One item that\n  wraps\n", "항목 하나", "- 항목 하나\n"),
+    # 합친 줄의 `>`는 문장에 남기지 않는다
+    ("> A quoted sentence that\n> wraps.\n", "> 인용문은 > 한 줄이다.", "> 인용문은 한 줄이다.\n"),
+    ("> The value x > y\n> holds.\n", "> 값은\n> x > y 이다.", "> 값은\n> x > y 이다.\n"),
+    # 문단 사이의 `>`를 빈 줄로 쓴 번역
+    ("> First one.\n>\n> Second one.\n", "> 첫 문단.\n\n> 둘째 문단.", "> 첫 문단.\n>\n> 둘째 문단.\n"),
+    ("> First one.\n>\n> Second one.\n", "첫 문단.\n\n둘째 문단.", "> 첫 문단.\n>\n> 둘째 문단.\n"),
     # 표시 없이 줄 수만 맞는 번역은 전처럼 표시를 되살린다
     ("- One item\n- Two items\n", "항목 하나\n항목 둘", "- 항목 하나\n- 항목 둘\n"),
 ])
@@ -532,6 +538,9 @@ def test_이어지는_줄을_합쳐도_항목이_맞으면_번역을_쓴다(sour
     ("- One\n- Two\n", "- 하나\n- 둘\n- 셋"),
     ("1. One\n\n   More text.\n2. Two\n", "1. 하나 더 많은 글.\n2. 둘"),
     ("> First paragraph.\n>\n> Second paragraph.\n", "> 한 문단."),
+    # 원문 줄이 통째로 문장 뒤에 붙었거나, 본문의 부등호와 구별할 수 없는 `>`
+    ("> The first line and\n> a second line.\n", "> 첫 줄과 > a second line."),
+    ("> The value x > y\n> holds.\n", "> 값은 x > y > 이다."),
 ])
 def test_항목이나_문단이_달라진_번역은_원문을_둔다(source, translated):
     assert _assemble_one(source, translated) == (source, {"md:0:0"})
@@ -541,9 +550,17 @@ def test_목록은_최상위_항목_경계에서_나눈다():
     source = "- One\n  - Inner\n- Two\n  wraps\n\n- Three"
     left, right = split_list(source)
     assert (left, right) == ("- One\n  - Inner", "- Two\n  wraps\n\n- Three")
-    assert split_list("- One\n  - Inner") is None
+    assert split_list("- One\n  - Inner") == ("- One", "  - Inner")  # 항목이 하나면 하위 항목에서
+    assert split_list("- One item\n  wraps") is None
     assert split_list("A paragraph.\n\n- One\n- Two") is None
     assert join_list("- One\n", "- 하나\n", "- 둘") == "- 하나\n\n- 둘"
+
+
+def test_인용문은_문단_경계에서_나눈다():
+    left, right = split_list("> One\n> wraps\n>\n> Two")
+    assert (left, right) == ("> One\n> wraps\n>", "> Two")
+    assert join_list(left, "> 하나", right) == join_list(left, "> 하나\n>", right) == "> 하나\n>\n> Two"
+    assert split_list("> One\n> wraps") is None
 
 
 # ── 홀로 있는 CR ─────────────────────────────────────────────────────────────

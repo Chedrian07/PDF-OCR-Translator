@@ -218,6 +218,7 @@ export const EL_IDS = {
   openMessage: 'open-message',
   openCancel: 'open-cancel',
   openRetry: 'open-retry',
+  jobBack: 'job-back',
   jobChip: 'job-status-chip',
   jobFilename: 'job-filename',
   jobTime: 'job-time',

@@ -13,6 +13,7 @@ raw_pages.json). 오버레이(result_with_boxes*.jpg)의 상자 색은 업스트
 from __future__ import annotations
 
 import ast
+import contextlib
 import json
 import logging
 import math
@@ -41,16 +42,22 @@ logger = logging.getLogger(__name__)
 
 
 _BLOCK = re.compile(
-    r"<BLOCK>\s*([\w-]+)(?:<LEVEL[1-6]>)?\s*(\[[^<>]{1,300}\])\s*<FORK>"
+    r"<BLOCK>\s*([\w-]+)(?:<LEVEL([1-6])>)?\s*(\[[^<>]{1,300}\])\s*<FORK>"
 )
 
 
-def normalize_blocks(text: str) -> str:
-    """Map v2 block headers to the app's existing grounding representation."""
+def normalize_blocks(text: str, *, keep_level: bool = False) -> str:
+    """Map v2 block headers to the app's existing grounding representation.
+
+    keep_level writes a title's depth into its label (``title#2``) for `_page_markdown`.
+    raw_pages.json and the live stream keep the bare label their readers match on.
+    """
 
     def convert(m):
         label = "image" if m[1].lower() in ("figure", "image", "chart") else m[1]
-        return f"<|ref|>{label}<|/ref|><|det|>{m[2]}<|/det|>"
+        if keep_level and m[2] and label.lower() == "title":
+            label += f"#{m[2]}"
+        return f"<|ref|>{label}<|/ref|><|det|>{m[3]}<|/det|>"
 
     return _BLOCK.sub(convert, text)
 
@@ -106,13 +113,21 @@ def _split_multi_pages(outputs: str) -> list[str]:
     return parts[1:] if not parts[0].strip() else parts
 
 
-def re_match(text):
-    ref_pattern = r"(<\|ref\|>(.*?)<\|/ref\|><\|det\|>(.*?)<\|/det\|>)"
-    matches = re.findall(ref_pattern, text, re.DOTALL)
+# 여는 태그를 넘지 않는다(pipeline.layout._REF_BLOCK과 같은 규칙) — 본문에 글자로 찍힌
+# `<|ref|>`가 다음 블록의 태그까지 이어져 그 사이 본문을 지우지 않게.
+_REF_TAG = re.compile(
+    r"(<\|ref\|>((?:(?!<\|ref\|>).)*?)<\|/ref\|>"
+    r"<\|det\|>((?:(?!<\|det\|>).)*?)<\|/det\|>)",
+    re.DOTALL,
+)
+_DET_TAG = re.compile(
+    r"(<\|det\|>\s*([A-Za-z_][\w-]*)\s*(\[[^\]]+\])\s*<\|/det\|>)"
+)
+_ANY_TAG = re.compile(f"{_REF_TAG.pattern}|{_DET_TAG.pattern}", re.DOTALL)
 
-    det_pattern = r"(<\|det\|>\s*([A-Za-z_][\w-]*)\s*(\[[^\]]+\])\s*<\|/det\|>)"
-    for full_match, label, box in re.findall(det_pattern, text, re.DOTALL):
-        matches.append((full_match, label, box))
+
+def re_match(text):
+    matches = _REF_TAG.findall(text) + _DET_TAG.findall(text)
 
     mathes_image = []
     mathes_other = []
@@ -303,6 +318,85 @@ def process_image_with_refs(image, ref_texts, output_path, image_prefix=""):
     return draw_bounding_boxes(image, ref_texts, output_path, image_prefix=image_prefix)
 
 
+# ── 페이지 원문 → Markdown (모든 엔진 공용) ──
+
+# 모델이 깊이를 주지 않은 제목 — 라이브 미리보기(frontend/js/core.js structurePreview)와 같다
+_DEFAULT_HEADING = 2
+_TITLE_LABEL = re.compile(r"title(?:#([1-6]))?", re.IGNORECASE)
+_HEADING_MARK = re.compile(r"#{1,6}(?:\s|$)")
+# 한 줄 제목으로 만들면 깨지는 내용 — 디스플레이 수식·표·코드펜스
+_NOT_HEADING = re.compile(r"\$\$|\\\[|<table\b|^(?:```|~~~)", re.IGNORECASE | re.MULTILINE)
+_BLANK_LINE = re.compile(r"\n[ \t]*\n")
+_LIST_ITEM = re.compile(r"([-+*]|\d{1,9}(?=[.)]))([.)]?)[ \t]+\S")
+_CODE_LABELS = ("code", "algorithm")
+
+
+def _heading(text: str, level: int) -> str:
+    """제목 블록 본문 → ATX 제목. 줄바꿈된 제목은 한 줄로 잇고, 빈 줄 뒤는 본문으로 둔다."""
+    if not text or _HEADING_MARK.match(text) or _NOT_HEADING.search(text):
+        return text
+    first, *rest = _BLANK_LINE.split(text, maxsplit=1)
+    return "\n\n".join([f"{'#' * level} {' '.join(first.split())}", *rest])
+
+
+def _list_kind(label: str, text: str) -> tuple | None:
+    """목록 항목 블록이면 같은 목록인지 비교할 값(라벨·표시 종류), 아니면 None."""
+    m = _LIST_ITEM.match(text)
+    if m is None:
+        return None
+    return label, "1" if m[1].isdigit() else m[1], m[2]
+
+
+def _page_markdown(page_output: str, image_prefix: str = "") -> str:
+    """그라운딩 태그가 든 페이지 원문 → Markdown.
+
+    구조는 블록 라벨에만 있다. 제목 블록에 `#`을 붙이고 블록 사이를 빈 줄로 가른다 —
+    한 줄만 띄우면 제목과 이웃 문단이 한 문단으로 합쳐진다. 같은 목록의 항목이 이어질
+    때만 줄바꿈 하나로 둔다. 블록 본문은 고치지 않는다."""
+    _, figures, others = re_match(page_output)
+    links: dict[str, str] = {}
+    for idx, tag in enumerate(figures):
+        links.setdefault(tag, f"![](images/{image_prefix}{idx}.jpg)")
+
+    spans = list(_ANY_TAG.finditer(page_output))
+    if not spans:
+        return page_output
+    blocks = [("", "", page_output[: spans[0].start()])]
+    ends = [m.start() for m in spans[1:]] + [len(page_output)]
+    for m, end in zip(spans, ends):
+        blocks.append((m[0], (m[2] if m[1] else m[5]).strip(), page_output[m.end() : end]))
+
+    out, previous = "", None
+    for tag, label, body in blocks:
+        # 코드의 첫 줄 들여쓰기는 내용이다
+        text = body.strip("\n") if label.lower() in _CODE_LABELS else body.strip()
+        title = _TITLE_LABEL.fullmatch(label)
+        if title:
+            text = _heading(text, int(title[1] or _DEFAULT_HEADING))
+        kind = _list_kind(label, text)
+        if tag in links:
+            text = f"{links[tag]}\n\n{text}" if text else links[tag]
+        if not text.strip():
+            continue
+        if out:
+            out += "\n" if kind is not None and kind == previous else "\n\n"
+        out += text
+        previous = kind
+    if others:
+        out = out.replace("\\coloneqq", ":=").replace("\\eqqcolon", "=:")
+    return out
+
+
+def _save_overlay(overlay, path: str) -> None:
+    """상자 오버레이는 디버깅 보조물 — 저장에 실패해도 이미 읽은 본문을 버리지 않는다."""
+    try:
+        overlay.save(path)
+    except Exception as e:  # noqa: BLE001 - 디스크 부족·권한 등 무엇이든 본문이 우선
+        logger.warning("박스 오버레이 저장 실패(%s): %s", os.path.basename(path), e)
+        with contextlib.suppress(OSError):
+            os.unlink(path)  # 잘린 JPEG가 layout/으로 옮겨지지 않게
+
+
 # ── infer()/infer_multi()의 생성 이후 흐름 ──
 
 
@@ -329,61 +423,40 @@ def save_results_single(outputs: str, image, output_path) -> str:
     """torch ``infer(save_results=True)`` 후반부 — 처리된 마크다운을 돌려준다 (P7).
 
     outputs: decode_outputs() 결과, image: 전처리 전 원본(EXIF 보정 RGB)."""
+    leveled = normalize_blocks(outputs, keep_level=True)
     outputs = normalize_blocks(outputs)
     _ensure_dirs(output_path)
     _dump_raw_pages(output_path, [outputs])  # [torch vendor patch P14]
-    outputs = recover_math_delimiters(outputs)
-    matches_ref, matches_images, mathes_other = re_match(outputs)
+    matches_ref, _, _ = re_match(recover_math_delimiters(outputs))
     result = process_image_with_refs(image, matches_ref, output_path)
-
-    for idx, a_match_image in enumerate(matches_images):
-        outputs = outputs.replace(a_match_image, "![](images/" + str(idx) + ".jpg)\n")
-    for a_match_other in mathes_other:
-        outputs = (
-            outputs.replace(a_match_other, "")
-            .replace("\\coloneqq", ":=")
-            .replace("\\eqqcolon", "=:")
-        )
+    outputs = _page_markdown(recover_math_delimiters(leveled))
 
     with open(f"{output_path}/result.md", "w", encoding="utf-8") as afile:
         afile.write(outputs)
-    result.save(f"{output_path}/result_with_boxes.jpg")
+    _save_overlay(result, f"{output_path}/result_with_boxes.jpg")
     return outputs
 
 
 def save_results_multi(outputs: str, images, output_path) -> str:
     """torch ``infer_multi(save_results=True)`` 후반부 — ``<PAGE>`` 마커로 묶은 마크다운."""
+    leveled = normalize_blocks(outputs, keep_level=True)
     outputs = normalize_blocks(outputs)
     _ensure_dirs(output_path)
     pages = _split_multi_pages(outputs)  # [torch vendor patch P23]
     _dump_raw_pages(output_path, [p.strip() for p in pages])  # [torch vendor patch P14]
-    pages = _split_multi_pages(recover_math_delimiters(outputs))
-    processed_pages = []
-    for page_idx, page_output in enumerate(pages):
-        page_output = page_output.strip()
-        if page_idx >= len(images):
-            processed_pages.append(page_output)
-            continue
-
-        matches_ref, matches_images, mathes_other = re_match(page_output)
-        image_prefix = f"page_{page_idx}_"
+    for page_idx, (image, page) in enumerate(
+        zip(images, _split_multi_pages(recover_math_delimiters(outputs)))
+    ):
+        matches_ref, _, _ = re_match(page.strip())
         result = process_image_with_refs(
-            images[page_idx].copy(), matches_ref, output_path, image_prefix=image_prefix
+            image.copy(), matches_ref, output_path, image_prefix=f"page_{page_idx}_"
         )
-        result.save(f"{output_path}/result_with_boxes_{page_idx}.jpg")
+        _save_overlay(result, f"{output_path}/result_with_boxes_{page_idx}.jpg")
 
-        for idx, a_match_image in enumerate(matches_images):
-            page_output = page_output.replace(
-                a_match_image, f"![](images/{image_prefix}{idx}.jpg)\n"
-            )
-        for a_match_other in mathes_other:
-            page_output = (
-                page_output.replace(a_match_other, "")
-                .replace("\\coloneqq", ":=")
-                .replace("\\eqqcolon", "=:")
-            )
-        processed_pages.append(page_output)
-
+    processed_pages = [
+        _page_markdown(page.strip(), f"page_{page_idx}_")
+        for page_idx, page in enumerate(_split_multi_pages(recover_math_delimiters(leveled)))
+    ]
     outputs = "<PAGE>\n" + "\n<PAGE>\n".join(processed_pages)
     with open(f"{output_path}/result.md", "w", encoding="utf-8") as afile:
         afile.write(outputs)

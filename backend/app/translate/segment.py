@@ -36,6 +36,11 @@ _OPENERS = {
     "ordered_list_open": "list",
 }
 
+# markdown-it은 홀로 있는 CR도 줄바꿈으로 세지만 조립은 LF로만 나눈다 — 줄 범위가 밀려
+# 뒤 문단이 번역되지 않거나 조립이 IndexError로 실패했다. 한 글자를 한 글자로 바꾸므로
+# 오프셋은 그대로이고, CRLF는 건드리지 않는다.
+_LONE_CR_RE = re.compile(r"\r(?!\n)")
+
 _REF_HEADING_RE = re.compile(r"(?i)^(references?|bibliography|acknowledg\w*)$")
 
 
@@ -96,6 +101,7 @@ def split_markdown(md_text: str, page_separator: str, *, pages: list[str] | None
         pages = md_text.split(page_separator)
     annotated: list[tuple[Unit, dict]] = []
     for page_idx, page in enumerate(pages):
+        page = _LONE_CR_RE.sub("\n", page)
         lines = page.split("\n")
         for b in _page_blocks(page):
             src = "\n".join(lines[b["s"]:b["e"]])
@@ -119,7 +125,69 @@ def _destinations(text: str) -> list[tuple[str, str]]:
     ]
 
 
-def _restore_structure(source: str, translated: str, kind: str) -> str | None:
+def _block_shape(text: str) -> list[tuple[str, str, int]]:
+    """블록 구조만 뽑은 서명 — 항목 수·중첩·항목 안 문단이 같으면 같다(줄바꿈 위치는 무관)."""
+    return [(token.type, token.tag, token.level) for token in _md.parse(text)]
+
+
+def _item_lines(text: str) -> list[int]:
+    """목록 항목이 시작하는 줄 번호(중첩 포함, 한 줄에 겹친 표시는 하나로)."""
+    return sorted({t.map[0] for t in _md.parse(text) if t.type == "list_item_open" and t.map})
+
+
+def _with_marker(source_line: str, line: str) -> str:
+    marker = _ITEM_PREFIX.match(source_line)
+    return marker[0] + _ITEM_PREFIX.sub("", line) if marker else line
+
+
+def _restore_items(source: str, translated: str, kind: str) -> str | None:
+    """목록·인용문에 원문의 표시(`-`·`3.`·`>`)를 되살린다. 항목 구조가 다르면 None.
+
+    이어지는 줄을 합치거나 다른 자리에서 나눈 번역은 받아들인다 — 줄 수만 비교하면 두 줄짜리
+    항목을 한 줄로 옮긴 바른 번역까지 버렸다.
+    """
+    original, target = source.split("\n"), translated.split("\n")
+    if all(line.strip() for line in original):
+        target = [line for line in target if line.strip()]
+    candidates = []
+    if len(original) == len(target):
+        candidates.append([_with_marker(a, b) for a, b in zip(original, target)])
+    if kind == "blockquote":
+        target = [line if line.lstrip().startswith(">") else f"> {line}".rstrip() for line in target]
+    starts = _item_lines(source)
+    by_prefix = [n for n, line in enumerate(target) if _ITEM_PREFIX.sub("", line) != line]
+    for found in (_item_lines("\n".join(target)), by_prefix):
+        if len(found) != len(starts):
+            continue
+        lines = list(target)
+        for a, b in zip(starts, found):
+            lines[b] = _with_marker(original[a], lines[b])
+        candidates.append(lines)
+    shape = _block_shape(source)
+    return next((text for text in map("\n".join, candidates) if _block_shape(text) == shape), None)
+
+
+def split_list(source: str) -> tuple[str, str] | None:
+    """목록 하나를 최상위 항목 경계 중 가운데에 가까운 곳에서 둘로 나눈다."""
+    tokens = _md.parse(source)
+    blocks = [t for t in tokens if t.level == 0 and t.nesting >= 0]
+    if len(blocks) != 1 or _OPENERS.get(blocks[0].type) != "list":
+        return None
+    lines = source.split("\n")
+    starts = [t.map[0] for t in tokens if t.type == "list_item_open" and t.level == 1 and t.map][1:]
+    if not starts:
+        return None
+    cut = min(starts, key=lambda n: abs(2 * len("\n".join(lines[:n])) - len(source)))
+    return "\n".join(lines[:cut]), "\n".join(lines[cut:])
+
+
+def join_list(left_source: str, left: str, right: str) -> str:
+    """나눠 번역한 목록을 잇는다 — 항목 사이의 빈 줄은 원문대로 둔다."""
+    blanks = len(left_source) - len(left_source.rstrip("\n"))
+    return left.strip("\n") + "\n" * (1 + blanks) + right.strip("\n")
+
+
+def restore_structure(source: str, translated: str, kind: str) -> str | None:
     """Return None if preserving the original syntax requires keeping the source."""
     if source == translated or kind == "fence":
         return source
@@ -132,20 +200,20 @@ def _restore_structure(source: str, translated: str, kind: str) -> str | None:
         marker = re.match(r"^ {0,3}#{1,6}[ \t]+", source)
         if marker:
             text = marker[0] + re.sub(r"^ {0,3}#{1,6}[ \t]+", "", text)
-    elif kind in ("list", "blockquote", "table"):
+    elif kind in ("list", "blockquote"):
+        restored = _restore_items(source, text, kind)
+        if restored is None:
+            return None
+        text = restored
+    elif kind == "table":
         original, target = source.splitlines(), text.splitlines()
         if len(original) != len(target):
             return None
         for n, line in enumerate(original):
-            if kind == "table":
-                if n == 1:
-                    target[n] = line
-                elif target[n].count("|") != line.count("|"):
-                    return None
-            else:
-                marker = _ITEM_PREFIX.match(line)
-                if marker:
-                    target[n] = marker[0] + _ITEM_PREFIX.sub("", target[n])
+            if n == 1:
+                target[n] = line
+            elif target[n].count("|") != line.count("|"):
+                return None
         text = "\n".join(target)
     if "](" in source and _destinations(source) != _destinations(text):
         return None
@@ -184,6 +252,7 @@ def assemble_pages(
     """페이지 단위로만 교체한다. 인덱스가 있으면 본문의 구분자도 원문 그대로 둔다."""
     out_pages: list[str] = []
     for page_idx, page in enumerate(pages):
+        page = _LONE_CR_RE.sub("\n", page)
         lines = page.split("\n")
         # 뒤에서 앞으로 교체 → 앞선 유닛의 줄 인덱스가 밀리지 않는다
         for b in sorted(_page_blocks(page), key=lambda x: x["s"], reverse=True):
@@ -193,7 +262,7 @@ def assemble_pages(
             original = "\n".join(lines[b["s"]:b["e"]])
             if original == translations[uid]:
                 continue
-            new_text = _restore_structure(original.rstrip("\n"), translations[uid], b["kind"])
+            new_text = restore_structure(original.rstrip("\n"), translations[uid], b["kind"])
             if new_text is None or (separator and separator in new_text):
                 if rejected is not None:
                     rejected.add(uid)
@@ -225,7 +294,7 @@ def layout_units(pages: list) -> list[Unit]:
                     id=f"lay:{pno}:{i}",
                     kind=kind,
                     page=pno,
-                    src=content,
+                    src=_LONE_CR_RE.sub("\n", content),
                     # 서지 항목은 저자명·학술지명·URL의 원문 표기를 유지한다.
                     # Markdown references 정책 및 PDF 내보내기 정책과 동일한 계약이다.
                     # 영역 재처리가 남긴 '인식 불가' 줄 안내도 번역하지 않는다
@@ -354,7 +423,7 @@ def _layout_line_candidates(
                 continue
             if str(source_block.get("type") or "") == "ref_text":
                 continue
-            source = str(source_block.get("content") or "").strip()
+            source = _LONE_CR_RE.sub("\n", str(source_block.get("content") or "")).strip()
             if not source or ("\n" in source and not multiline):
                 continue
             out.append((page_idx, block_idx, source))

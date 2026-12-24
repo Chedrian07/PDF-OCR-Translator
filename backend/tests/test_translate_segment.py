@@ -8,13 +8,13 @@ from app.translate.segment import (
     apply_layout,
     assemble_markdown,
     assemble_pages,
-    follow_layout_references,
     join_list,
     layout_covers_unit,
     layout_line_map,
     layout_line_sources,
     layout_units,
     map_unit_lines,
+    settle_references,
     split_list,
     split_markdown,
 )
@@ -652,14 +652,16 @@ _REFERENCE_MD = (
 def test_references보다_깊은_부록은_layout이_본문으로_보면_번역한다():
     md = split_markdown(_REFERENCE_MD, SEP)
     assert {u.skip_reason for u in md} == {"references"}
-    follow_layout_references(md, layout_units(_reference_layout()))
+    settle_references(md, layout_units(_reference_layout()))
     assert [u.src for u in md if u.skip_reason] == ["[1] A. Author. A paper title. 2020."]
 
 
-def test_layout이_서지를_구분하지_않으면_heading_스윕을_그대로_쓴다():
-    md = split_markdown(_REFERENCE_MD, SEP)
-    follow_layout_references(md, layout_units(_reference_layout("text")))
-    assert {u.skip_reason for u in md} == {"references"}
+def test_layout이_서지를_구분하지_않으면_내용으로_서지만_남긴다():
+    md, layout = split_markdown(_REFERENCE_MD, SEP), layout_units(_reference_layout("text"))
+    settle_references(md, layout)
+    entry = "[1] A. Author. A paper title. 2020."
+    assert [u.src for u in md if u.skip_reason] == [entry]
+    assert [u.src for u in layout if u.skip_reason] == [entry]
 
 
 def test_제목_표시가_있는_줄도_layout_제목_번역을_쓴다():

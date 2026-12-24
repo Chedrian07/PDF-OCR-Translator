@@ -1,9 +1,9 @@
 import { renderWorkflowChoice } from './workflow.js';
 import { ICON, readerPosKey } from './constants.js';
 import {
-  JOB_LIST_LIMIT_MAX, JOB_LIST_PAGE, appendJobPage, armTransition, clampReaderPage, fmtTime,
-  groundAnnounce, jobListMoreLabel, jobListUrl, jobModelChip, jobNotices, jobRowSignature,
-  normalizeJobPage, parseViewerSearch, progressPhaseText, statusLabel, warningSegments,
+  JOB_LIST_LIMIT_MAX, JOB_LIST_PAGE, appendJobPage, armTransition, clampReaderPage, fmtFullTime,
+  fmtJobTime, groundAnnounce, jobListMoreLabel, jobListUrl, jobModelChip, jobNotices,
+  jobRowSignature, normalizeJobPage, parseViewerSearch, progressPhaseText, statusLabel, warningSegments,
 } from './core.js';
 import { armTimers, el, state } from './state.js';
 import { h, isTerminal, localGet, localRemove, safeParse, showToast } from './ui.js';
@@ -82,6 +82,7 @@ async function refreshJobsOnce() {
     if (open) {
       noteQueuePosition(open.status, open.queue_position);
       updateHeaderChip(open.status);
+      el.jobTime.textContent = fmtJobTime(open.created_at); // 자정이 지나면 날짜가 붙는다
       // queued 동안은 SSE progress가 없어 이 5초 목록 폴링이 유일한 대기열 위치
       // 갱신원이다 — 진행 영역의 '대기중 · N번째' 문구도 여기서 함께 갱신한다.
       if (open.status === 'queued' && state.displayedStatus === 'queued') {
@@ -288,6 +289,10 @@ function jobReadButton(job, fname) {
   return read;
 }
 
+function jobRowTime(job) {
+  return `${job.workflow === 'markdown_zip' ? 'Markdown ZIP · ' : ''}${fmtJobTime(job.created_at)}`;
+}
+
 export function jobListItem(job) {
   const status = job.status || 'queued';
   const active = job.job_id === state.currentJobId;
@@ -295,7 +300,7 @@ export function jobListItem(job) {
 
   const name = h('span', { class: 'ji-name', text: fname, title: job.filename || '' });
   const chip = h('span', { class: `chip chip-${status}`, text: statusLabel(job) });
-  const time = h('span', { class: 'ji-time muted', text: `${job.workflow === 'markdown_zip' ? 'Markdown ZIP · ' : ''}${fmtTime(job.created_at)}` });
+  const time = h('span', { class: 'ji-time muted', text: jobRowTime(job), title: fmtFullTime(job.created_at) });
   const sub = h('span', { class: 'ji-sub' }, chip, time);
   const warn = jobListWarnBadge(jobNotices(job).warnings.length);
   if (warn) sub.appendChild(warn);
@@ -349,7 +354,8 @@ export function updateJobListItem(item, job) {
   row.name.title = job.filename || '';
   row.chip.className = `chip chip-${status}`;
   row.chip.textContent = statusLabel(job);
-  row.time.textContent = `${job.workflow === 'markdown_zip' ? 'Markdown ZIP · ' : ''}${fmtTime(job.created_at)}`;
+  row.time.textContent = jobRowTime(job);
+  row.time.title = fmtFullTime(job.created_at);
   const warnCount = jobNotices(job).warnings.length;
   if (row.warn) row.warn.remove();
   row.warn = jobListWarnBadge(warnCount);
@@ -441,7 +447,9 @@ export async function deleteJob(id) {
     await apiDelete(`/api/jobs/${id}`);
   } catch (e) {
     if (e.status !== 404) {
-      showToast('삭제에 실패했습니다.', 'error');
+      showToast(e.name === 'TimeoutError'
+        ? '삭제 응답 시간이 초과되었습니다. 목록에서 결과를 확인하세요.'
+        : `삭제하지 못했습니다${e.detail ? ` — ${e.detail}` : `. (${e.status || '네트워크 오류'})`}`, 'error');
       return;
     }
     // 404 → already gone; fall through to local cleanup
@@ -657,7 +665,8 @@ export function renderJob(job) {
   el.jobFilename.textContent = job.filename || '(이름 없음)';
   el.jobFilename.title = job.filename || '';
   el.viewerFilename.textContent = job.filename || '논문';
-  el.jobTime.textContent = job.created_at ? fmtTime(job.created_at) : '';
+  el.jobTime.textContent = fmtJobTime(job.created_at);
+  el.jobTime.title = fmtFullTime(job.created_at);
   updateHeaderChip(job.status);
 
   // 잡의 엔진/모델 메타 칩 — 완료 후에도 어떤 모델로 변환했는지 확인 가능.

@@ -16,6 +16,7 @@ import pytest
 from PIL import Image
 
 from app.config import Settings
+from app.engine.base import EngineError
 from app.engine.sglang import SGLangEngine
 from app.engine.unlimited import UnlimitedEngine
 from app.jobs import EventBroker, JobStore
@@ -119,6 +120,38 @@ def test_an_upper_half_that_stays_empty_is_a_warning_with_its_original_image(tmp
     assert markdown.index("![](") < markdown.index("LOWER HALF")
     assert any("1페이지" in w and "읽지 못한 6줄" in w for w in job.warnings)
     assert not any(RECOVERED in n for n in job.notices)
+
+
+def test_a_failed_page_is_read_again_with_the_region_rescue(tmp_path, monkeypatch):
+    """완료된 잡의 실패한 페이지만 다시 읽을 때도 반복 생성이면 영역 재처리까지 간다."""
+    def answer(colors, _number):
+        return LOOP if len(colors) == 2 else _block("UPPER" if colors == {"upper"} else "LOWER")
+
+    engine, settings, requests = _sglang(tmp_path, monkeypatch, answer)
+    store = JobStore(tmp_path / "jobs")
+    job = store.create("scan.pdf", "per_page", dpi=100)
+    (job.dir / "source.pdf").write_bytes(_scan_pdf(2, 12))
+    run_single = engine.run_single
+
+    def _broken(image, *args):
+        if image.stem == "page_0001":
+            raise EngineError("모의 추론 실패")
+        return run_single(image, *args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(engine, "run_single", _broken)
+        execute_job(job, store, EventBroker(), engine, settings, threading.Event())
+    assert (job.status, job.failed_pages) == ("done", [1])
+    second = (job.dir / "result.md").read_text(encoding="utf-8").split(settings.page_separator)[1]
+
+    requests.clear()
+    store.mark_resubmitted(job)
+    execute_job(job, store, EventBroker(), engine, settings, threading.Event())
+    pages = (job.dir / "result.md").read_text(encoding="utf-8").split(settings.page_separator)
+    assert (job.status, job.failed_pages, job.warnings) == ("done", [], [])
+    assert "UPPER" in pages[0] and "LOWER" in pages[0] and FAILED not in pages[0]
+    assert pages[1] == second and len(requests) > 1
+    assert [n for n in job.notices if n.startswith("1페이지") and RECOVERED in n]
 
 
 def test_a_half_read_page_keeps_its_text_whatever_the_font_size(tmp_path, monkeypatch):

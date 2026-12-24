@@ -1566,6 +1566,39 @@ button.chip { appearance: none; font-family: inherit; cursor: pointer; }
 .reader-sync-btn.is-off { color: var(--text-subtle); border-style: dashed; }
 .reader-cta { margin-left: auto; height: 30px; padding: 0 12px; font-size: 12.5px; }
 
+/* 본문에서 찾기 */
+.reader-find { display: inline-flex; flex: 0 1 auto; align-items: center; gap: 4px; margin-left: auto; }
+.reader-cta:not([hidden]) + .reader-find { margin-left: 0; }
+.reader-find input {
+  appearance: none;
+  width: 170px;
+  min-width: 90px;
+  flex: 1 1 auto;
+  height: 30px;
+  padding: 0 10px;
+  font: inherit;
+  font-size: 12.5px;
+  color: var(--text);
+  background: var(--bg-sunken);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+.reader-find input::placeholder { color: var(--text-subtle); opacity: 1; }
+.reader-find input::-webkit-search-cancel-button { display: none; } /* 지우기 버튼을 따로 둔다 */
+.reader-find input:focus-visible { border-color: var(--accent); outline: 2px solid var(--accent-ring); outline-offset: 0; }
+.reader-find .pager-btn { flex: 0 0 auto; font-size: 11px; }
+.reader-find-status {
+  padding: 0 2px;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.reader-find-status:empty { display: none; }
+/* 찾는 동안 찾기 줄을 화면 위에 붙인다 — 앞줄이 있으면 그만큼(top, JS가 잰다) 밀어 올려 가린다. */
+.production-viewer:not(.is-open) .reader-bar.is-finding { position: sticky; top: 0; z-index: 6; }
+.production-viewer:not(.is-open) .reader-content { scroll-margin: 60px 0 8px; }
+
 .reader-grid {
   display: grid;
   grid-template-columns: minmax(580px, 1.35fr) minmax(390px, .75fr);
@@ -2080,6 +2113,10 @@ button.chip { appearance: none; font-family: inherit; cursor: pointer; }
   background: color-mix(in srgb, #ffd43b 52%, transparent);
   border-radius: 2px;
 }
+/* 찾은 글자 — 저장한 하이라이트(노랑)와 구별되는 색. 지금 결과는 글자색까지 바꿔 색만으로 나누지 않는다. */
+::highlight(reader-find) { background-color: color-mix(in srgb, #3bc9db 45%, transparent); }
+::highlight(reader-find-current) { color: #1a1a1a; background-color: #ff922b; }
+.reader-content .is-find-hit { outline: 2px solid #ff922b; outline-offset: 3px; border-radius: 2px; }
 
 /* ── 배포형 전체 화면 논문 뷰어 ──────────────────────────────────────────
    같은 reader DOM/state를 전체 화면 3열 셸로 승격한다. 별도 렌더러가 없어
@@ -2145,6 +2182,7 @@ body.viewer-mode .toast { z-index: 220; }
   border-style: dashed;
 }
 .production-viewer.is-open .reader-cta { margin-left: 0; flex: 0 0 auto; }
+.production-viewer.is-open .reader-find { margin-left: auto; }
 
 .production-viewer.is-open .reader-grid {
   position: relative;
@@ -2373,6 +2411,7 @@ body.viewer-mode .toast { z-index: 220; }
 @media (max-width: 620px) {
   .result-actions-label,
   .reader-divider { display: none; }
+  .reader-find { flex: 1 0 100%; margin-left: 0; }
   .result-actions .translate-controls { margin-left: 0; width: 100%; }
   .production-viewer:not(.is-open) .reader-grid { display: block; }
   .production-viewer:not(.is-open) .reader-document { margin-bottom: 12px; }

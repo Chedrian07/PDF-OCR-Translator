@@ -32,6 +32,7 @@ from starlette.routing import Match, Mount
 from . import __version__
 from .api import router
 from .config import Settings
+from .cross_site import CrossSiteRequestMiddleware
 from .engine import JobCanceled, build_engine
 from .jobs import EventBroker, JobStore, Worker
 from .llm import build_router
@@ -600,6 +601,8 @@ def _assemble_app(settings: Settings, owner_lock: JobsDirLock) -> FastAPI:
         max_bytes=settings.max_upload_bytes,
         max_mb=settings.max_upload_mb,
     )
+    # 다른 사이트가 보낸 상태 변경 요청 — 본문을 받기 전에, Host 검증을 통과한 뒤에 판정한다.
+    app.add_middleware(CrossSiteRequestMiddleware, trusted_origins=settings.trusted_origins)
     # Host 헤더 화이트리스트 — DNS rebinding 방어 (무인증 서비스, README §보안).
     # ALLOWED_HOSTS 미설정이면 실제 목적지 IP로 들어온 LAN/Tailscale 요청도 허용한다.
     app.add_middleware(

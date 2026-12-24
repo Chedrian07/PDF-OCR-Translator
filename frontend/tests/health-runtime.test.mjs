@@ -319,7 +319,26 @@ test('격리된 작업이 있으면 개수와 뜻을 알린다', (t) => {
   assert.equal(badge('quarantine').textContent, '읽을 수 없는 작업 2개');
   assert.match(badge('quarantine').getAttribute('title'), /목록에 보이지 않/);
   for (const none of [0, undefined, null, -1, '3']) {
-    renderHealth({ model_loaded: true, device: 'cpu', quarantined_jobs: none });
+    renderHealth({ model_loaded: true, device: 'cpu', quarantined_jobs: none, skipped_jobs: none });
     assert.equal(badge('quarantine'), undefined);
   }
+});
+
+test('이번 시작에 읽지 못한 작업도 같은 배지에 세고, 툴팁에서 두 경우를 나눈다', (t) => {
+  setup(t, [{}]);
+  renderHealth({ model_loaded: true, device: 'cpu', quarantined_jobs: 2, skipped_jobs: 3 });
+  assert.equal(badge('quarantine').textContent, '읽을 수 없는 작업 5개');
+  const both = badge('quarantine').getAttribute('title');
+  assert.match(both, /따로 보관한 작업 2개/);
+  assert.match(both, /이번 시작에 읽지 못한 작업 3개/);
+  assert.match(both, /다시 시작하면 다시 읽습니다/);
+  assert.match(both, /목록에 보이지 않/);
+
+  renderHealth({ model_loaded: true, device: 'cpu', quarantined_jobs: 0, skipped_jobs: 1 });
+  assert.equal(badge('quarantine').textContent, '읽을 수 없는 작업 1개');
+  assert.doesNotMatch(badge('quarantine').getAttribute('title'), /따로 보관/);
+
+  renderHealth({ model_loaded: true, device: 'cpu', quarantined_jobs: 1 }); // skipped_jobs가 없는 서버
+  assert.equal(badge('quarantine').textContent, '읽을 수 없는 작업 1개');
+  assert.doesNotMatch(badge('quarantine').getAttribute('title'), /이번 시작/);
 });

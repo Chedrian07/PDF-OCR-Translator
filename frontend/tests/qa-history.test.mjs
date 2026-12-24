@@ -220,3 +220,34 @@ test('readerNotesMarkdown: 답변 메모는 여러 줄 인용으로 내보낸다
   const md = readerNotesMarkdown('p', [{ id: 'n', kind: 'answer', page: 2, text: 'Q. a\nA. b\n\n- c', at: 1 }]);
   assert.match(md, /## 질문 답변 \(1\)\n\n> Q\. a\n> A\. b\n>\n> - c\n\n— 2페이지\n/);
 });
+
+test('질문을 키보드로 보내면 [질문 취소]를 거쳐 보낸 자리로 포커스가 돌아온다', async (t) => {
+  const { doc } = setup(t);
+  for (const key of ['qaInput', 'qaSend', 'qaCancel']) el[key] = mount(doc, key === 'qaInput' ? 'textarea' : 'button');
+  const cases = [
+    ['qaInput', () => Response.json({ answer: '답', provider: 'p', model: 'm' }), 'qaInput'],
+    ['qaSend', () => Response.json({ detail: '안 됨' }, { status: 503 }), 'qaSend'],
+    ['qaInput', () => { throw new TypeError('offline'); }, 'qaInput'],
+    ['qaSend', () => Response.json({ detail: '많음' }, { status: 429, headers: { 'Retry-After': '1' } }), 'qaInput'],
+  ];
+  for (const [from, respond, back] of cases) {
+    let during = null;
+    t.mock.method(globalThis, 'fetch', async () => { during = doc.activeElement; return respond(); });
+    el.qaInput.value = 'q';
+    el.qaPage.value = '1';
+    el[from].focus();
+    await submitQaQuestion();
+    assert.ok(during === el.qaCancel, from);
+    assert.ok(doc.activeElement === el[back], from);
+  }
+  clearInterval(state.qaRetryTimer);
+  clearTimeout(state.qaRetryTimer);
+  Object.assign(state, { qaRetryAt: 0, qaRetryTimer: 0 });
+  // 기다리는 동안 다른 곳으로 옮겨 간 포커스는 끌어오지 않는다
+  const away = mount(doc, 'button');
+  t.mock.method(globalThis, 'fetch', async () => { away.focus(); return Response.json({ answer: '답' }); });
+  el.qaInput.value = 'q';
+  el.qaInput.focus();
+  await submitQaQuestion();
+  assert.ok(doc.activeElement === away);
+});

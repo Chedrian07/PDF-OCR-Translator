@@ -4,7 +4,7 @@ import {
 } from './core.js';
 import { el, state } from './state.js';
 import { h, setDownload, showToast } from './ui.js';
-import { ARTIFACT_TIMEOUT_MS, POLL_TIMEOUT_MS, apiGet, requestSignal } from './api.js';
+import { ARTIFACT_TIMEOUT_MS, BODY_IDLE_TIMEOUT_MS, POLL_TIMEOUT_MS, apiGet, fetchIdle } from './api.js';
 
 /* ── 한국어 HTML / 원문·한국어 대조 PDF 내보내기 (다운로드 행) ── */
 // HTML은 번역 완료만, PDF는 번역 완료 ∧ 레이아웃 있음일 때 노출한다.
@@ -147,22 +147,40 @@ function delay(seconds, signal) {
   });
 }
 
-async function beginTransfer(url, task, accept) {
+// 처음 만드는 PDF는 서버 상한(900초)까지 걸릴 수 있고, 그동안 요청은 헤더도 받지 못한다. 요청
+// 하나의 제한을 넘겨도 빌드는 서버에서 계속되므로 오류로 끝내지 않고 이 시간까지 다시 묻는다.
+const PDF_BUILD_WAIT_MS = 900000;
+
+async function beginTransfer(url, task, accept, buildWaitMs = 0) {
+  const startedAt = Date.now();
+  const elapsed = () => Date.now() - startedAt;
+  let slowBuild = false; // 요청 하나의 제한을 넘긴 빌드가 서버에서 돌고 있다
   for (let attempt = 0; ; attempt += 1) {
-    const res = await fetch(url, {
-      headers: { Accept: accept }, signal: requestSignal(ARTIFACT_TIMEOUT_MS, task.controller.signal),
-    });
-    const wait = pdfRetryDelay(res.status, res.headers.get('Retry-After'), attempt);
+    let res;
+    try {
+      res = await fetchIdle(url, { headers: { Accept: accept } }, {
+        timeoutMs: ARTIFACT_TIMEOUT_MS, idleMs: BODY_IDLE_TIMEOUT_MS, signal: task.controller.signal,
+      });
+    } catch (error) {
+      if (error?.name !== 'TimeoutError' || task.controller.signal.aborted
+          || elapsed() >= buildWaitMs) throw error;
+      slowBuild = true;
+      task.label = `PDF 만드는 중… ${Math.floor(elapsed() / 60000)}분째`;
+      syncDownloads();
+      continue;
+    }
+    const waiting = slowBuild && elapsed() < buildWaitMs;
+    const wait = pdfRetryDelay(res.status, res.headers.get('Retry-After'), waiting ? 0 : attempt);
     if (!wait) {
       if (res.ok) return res;
       let detail = '';
       try { detail = (await res.json()).detail || ''; } catch (_) { /* plain HTTP error */ }
       throw new Error(detail || `다운로드 실패 (${res.status})`);
     }
-    task.label = `대기 중… ${wait}초 후 재시도 (${attempt + 1}/${PDF_RETRY_MAX})`;
+    if (!waiting) task.label = `대기 중… ${wait}초 후 재시도 (${attempt + 1}/${PDF_RETRY_MAX})`;
     syncDownloads();
     await delay(wait, task.controller.signal);
-    task.label = '';
+    task.label = waiting ? `PDF 만드는 중… ${Math.floor(elapsed() / 60000)}분째` : '';
     syncDownloads();
   }
 }
@@ -170,7 +188,8 @@ async function beginTransfer(url, task, accept) {
 function showTransferError(error, task) {
   const canceled = task.controller.signal.aborted;
   const message = canceled ? '다운로드를 취소했습니다.'
-    : error?.name === 'TimeoutError' ? '다운로드 응답 시간이 초과되었습니다. 다시 시도하세요.'
+    : ['TimeoutError', 'AbortError'].includes(error?.name) ? '다운로드 응답 시간이 초과되었습니다. 다시 시도하세요.'
+    : error instanceof TypeError ? '연결이 끊겨 다운로드하지 못했습니다. 다시 시도하세요.' // fetch의 영어 네트워크 오류
     : error?.message || '다운로드에 실패했습니다. 다시 시도하세요.';
   showToast(message, canceled ? 'warn' : 'error');
 }
@@ -199,25 +218,6 @@ export async function downloadArtifact(ev) {
   }
 }
 
-// Content-Length가 있으면 퍼센트를, 없으면 받은 MB를 보여 준다. 진행 표시가
-// 없으면 사용자는 "버튼이 고장났다"고 느낀다 — 빌드가 도는 동안에는 첫 바이트
-// 자체가 늦으므로, 바이트가 오기 전에도 '준비 중' 문구가 떠 있어야 한다.
-async function readWithProgress(res, onProgress) {
-  const total = Number(res.headers.get('Content-Length')) || 0;
-  if (!res.body || !res.body.getReader) return res.blob();
-  const reader = res.body.getReader();
-  const chunks = [];
-  let received = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    received += value.length;
-    onProgress(received, total);
-  }
-  return new Blob(chunks, { type: res.headers.get('Content-Type') || 'application/pdf' });
-}
-
 export async function downloadPdfWithReport(ev) {
   ev.preventDefault();
   // 뷰어의 버튼도 같은 핸들러를 쓴다 — 눌린 쪽에 진행 표시를 달아야 한다.
@@ -230,11 +230,15 @@ export async function downloadPdfWithReport(ev) {
   transfers.set(url, task);
   syncDownloads();
   try {
-    const res = await beginTransfer(url, task, 'application/pdf');
-    const blob = await readWithProgress(res, (received, total) => {
+    const res = await beginTransfer(url, task, 'application/pdf', PDF_BUILD_WAIT_MS);
+    // Content-Length가 있으면 퍼센트를, 없으면 받은 MB를 보여 준다. 진행 표시가
+    // 없으면 사용자는 "버튼이 고장났다"고 느낀다 — 빌드가 도는 동안에는 첫 바이트
+    // 자체가 늦으므로, 바이트가 오기 전에도 '준비 중' 문구가 떠 있어야 한다.
+    const total = Number(res.headers.get('Content-Length')) || 0;
+    const blob = await res.blob((received) => {
       task.label = pdfProgressLabel(received, total);
       if (currentUrl(anchor) === url) syncDownloads();
-    });
+    }, 'application/pdf');
     if (!blob.size || !String(blob.type || '').includes('pdf')) {
       throw new Error('서버가 올바른 PDF를 반환하지 않았습니다.');
     }

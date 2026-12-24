@@ -1696,12 +1696,16 @@ def test_lines_read_differently_stay_and_are_reported(tmp_path):
     ]
 
 
-def test_lines_next_to_a_scan_stay_and_are_reported(tmp_path):
+@pytest.mark.parametrize("words", [8, 1])
+def test_lines_next_to_a_scan_stay_and_are_reported(tmp_path, words):
     """원본 글자가 없는 쪽에서는 그 쪽의 글이 아니라고 말할 수 없다."""
-    late = {2: _lines(2) + _lines(3)[:7], 3: _lines(3)[7:]}
-    job, _engine, held = _misplaced(tmp_path, late, scanned={2})
+    third = _lines(3)
+    third[1:7] = [" ".join(line.split()[:words]) for line in third[1:7]]
+    third[0] = "Part 3"
+    late = {2: _lines(2) + third[:7], 3: third[7:12]}
+    job, _engine, held = _misplaced(tmp_path, late, pages={3: third}, scanned={2})
 
-    assert held == [_lines(1), late[2], _lines(3), _lines(4)]
+    assert held == [_lines(1), late[2], third, _lines(4)]
     assert any(w.startswith("2페이지: 끝부분에 3페이지의 본문이") for w in job.warnings)
 
 

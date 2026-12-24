@@ -123,6 +123,56 @@ def test_readme_upgrade_section_names_values_that_now_stop_the_start(monkeypatch
                 Settings.from_env()
 
 
+def _clamped(key: str, value: str, monkeypatch) -> float | None:
+    """범위 밖 값으로 기동한 뒤 실제로 쓰이는 값. 번역만 막히면 None."""
+    from app.translate import TranslateConfig, TranslateError
+
+    with monkeypatch.context() as env:
+        env.setenv("OPENAI_BASE_URL", "http://127.0.0.1:1/v1")
+        env.setenv("OPENAI_MODEL", "m")
+        env.setenv(key, value)
+        settings = Settings.from_env()
+        try:
+            translate = TranslateConfig.from_env()
+        except TranslateError:
+            return None
+    return {
+        "TRANSLATE_CONCURRENCY": translate.concurrency,
+        "TRANSLATE_GLOBAL_CONCURRENCY": settings.translate_global_concurrency,
+        "TRANSLATE_TIMEOUT_S": translate.timeout_s,
+        "TRANSLATE_MAX_RETRIES": translate.max_retries,
+        "OCR_SIDECAR_MAX_RESPONSE_MB": settings.sidecar_max_response_mb,
+        "OCR_SIDECAR_MODEL_WAIT_S": settings.sidecar_model_wait_s,
+    }[key]
+
+
+def test_docs_name_the_numbers_that_do_not_stop_the_start(monkeypatch):
+    """'범위 밖 숫자는 기동이 실패한다'만 적으면, 정상 기동을 값이 적용된 증거로 읽는다."""
+    changelog = next(line for line in _section(_read("CHANGELOG.md"), "## Unreleased").splitlines()
+                     if line.startswith("- Out-of-range numeric settings"))
+    architecture = _section(_read("docs/ARCHITECTURE.md"), "## 7. 환경변수")
+    validation = architecture[architecture.index("- **기동 시 검증**"):]
+    validation = validation[:validation.index("\n- **", 1)]
+    for key, value, used in (
+        ("TRANSLATE_CONCURRENCY", "99", 8), ("TRANSLATE_CONCURRENCY", "0", 1),
+        ("TRANSLATE_GLOBAL_CONCURRENCY", "99", 8), ("TRANSLATE_GLOBAL_CONCURRENCY", "0", 1),
+        ("TRANSLATE_TIMEOUT_S", "-5", 5), ("TRANSLATE_MAX_RETRIES", "-2", 0),
+        ("TRANSLATE_MAX_RESPONSE_MB", "5000", None),
+        ("OCR_SIDECAR_MAX_RESPONSE_MB", "0", 1), ("OCR_SIDECAR_MODEL_WAIT_S", "-1", 0),
+    ):
+        assert _clamped(key, value, monkeypatch) == used, (key, value)
+        assert f"`{key}`" in changelog, f"CHANGELOG: {key}"
+        assert f"`{key}`" in validation, f"ARCHITECTURE §7: {key}"
+
+
+def test_health_example_says_which_jobs_each_counter_holds():
+    """손상된 작업은 quarantined_jobs로 세는데 '삭제 결과가 불확실한 작업'이라고만 적혀 있었다."""
+    health = _section(_read("docs/ARCHITECTURE.md"), "### GET /api/health")
+    quarantined, skipped = health.split('"quarantined_jobs"')[1].split('"skipped_jobs"')
+    assert ".recovery" in quarantined and "meta.json" in quarantined
+    assert "권한·I/O" in skipped
+
+
 def test_readme_upgrade_section_restores_before_leaving_the_new_checkout():
     """백업·복원 명령은 새 체크아웃에만 있다 — v0.1.0으로 옮긴 뒤에는 복원할 수 없다."""
     section = _section(_read("README.md"), _UPGRADE_HEADING)

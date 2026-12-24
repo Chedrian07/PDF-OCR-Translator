@@ -886,3 +886,62 @@ def test_markdown_link_destinations_are_protected():
     restored, missing, dup = unmask(masked.replace("the chapter", "장"), mapping)
     assert not missing and not dup
     assert restored == src.replace("the chapter", "장")
+
+
+# ── URL·참조 토큰의 경계 — 문장 부호와 표 칸을 삼키지 않는다 ─────────────────
+
+@pytest.mark.parametrize(("text", "token", "masked_tail"), [
+    ("The code is at https://github.com/foo/bar.", "https://github.com/foo/bar", "."),
+    ("Our code (https://github.com/foo/bar) is public.", "https://github.com/foo/bar", ") is public."),
+    ("See (https://a.b/c).", "https://a.b/c", ")."),
+    ("Read https://en.wikipedia.org/wiki/Foo_(bar), then stop.",
+     "https://en.wikipedia.org/wiki/Foo_(bar)", ", then stop."),
+    ("(see https://en.wikipedia.org/wiki/Foo_(bar))",
+     "https://en.wikipedia.org/wiki/Foo_(bar)", ")"),
+    ("Is it https://a.b/?q=1&r=2?", "https://a.b/?q=1&r=2", "?"),
+    ("**https://a.b/c**: the site", "https://a.b/c", "**: the site"),
+    ('He wrote "https://a.b/c" there.', "https://a.b/c", '" there.'),
+    ("He wrote 'https://a.b/c' there.", "https://a.b/c", "' there."),
+    ("See https://a.b/Bell's_theorem now", "https://a.b/Bell's_theorem", " now"),
+    ("DOI 10.1145/3292500.3330701, accessed today", "10.1145/3292500.3330701", ", accessed today"),
+    ("Contact first.last@uni-x.edu.", "first.last@uni-x.edu", "."),
+])
+def test_URL_토큰은_뒤따르는_문장_부호를_삼키지_않는다(text, token, masked_tail):
+    masked, mapping = mask(text)
+    assert list(mapping.values()) == [token]
+    assert masked.endswith("/>" + masked_tail)
+    assert unmask(masked, mapping, masked) == (text, [], [])
+
+
+def test_URL_다음_표_칸은_번역_대상으로_남는다():
+    masked, mapping = mask("<td>https://foo.com/x</td><td>Description of the dataset</td>")
+    assert "https://foo.com/x" in mapping.values()
+    assert "Description of the dataset" in masked
+
+    masked, mapping = mask("|https://foo.com/x|Description of the dataset|")
+    assert list(mapping.values()) == ["https://foo.com/x"]
+    assert masked.endswith("|Description of the dataset|")
+
+
+def test_꺾쇠로_감싼_URL은_한_토큰이다():
+    masked, mapping = mask("Visit <https://a.b/c>.")
+    assert list(mapping.values()) == ["<https://a.b/c>"]
+    assert masked.startswith("Visit <u1 ") and masked.endswith("/>.")
+
+
+@pytest.mark.parametrize(("text", "token"), [
+    ("The loss drops (see Figure 2) early.", "Figure 2"),
+    ("As in (Eq. 3.1), it holds.", "Eq. 3.1"),
+    ("Eq. (4) holds.", "Eq. (4)"),
+    ("Section 3 explains it.", "Section 3"),
+])
+def test_숫자_참조는_짝_없는_닫는_괄호를_삼키지_않는다(text, token):
+    masked, mapping = mask(text)
+    assert list(mapping.values()) == [token]
+    assert unmask(masked, mapping, masked) == (text, [], [])
+
+
+def test_영향_없는_참조의_마스킹은_그대로다():
+    """마스킹문은 캐시 키 재료다 — 닫는 괄호를 삼키던 경우만 바뀌어야 한다."""
+    assert mask("Eq. (3a) holds.")[0] == '<f1 v="Eq. (3"/>a) holds.'
+    assert mask("See Fig. 2 and Table (3).")[0] == 'See <f1 v="Fig. 2"/> and <f2 v="Table (3)"/>.'

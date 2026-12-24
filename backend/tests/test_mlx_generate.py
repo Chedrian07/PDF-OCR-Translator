@@ -2,8 +2,8 @@
 
 torch 경로와 같은 의미: EOS는 출력에 포함하고 멈춘다, max_length는 프롬프트+생성 총
 길이 상한이며 거기서 끊기면 hit_max_length, should_stop은 토큰마다 확인한다, ngram
-금지는 프롬프트+생성 시퀀스 기준이다. async_eval 파이프라이닝 때문에 멈출 때 계산이
-버려지는 스텝은 최대 1개여야 하고, 길이 상한을 넘는 스텝은 아예 띄우지 않아야 한다.
+금지는 생성한 토큰만 본다(프롬프트 제외 — v2 torch와 같다). async_eval 파이프라이닝
+때문에 멈출 때 계산이 버려지는 스텝은 최대 1개여야 하고, 길이 상한을 넘는 스텝은 아예 띄우지 않아야 한다.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 from app.native_ops import banned_ngram_tokens_py
-from app.vendor.unlimited_ocr_mlx import mlx_status
+from mlx_support import mlx_status
 
 _OK, _WHY = mlx_status()
 if not _OK:
@@ -139,21 +139,20 @@ def test_callback_errors_propagate():
 
 
 @pytest.mark.parametrize("n,w", [(2, 8), (3, 6), (2, 0)])
-def test_ngram_bans_follow_reference_over_prompt_and_generated(n, w):
+def test_ngram_bans_follow_reference_over_generated_tokens_only(n, w):
     preference = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1]
-    prompt = [0, 2, 3, 2, 4, 9, 2, 5]
+    # 프롬프트까지 세면 첫 토큰부터 2가 금지되는 프롬프트 — 세지 않아야 2로 시작한다
+    prompt = [0, 3, 9, 2, 2, 2]
+    assert 2 in banned_ngram_tokens_py(prompt, n, w or 10**9)
     new = 24
     res = generate(
         FakeModel(ScriptedLM(preference=preference)), _inputs(prompt),
         max_length=len(prompt) + new, eos_token_id=99, no_repeat_ngram_size=n, ngram_window=w,
     )
-    seq = list(prompt)
     expected = []
     for _ in range(new):
-        banned = set(banned_ngram_tokens_py(seq, n, w if w > 0 else 10**9))
-        tok = next(t for t in preference if t not in banned)
-        expected.append(tok)
-        seq.append(tok)
+        banned = set(banned_ngram_tokens_py(expected, n, w or 10**9))
+        expected.append(next(t for t in preference if t not in banned))
     assert res.token_ids == expected
     assert len(set(expected)) > 1  # 금지가 실제로 선택을 바꿨다
 

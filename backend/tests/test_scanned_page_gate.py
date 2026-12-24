@@ -300,6 +300,19 @@ def test_rereads_stop_when_three_scan_pages_do_not_improve(tmp_path):
     assert not any("측정 한계" in m for m in job.warnings + job.notices)
 
 
+def test_a_reread_with_unreadable_coordinates_is_not_adopted(tmp_path, monkeypatch):
+    def broken(raw):
+        raise ValueError("기형 grounding")
+
+    monkeypatch.setattr(runner_mod, "parse_page_blocks", broken)
+    engine = ScanEngine({2: 6})
+    job, events = _run(tmp_path, engine, _scan_pdf(4))
+
+    assert engine.single_calls == [2]
+    assert len(job.warnings) == 1 and "개선되지 않아 원래 결과 유지" in job.warnings[0]
+    _assert_live_view_has_every_page(events, 4, [True, False, True, True])
+
+
 def test_a_disabled_gate_leaves_scans_alone(tmp_path):
     engine = ScanEngine({2: 6})
     job, _events = _run(tmp_path, engine, _scan_pdf(3), ocr_fidelity_threshold=0.0)

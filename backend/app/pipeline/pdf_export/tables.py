@@ -1,6 +1,7 @@
 """HTML 표 파싱과 원문 PDF 위 셀 격자 복원."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from html.parser import HTMLParser
 from statistics import median
 
@@ -8,7 +9,7 @@ from ..pdf import quiet_fitz
 from .constants import _MAX_TABLE_CELLS, _MIN_FONT_PT, _TABLE_RULE_TEXT_GAP_PT
 from .geometry import _rect_horizontal_overlap
 from .models import _RawTableCell, _SourceSpan, _TableCell
-from .spans import _source_span_records, _span_redaction_band
+from .spans import _ownership_text, _source_span_records, _span_redaction_band
 from .text import _plain_text
 
 
@@ -123,8 +124,14 @@ def _table_matrix(content: str) -> list[list[str]] | None:
     return matrix
 
 
-def _grid_boundaries(centers: list[list[float]], lo: float, hi: float) -> list[float]:
-    """행/열별 관측 중심값을 경계로 변환. 관측이 비면 균등 분할 폴백."""
+def _grid_boundaries(
+    centers: list[list[float]], lo: float, hi: float, *, rules=(), extents=(),
+) -> list[float]:
+    """행/열별 관측 중심값을 경계로 변환. 관측이 비면 균등 분할 폴백.
+
+    경계는 이웃한 중심의 가운데다. `rules`(괘선 위치)와 `extents`(행/열별 관측 글자의 `(시작, 끝)`)를
+    주면 두 중심 사이의 괘선이, 없으면 두 열의 글자 사이 빈 자리의 가운데가 경계다.
+    """
     n = len(centers)
     values: list[float] = []
     for i, samples in enumerate(centers):
@@ -132,7 +139,20 @@ def _grid_boundaries(centers: list[list[float]], lo: float, hi: float) -> list[f
     # OCR/search 오차로 순서가 뒤집히면 안전한 균등 격자로 폴백한다.
     if any(values[i] >= values[i + 1] for i in range(n - 1)):
         values = [lo + (i + 0.5) * (hi - lo) / n for i in range(n)]
-    return [lo] + [(values[i] + values[i + 1]) / 2 for i in range(n - 1)] + [hi]
+
+    def edge(i: int) -> float:
+        middle = (values[i] + values[i + 1]) / 2
+        between = [rule for rule in rules if values[i] < rule < values[i + 1]]
+        if between:
+            return min(between, key=lambda rule: abs(rule - middle))
+        if extents and extents[i] and extents[i + 1]:
+            end = max(high for _low, high in extents[i])
+            start = min(low for low, _high in extents[i + 1])
+            if end < start:
+                return (end + start) / 2
+        return middle
+
+    return [lo] + [edge(i) for i in range(n - 1)] + [hi]
 
 
 def _drawing_horizontal_segments(drawing: dict) -> list[tuple[float, float, float, float]]:
@@ -149,6 +169,168 @@ def _drawing_horizontal_segments(drawing: dict) -> list[tuple[float, float, floa
         y = (float(start.y) + float(end.y)) / 2
         segments.append((x0, x1, y, width))
     return segments
+
+
+# 이보다 얇은 사각형은 채운 괘선이다(Word·Chrome은 괘선을 선이 아니라 사각형으로 그린다).
+_RULE_MAX_THICKNESS_PT = 2.0
+# 이만큼 안에 나란한 선은 괘선 하나다(겹선, 셀마다 따로 그린 테두리).
+_RULE_MERGE_PT = 2.5
+# 괘선은 평균 행 높이·열 폭의 이 비율보다 길다 — 셀 안의 작은 상자·밑줄은 셀을 나누지 않는다.
+_RULE_MIN_CELL_FRACTION = 0.6
+# OCR 표 상자가 바깥 괘선에서 벗어나는 거리.
+_RULE_BOX_SLACK_PT = 6.0
+
+
+def _drawing_rules(drawing: dict) -> list[tuple[bool, float, float, float]]:
+    """벡터 도형 하나의 가로·세로 선분 `(세로인가, 위치, 시작, 끝)` — 가는 사각형과 상자의 네 변도 선이다."""
+    out: list[tuple[bool, float, float, float]] = []
+    for item in drawing.get("items", ()):
+        if item[0] == "l":
+            start, end = item[1], item[2]
+            width, height = abs(start.x - end.x), abs(start.y - end.y)
+            if min(width, height) <= 0.5 < max(width, height):
+                vertical = height > width
+                low, high = sorted((start.y, end.y) if vertical else (start.x, end.x))
+                middle = (start.x + end.x) / 2 if vertical else (start.y + end.y) / 2
+                out.append((vertical, middle, low, high))
+        elif item[0] == "re":
+            rect = item[1]
+            if rect.width <= _RULE_MAX_THICKNESS_PT < rect.height:
+                out.append((True, (rect.x0 + rect.x1) / 2, rect.y0, rect.y1))
+            elif rect.height <= _RULE_MAX_THICKNESS_PT < rect.width:
+                out.append((False, (rect.y0 + rect.y1) / 2, rect.x0, rect.x1))
+            elif "s" in str(drawing.get("type") or ""):
+                out.extend((True, x, rect.y0, rect.y1) for x in (rect.x0, rect.x1))
+                out.extend((False, y, rect.x0, rect.x1) for y in (rect.y0, rect.y1))
+    return out
+
+
+@dataclass(frozen=True)
+class _TableRules:
+    """표를 나누는 괘선 — 선마다 `(위치, [(시작, 끝), …])`. 병합 셀을 지나지 않는 선은 끊겨 있다."""
+
+    columns: tuple
+    rows: tuple
+
+    def crossed_by(self, ink) -> bool:
+        """글자 상자가 괘선에 걸쳤는가. 글자 상자의 위아래에는 빈 자리가 있어 가운데만 본다."""
+        margin = ink.height * 0.3
+        return any(
+            ink.x0 + 0.5 < x < ink.x1 - 0.5
+            and any(low < ink.y1 - margin and high > ink.y0 + margin for low, high in pieces)
+            for x, pieces in self.columns
+        ) or any(
+            ink.y0 + margin < y < ink.y1 - margin
+            and any(low < ink.x1 - 0.5 and high > ink.x0 + 0.5 for low, high in pieces)
+            for y, pieces in self.rows
+        )
+
+
+def _table_rules(segments, table_rect, rows: int, cols: int) -> _TableRules:
+    """페이지의 선분(`_drawing_rules`)에서 이 표의 셀을 나누는 괘선을 고른다."""
+    zone = table_rect + (
+        -_RULE_BOX_SLACK_PT, -_RULE_BOX_SLACK_PT, _RULE_BOX_SLACK_PT, _RULE_BOX_SLACK_PT,
+    )
+
+    def lines(vertical: bool, near, far, start, end, least: float) -> tuple:
+        found: list[tuple[list[float], list[list[float]]]] = []
+        for _kind, position, low, high in sorted(
+            segment for segment in segments
+            if segment[0] == vertical and near <= segment[1] <= far
+            and min(segment[3], end) > max(segment[2], start)
+        ):
+            if not found or position - found[-1][0][-1] > _RULE_MERGE_PT:
+                found.append(([], []))
+            found[-1][0].append(position)
+            found[-1][1].append([max(low, start), min(high, end)])
+        out = []
+        for positions, pieces in found:
+            joined: list[list[float]] = []
+            for low, high in sorted(pieces):
+                if joined and low <= joined[-1][1] + _RULE_MERGE_PT:
+                    joined[-1][1] = max(joined[-1][1], high)
+                else:
+                    joined.append([low, high])
+            if max(high - low for low, high in joined) >= least:
+                out.append(((positions[0] + positions[-1]) / 2, tuple(map(tuple, joined))))
+        return tuple(out)
+
+    return _TableRules(
+        lines(True, zone.x0, zone.x1, zone.y0, zone.y1,
+              table_rect.height / rows * _RULE_MIN_CELL_FRACTION),
+        lines(False, zone.y0, zone.y1, zone.x0, zone.x1,
+              table_rect.width / cols * _RULE_MIN_CELL_FRACTION),
+    )
+
+
+def _ruled_boundaries(lines, count: int, centers, low: float, high: float) -> list[float] | None:
+    """괘선 위치로 정한 행·열 `count`개의 경계. 괘선 수가 맞지 않으면 None.
+
+    `centers`는 표 안 글자의 중심, `low`·`high`는 바깥 괘선이 없을 때의 가장자리다.
+    """
+    if not centers:
+        return None
+    positions = [position for position, _pieces in lines]
+    first, last = min(centers), max(centers)
+    inner = [position for position in positions if first < position < last]
+    if len(inner) == count - 1:
+        return [
+            max((position for position in positions if position <= first), default=min(low, first)),
+            *inner,
+            min((position for position in positions if position >= last), default=max(high, last)),
+        ]
+    # 가장자리 열·행이 통째로 비었으면 글자가 한쪽에만 있는 괘선도 안쪽 경계다.
+    if len(positions) == count + 1 and positions[0] < first and last < positions[-1]:
+        return positions
+    return None
+
+
+def _ruled_cell_rects(
+    page, table_rect, cells: list[_TableCell], rows: int, cols: int, rules: _TableRules,
+    records: list[_SourceSpan], *, cache: dict | None = None,
+) -> list[object] | None:
+    """벡터 괘선에 맞춘 셀 사각형. 셀에 제 글자가 없으면 괘선이 표와 맞지 않는 것이라 None."""
+    if page.rotation:
+        return None                          # HTML의 행·열은 화면의 가로·세로다
+    centers = [
+        (span.rect.tl + span.rect.br) / 2 for span in records
+        if span.visible and table_rect.contains((span.rect.tl + span.rect.br) / 2)
+    ]
+    xs = _ruled_boundaries(
+        rules.columns, cols, [center.x for center in centers], table_rect.x0, table_rect.x1,
+    )
+    ys = _ruled_boundaries(
+        rules.rows, rows, [center.y for center in centers], table_rect.y0, table_rect.y1,
+    )
+    rects, _trusted = _table_cell_rects(
+        page, table_rect, cells, rows, cols, cache=cache, rules=rules, bounds=(xs, ys),
+    )
+    filled = matched = 0
+    for cell, rect in zip(cells, rects):
+        text = _ownership_text(cell.text)
+        if not text:
+            continue
+        inside = _ownership_text("".join(span.text for span in _spans_in(rect, records)))
+        if not inside:
+            return None
+        filled += 1
+        matched += text in inside or inside in text
+    return rects if matched * 2 >= filled else None
+
+
+def _spans_in(rect, records: list[_SourceSpan]) -> list[_SourceSpan]:
+    """중심이 `rect` 안에 있는 span."""
+    return [span for span in records if rect.contains((span.rect.tl + span.rect.br) / 2)]
+
+
+def _narrow_to_source(rect, spans: list[_SourceSpan], align: int):
+    """셀 사각형을 원문이 시작하던 자리(오른쪽 정렬이면 끝나던 자리)에 맞춘다."""
+    out = +rect
+    if spans and align == 0:
+        out.x0 = max(out.x0, min(span.rect.x0 for span in spans))
+    elif spans and align == 2:
+        out.x1 = min(out.x1, max(span.rect.x1 for span in spans))
+    return rect if out.is_empty else out
 
 
 def _horizontal_table_rules(
@@ -221,6 +403,8 @@ def _table_cell_rects(
     cols: int,
     *,
     cache: dict | None = None,
+    rules: _TableRules | None = None,
+    bounds: tuple[list[float] | None, list[float] | None] = (None, None),
 ) -> tuple[list[object], bool]:
     """원문 셀 검색 중심으로 표 격자를 추정해 `(셀 사각형, 격자 신뢰 여부)`를 낸다.
 
@@ -228,10 +412,13 @@ def _table_cell_rects(
     — 호출부는 그런 표를 교체하지 말고 원문 그대로 보존해야 한다.
 
     `cache`는 한 페이지의 계획 동안 살아 있는 분석 캐시다. 같은 표를 계획 패스마다
-    다시 볼 때 TextPage와 가로 선분 목록을 재사용한다.
+    다시 볼 때 TextPage와 가로 선분 목록을 재사용한다. `rules`를 주면 경계를 괘선에 맞추고,
+    `bounds`는 괘선만으로 이미 정한 (열, 행) 경계다.
     """
     x_centers: list[list[float]] = [[] for _ in range(cols)]
     y_centers: list[list[float]] = [[] for _ in range(rows)]
+    x_extents: list[list[tuple[float, float]]] = [[] for _ in range(cols)]
+    y_extents: list[list[tuple[float, float]]] = [[] for _ in range(rows)]
     fitz = quiet_fitz()
     search_clip = +table_rect
     search_clip += (-2.0, -12.0, 2.0, 12.0)
@@ -259,8 +446,10 @@ def _table_cell_rects(
         observed.append(hit)
         if cell.colspan == 1:
             x_centers[cell.col].append((hit.x0 + hit.x1) / 2)
+            x_extents[cell.col].append((hit.x0, hit.x1))
         if cell.rowspan == 1:
             y_centers[cell.row].append((hit.y0 + hit.y1) / 2)
+            y_extents[cell.row].append((hit.y0, hit.y1))
     grid_x0 = min([table_rect.x0] + [hit.x0 - 2.0 for hit in observed])
     grid_x1 = max([table_rect.x1] + [hit.x1 + 2.0 for hit in observed])
     grid_y0 = min([table_rect.y0] + [hit.y0 - 1.0 for hit in observed])
@@ -283,8 +472,13 @@ def _table_cell_rects(
     grid_trusted = not has_source_text or (
         len(observed) * 2 >= sum(1 for cell in original if cell.text)
     )
-    xs = _grid_boundaries(x_centers, grid_x0, grid_x1)
-    ys = _grid_boundaries(y_centers, grid_y0, grid_y1)
+    if rules is None:
+        xs = _grid_boundaries(x_centers, grid_x0, grid_x1)
+        ys = _grid_boundaries(y_centers, grid_y0, grid_y1)
+    else:
+        columns, lines = ([position for position, _pieces in axis] for axis in (rules.columns, rules.rows))
+        xs = bounds[0] or _grid_boundaries(x_centers, grid_x0, grid_x1, rules=columns, extents=x_extents)
+        ys = bounds[1] or _grid_boundaries(y_centers, grid_y0, grid_y1, rules=lines, extents=y_extents)
     horizontal_rules = _horizontal_table_rules(
         page, table_rect, cache.get("horizontal_segments") if cache is not None else None,
     )

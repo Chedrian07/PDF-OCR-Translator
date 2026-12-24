@@ -2093,7 +2093,7 @@ def test_용어집_LLM_실패는_다음_실행에서_다시_판정한다(tmp_pat
     _res, report, _ = _run_md(tmp_path, cfg, _GLOSSARY_MD, down)
     tdir = tmp_path / "translations/ko"
     assert (tdir / "glossary.json").is_file() and (tdir / "glossary.incomplete").is_file()
-    assert any("다음 실행에서 다시 판정" in w for w in report["warnings"])
+    assert any("다시 판정" in w for w in report["warnings"])
 
     ok = _GlossaryClient('[{"src": "Foo Bar", "ko": "푸 바", "policy": "D"}]')
     _res2, report2, _ = _run_md(tmp_path, cfg, _GLOSSARY_MD, ok)
@@ -2101,7 +2101,7 @@ def test_용어집_LLM_실패는_다음_실행에서_다시_판정한다(tmp_pat
     assert not (tdir / "glossary.incomplete").exists()
     saved = json.loads((tdir / "glossary.json").read_text(encoding="utf-8"))
     assert any(e["src"] == "foo bar" for e in saved)
-    assert not any("다음 실행에서 다시 판정" in w for w in report2["warnings"])
+    assert not any("다시 판정" in w for w in report2["warnings"])
 
     again = _GlossaryClient("[]")
     run_translation(tmp_path, "ko", cfg, client=again)

@@ -276,3 +276,50 @@ test('연결 실패 배지도 반복 조회마다 다시 쓰지 않고, 회복�
   renderHealth({ model_loaded: true, device: 'cpu' });
   assert.deepEqual(badges(), ['baidu/Unlimited-OCR-2', 'CPU']);
 });
+
+/* ---------------- 저장 공간·격리된 작업 ---------------- */
+
+const GB = 1024 ** 3;
+const MB = 1024 ** 2;
+const badge = (key) => el.healthBadges.children.find((node) => node.dataset.badge === key);
+const lowDisk = (free) => ({
+  model_loaded: true, worker_alive: true, device: 'cpu',
+  storage: { free_bytes: free, total_bytes: 100 * GB, min_free_bytes: GB, low: true },
+});
+
+test('저장 공간이 부족하면 남은 용량과 할 일을 알린다', (t) => {
+  setup(t, [{}]);
+  renderHealth(lowDisk(812 * MB));
+  assert.equal(badge('storage').textContent, '저장 공간 부족 · 800 MB 남음');
+  assert.ok(badge('storage').classList.contains('badge-warn'));
+  assert.match(badge('storage').getAttribute('title'), /812 MB.*오래된 작업을 삭제/s);
+  const node = badge('storage');
+  renderHealth(lowDisk(805 * MB)); // 조금씩 줄 때마다 다시 읽히지 않는다 — 정확한 값은 툴팁에만
+  assert.ok(badge('storage') === node);
+  assert.match(node.getAttribute('title'), /805 MB/);
+  renderHealth(lowDisk(40 * MB));
+  assert.equal(badge('storage').textContent, '저장 공간 부족 · 100 MB 미만 남음');
+  renderHealth(lowDisk(1.96 * GB));
+  assert.equal(badge('storage').textContent, '저장 공간 부족 · 1.9 GB 남음');
+});
+
+test('저장 공간이 넉넉하거나 서버가 알려 주지 않으면 배지를 만들지 않는다', (t) => {
+  setup(t, [{}]);
+  for (const storage of [undefined, null, 'low', { low: false, free_bytes: 5 }, { low: 'true' }]) {
+    renderHealth({ model_loaded: true, device: 'cpu', storage });
+    assert.equal(badge('storage'), undefined);
+  }
+  renderHealth({ model_loaded: true, device: 'cpu', storage: { low: true } }); // 용량을 모르면 상태만
+  assert.equal(badge('storage').textContent, '저장 공간 부족');
+});
+
+test('격리된 작업이 있으면 개수와 뜻을 알린다', (t) => {
+  setup(t, [{}]);
+  renderHealth({ model_loaded: true, device: 'cpu', quarantined_jobs: 2 });
+  assert.equal(badge('quarantine').textContent, '읽을 수 없는 작업 2개');
+  assert.match(badge('quarantine').getAttribute('title'), /목록에 보이지 않/);
+  for (const none of [0, undefined, null, -1, '3']) {
+    renderHealth({ model_loaded: true, device: 'cpu', quarantined_jobs: none });
+    assert.equal(badge('quarantine'), undefined);
+  }
+});

@@ -1,5 +1,7 @@
-import { ICON, READER_NOTES_MAX, readerNotesKey } from './constants.js';
-import { addReaderNote, readerNoteLabel, readerNotesMarkdown, removeReaderNote } from './core.js';
+import { ICON, READER_NOTE_MAX_CHARS, READER_NOTES_MAX, readerNotesKey } from './constants.js';
+import {
+  addReaderNote, answerNoteText, readerNoteKindLabel, readerNoteLabel, readerNotesMarkdown, removeReaderNote,
+} from './core.js';
 import { el, state } from './state.js';
 import { copyTextToClipboard, downloadTextFile, h, showToast } from './ui.js';
 import { loadReaderNotes, saveReaderNotes, storeReaderNotes } from './notes.js';
@@ -414,6 +416,17 @@ export function saveReaderCitation() {
   }
 }
 
+// 질문 탭의 문답을 그 페이지의 메모로 남긴다.
+export function saveAnswerNote({ question, answer, page }) {
+  const { text, cut } = answerNoteText(question, answer);
+  const saved = persistReaderNote('answer', page, text, 'orig');
+  if (!saved) return;
+  showNoteSaved(saved.added
+    ? `답변을 메모에 저장했습니다 — 읽기 탭의 [선택 문장 도구]에서 볼 수 있습니다.${
+      cut ? ` 길어서 ${READER_NOTE_MAX_CHARS.toLocaleString('ko-KR')}자까지만 담았습니다.` : ''}`
+    : '이미 저장한 답변입니다.', saved);
+}
+
 // 삭제도 저장소의 최신 목록에서 뺀다 — 이 탭이 들고 있던 사본으로 덮어쓰면 그사이 다른
 // 탭이 저장한 메모까지 지운다(frontend-1). 다른 탭이 이미 지웠으면 화면만 맞춘다.
 export function deleteReaderNote(id) {
@@ -436,7 +449,7 @@ export async function copyReaderNotes() {
   if (!state.readerNotes.length) return;
   const ok = await copyTextToClipboard(readerNotesMarkdown(readerNotesTitle(), state.readerNotes));
   showToast(ok
-    ? `인용·하이라이트 ${state.readerNotes.length}개를 Markdown으로 복사했습니다.`
+    ? `메모 ${state.readerNotes.length}개를 Markdown으로 복사했습니다.`
     : '클립보드 복사에 실패했습니다. (HTTPS가 아닌 접속에서는 브라우저가 복사를 제한할 수 있습니다)',
   ok ? '' : 'error');
 }
@@ -461,9 +474,10 @@ function readerNoteItem(note) {
   del.addEventListener('click', () => deleteReaderNote(note.id));
   return h('li', { class: `reader-note kind-${note.kind}`, 'data-note-id': note.id },
     h('span', { class: 'reader-note-meta' },
-      h('span', { class: 'reader-note-kind', text: note.kind === 'citation' ? '인용' : '하이라이트' }),
+      h('span', { class: 'reader-note-kind', text: readerNoteKindLabel(note.kind) }),
       go,
-      h('span', { class: 'reader-note-lang muted', text: note.lang === 'ko' ? '한국어' : '원문' })),
+      note.kind === 'answer' ? null
+        : h('span', { class: 'reader-note-lang muted', text: note.lang === 'ko' ? '한국어' : '원문' })),
     h('q', { class: 'reader-note-text', text: note.text }),
     del);
 }

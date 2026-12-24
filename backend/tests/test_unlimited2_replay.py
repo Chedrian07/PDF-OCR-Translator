@@ -191,11 +191,8 @@ IncrementalMerger._move_chunk_files = swapped
 """
 
 
-@pytest.mark.parametrize(("swap_boxes", "message"), [
-    (True, "en-mixed · figure_mean_iou: 하한 0.98, 실제 0."),
-    (False, "en-mixed · figures(원본 쪽의 상자 위치와 다른 그림): 기대 2, 실제 0"),
-])
-def test_figures_published_under_another_page_are_reported(run, tmp_path, swap_boxes, message):
+@pytest.mark.parametrize("swap_boxes", [True, False], ids=["files-and-boxes", "files-only"])
+def test_figures_published_under_another_page_are_reported(run, tmp_path, swap_boxes):
     # 파일 수·링크 이름·Markdown은 그대로다 — 병합이 내놓은 상자와 픽셀을 봐야 안다
     path, data = _baseline(tmp_path, "en-mixed")
     before = _rewrite(path, data)
@@ -203,7 +200,9 @@ def test_figures_published_under_another_page_are_reported(run, tmp_path, swap_b
         result = run("en-mixed", mode, str(path),
                      prelude=f"\nSWAP_BOXES = {swap_boxes}{_SWAP_FIGURES}")
         assert result.returncode == 1, result.stdout + result.stderr
-        assert message in result.stdout
+        # 상자까지 바뀌면 크기는 서로 맞고 픽셀만 원본 쪽과 다르다
+        assert "en-mixed · figures(원본 쪽의 상자 위치와 다른 그림): 기대 2, 실제 0" in result.stdout
+        assert ("en-mixed · figure_mean_iou: 하한 0.98, 실제 0." in result.stdout) == swap_boxes
         assert "en-mixed · source_md" not in result.stdout
         assert path.read_text(encoding="utf-8") == before
 

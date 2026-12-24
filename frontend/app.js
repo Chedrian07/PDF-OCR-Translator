@@ -43,13 +43,14 @@ import {
 } from './js/translate.js';
 import { selectionQuestion, submitQaQuestion, updateQaProviderControls } from './js/qa.js';
 import {
-  applyReaderZoom, cancelReaderJump, captureReaderSelection, copyReaderNotes,
+  applyReaderZoom, cancelReaderJump, captureReaderSelection, clearReaderFind, copyReaderNotes,
   downloadPdfWithReport, exportReaderNotes,
-  highlightReaderSelection, onReaderNotesStorage, onReaderPaneScroll, onReaderRailScroll,
+  highlightReaderSelection, onReaderFindInput, onReaderFindKey, onReaderNotesStorage,
+  onReaderPaneScroll, onReaderRailScroll,
   onReaderStackError, onReaderStackLoad, onSelectionChange, onSelectionMouse, openReaderQa,
   previewReaderBlock, readerIsActive, readerTotal,
   readerViewportFocus, readerZoomBy, remeasureReaderWithAnchor, renderReaderPage,
-  saveReaderCitation, setReaderActiveBlock, setReaderPage, setReaderSync,
+  saveReaderCitation, setReaderActiveBlock, setReaderPage, setReaderSync, stepReaderFind,
 } from './js/reader.js';
 import { applyViewerPanelState, closeViewer, openViewer } from './js/viewer.js';
 import { setupTabs } from './js/tabs.js';
@@ -223,6 +224,12 @@ function init() {
     remeasureReaderWithAnchor(anchor);
   });
   el.readerSync.addEventListener('click', () => setReaderSync(!state.readerSync));
+  el.readerFindClear.innerHTML = ICON.x;
+  el.readerFindInput.addEventListener('input', onReaderFindInput);
+  el.readerFindInput.addEventListener('keydown', onReaderFindKey);
+  el.readerFindPrev.addEventListener('click', () => stepReaderFind(-1));
+  el.readerFindNext.addEventListener('click', () => stepReaderFind(1));
+  el.readerFindClear.addEventListener('click', () => { clearReaderFind(); el.readerFindInput.focus(); });
   el.readerPagePane.addEventListener('scroll', onReaderPaneScroll, { passive: true });
   el.readerContent.addEventListener('scroll', onReaderRailScroll, { passive: true });
   // 사용자의 직접 조작은 진행 중인 페이지 점프보다 항상 우선한다.

@@ -6,7 +6,7 @@
 #                  (`--profile … down`은 프로필 없는 ocr-cpu까지 지우므로 전체 정리용으로만)
 
 .PHONY: setup setup-mlx setup-metal setup-native dev dev-metal test test-mps \
-	test-mlx-real coverage audit e2e e2e-mock verify-e2e \
+	test-mlx-real coverage audit e2e e2e-mock verify-e2e replay \
 	docker-up docker-down docker-up-ollama docker-pull-model docker-down-ollama \
 	backup restore
 
@@ -73,6 +73,11 @@ e2e:              ## 실서버 스모크 (기동된 백엔드 필요 — README 
 
 e2e-mock:         ## hermetic 브라우저 E2E — mock OpenAI + FakeEngine 백엔드를 직접 띄운다
 	cd frontend && npm ci && npx playwright install chromium && npm run test:e2e-mock
+
+# CI backend 잡과 같은 명령. 한글 폰트가 필요하다(fonts-noto-cjk 또는 PDF_EXPORT_FONT).
+# 기준을 다시 써도 되는 경우는 benchmark_docs/unlimited2/replay/README.md.
+replay:           ## 녹화한 실모델 출력을 제품에 다시 통과시켜 커밋한 기준과 비교 (GPU·네트워크 불필요)
+	cd backend && .venv/bin/python ../scripts/replay_unlimited2.py --check
 
 # 동시에 두 번 돌리려면 작업 디렉터리를 갈라야 한다 — 하네스가 --work에 배타 락을
 # 걸고, 겹치면 종료코드 2로 멈춘다(포트와 달리 작업 디렉터리는 자동으로 안 갈린다):

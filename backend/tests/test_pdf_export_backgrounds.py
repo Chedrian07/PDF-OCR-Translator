@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import math
 
 import pytest
 
@@ -150,6 +151,52 @@ def test_callout_text_stays_in_its_box(tmp_path, paint, color, expected):
     assert any(span["bbox"][1] > 155 for span in spans)
 
 
+def _rounded(page, box, radius, steps, **paint):
+    """브라우저가 인쇄하는 둥근 상자 — 모서리마다 베지어 `steps`개."""
+    def arc(center, start):
+        points = [
+            fitz.Point(
+                center.x + radius * math.cos(math.radians(start + 90 * step / steps)),
+                center.y + radius * math.sin(math.radians(start + 90 * step / steps)),
+            )
+            for step in range(steps + 1)
+        ]
+        handle = 4 / 3 * math.tan(math.radians(90 / steps) / 4)
+        for first, last in zip(points, points[1:]):
+            out, back = first - center, last - center
+            yield (
+                first, first + fitz.Point(-out.y, out.x) * handle,
+                last - fitz.Point(-back.y, back.x) * handle, last,
+            )
+
+    box = fitz.Rect(box)
+    inner = box + (radius, radius, -radius, -radius)
+    shape = page.new_shape()
+    at = fitz.Point(inner.x0, box.y0)
+    for center, start in ((inner.tr, -90), (inner.br, 0), (inner.bl, 90), (inner.tl, 180)):
+        for curve in arc(center, start):
+            if abs(curve[0] - at) > 0.01:
+                shape.draw_line(at, curve[0])
+            shape.draw_bezier(*curve)
+            at = curve[-1]
+    shape.finish(closePath=False, **paint)
+    shape.commit()
+
+
+@pytest.mark.parametrize("radius, steps", [(6, 2), (12, 2), (27.5, 4)])
+def test_stroked_box_with_rounded_corners_keeps_its_text(tmp_path, radius, steps):
+    """모서리를 여러 베지어로 나눈 테두리(브라우저 인쇄본) — 알약 모양까지 상자다."""
+    box = fitz.Rect(55, 100, 540, 155)
+    doc = fitz.open()
+    page = doc.new_page()
+    _rounded(page, box, radius, steps, color=(0, 0, 0), width=0.75)
+    page.insert_textbox((80, 110, 515, 153), EN, fontsize=11)
+    result, exported = _build(tmp_path, doc, [("text", (80, 110, 515, 140), EN, KO)])
+
+    assert (result.replaced, result.kept, result.warnings) == (1, 0, [])
+    _assert_inside(box, _korean_spans(exported[0]))
+
+
 def test_long_translation_shrinks_instead_of_leaving_its_box(tmp_path):
     """상자 아래가 비어 있어도 테두리를 넘어 자라지 않는다 — 글자를 줄여 안에 놓는다."""
     box = fitz.Rect(55, 100, 540, 150)
@@ -276,6 +323,29 @@ def test_paragraph_is_not_pushed_out_by_its_inline_chip(tmp_path):
     assert min(span["bbox"][1] for span in _korean_spans(exported[0])) < 104
 
 
+def test_translucent_chip_on_a_dark_page_does_not_push_its_paragraph(tmp_path):
+    """어두운 쪽 위의 반투명 흰 바탕은 희지 않다 — 그 위의 흰 글자는 읽히던 글자다."""
+    doc = fitz.open()
+    page = doc.new_page()
+    page.draw_rect(page.rect, fill=NAVY, color=None)
+    page.draw_rect((58, 100, 154, 115), fill=(1, 1, 1), color=None, fill_opacity=0.12)
+    page.insert_text((60, 111), "Machine learning", fontsize=11, fontname="hebo", color=(1, 1, 1))
+    page.insert_text((158, 111), "systems require careful evaluation", fontsize=11,
+                     color=(1, 1, 1))
+    page.insert_text((60, 125), "before deployment in production.", fontsize=11, color=(1, 1, 1))
+    source = (
+        "Machine learning systems require careful evaluation before deployment in production."
+    )
+    result, exported = _build(tmp_path, doc, [
+        ("text", (60, 100, 400, 129), source, "기계 학습 시스템은 배포 전에 신중한 평가가 필요하다."),
+    ])
+
+    assert (result.replaced, result.warnings) == (1, [])
+    spans = _korean_spans(exported[0])
+    assert min(span["bbox"][1] for span in spans) < 104
+    assert {span["color"] for span in spans} == {WHITE}
+
+
 def test_shaded_lines_together_make_the_box(tmp_path):
     """줄마다 따로 칠한 문단 음영(워드프로세서) — 흰 글자가 음영 밖 흰 종이로 나가지 않는다."""
     doc = fitz.open()
@@ -330,6 +400,112 @@ def test_white_backing_of_each_word_is_not_a_box(tmp_path):
 
     assert (result.replaced, result.warnings) == (1, [])
     assert min(span["bbox"][1] for span in _korean_spans(exported[0])) < 104
+
+
+@pytest.mark.parametrize("outlined", [False, True])
+def test_block_reaching_out_of_a_dark_box_stays_readable(tmp_path, outlined):
+    """남색 상자의 흰 세 줄과 그 아래 검은 두 줄이 한 블록 — 흰 글자가 흰 종이로 나가지 않는다."""
+    lines = (
+        "Machine learning systems require careful evaluation before deployment in",
+        "production. We measure both accuracy and latency on several held out data",
+        "sets and we report every number that we obtained in these experiments so",
+        "that other groups can repeat the work. The remaining details are given",
+        "in the appendix of this report.",
+    )
+    box = fitz.Rect(55, 100, 540, 141)
+    doc = fitz.open()
+    page = doc.new_page()
+    if outlined:
+        page.draw_rect((55, 100, 540, 200), color=(0, 0, 0))
+    page.draw_rect(box, fill=NAVY, color=None)
+    for number, line in enumerate(lines):
+        page.insert_text((60, 111 + 13 * number), line, fontsize=11,
+                         color=(1, 1, 1) if number < 3 else (0, 0, 0))
+    result, exported = _build(tmp_path, doc, [(
+        "text", (60, 100, 535, 168), " ".join(lines),
+        KO + " 다른 연구진이 작업을 반복할 수 있도록 실험에서 얻은 모든 수치를 보고한다.",
+    )])
+
+    assert (result.replaced, result.kept) == (1, 0)
+    spans = _korean_spans(exported[0])
+    assert spans
+    for span in spans:
+        if span["color"] == WHITE:
+            assert _ink(span) in box
+        else:
+            assert span["color"] == 0 and not _ink(span).intersects(box)
+
+
+def _wedge(page):
+    shape = page.new_shape()
+    shape.draw_polyline([(40, 520), (920, 520), (920, 140), (40, 520)])
+    shape.finish(fill=NAVY, color=None, closePath=True)
+    shape.commit()
+
+
+def test_text_beside_a_dark_wedge_does_not_run_onto_it(tmp_path):
+    """삼각형의 bbox 안이지만 삼각형 밖 흰 종이에 있는 검은 문단 — 길어져도 남색에 닿지 않는다."""
+    doc = fitz.open()
+    page = doc.new_page(width=960, height=540)
+    _wedge(page)
+    page.insert_textbox((60, 250, 430, 345), EN + " " + EN, fontsize=11)
+    result, exported = _build(tmp_path, doc, [
+        ("text", (60, 252, 425, 325), EN + " " + EN, " ".join([KO] * 5)),
+    ])
+
+    assert (result.replaced, result.kept) == (1, 0)
+    spans = _korean_spans(exported[0])
+    assert spans
+    for span in spans:
+        ink = _ink(span)
+        assert ink.y1 <= 520 - (ink.x1 - 40) * 380 / 880, span
+
+
+@pytest.mark.parametrize("rotation", [0, 90, 270])
+def test_light_text_does_not_leave_its_dark_ellipse(tmp_path, rotation):
+    """타원 안의 흰 문단 — bbox 모서리의 흰 종이까지 자라지 않는다."""
+    doc = fitz.open()
+    page = doc.new_page(width=540, height=960) if rotation else doc.new_page(width=960, height=540)
+    page.set_rotation(rotation)
+    back = page.derotation_matrix
+    page.draw_oval((fitz.Rect(100, 100, 700, 300) * back).normalize(), fill=NAVY, color=None)
+    page.insert_textbox(
+        (fitz.Rect(200, 150, 600, 260) * back).normalize(), EN, fontsize=14, color=(1, 1, 1),
+        rotate=rotation,
+    )
+    result, exported = _build(
+        tmp_path, doc, [("text", (200, 150, 590, 208), EN, KO + " " + KO)],
+    )
+
+    assert (result.replaced, result.warnings) == (1, [])
+    page = exported[0]
+    spans = _korean_spans(page)
+    assert spans and {span["color"] for span in spans} == {WHITE}
+    for span in spans:
+        shown = (fitz.Rect(span["bbox"]) * page.rotation_matrix).normalize()
+        shown += (0, 0.1 * span["size"], 0, -0.1 * span["size"])  # 글꼴 상자의 빈 위아래
+        assert all(
+            ((point.x - 400) / 300) ** 2 + ((point.y - 200) / 100) ** 2 <= 1
+            for point in (shown.tl, shown.tr, shown.bl, shown.br)
+        ), shown
+
+
+def test_card_on_a_dark_shape_offers_its_whole_width_and_height(tmp_path):
+    """어두운 타원 위에 덮인 흰 카드의 검은 글자는 카드 안에서 자란다."""
+    card = fitz.Rect(100, 100, 700, 300)
+    doc = fitz.open()
+    page = doc.new_page(width=960, height=540)
+    page.draw_oval((-100, 60, 900, 340), fill=NAVY, color=None)
+    page.draw_rect(card, fill=(1, 1, 1), color=None)
+    page.insert_textbox((120, 120, 680, 290), EN, fontsize=14)
+    result, exported = _build(
+        tmp_path, doc, [("text", (120, 120, 680, 160), EN, " ".join([KO] * 3))],
+    )
+
+    assert (result.replaced, result.warnings) == (1, [])
+    spans = _korean_spans(exported[0])
+    _assert_inside(card, spans)
+    assert min(span["size"] for span in spans) > 13
 
 
 def test_words_in_separate_boxes_are_translated_in_place(tmp_path):
@@ -450,6 +626,32 @@ def test_flattened_header_lines_keep_their_own_colours(tmp_path):
     assert {colors[text] for text in ("읽기", "느린 결과", "빠른 결과")} == {0}
 
 
+def test_white_header_is_translated_when_the_dark_body_is_longer(tmp_path):
+    """평탄화된 표의 글자가 대부분 검은 본문이어도 어두운 머리행이 줄 단위 조판을 막지 않는다."""
+    bar = fitz.Rect(55, 100, 460, 116)
+    doc = fitz.open()
+    page = doc.new_page()
+    page.draw_rect(bar, fill=NAVY, color=None)
+    rows = [("Dataset", "Long Evaluation", "Short Evaluation"),
+            ("Reading", "Slow result", "Fast result"),
+            ("Writing", "Slower result", "Faster result")]
+    korean = [("자료", "긴 평가", "짧은 평가"), ("읽기", "느린 결과", "빠른 결과"),
+              ("쓰기", "더 느린 결과", "더 빠른 결과")]
+    for number, row in enumerate(rows):
+        for x, text in zip((60, 200, 340), row):
+            page.insert_text((x, 111 + 15 * number), text, fontsize=10,
+                             color=(0, 0, 0) if number else (1, 1, 1))
+    result, exported = _build(tmp_path, doc, [(
+        "text", (60, 101, 460, 146),
+        "\n".join("\n".join(row) for row in rows), "\n".join("\n".join(row) for row in korean),
+    )])
+
+    assert result.listing_lines_replaced == 9, result.report()
+    for span in _korean_spans(exported[0]):
+        in_bar = span["text"].strip() in korean[0]
+        assert (span["color"], _ink(span) in bar) == ((WHITE, True) if in_bar else (0, False))
+
+
 def _dark_picture(width=96, height=54) -> bytes:
     pixmap = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, width, height))
     pixmap.set_rect(pixmap.irect, (13, 26, 77))
@@ -491,7 +693,21 @@ def test_hidden_text_layer_does_not_colour_a_scan(tmp_path):
     result, exported = _build(tmp_path, doc, [("text", (60, 108, 535, 140), EN, KO)])
 
     assert (result.replaced, result.raster_blocks_erased) == (1, 1)
-    assert {span["color"] for span in _korean_spans(exported[0])} == {0}
+    # 투명 글자(렌더 모드 3)는 색이 무엇이든 0으로 읽힌다 — 보이는지는 알파가 말한다.
+    assert {(span["color"], span["alpha"]) for span in _korean_spans(exported[0])} == {(0, 255)}
+
+
+def test_hidden_duplicate_layer_does_not_hide_the_translation(tmp_path):
+    """보이는 글자 위에 겹쳐 넣은 투명 레이어(접근성·검색용)는 색도 투명도도 정하지 않는다."""
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_textbox((60, 108, 535, 148), EN, fontsize=11, color=(0, 0, 0.5))
+    page.insert_textbox((60, 108, 535, 148), EN, fontsize=11, color=(0.8, 0, 0), render_mode=3)
+    result, exported = _build(tmp_path, doc, [("text", (60, 108, 535, 140), EN, KO)])
+
+    assert result.replaced == 1
+    spans = _korean_spans(exported[0])
+    assert {(span["color"], span["alpha"]) for span in spans} == {(0x000080, 255)}
 
 
 def test_fraction_bar_goes_but_the_page_fill_stays(tmp_path):

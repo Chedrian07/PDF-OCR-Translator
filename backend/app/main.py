@@ -648,6 +648,10 @@ def _assemble_app(settings: Settings, owner_lock: JobsDirLock) -> FastAPI:
     _answer_unmatched_api_paths(app)
 
     if frontend is not None:
+        # index.html은 스크립트·스타일을 /assets에서 부른다. 0.1.0은 정적 파일을 Cache-Control 없이
+        # 내보내, 그때 받아 둔 브라우저는 새로고침 뒤에도 옛 주소(/app.js·/js/…)를 묻지 않고 옛
+        # 파일로 연다 — 그 버전에 없던 주소라야 반드시 새로 받는다. 옛 주소도 계속 답한다.
+        app.mount("/assets", StaticFiles(directory=frontend), name="frontend-assets")
         app.mount("/", StaticFiles(directory=frontend, html=True), name="frontend")
         logger.info("프론트엔드 서빙: %s", frontend)
     else:

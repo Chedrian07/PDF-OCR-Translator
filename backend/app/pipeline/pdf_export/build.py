@@ -14,6 +14,7 @@ import uuid
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from statistics import median
 
 from ..layout import estimate_font_size_cqw
 from ..pdf import quiet_fitz
@@ -634,7 +635,7 @@ class _BlockBackground:
     bounds: object | None = None  # 원문을 통째로 담은 상자의 안쪽 — 번역문은 이 밖으로 나가지 않는다
     # 제자리 조판(줄마다 제 색·제 자리)에만 배경인 도형. 낱말을 따로 담고 나란히 떨어져 놓인
     # 상자들은 문단으로 흘리면 번역문이 상자 사이를 가로지르거나 빈 상자를 남기고 옮겨 간다.
-    # 블록이 걸쳐 있는 어두운 상자는 흘린 문단의 한 가지 색이 상자 안팎 어느 한쪽에서 사라진다.
+    # 블록이 걸쳐 있는 상자는 안팎의 바탕이 다르면 흘린 문단의 한 가지 색이 한쪽에서 사라진다.
     separate: frozenset = frozenset()
 
 
@@ -807,10 +808,12 @@ def _block_backgrounds(page, ownership: dict, raster_blocks, visuals: _PageVisua
 
     블록의 글자를 (거의) 다 담은 도형은 그 블록의 상자다. 일부만 담은 도형(인라인 코드 바탕,
     줄마다 칠한 문단 음영)도 비켜 갈 것이 아니지만, 번역문의 글자색이 그 위에서도 그 밖에서도
-    읽혀야 한다.
+    읽혀야 한다. 밖의 바탕은 흰 종이일 수도 어두운 쪽이나 사진일 수도 있어 픽셀로 본다.
     """
     if not visuals.panels:
         return {}
+    backdrop = _Backdrop(page)
+    sideways = page.rotation in (90, 270)
     entries = sorted(
         (
             ((span.rect.y0 + span.rect.y1) / 2, index, span)
@@ -844,6 +847,13 @@ def _block_backgrounds(page, ownership: dict, raster_blocks, visuals: _PageVisua
     for index, by_panel in held.items():
         paint = None if index in raster_blocks else _dominant_paint(ownership[index])
         color = (paint or _TextPaint()).color
+
+        def vanishes(region, ink=None, share=_UNREADABLE_SHARE) -> bool:
+            # 래스터 원문은 밝은 덮개 위의 검은 글자라 지금 픽셀과 상관없다.
+            return paint is not None and (
+                backdrop.unreadable_share(region, paint, ink) > share
+            )
+
         behind: set[int] = set()
         separate: set[int] = set()
         boxes, partial = [], []
@@ -864,33 +874,23 @@ def _block_backgrounds(page, ownership: dict, raster_blocks, visuals: _PageVisua
             (p.seqno for p in holders if not p.outline and p.fill is not None and p.shows(color)),
             default=-1,
         )
-        boxes.extend(
-            _room_along_outline(panel, texts[index], page.rotation in (90, 270))
-            for panel in holders
-            if panel.outline and panel.fill is not None and panel.seqno > card
-            and (not panel.shows(color) or _is_light(color))
-        )
-        covered = {id(span): span for _panel, spans in partial for span in spans}
-        obstacles = {number for panel, _spans in partial for number in panel.obstacles}
-        if sum(len(s.text.strip()) for s in covered.values()) < (
-            sizes[index] * _PANEL_OWNER_FRACTION
-        ):
-            outside = _dominant_paint(s for s in texts[index] if id(s) not in covered)
-            if _is_light(color) and outside is not None and not _is_light(outside.color):
-                separate |= obstacles  # 어두운 상자 안의 흰 줄과 상자 밖의 검은 줄이 한 블록이다
-            else:
-                behind |= obstacles   # 문장 속 낱말의 바탕
-        else:
-            visible = [panel for panel, _spans in partial if panel.visible]
-            if _is_row_of_boxes([_shown_rect(panel.rect, display) for panel in visible]):
-                separate |= obstacles
-            else:
-                behind |= obstacles   # 줄마다 따로 칠한 문단 음영
-            if visible:
-                union = +visible[0].inner
-                for panel in visible[1:]:
-                    union.include_rect(panel.inner)
-                boxes.append(union)
+        for panel in holders:
+            if not panel.outline or panel.fill is None or panel.seqno <= card:
+                continue
+            room = _room_along_outline(panel, texts[index], sideways)
+            if not panel.shows(color) or any(
+                vanishes(strip) for strip in _strips_beyond(room, panel.inner, sideways)
+            ):
+                boxes.append(room)
+        if partial:
+            apart, box = _judge_partial_panels(
+                partial, texts[index], vanishes, sideways, display,
+            )
+            (separate if apart else behind).update(
+                number for panel, _spans in partial for number in panel.obstacles
+            )
+            if box is not None:
+                boxes.append(box)
         bounds = None
         if boxes:
             bounds = +boxes[0]
@@ -899,6 +899,69 @@ def _block_backgrounds(page, ownership: dict, raster_blocks, visuals: _PageVisua
         if behind or separate:
             out[index] = _BlockBackground(frozenset(behind), bounds, frozenset(separate))
     return out
+
+
+def _judge_partial_panels(partial, spans, vanishes, sideways: bool, display):
+    """블록의 글자를 일부씩 담은 도형들 — (제자리 조판에만 배경인가, 함께 이룬 상자의 안쪽|None).
+
+    `partial`은 `(도형, 담은 span들)`, `spans`는 블록의 모든 span이다. `vanishes(영역, 그 자리에
+    있는 글자의 색, 비율)`은 블록의 글자색이 그 영역의 바탕에서 읽히지 않는지 답한다.
+    """
+    covered = {id(span) for _panel, held in partial for span in held}
+    outside = [span for span in spans if id(span) not in covered]
+    size = sum(len(span.text.strip()) for span in spans)
+    slack = size - size * _PANEL_OWNER_FRACTION
+    if sum(len(span.text.strip()) for span in outside) > slack:
+        # 어두운 상자 안의 흰 줄과 그 아래 흰 종이의 줄이 한 블록이면 상자의 글자색은 종이에서
+        # 사라진다. 상자 밖에서도 읽히면 문장 속 낱말의 바탕일 뿐이다.
+        lost = sum(len(s.text.strip()) for s in outside if vanishes(s.rect, s.paint))
+        return lost > slack, None
+    line = median(span.size for span in spans)
+    whole = _union_rect(panel.rect for panel, _held in partial)
+    split = any(
+        vanishes(gap)
+        for gap in _gaps_between(whole, [panel.rect for panel, _held in partial], line / 2)
+    )
+    # 흰 바탕은 흰 종이에서는 안 보이지만 어두운 쪽에서는 상자다.
+    around = whole + (-line, -line, line, line)
+    stands_out = split or all(
+        vanishes(strip, share=0.5) for strip in _strips_beyond(whole, around, sideways)
+    )
+    visible = [panel for panel, _held in partial if panel.visible or stands_out]
+    in_row = _is_row_of_boxes([_shown_rect(panel.rect, display) for panel in visible])
+    if not visible or split and not in_row:
+        return split, None
+    return in_row, _union_rect(panel.inner for panel in visible)  # 줄마다 따로 칠한 문단 음영
+
+
+def _union_rect(rects):
+    first, *rest = rects
+    union = +first
+    for rect in rest:
+        union.include_rect(rect)
+    return union
+
+
+def _strips_beyond(room, outer, sideways: bool):
+    """줄이 쌓이는 방향으로 `room` 밖에 남은 `outer`의 띠 — 폭은 `room`과 같다."""
+    along = 0 if sideways else 1
+    for start, end in ((outer[along], room[along]), (room[along + 2], outer[along + 2])):
+        if end > start:
+            strip = +room
+            strip[along], strip[along + 2] = start, end
+            yield strip
+
+
+def _gaps_between(bounds, rects, least: float):
+    """`bounds`를 이루는 상자들을 위아래나 좌우로 끝까지 갈라놓는, `least`보다 넓은 빈 띠."""
+    for along in (0, 1):
+        reach = bounds[along]
+        for rect in sorted(rects, key=lambda item: item[along]):
+            if rect[along] - reach > least:
+                gap = +bounds
+                gap[along], gap[along + 2] = reach, rect[along]
+                yield gap
+            reach = max(reach, rect[along + 2])
 
 
 def _is_row_of_boxes(rects) -> bool:
@@ -933,12 +996,63 @@ def _contrast(first, second) -> float:
     return (high + 0.05) / (low + 0.05)
 
 
-# 이보다 흰 종이와 대비가 낮은 글자색은 어두운 바탕을 전제로 한 색이다.
-_LIGHT_TEXT_CONTRAST = 3.0
+def _reads_on(paint: _TextPaint, under) -> bool:
+    return _contrast(under, [
+        ink * paint.opacity + base * (1 - paint.opacity) for ink, base in zip(paint.color, under)
+    ]) >= _MIN_CONTRAST
 
 
-def _is_light(color) -> bool:
-    return _contrast(color, (1.0, 1.0, 1.0)) < _LIGHT_TEXT_CONTRAST
+# 렌더한 글자 픽셀이 글자색과 채널마다 이만큼 다를 수 있다.
+_INK_TOLERANCE = 0.1
+
+
+class _Backdrop:
+    """글자가 놓일 바탕 — 지금 페이지를 처음 물을 때 한 번 낮은 해상도로 렌더해 픽셀로 본다."""
+
+    def __init__(self, page) -> None:
+        self._page = page
+        self._pixmap = None
+        self._rendered = False
+
+    def unreadable_share(
+        self, region, paint: _TextPaint, ink: _TextPaint | None = None,
+    ) -> float:
+        """`region`에서 이 색의 글자가 읽히지 않는 넓이의 비율. 렌더하지 못했으면 0.
+
+        `ink`는 지금 그 자리에 있는 글자의 색 — 그 색의 픽셀은 바탕이 아니라 그 글자다. 다만
+        절반을 넘으면 글자가 아니라 바탕이 그 색이다(흰 종이 위 흰 글자).
+        """
+        fitz, zoom = quiet_fitz(), _RASTER_SAMPLE_DPI / 72.0
+        if not self._rendered:
+            self._rendered = True
+            try:
+                self._pixmap = self._page.get_pixmap(
+                    matrix=fitz.Matrix(zoom, zoom), colorspace=fitz.csRGB, alpha=False,
+                )
+            except Exception:  # noqa: BLE001 — 확인하지 못하면 원문 색을 믿는다
+                logger.warning("PDF 내보내기: 글자 바탕 렌더 실패 — 원문 색을 그대로 사용")
+        if self._pixmap is None:
+            return 0.0
+        clip = _sample_clip(fitz, self._page, region, zoom)
+        clip &= fitz.IRect(0, 0, self._pixmap.width, self._pixmap.height)
+        if clip.is_empty:
+            return 0.0
+        hidden = total = own = own_hidden = 0
+        for color, count in self._pixmap.color_count(colors=True, clip=clip).items():
+            under = [component / 255 for component in color[:3]]
+            unread = 0 if _reads_on(paint, under) else count
+            if ink is not None and all(
+                abs(base - own_color) <= _INK_TOLERANCE
+                for base, own_color in zip(under, ink.color)
+            ):
+                own += count
+                own_hidden += unread
+            else:
+                total += count
+                hidden += unread
+        if own > total:
+            hidden, total = hidden + own_hidden, total + own
+        return hidden / total
 
 
 # ── 인라인 수식 선 ────────────────────────────────────────────────────────────
@@ -2685,51 +2799,24 @@ def _warn_unerased_raster_sources(ctx: _PageContext, targets, visuals, result) -
 _UNREADABLE_SHARE = 0.2
 
 
-def _readable_targets(fitz, page, targets, raster_blocks) -> list[_Replacement]:
+def _readable_targets(page, targets, raster_blocks) -> list[_Replacement]:
     """놓일 자리의 바탕에서 읽히지 않는 글자색을 검정·흰색 중 잘 읽히는 쪽으로 바꾼다.
 
     원문 색은 원문 자리의 바탕에 맞춘 색이다. 벡터 상자는 번역문을 안에 가두지만, 그라데이션이나
-    사진 위의 흰 글자는 바탕을 벗어날 수 있고 흰 종이 위 흰 글자처럼 원문부터 안 보이던 색도
-    있다. 원문 글리프를 지운 뒤의 페이지를 렌더해 확인한다. 어두운 글자는 원문도 그 자리에서
-    읽히던 색이라 렌더하지 않는다. 래스터 원문은 밝은 덮개 위의 검은 글자다.
+    사진 위의 글자는 바탕을 벗어날 수 있고, 상자에 걸친 블록은 상자 밖으로 옮겨 가며, 흰 종이 위
+    흰 글자처럼 원문부터 안 보이던 색도 있다. 원문 글리프를 지운 뒤의 페이지를 렌더해 확인한다.
+    래스터 원문은 밝은 덮개 위의 검은 글자다.
     """
-    def suspicious(target: _Replacement) -> bool:
-        if target.plan.ink_rect is None or target.block_index in raster_blocks:
-            return False
-        return target.paint is None or _is_light(target.paint.color)
-
-    if not any(suspicious(target) for target in targets):
-        return targets
-    zoom = _RASTER_SAMPLE_DPI / 72.0
-    try:
-        pixmap = page.get_pixmap(
-            matrix=fitz.Matrix(zoom, zoom), colorspace=fitz.csRGB, alpha=False,
-        )
-    except Exception:  # noqa: BLE001 — 확인하지 못하면 원문 색을 믿는다
-        return targets
-    bounds = fitz.IRect(0, 0, pixmap.width, pixmap.height)
+    backdrop = _Backdrop(page)
 
     def readable(target: _Replacement) -> _Replacement:
-        clip = _sample_clip(fitz, page, target.plan.ink_rect, zoom) & bounds
-        if not suspicious(target) or clip.is_empty:
+        if target.plan.ink_rect is None or target.block_index in raster_blocks:
             return target
-        pixels = {
-            tuple(component / 255 for component in color[:3]): count
-            for color, count in pixmap.color_count(colors=True, clip=clip).items()
-        }
-        total = sum(pixels.values())
 
         def unreadable(paint: _TextPaint) -> float:
-            return sum(
-                count for backdrop, count in pixels.items()
-                if _contrast(backdrop, [
-                    ink * paint.opacity + under * (1 - paint.opacity)
-                    for ink, under in zip(paint.color, backdrop)
-                ]) < _MIN_CONTRAST
-            ) / total
+            return backdrop.unreadable_share(target.plan.ink_rect, paint)
 
-        paint = target.paint or _TextPaint()
-        share = unreadable(paint)
+        share = unreadable(target.paint or _TextPaint())
         if share <= _UNREADABLE_SHARE:
             return target
         best = min((_TextPaint(), _TextPaint((1.0, 1.0, 1.0))), key=unreadable)
@@ -3064,7 +3151,7 @@ def _process_page(
         if target.block_index in base_ctx.raster_blocks
         and target.block_index not in uncovered
     })
-    targets = _readable_targets(fitz, page, targets, raster_blocks)
+    targets = _readable_targets(page, targets, raster_blocks)
     _insert_page_targets(page, targets, result)
     _restore_redacted_links(fitz, page, links, targets)
 

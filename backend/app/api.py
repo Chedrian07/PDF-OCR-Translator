@@ -351,10 +351,18 @@ def _state(request: Request):
     return request.app.state
 
 
-def _get_job(request: Request, job_id: str, lang: str | None = None):
+def _get_job(request: Request, job_id: str):
     job = _state(request).store.get(job_id)
     if job is None:
         raise HTTPException(404, "잡을 찾을 수 없습니다")
+    return job
+
+
+def _get_result(request: Request, job_id: str, lang: str | None = None):
+    """결과를 읽는 라우트의 잡 — 실패한 페이지를 다시 읽는 동안에도 완료된 모습 그대로다."""
+    job = _get_job(request, job_id)
+    if job.has_result:
+        job = publication.Served(job)
     if lang is not None:
         _check_lang(lang)
         try:
@@ -362,6 +370,31 @@ def _get_job(request: Request, job_id: str, lang: str | None = None):
         except ValueError as exc:
             raise HTTPException(409, "번역 성공본 정보를 확인할 수 없습니다") from exc
     return job
+
+
+# 다시 읽은 페이지로 결과를 바꾸는 동안(보통 1초 안) 읽는 요청이 기다리는 상한(초)
+_RESULT_SWITCH_WAIT_S = 10.0
+
+
+def _read_steady(job, load):
+    """load()의 결과 — 그 사이 결과 파일이 바뀌었으면 다시 읽는다. 옛 페이지와 새 페이지가 섞이지 않는다."""
+    try:
+        return job.result_switch.read(load, _RESULT_SWITCH_WAIT_S)
+    except publication.ResultReplacing as exc:
+        raise HTTPException(
+            503, "다시 읽은 페이지를 결과에 옮기는 중입니다 — 잠시 후 다시 시도하세요",
+            headers={"Retry-After": "5"},
+        ) from exc
+
+
+def _steady_result(route):
+    """결과 파일을 여러 개 읽는 라우트 — 처음부터 끝까지 같은 결과만 읽는다(_read_steady)."""
+    @functools.wraps(route)
+    def read(request: Request, job_id: str, *args, **kwargs):
+        return _read_steady(
+            _get_job(request, job_id), lambda: route(request, job_id, *args, **kwargs),
+        )
+    return read
 
 
 class _JobFileResponse(FileResponse):
@@ -1189,8 +1222,9 @@ def _load_figure_boxes(job) -> dict | None:
 
 
 @router.get("/jobs/{job_id}/markdown")
+@_steady_result
 def job_markdown(request: Request, job_id: str, lang: str | None = None) -> PlainTextResponse:
-    job = _get_job(request, job_id, lang)
+    job = _get_result(request, job_id, lang)
     if lang is not None:
         _check_lang(lang)
         text = _translated_markdown_or_404(job, lang)
@@ -1220,8 +1254,9 @@ _RENDER_RECORD_WARNING = "페이지 렌더 기록을 확인할 수 없어 본문
 
 
 @router.get("/jobs/{job_id}/html")
+@_steady_result
 def job_html(request: Request, job_id: str, lang: str | None = None) -> HTMLResponse:
-    job = _get_job(request, job_id, lang)
+    job = _get_result(request, job_id, lang)
     base = f"/api/jobs/{job_id}/files"
     sep = _job_page_separator(job, _state(request).settings)
     text, partial = (_translated_markdown_or_404(job, lang), False) if lang else _read_markdown(job)
@@ -1405,14 +1440,15 @@ def _font_backfill_once(job, lang: str | None, st, target: Path) -> None:
         with _job_render_guard(job.id, request=False):
             if job.delete_requested or getattr(getattr(st, "shutdown", None), "requested", False):
                 return
-            if job.status in ("queued", "running"):
+            if not job.has_result:
                 return  # 다시 변환하는 중이다 — 새 결과를 옛 사본으로 덮지 않는다
-            current = target.stat()
-            if (current.st_ino, current.st_size, current.st_mtime_ns) != (
-                seen.st_ino, seen.st_size, seen.st_mtime_ns
-            ):
-                return
-            os.replace(tmp, target)
+            with job.result_switch.steady():  # 확인과 교체 사이에 새 페이지가 들어오지 않게
+                current = target.stat()
+                if (current.st_ino, current.st_size, current.st_mtime_ns) != (
+                    seen.st_ino, seen.st_size, seen.st_mtime_ns
+                ):
+                    return
+                os.replace(tmp, target)
     except OSError:
         return  # 잡이 지워졌다 — 쓸 곳이 없다
     finally:
@@ -1636,6 +1672,7 @@ _HTML_FALLBACK = {"X-Html-Fallback": "1"}
 
 
 @router.get("/jobs/{job_id}/document.html")
+@_steady_result
 def job_document_download(request: Request, job_id: str, lang: str | None = None) -> HTMLResponse:
     """주 HTML 내보내기.
 
@@ -1645,7 +1682,7 @@ def job_document_download(request: Request, job_id: str, lang: str | None = None
     """
     from urllib.parse import quote
 
-    job = _get_job(request, job_id, lang)
+    job = _get_result(request, job_id, lang)
     st = _state(request)
     if lang is not None:
         _check_lang(lang)
@@ -1714,9 +1751,10 @@ def job_document_download(request: Request, job_id: str, lang: str | None = None
 
 
 @router.get("/jobs/{job_id}/layout")
+@_steady_result
 def job_layout(request: Request, job_id: str, lang: str | None = None) -> HTMLResponse:
     """PDF facsimile 레이아웃 뷰 — 페이지 기준면 + 검색 가능한 OCR 텍스트 레이어."""
-    job = _get_job(request, job_id, lang)
+    job = _get_result(request, job_id, lang)
     if lang is not None:
         _check_lang(lang)
     pages = _load_layout_pages(job, lang, _state(request))
@@ -1748,6 +1786,7 @@ def job_layout(request: Request, job_id: str, lang: str | None = None) -> HTMLRe
 
 
 @router.get("/jobs/{job_id}/page/{page_number}")
+@_steady_result
 def job_page_image(
     request: Request,
     job_id: str,
@@ -1759,7 +1798,7 @@ def job_page_image(
     원문은 source 렌더, lang=ko는 번역 PDF 렌더를 반환한다. 프런트가 언어를
     바꿔도 왼쪽 페이지가 계속 영문으로 남던 기존 경로를 대체한다.
     """
-    job = _get_job(request, job_id, lang)
+    job = _get_result(request, job_id, lang)
     if lang is not None:
         _check_lang(lang)
         _translated_markdown_or_404(job, lang)
@@ -1906,6 +1945,7 @@ def _alignment_payload(
 
 
 @router.get("/jobs/{job_id}/alignment")
+@_steady_result
 def job_alignment(
     request: Request,
     job_id: str,
@@ -1919,7 +1959,7 @@ def job_alignment(
     """
     if page < 1:
         raise HTTPException(422, "페이지 번호는 1 이상이어야 합니다")
-    job = _get_job(request, job_id, lang)
+    job = _get_result(request, job_id, lang)
     if lang is not None:
         _check_lang(lang)
 
@@ -1942,7 +1982,8 @@ def _viewer_artifact_revision(job, lang: str | None) -> str:
     """뷰어 계약 캐시 키. 내용 전체를 재해시하지 않고 원자적으로 교체되는 산출물의
     파일명·크기·mtime을 묶는다. 강제 재번역/재병합 시 URL 계약이 즉시 바뀐다."""
     paths = [
-        artifacts.meta(job.dir),
+        # 다시 읽는 동안의 meta는 진행 기록일 뿐이다 — 지금 내주는 결과와 무관하게 계속 바뀐다
+        *([] if job.rereading else [artifacts.meta(job.dir)]),
         artifacts.pages_dir(job.dir) / "render_failures.json",
         artifacts.layout(job.dir),
         artifacts.markdown(job.dir),
@@ -1997,6 +2038,7 @@ def _etag_matches(request: Request, etag: str) -> bool:
 
 
 @router.get("/jobs/{job_id}/viewer-manifest")
+@_steady_result
 def job_viewer_manifest(
     request: Request,
     job_id: str,
@@ -2008,7 +2050,7 @@ def job_viewer_manifest(
     번역/좌표 capability를 분리한다. 변경 가능한 로컬 산출물이므로 조건부 재검증을
     강제하고, ETag가 일치하면 본문 없이 304를 반환한다.
     """
-    job = _get_job(request, job_id, lang)
+    job = _get_result(request, job_id, lang)
     if lang is not None:
         _check_lang(lang)
     revision = _viewer_artifact_revision(job, lang)
@@ -2090,6 +2132,7 @@ def job_viewer_manifest(
 
 
 @router.get("/jobs/{job_id}/viewer/pages")
+@_steady_result
 def job_viewer_pages(
     request: Request,
     job_id: str,
@@ -2105,7 +2148,7 @@ def job_viewer_pages(
         raise HTTPException(422, "페이지 배치 크기는 1에서 16 사이여야 합니다")
     if include not in ("none", "alignment"):
         raise HTTPException(422, "include는 none 또는 alignment여야 합니다")
-    job = _get_job(request, job_id, lang)
+    job = _get_result(request, job_id, lang)
     if lang is not None:
         _check_lang(lang)
     # ETag를 보내면서 If-None-Match를 보지 않아, 재검증 때마다 레이아웃 JSON 두 개를
@@ -2161,9 +2204,10 @@ def job_viewer_pages(
 
 
 @router.get("/jobs/{job_id}/outline")
+@_steady_result
 def job_outline(request: Request, job_id: str, lang: str | None = None) -> dict:
     """OCR title 블록으로 문서 목차를 만든다 — reader 연구 도구의 탐색 기준."""
-    job = _get_job(request, job_id, lang)
+    job = _get_result(request, job_id, lang)
     if lang is not None:
         _check_lang(lang)
     pages = _load_layout_pages(job, lang, _state(request))
@@ -2286,10 +2330,20 @@ def _archive_members(job) -> list[tuple[Path, str]]:
 _ARCHIVE_STAMP_PREFIX = b"uocr-archive:v1:"
 
 
-def _archive_stamp(members: list[tuple[Path, str]]) -> bytes:
+def _served_meta(job) -> bytes | None:
+    """묶음에 담을 meta.json — 파일 그대로면 None. 다시 읽는 동안의 파일은 진행 기록이라 쓰지 않는다."""
+    if not job.rereading:
+        return None
+    return json.dumps(job.finished_meta(), ensure_ascii=False, indent=1).encode("utf-8")
+
+
+def _archive_stamp(members: list[tuple[Path, str]], meta: bytes | None = None) -> bytes:
     """담을 파일들의 지문(이름·inode·크기·mtime_ns) — 원자적 교체마다 바뀐다."""
     parts = []
     for path, name in members:
+        if name == "meta.json" and meta is not None:
+            parts.append(f"{name}:{hashlib.sha256(meta).hexdigest()}")
+            continue
         try:
             stat = path.stat()
         except OSError:
@@ -2309,6 +2363,7 @@ def _archive_current(zip_path: Path, stamp: bytes) -> bool:
 
 
 @router.get("/jobs/{job_id}/archive")
+@_steady_result
 def job_archive(request: Request, job_id: str, scope: str = "all") -> FileResponse:
     """결과 마크다운·메타·번역본·그림 묶음(zip).
 
@@ -2317,7 +2372,7 @@ def job_archive(request: Request, job_id: str, scope: str = "all") -> FileRespon
     번역(또는 번역 없는) zip을 다시 써 넣으면 다음 번역 전까지 그 zip이 계속
     나갔다(결정적 재현). 빌드 전 지문을 zip 주석에 남기고, 빌드 도중 입력이
     바뀌었으면 같은 요청에서 다시 만든다."""
-    job = _get_job(request, job_id)
+    job = _get_result(request, job_id)
     if job.status != "done":
         raise HTTPException(409, "아직 변환이 완료되지 않았습니다")
     if scope not in ("all", "original"):
@@ -2330,7 +2385,8 @@ def job_archive(request: Request, job_id: str, scope: str = "all") -> FileRespon
             artifacts.validate_archive(members, page_separator=_job_page_separator(job, _state(request).settings))
         except (OSError, ValueError) as exc:
             raise HTTPException(409, "필수 파일이나 Markdown에서 참조하는 이미지가 없습니다") from exc
-        stamp = _archive_stamp(members)
+        meta = _served_meta(job)
+        stamp = _archive_stamp(members, meta)
         if _archive_current(zip_path, stamp):
             break
         # 요청별 고유 tmp — 동시 요청 둘이 같은 tmp에 겹쳐 써 손상 zip이 캐시되는
@@ -2340,20 +2396,23 @@ def job_archive(request: Request, job_id: str, scope: str = "all") -> FileRespon
             with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
                 zf.comment = stamp
                 for path, name in members:
+                    if name == "meta.json" and meta is not None:
+                        zf.writestr(name, meta, zipfile.ZIP_DEFLATED)
+                        continue
                     try:
                         zf.write(path, name)
                     except FileNotFoundError:
                         if not job.dir.is_dir():
                             raise HTTPException(404, "잡을 찾을 수 없습니다") from None
                         raise HTTPException(409, "아카이브 파일이 변경되었습니다. 다시 시도해주세요") from None
-            if _archive_stamp(members_for_job(job)) != stamp:
+            if _archive_stamp(members_for_job(job), _served_meta(job)) != stamp:
                 continue
             tmp.replace(zip_path)
         except FileNotFoundError:
             raise HTTPException(404, "잡을 찾을 수 없습니다") from None  # 삭제 경합
         finally:
             tmp.unlink(missing_ok=True)
-        if _archive_stamp(members_for_job(job)) == stamp:
+        if _archive_stamp(members_for_job(job), _served_meta(job)) == stamp:
             break  # 빌드 중 입력이 그대로였다 — 방금 만든 zip이 최신이다
     else:
         raise HTTPException(409, "아카이브 파일이 변경 중입니다. 다시 시도해주세요")
@@ -2367,6 +2426,7 @@ def job_archive(request: Request, job_id: str, scope: str = "all") -> FileRespon
 
 
 @router.get("/jobs/{job_id}/pdf")
+@_steady_result
 def job_pdf(
     request: Request,
     job_id: str,
@@ -2377,7 +2437,7 @@ def job_pdf(
     번역된 텍스트 블록만 원본 PDF에서 교체한다(수식·그림·표는 원본 유지).
     ``view=dual``이면 원본과 번역 페이지를 좌우로 붙인 대조 PDF를 반환한다.
     캐시는 번역 완료 시(_run_translate_thread) 무효화된다."""
-    job = _get_job(request, job_id, lang)
+    job = _get_result(request, job_id, lang)
     _check_lang(lang)
     if view not in ("single", "dual"):
         raise HTTPException(400, "지원하지 않는 PDF 보기 형식")
@@ -2438,6 +2498,7 @@ def job_pdf(
 
 
 @router.get("/jobs/{job_id}/pdf/report")
+@_steady_result
 def job_pdf_report(request: Request, job_id: str, lang: str = "ko") -> dict:
     """마지막 번역 PDF 빌드의 생성 리포트(export.{lang}.report.json). 없으면 404.
 
@@ -2452,7 +2513,7 @@ def job_pdf_report(request: Request, job_id: str, lang: str = "ko") -> dict:
     (migration-2). 번역 완료 무효화는 리포트 파일도 지운다.
     """
     st = _state(request)
-    job = _get_job(request, job_id, lang)
+    job = _get_result(request, job_id, lang)
     _check_lang(lang)
     current, _out, report = derived._translated_pdf_cache(
         job, lang, derived._pdf_export_font_id(st.settings),
@@ -2544,14 +2605,22 @@ def _require_same_cache_settings(report: dict, cfg: TranslateConfig) -> None:
         )
 
 
+def _require_translatable(job) -> None:
+    if job.rereading:
+        raise HTTPException(
+            409, "실패한 페이지를 다시 읽는 중입니다 — 끝나면 바뀐 원문으로 번역할 수 있습니다",
+        )
+    if job.status != "done":
+        raise HTTPException(409, "변환이 완료된 잡만 번역할 수 있습니다")
+
+
 def _start_translation(request: Request, job, body: TranslateRequest) -> JSONResponse:
     # Validating a completed document can read megabytes of Markdown and
     # layout data. Keep this work off the async request loop.
     st = _state(request)
     job_id, lang, force = job.id, body.lang, body.force
     _check_lang(lang)
-    if job.status != "done":
-        raise HTTPException(409, "변환이 완료된 잡만 번역할 수 있습니다")
+    _require_translatable(job)
     # 무인증 서비스의 비용 상한: 잡·IP 단위 레이트리밋(초과 시 429 + Retry-After).
     guard = _abuse_guard(st, "translate")
     guard.check_rate((f"translate:job:{job_id}", f"translate:ip:{_client_key(request)}"))
@@ -2563,8 +2632,7 @@ def _start_translation(request: Request, job, body: TranslateRequest) -> JSONRes
             raise HTTPException(503, "서버가 종료 중입니다")
         if job.delete_requested:
             raise HTTPException(404, "삭제된 작업입니다")
-        if job.status != "done":  # 위 확인 뒤에 다시 변환을 시작했다
-            raise HTTPException(409, "변환이 완료된 잡만 번역할 수 있습니다")
+        _require_translatable(job)  # 위 확인 뒤에 다시 변환을 시작했을 수 있다
         if (job_id, lang) in st.translate_tasks:
             task = st.translate_tasks[(job_id, lang)]
             return JSONResponse(
@@ -2653,6 +2721,7 @@ def _start_translation(request: Request, job, body: TranslateRequest) -> JSONRes
 
 
 @router.get("/jobs/{job_id}/translate/state")
+@_steady_result
 def translate_state(request: Request, job_id: str, lang: str = "ko") -> dict:
     """번역 상태. 없으면 {"status":"none","lang"}. stale-running은 error로 조정해 반환.
 
@@ -2723,12 +2792,13 @@ def _verified_translate_state(request: Request, job, lang: str) -> dict:
 
 
 @router.get("/jobs/{job_id}/translate/report")
+@_steady_result
 def translate_report(request: Request, job_id: str, lang: str = "ko") -> dict:
     """번역 품질 리포트(translations/{lang}/report.json). 없으면 404.
 
     kept_original(원문 유지 유닛 id)·사유별 집계·경고를 그대로 노출한다.
     """
-    job = _get_job(request, job_id, lang)
+    job = _get_result(request, job_id, lang)
     _check_lang(lang)
     report = _read_translate_report(job, lang)
     if report is None:
@@ -2798,7 +2868,9 @@ async def translate_events(request: Request, job_id: str, lang: str = "ko") -> S
             return
         try:
             yield "retry: 3000\n\n"
-            state = await anyio.to_thread.run_sync(_verified_translate_state, request, job, lang)
+            state = await anyio.to_thread.run_sync(
+                _read_steady, job, lambda: _verified_translate_state(request, job, lang),
+            )
             status = state.get("status")
             if status == "done":
                 yield _sse_format("done", _done_data(state))
@@ -2909,7 +2981,7 @@ async def job_qa(request: Request, job_id: str, body: AskRequest) -> dict:
     컨텍스트는 해당 페이지 하나뿐 — 캐시 없음.
     """
     st = _state(request)
-    job = _get_job(request, job_id)
+    job = _get_result(request, job_id)
     if job.status != "done":
         raise HTTPException(409, "변환이 완료된 잡만 질문할 수 있습니다")
     if body.provider is not None and body.provider not in _QA_PROVIDERS:
@@ -2922,9 +2994,9 @@ async def job_qa(request: Request, job_id: str, body: AskRequest) -> dict:
     page = body.page or 1
     # result.md 읽기+분할은 blocking 파일 IO — async 핸들러의 루프를 막지 않게 오프로드
     try:
-        page_count, text = await anyio.to_thread.run_sync(
-            get_page_context, job.dir, page, _job_page_separator(job, st.settings)
-        )
+        page_count, text = await anyio.to_thread.run_sync(_read_steady, job, lambda: get_page_context(
+            job.dir, page, _job_page_separator(job, st.settings),
+        ))
     except PageIndexError as exc:
         raise HTTPException(409, str(exc)) from exc
     expected = job.progress.get("total_pages")

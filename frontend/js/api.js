@@ -1,4 +1,4 @@
-import { BUSY_RETRY_MAX, busyRetryDelay } from './core.js';
+import { BUSY_RETRY_MAX, busyRetryDelay, splitReread } from './core.js';
 import { safeParse } from './ui.js';
 
 // 바쁨 재시도의 대기 함수 — 테스트가 실제 시간을 기다리지 않도록 바꿔 끼울 수 있다.
@@ -147,7 +147,8 @@ export function requestSignal(timeoutMs, parent) {
   return controller.signal;
 }
 
-export function checkedJob(job, id) {
+export function checkedJob(data, id) {
+  const job = splitReread(data);
   if (!job || job.job_id !== id || !['queued', 'running', 'done', 'error', 'canceled'].includes(job.status)
       || (job.progress != null && (typeof job.progress !== 'object' || Array.isArray(job.progress)))
       || (job.filename != null && typeof job.filename !== 'string')) {

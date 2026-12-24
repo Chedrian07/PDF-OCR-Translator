@@ -1,4 +1,4 @@
-"""번역 파이프라인 공용 계약. 문서: docs/ARCHITECTURE.md §번역
+"""번역 파이프라인 공용 계약. 문서: docs/ARCHITECTURE.md §13
 
 디렉터리 계약 (job_dir 기준, lang은 BCP-47 소문자 예: "ko"):
   translations/{lang}/state.json    진행 상태 — 아래 write_state() 스키마

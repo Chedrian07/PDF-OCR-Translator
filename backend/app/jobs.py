@@ -434,7 +434,9 @@ class JobStore:
         사용자가 취소·삭제한 잡은 되돌리지 않는다. 되돌린 뒤의 취소는 try_cancel_queued가
         바로 마감한다."""
         with self._lock:
-            canceled = cancel.is_set() and job.stop_reason != _STOP_SHUTDOWN
+            # 취소 요청은 사유를 먼저 남기고 이벤트를 나중에 세운다 — 그 사이면 사유만 보인다.
+            canceled = job.stop_reason == _STOP_USER or (
+                cancel.is_set() and job.stop_reason != _STOP_SHUTDOWN)
             if job.status != "queued" or job.delete_requested or canceled:
                 return False
             job.claimed, job.stop_reason = False, None

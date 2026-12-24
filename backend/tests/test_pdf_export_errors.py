@@ -7,8 +7,11 @@ build_dual_pdf는 out.parent.mkdir(parents=True)로 삭제와 겹친 빌드에�
 디렉터리를 되살렸다(감사 concurrency-6/8).
 """
 
+import sys
+
 import pytest
 
+from app.pipeline import pdf_worker
 from app.pipeline.pdf_export import PdfExportError, build_dual_pdf, build_translated_pdf
 from app.pipeline.pdf_export import build as build_mod
 
@@ -78,3 +81,110 @@ def test_dual_build_never_creates_the_output_directory(tmp_path):
     # 출력 디렉터리가 있으면 그대로 만든다(대조군)
     out = build_dual_pdf(job_dir / "source.pdf", translated.path, job_dir / "export.ko.dual.pdf")
     assert out.is_file()
+
+
+# ── 메모리 부족: 손상된 PDF라고 하지 않는다 ─────────────────────────────────
+
+
+class _MupdfError(Exception):
+    """pymupdf.mupdf.FzErrorSystem 흉내 — MuPDF는 할당 실패를 MemoryError로 올리지 않는다."""
+
+
+def _assert_memory_message(text: str) -> None:
+    assert "메모리가 부족" in text and "다시 시도" in text and "PDF_WORKER_MEM_LIMIT_MB" in text
+    assert "손상" not in text
+
+
+def _raise(error, cause=None):
+    def _boom(*args, **kwargs):
+        raise error from cause
+    return _boom
+
+
+@pytest.mark.parametrize("error", [
+    MemoryError(), _MupdfError("code=2: malloc (243000000 bytes) failed"),
+    _MupdfError("code=3: exception in callback: MemoryError()"),
+    ImportError("numpy.so: failed to map segment from shared object"),
+], ids=["python", "mupdf", "callback", "import"])
+@pytest.mark.parametrize("stage", ["_process_page", "_unregistered_layout_pages", "_restore_space_tounicode"])
+def test_memory_failures_of_the_translated_build_name_the_limit(tmp_path, monkeypatch, stage, error):
+    job_dir = _unit_job(tmp_path)
+    monkeypatch.setattr(build_mod, stage, _raise(error))
+    with pytest.raises(PdfExportError) as info:
+        build_translated_pdf(job_dir, "ko")
+    _assert_memory_message(str(info.value))
+    assert _leftovers(job_dir) == []
+
+
+def test_memory_failure_behind_another_error_is_recognised(tmp_path, monkeypatch):
+    job_dir = _unit_job(tmp_path)
+    monkeypatch.setattr(
+        build_mod, "_process_page",
+        _raise(ModuleNotFoundError("No module named 'mupdf'"), MemoryError()))
+    with pytest.raises(PdfExportError) as info:
+        build_translated_pdf(job_dir, "ko")
+    _assert_memory_message(str(info.value))
+
+
+@pytest.mark.parametrize("stage", ["quiet_fitz", "strip_active_content", "_settle_annots", "_page_jumps"])
+def test_memory_failures_of_the_dual_build_name_the_limit(tmp_path, monkeypatch, stage):
+    job_dir = _unit_job(tmp_path)
+    translated = build_translated_pdf(job_dir, "ko")
+    monkeypatch.setattr(build_mod, stage, _raise(MemoryError()))
+    with pytest.raises(PdfExportError) as info:
+        build_dual_pdf(job_dir / "source.pdf", translated.path, job_dir / "export.ko.dual.pdf")
+    _assert_memory_message(str(info.value))
+    assert not (job_dir / "export.ko.dual.pdf").exists() and _leftovers(job_dir) == []
+
+
+def _run_instead(monkeypatch, target: str, *args) -> None:
+    """빌드 작업 대신 워커에서 다른 작업을 돌린다 — 나머지 경로는 실제 그대로다."""
+    real = pdf_worker.run
+    monkeypatch.setattr(
+        pdf_worker, "run", lambda _target, _args, **options: real(target, args, **options))
+
+
+@pytest.mark.parametrize(("target", "args", "limit", "memory"), [
+    ("pdf_worker_tasks:kill_hard", (), "0", True),
+    # OpenBLAS는 메모리를 못 얻으면 exit(1)로 끝낸다 — 상한을 건 워커에서만 그렇게 읽는다
+    ("pdf_worker_tasks:exit_now", (1,), "4096", True),
+    ("pdf_worker_tasks:exit_now", (1,), "0", False),
+    ("pdf_worker_tasks:segfault", (), "4096", False),
+], ids=["sigkill", "exit-1-limited", "exit-1", "segfault"])
+def test_a_killed_worker_is_not_reported_as_a_damaged_pdf(
+    pdf_worker_processes, tmp_path, monkeypatch, target, args, limit, memory,
+):
+    job_dir = _unit_job(tmp_path)
+    monkeypatch.setenv("PDF_WORKER_MEM_LIMIT_MB", limit)
+    _run_instead(monkeypatch, target, *args)
+    with pytest.raises(PdfExportError) as info:
+        build_translated_pdf(job_dir, "ko")
+    if memory:
+        _assert_memory_message(str(info.value))
+    else:
+        assert "손상되었거나 처리할 수 없는 PDF" in str(info.value)
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="RLIMIT_AS는 Linux만 강제한다")
+def test_a_real_memory_limit_is_a_409_and_a_later_try_works(
+    pdf_worker_processes, client, tmp_path, monkeypatch,
+):
+    from tests.test_pdf_export import _add_translation, _job_dir, _make_done_job
+
+    job_id = _make_done_job(client, pages=1)
+    _add_translation(_job_dir(client, job_id))
+    url = f"/api/jobs/{job_id}/pdf?lang=ko"
+    pdf_worker.shutdown_pools()
+    monkeypatch.setenv("PDF_WORKER_MEM_LIMIT_MB", "100")  # PyMuPDF를 싣기에도 모자란다
+    failed = client.get(url)
+    assert failed.status_code == 409, failed.text
+    _assert_memory_message(failed.json()["detail"])
+
+    pdf_worker.shutdown_pools()
+    monkeypatch.setenv("PDF_WORKER_MEM_LIMIT_MB", "0")
+    assert client.get(url).status_code == 200
+    pdf_worker.shutdown_pools()
+    monkeypatch.setenv("PDF_WORKER_MEM_LIMIT_MB", "100")
+    failed = client.get(f"{url}&view=dual")
+    assert failed.status_code == 409, failed.text
+    _assert_memory_message(failed.json()["detail"])

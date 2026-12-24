@@ -154,26 +154,31 @@ def _covered(box: list[int], others: list[list[int]]) -> float:
     return shared / max(1, (x1 - x0) * (y1 - y0))
 
 
+def _in_source(block: dict, source: str) -> bool:
+    """블록의 글이 그 쪽의 원본 글자에서 확인되는가."""
+    text = _align_norm(str(block.get("content") or ""))
+    return bool(text) and (text in source or _probe_score(text, source) >= _ALIGN_MIN_SCORE)
+
+
 def is_misplaced(
-    blocks: list[dict], rest: list[dict], reread: list[dict], source: str,
+    blocks: list[dict], rest: list[dict], source: str, reread: list[dict], reread_source: str,
 ) -> bool:
     """이웃 쪽(reread)과 글자가 같은 blocks가 이 쪽에 인쇄된 것일 수 없는가.
 
-    원본 글자(source)에 없다는 것만으로는 모자란다 — 그림으로 인쇄된 머리말·꼬리말은 어느 쪽의
-    원본 글자에도 없고 쪽마다 같은 자리에 있다. blocks의 자리마다 이 쪽의 다른 글(rest 가운데
-    원본에서 확인된 것)이 인쇄돼 있을 때만 참이다. 이웃 쪽에 그 글 말고 글이 거의 없으면 본문
-    위에 찍힌 줄일 수도 있어 거짓이다."""
+    이 쪽의 원본 글자(source)에 없다는 것만으로는 모자란다 — 그림으로 인쇄된 머리말·꼬리말은 어느
+    쪽의 원본 글자에도 없고 쪽마다 같은 자리에 있다. 이웃 쪽의 원본 글자(reread_source)에는 있고,
+    그 자리마다 이 쪽의 다른 글(rest 가운데 원본에서 확인된 것)이 인쇄돼 있을 때만 참이다. 이웃
+    쪽에 그 글 말고 글이 거의 없으면 본문 위에 찍힌 줄일 수도 있어 거짓이다."""
     size, whole = (
         sum(len(_bare(str(b.get("content") or ""))) for b in some) for some in (blocks, reread)
     )
     if whole - size < _OVERLAP_MIN_CHARS or not _same_places(blocks, reread):
         return False
-    printed = []
-    for block in rest:
-        text = _align_norm(str(block.get("content") or ""))
-        if text and (text in source or _probe_score(text, source) >= _ALIGN_MIN_SCORE):
-            printed.append(block["bbox"])
-    return all(_covered(block["bbox"], printed) >= _OVERLAP_MIN_COVER for block in blocks)
+    printed = [block["bbox"] for block in rest if _in_source(block, source)]
+    return all(
+        _in_source(block, reread_source) and _covered(block["bbox"], printed) >= _OVERLAP_MIN_COVER
+        for block in blocks
+    )
 
 
 def owns_any(blocks: list[dict], rest: list[dict], source: str) -> bool:

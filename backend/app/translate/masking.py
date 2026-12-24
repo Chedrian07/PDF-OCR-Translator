@@ -1021,7 +1021,7 @@ _ONE_AUTHOR_RE = re.compile(rf"{_FULL_NAME}\.\s")  # `OpenAI. GPT-4 technical re
 # 서지에 쓰는 꼴의 연도·쪽·식별자 — `(2020)`, `, 2020.`, `2017;30:59`. 문장 속 `in 2019`나
 # 변경 이력의 `. Released 2019.`는 아니다
 _SOURCE_DATE_RE = re.compile(
-    r"[,.(]\s*(?:(?![A-Z][a-z]+ed\b)[A-Z][a-z]{2,8}\.?\s+(?:\d{1,2},\s*)?)?(?:19|20)\d{2}[a-z]?\s*(?:[).,;:]|\Z)"
+    r"[,.(]\s*(?:(?!Released\b)[A-Z][a-z]{2,8}\.?\s+(?:\d{1,2},\s*)?)?(?:19|20)\d{2}[a-z]?\s*(?:[).,;:]|\Z)"
     r"|\b(?:19|20)\d{2}\s*[;:]\s*\d|\barXiv\b|\bdoi\b|\bpp\.\s*\d"
 )
 # `May 2015`의 달 이름은 조동사가 아니다
@@ -1033,7 +1033,8 @@ _STATEMENT_RE = re.compile(
 _WRITTEN_NAME = r"(?:(?:[A-Z]\.-?)+|[A-Z][\w'’-]*)(?:\s(?:(?:[A-Z]\.-?)+|[A-Z][\w'’-]*)){1,4}"
 _NOT_ENTRY_RE = re.compile(
     rf"{_WRITTEN_NAME}(?:,\s*{_WRITTEN_NAME})*,?\s+(?:and|&)\s+{_WRITTEN_NAME}"
-    r"\s+(?!(?:eds?|et|in|of|on|for|with|to|from|at|by|van|von|de|der|den|di|da|del|la|le)\b)[a-z]{2,}"
+    r"\s+(?!(?:eds?|et|in|of|on|for|with|to|from|at|by|van|von|de|der|den|di|da|del|la|le"
+    r"|unpublished|private|personal)\b)[a-z]{2,}\b"
     r"|(?i:version|revision|release|rev\.|v\.?)\s*\d"
 )
 # 연도 없이 기관·표준 이름부터 적은 항목 — `ISO 4301-1:2016. Cranes: …`, `OpenAI. ChatGPT. https://…`

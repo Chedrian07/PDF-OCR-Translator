@@ -105,6 +105,12 @@ _STREAM_REJECTED = frozenset({400, 415, 422})
 # `<think>`를 미리 넣는 Qwen3 계열은 content가 여는 태그 없이 '…</think>답'으로 온다).
 _THINK_OPEN_RE = re.compile(r"^\s*<think>")
 _THINK_CLOSE = "</think>"
+
+# 생성 종료 사유의 서버별 표기(소문자 비교). 값이 없으면 정상 종료로 본다.
+_FINISH_STOP = frozenset({
+    "stop", "eos", "eos_token", "end_turn", "stop_sequence", "complete", "completed",
+})
+_FINISH_LENGTH = frozenset({"length", "max_tokens", "max_output_tokens"})
 _FENCE_RE = re.compile(r"^```[^\n]*\n(.*?)```\s*$", re.DOTALL)
 _TEMPERATURE_OMISSION_WARNING = (
     "번역 API가 temperature를 지원하지 않습니다 — 이 클라이언트는 "
@@ -240,6 +246,25 @@ def _wait_too_long(status: int, asked: float) -> TranslateAPIError:
         f"번역 API가 {_duration(asked)} 뒤에 다시 요청하라고 응답했습니다 (HTTP {status}) — "
         f"자동으로 기다리는 시간({_duration(_SERVER_WAIT_BUDGET_S)})을 넘으므로 중단했습니다. "
         "그 시간이 지난 뒤 다시 번역하세요. 이미 번역한 부분은 이어서 사용합니다"
+    )
+
+
+def _finish_kind(reason) -> str:
+    """종료 사유를 stop | length | content_filter | error로 통일한다. 모르는 값이면 ""."""
+    if reason is None or reason == "":
+        return "stop"
+    value = str(reason).strip().lower()
+    if value in _FINISH_STOP:
+        return "stop"
+    if value in _FINISH_LENGTH:
+        return "length"
+    return value if value in ("content_filter", "error") else ""
+
+
+def _unknown_finish(field: str, reason) -> TranslateUnitRejected:
+    # 끝까지 생성됐는지 알 수 없는 출력이라 쓰지 않는다. 이 응답만의 문제일 수 있어 유닛 단위다.
+    return TranslateUnitRejected(
+        f"번역 API가 알 수 없는 종료 사유({field}={str(reason)[:60]})로 응답을 끝냈습니다"
     )
 
 
@@ -852,7 +877,13 @@ class OpenAICompatClient:
             round_ = self._enter_gate()
             try:
                 status, body, headers = self._post(path, payload)
+                if status == 200:
+                    result = self._parse(mode, body)
+                    self._gate.succeeded(round_)
             except _RequestCancelled:
+                raise
+            except TranslateUnitRejected:
+                self._gate.succeeded(round_)  # 이 원문만 거부됐다 — 요청 한도는 풀려 있다
                 raise
             except requests.exceptions.ReadTimeout as e:
                 # 응답 정지 — 스트리밍이면 토큰 사이, 비스트리밍이면 대기열+생성 전체가
@@ -884,7 +915,7 @@ class OpenAICompatClient:
                     wait = self._backoff({}, attempt)
                     logger.warning(
                         "번역 API %s — %.1fs 후 재시도 (%d/%d)",
-                        "스트림 오류" if stream_error else f"연결 오류({type(e).__name__})",
+                        "생성 오류" if stream_error else f"연결 오류({type(e).__name__})",
                         wait, attempt + 1, self.cfg.max_retries,
                     )
                     self._wait_or_cancel(wait)
@@ -907,8 +938,6 @@ class OpenAICompatClient:
                 ) from None
 
             if status == 200:
-                self._gate.succeeded(round_)
-                result = self._parse(mode, body)
                 if store_probe:
                     self._store_ok = False
                     logger.warning(
@@ -1034,8 +1063,9 @@ class OpenAICompatClient:
         return min(_MAX_BACKOFF_S, float(3 ** attempt))  # 1 → 3 → 9 → 27 → 30
 
     def _parse(self, mode: str, body: dict | str) -> tuple[str, bool]:
-        """(텍스트, 잘림 여부) 반환. 잘림 = chat finish_reason=="length" /
+        """(텍스트, 잘림 여부) 반환. 잘림 = chat finish_reason이 길이 상한(_finish_kind) /
         responses status=="incomplete" (미제공 서버는 False — 종전과 동일 동작).
+        생성이 오류로 끝났으면 _StreamErrorEvent로 재시도하고, 모르는 종료 사유는 유닛만 거부한다.
         빈 응답은 오류지만, 잘려서 빈 경우(reasoning이 예산 소진)는 재시도 대상이므로
         raise하지 않고 ("", True)로 넘긴다."""
         if not isinstance(body, dict):
@@ -1050,14 +1080,21 @@ class OpenAICompatClient:
                 details = body.get("incomplete_details")
                 if isinstance(details, dict) and details.get("reason") == "content_filter":
                     raise TranslateContentRejected("번역 API가 이 원문을 콘텐츠 정책으로 거부했습니다")
-                if status not in (None, "completed", "incomplete") or body.get("error"):
+                if isinstance(status, str):
+                    status = status.lower()
+                if status == "failed":
+                    raise _generation_failed(body.get("error"), "status=failed", self._credentials)
+                if body.get("error"):
                     raise ValueError
+                if status not in (None, "completed", "incomplete"):
+                    raise _unknown_finish("status", status)
                 output = body.get("output", [])
                 if not isinstance(output, list) or not all(isinstance(item, dict) for item in output):
                     raise ValueError
                 message_status = [item.get("status") for item in output if item.get("type") == "message"]
-                if any(reason not in (None, "completed", "incomplete") for reason in message_status):
-                    raise ValueError
+                for reason in message_status:
+                    if reason not in (None, "completed", "incomplete"):
+                        raise _unknown_finish("status", reason)
                 truncated = status == "incomplete" or "incomplete" in message_status
                 ot = body.get("output_text")
                 if ot is not None and not isinstance(ot, str):
@@ -1068,11 +1105,18 @@ class OpenAICompatClient:
                     text = _parse_responses_output(body.get("output", []))
             else:
                 choice = body["choices"][0]
-                if choice.get("finish_reason") == "content_filter":
+                reason = choice.get("finish_reason")
+                finish = _finish_kind(reason)
+                if finish == "content_filter":
                     raise TranslateContentRejected("번역 API가 이 원문을 콘텐츠 정책으로 거부했습니다")
-                if choice.get("finish_reason") not in (None, "stop", "length"):
-                    raise ValueError
-                truncated = choice.get("finish_reason") == "length"
+                if finish == "error":
+                    raise _generation_failed(
+                        choice.get("error") or body.get("error"), "finish_reason=error",
+                        self._credentials,
+                    )
+                if not finish:
+                    raise _unknown_finish("finish_reason", reason)
+                truncated = finish == "length"
                 text = choice["message"]["content"]
                 if text is not None and not isinstance(text, (str, list)):
                     raise ValueError
@@ -1190,9 +1234,9 @@ class _StreamAccumulator:
                         self.reasoning_chars += len(delta[key])
             if choice.get("finish_reason"):
                 self.finish_reason = choice["finish_reason"]
-        if self.finish_reason == "error":
+        if _finish_kind(self.finish_reason) == "error":
             # 오류 객체 없이 생성이 실패로 끝났다 — 여기까지의 부분 출력은 번역문이 아니다.
-            raise _StreamErrorEvent("번역 API 스트림 오류: 생성이 오류로 끝났습니다(finish_reason=error)")
+            raise _generation_failed(None, "finish_reason=error", self.credentials, "스트림")
 
     def body(self) -> dict:
         return {
@@ -1280,7 +1324,18 @@ def _status_code(value) -> int | None:
 _STREAM_UNIT_ERROR_KINDS = ("invalid_request", "context_length")
 
 
-def _stream_error(err, credentials: tuple[str, ...] = ()) -> Exception:
+def _generation_failed(
+    err, finish: str, credentials: tuple[str, ...] = (), where: str = "응답",
+) -> Exception:
+    """생성이 오류로 끝난 응답 — 오류 객체가 있으면 그 코드로, 없으면 일시 장애로 분류한다."""
+    if err:
+        return _stream_error(err, credentials, where)
+    return _StreamErrorEvent(f"번역 API {where} 오류: 생성이 오류로 끝났습니다({finish})")
+
+
+def _stream_error(
+    err, credentials: tuple[str, ...] = (), where: str = "스트림",
+) -> Exception:
     """스트림 중간 {"error": …} 이벤트를 HTTP 상태코드와 같은 정책으로 분류한다(translate-5).
 
     OpenRouter·LiteLLM 같은 게이트웨이는 스트림이 시작된 뒤의 공급자 장애를 HTTP 200 본문
@@ -1297,7 +1352,7 @@ def _stream_error(err, credentials: tuple[str, ...] = ()) -> Exception:
     if _quota_exhausted({"error": err}):
         return TranslateAPIError(_QUOTA_MESSAGE)
     if _content_policy_rejection({"error": err}):
-        return TranslateContentRejected("번역 API가 이 원문을 콘텐츠 정책 위반 가능성으로 거부했습니다 (스트림 오류)")
+        return TranslateContentRejected(f"번역 API가 이 원문을 콘텐츠 정책 위반 가능성으로 거부했습니다 ({where} 오류)")
     status = None
     kind = ""
     if isinstance(err, dict):
@@ -1305,13 +1360,15 @@ def _stream_error(err, credentials: tuple[str, ...] = ()) -> Exception:
         if status is None:
             status = _status_code(err.get("status"))
         kind = f"{err.get('type') or ''} {err.get('code') or ''}".lower()
+        if status is None and "rate_limit" in kind:
+            status = 429
     if status in _UNIT_REJECTED or any(k in kind for k in _STREAM_UNIT_ERROR_KINDS):
-        return TranslateUnitRejected(f"번역 API 스트림 오류: {detail}")
+        return TranslateUnitRejected(f"번역 API {where} 오류: {detail}")
     if status in (401, 403):
         return TranslateAPIError("번역 API 인증 실패 — OPENAI_API_KEY를 확인하세요")
     if status is not None and 400 <= status < 500 and not _retryable(status):
-        return TranslateAPIError(f"번역 API 스트림 오류: {detail}")
-    return _StreamErrorEvent(f"번역 API 스트림 오류: {detail}", status)
+        return TranslateAPIError(f"번역 API {where} 오류: {detail}")
+    return _StreamErrorEvent(f"번역 API {where} 오류: {detail}", status)
 
 
 def _error_detail(body: dict | str, credentials: tuple[str, ...] = ()) -> str:

@@ -87,7 +87,7 @@ class PdfExportResult:
         more = " 등" if len(self.missing_glyphs) > _MISSING_GLYPHS_SHOWN else ""
         pages = set().union(*self.missing_glyphs.values())
         self.warnings.insert(0, (
-            f"번역 글꼴에 없는 글자 {len(self.missing_glyphs)}종({shown}{more})이 {len(pages)}쪽에서 "
+            f"번역 글꼴에 없는 글자 {len(self.missing_glyphs)}종({shown}{more})이 {len(pages)}개 페이지에서 "
             "빈칸이나 네모로 찍혔습니다 — 그 글자가 있는 글꼴을 PDF_EXPORT_FONT로 지정하세요"
         ))
 

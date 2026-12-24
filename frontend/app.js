@@ -48,7 +48,7 @@ import {
   highlightReaderSelection, onReaderFindInput, onReaderFindKey, onReaderNotesStorage,
   onReaderPaneScroll, onReaderRailScroll,
   onReaderStackError, onReaderStackLoad, onSelectionChange, onSelectionMouse, openReaderQa,
-  previewReaderBlock, readerIsActive, readerTotal,
+  previewReaderBlock, readerIsActive, readerTotal, releaseReaderFindWindow,
   readerViewportFocus, readerZoomBy, remeasureReaderWithAnchor, renderReaderPage,
   saveReaderCitation, setReaderActiveBlock, setReaderPage, setReaderSync, stepReaderFind,
 } from './js/reader.js';
@@ -243,6 +243,10 @@ function init() {
         cancelReaderJump({ currentTarget: pane });
       }
     }, true);
+  }
+  // 레일 밖을 굴리거나 만져도 늦게 온 카드가 화면을 찾은 자리로 되돌리지 않는다.
+  for (const type of ['wheel', 'touchmove', 'pointerdown', 'keydown']) {
+    document.addEventListener(type, releaseReaderFindWindow, { capture: true, passive: true });
   }
   // load/error는 버블링하지 않는다 — 스택 컨테이너에서 캡처 단계로 받는다.
   el.readerPageStage.addEventListener('load', onReaderStackLoad, true);

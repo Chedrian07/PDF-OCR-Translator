@@ -1141,14 +1141,11 @@ def verify_translation_faults(pdf: Path, data_dir: Path) -> None:
                   f"kept={len(kept)} units_cached={n_units}")
 
     # 결정적 4xx / 재시도성 429 — 잡 전체가 죽지 않고 상태로 마감되는지.
-    # 429는 Retry-After: 86400 을 함께 보낸다. 클라이언트가 상한(_MAX_BACKOFF_S)을
-    # 걸지 않고 헤더를 그대로 따르면 워커가 하루 묶여 "번역이 멈춘 것처럼" 보인다 —
-    # 그래서 벽시계 시간까지 함께 잰다(단언 없이 지나가면 관측되지 않는 결함이다).
+    # 429는 Retry-After: 86400 을 함께 보낸다. 클라이언트가 헤더를 그대로 따르면 워커가
+    # 하루 묶여 "번역이 멈춘 것처럼" 보인다 — 자동 대기 한도를 넘는 시간이면 기다리지
+    # 않고 요청받은 시간을 알리며 끝나야 하므로 벽시계 시간과 오류 문구를 함께 본다.
     for fault, label, extra in (
         ("http400", "결정적 400", {"TRANSLATE_MAX_RETRIES": "0"}),
-        # 429는 재시도를 1회 허용해야 백오프 경로가 실제로 돈다. 동시성 1로 낮춰
-        # 30초(_MAX_BACKOFF_S) 대기를 **한 번만** 치른다 — 기본 4면 라운드가 겹쳐
-        # 하네스가 60초 이상 늘어난다(실측).
         ("http429", "재시도성 429", {"TRANSLATE_MAX_RETRIES": "1",
                                      "TRANSLATE_CONCURRENCY": "1"}),
     ):
@@ -1169,11 +1166,9 @@ def verify_translation_faults(pdf: Path, data_dir: Path) -> None:
             check(f"{label}가 서버를 죽이지 않고 상태로 마감됨",
                   st.get("status") in ("error", "done"), f"{st.get('status')}")
             if fault == "http429":
-                # 양쪽 경계를 다 본다. 하한(20초)이 없으면 "429를 재시도조차 안 하게"
-                # 퇴화해도 통과하고, 상한(300초)이 없으면 Retry-After: 86400을 그대로
-                # 따라 워커가 하루 묶여도 통과한다.
-                check("429 재시도 백오프가 Retry-After 상한(30초) 안에서 실제로 일어남",
-                      20 <= elapsed < 300, f"{elapsed:.0f}초 (기대 20~300초)")
+                check("429의 긴 Retry-After를 기다리지 않고 요청받은 시간을 알림",
+                      elapsed < 60 and "24시간" in str(st.get("error")),
+                      f"{elapsed:.0f}초 error={str(st.get('error'))[:120]}")
             s, health, _ = req("GET", "/api/health")
             check(f"{label} 뒤에도 백엔드가 살아 있음", s == 200, f"status={s}")
 

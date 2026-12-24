@@ -51,9 +51,9 @@ def _find_dotenv() -> Path | None:
 # 잘못 집계되면 하네스 키까지 .env.example·compose 스레딩을 요구받는다.
 # tests/test_config_env_registry.py가 코드·.env.example·compose·하네스와 양방향으로 대조한다.
 
-# 앱 코드가 읽는 운영 키 (config·translate/types·api·derived·pdf_worker·엔진·벤더·native_ops)
+# 앱 코드가 읽는 운영 키 (config·translate/types·api·derived·pdf_worker·엔진·벤더)
 _APP_ENV_KEYS = frozenset("""
-    OCR_TEST_MODE OCR_DEVICE OCR_DTYPE OCR_NGRAM_HOST OCR_MLX_QUANT_BITS OCR_ENGINE MODEL_ID MODEL_REVISION PRELOAD_MODEL
+    OCR_TEST_MODE OCR_DEVICE OCR_DTYPE OCR_MLX_QUANT_BITS OCR_ENGINE MODEL_ID MODEL_REVISION PRELOAD_MODEL
     DATA_DIR FRONTEND_DIR RENDER_DPI PAGES_PER_CHUNK MAX_PAGES MAX_UPLOAD_MB MAX_LENGTH
     MAX_PAGE_OUTPUT_CHARS MAX_PAGE_OUTPUT_TOKENS PAGE_SEPARATOR JOB_TTL_DAYS ALLOWED_HOSTS
     OCR_FIDELITY_THRESHOLD OCR_FIDELITY_MAX_RETRY_RATIO OCR_CPU_THREADS
@@ -80,12 +80,13 @@ _APP_ENV_KEYS = frozenset("""
 """.split())
 # docker compose가 같은 .env에서 읽는 배포 키 (sidecar 이미지 설정·메모리 상한·바인딩).
 # 오버레이(compose.ollama.yaml)의 ${…}도 포함한다 — 그 주석이 '.env로 올릴 것'이라 안내한다.
-# HF_HUB_CACHE·HF_HUB_OFFLINE은 .env.example이 로컬 실행용으로 안내하는 허브 캐시 키다(앱이 아니라
-# huggingface_hub가 읽는다 — HF_TOKEN과 같은 처지).
+# HF_HUB_CACHE·HF_HUB_OFFLINE은 앱이 아니라 huggingface_hub가 읽는다(HF_TOKEN과 같은 처지) —
+# compose는 HF_HUB_OFFLINE만 넘기고, HF_HUB_CACHE는 네이티브 실행용이다.
 _DEPLOY_ENV_KEYS = frozenset("""
     BIND_HOST GPU_DEVICE HF_TOKEN HF_HUB_CACHE HF_HUB_OFFLINE CUDA_LAUNCH_BLOCKING
-    OCR_CPU_MEM_LIMIT OCR_CUDA_MEM_LIMIT
-    OLLAMA_MEM_LIMIT
+    OCR_CPU_MEM_LIMIT OCR_CUDA_MEM_LIMIT OCR_SGLANG_MEM_LIMIT OCR_SGLANG_PIDS_LIMIT
+    OLLAMA_MEM_LIMIT COMPOSE_PROJECT_NAME
+    OCR_WEB_IMAGE OCR_CUDA_WEB_IMAGE OCR_SGLANG_IMAGE
     SGLANG_MEM_FRACTION SGLANG_CONCURRENCY
 """.split())
 # 문서화된 테스트·하네스 스위치 (opt-in 실기기 테스트·E2E·모의 LLM)

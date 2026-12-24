@@ -90,10 +90,14 @@ def _page_text_blocks(fitz, page) -> tuple[list[dict], list[dict]]:
             mu.fz_close_device(device)
             return fitz.TextPage(textpage).extractRAWDICT().get("blocks", [])
 
-        return (
-            extract(mu.fz_run_page_contents, mu.fz_run_page_annots),
-            extract(mu.fz_run_page_widgets),
-        )
+        try:
+            return (
+                extract(mu.fz_run_page_contents, mu.fz_run_page_annots),
+                extract(mu.fz_run_page_widgets),
+            )
+        except Exception:  # noqa: BLE001 — 가르지 못하면 한 번에 뽑는다
+            logger.warning("PDF 내보내기: 양식 필드의 글자를 가르지 못함", exc_info=True)
+            return page.get_text("rawdict").get("blocks", []), []
     except Exception:  # noqa: BLE001 — 텍스트 레이어가 없으면 빈 목록
         return [], []
 

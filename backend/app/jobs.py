@@ -63,6 +63,8 @@ _SUBSCRIBERS_TOTAL = 64
 # 채널별 마지막 발행 시각 메모 상한 — 터미널 이벤트(done/error)에서 지우지만, 끝나지 않은
 # 채널이 쌓여도 무한히 자라지 않게.
 _ACTIVITY_MAX_CHANNELS = 4096
+# 한 번도 준비된 적 없는 모델 서비스를 대기 상한 뒤에도 계속 확인하는 간격(초)
+_FIRST_START_POLL_S = 2.0
 
 
 class SubscriberLimitError(RuntimeError):
@@ -1235,12 +1237,37 @@ class Worker(threading.Thread):
         2627→2629→2645→2645→2647MB, MLX 활성 메모리 6363MB 고정으로 잡별 누적이 없다."""
         return getattr(self.engine, "device", "") == "metal"
 
+    def _wait_for_engine(
+        self, cancel: threading.Event, on_wait: "Callable[[str], None]"
+    ) -> None:
+        """엔진이 준비될 때까지 기다린다. 못 기다리면 예외, 취소되면 JobCanceled.
+
+        한 번도 준비된 적 없는 모델 서비스는 첫 모델 다운로드 중일 수 있다 — 대기 상한을 넘기면
+        /api/health에 오류를 올리되 잡은 실패시키지 않고 준비되거나 취소될 때까지 기다린다."""
+        from .engine.base import EngineUnavailable
+
+        while True:
+            first_start = not self.engine.ever_ready
+            try:
+                return self.engine.wait_until_ready(cancel, on_wait=on_wait)
+            except EngineUnavailable as e:
+                if not first_start:
+                    raise
+                if self.load_state is not None:
+                    self.load_state["error"] = str(e)[:500]
+                on_wait("모델이 아직 준비되지 않아 계속 기다리는 중… (모델 서비스 상태를 확인하세요)")
+                cancel.wait(_FIRST_START_POLL_S)
+
     def run(self) -> None:
-        from .engine.base import JobCanceled
+        from .engine.base import EngineUnavailable, JobCanceled
         from .engine.objc_pool import autorelease_pool
         from .pipeline.runner import execute_job
 
         while True:
+            if self._queue.empty():
+                # 밀린 잡이 없으면 다음에 올라오는 잡은 모델 대기 상한을 처음부터 쓴다. 밀려
+                # 있던 잡끼리는 상한 하나를 나눠 쓴다 — 잡마다 상한만큼 기다렸다 실패하지 않게.
+                self.engine.renew_wait_budget()
             job_id = self._queue.get()
             with self._state_lock:
                 # 종료 신호를 받았으면 대기 잡을 맡지 않는다 — 제출 표식이 meta에 남아 다음
@@ -1281,7 +1308,7 @@ class Worker(threading.Thread):
                             self.broker.publish_progress(job)
 
                         _on_wait("모델 로딩 대기 중…")
-                        self.engine.wait_until_ready(cancel, on_wait=_on_wait)
+                        self._wait_for_engine(cancel, _on_wait)
                         if self.load_state is not None:
                             self.load_state["error"] = None  # 재시도 성공 — 옛 오류는 무효
                 except JobCanceled:
@@ -1295,12 +1322,20 @@ class Worker(threading.Thread):
                         )
                     continue
                 except Exception as e:  # noqa: BLE001 — 로드 실패를 잡 오류로 변환
-                    logger.exception("엔진 로드 실패")
                     if self._leave_for_next_start(job, cancel):
                         continue
                     if self.load_state is not None:
                         self.load_state["error"] = str(e)[:500]
-                    self.store.finish(job, "error", f"모델 로드 실패: {e}"[:2000])
+                    message = f"모델 로드 실패: {e}"
+                    if isinstance(e, EngineUnavailable):
+                        logger.warning("모델 서비스가 돌아오지 않아 잡을 끝냅니다: %s (%s)", job_id, e)
+                        message = (
+                            "모델 서비스가 돌아오지 않아 변환을 시작하지 못했습니다. 모델 서비스 "
+                            f"상태를 확인한 뒤 다시 변환하세요 ({e})"
+                        )
+                    else:
+                        logger.exception("엔진 로드 실패")
+                    self.store.finish(job, "error", message[:2000])
                     self.broker.publish(job_id, "error", {"message": job.error})
                     continue
                 # 기다리는 사이 종료가 시작됐으면 준비됐어도 시작하지 않는다

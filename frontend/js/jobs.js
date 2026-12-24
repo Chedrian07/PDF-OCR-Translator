@@ -16,7 +16,9 @@ import {
   updateLeftPane,
 } from './live.js';
 import { onJobError, startStream, teardownConnections } from './sse.js';
-import { renderError, renderPartialResult, renderResult, renderRetry } from './results.js';
+import {
+  renderError, renderPartialResult, renderResult, renderRetry, retryKeptResult, showKeptResult,
+} from './results.js';
 import {
   readerIsActive, readerLangKey, readerScrollBehavior, readerTotal, resetReaderForJob, setReaderPage,
 } from './reader.js';
@@ -118,8 +120,9 @@ function syncOpenJobStatus(open) {
     syncOpenJob();
   } else if (isTerminal(state.displayedStatus) && !isTerminal(open.status)) {
     followRestartedJob(); // 다른 탭에서 다시 시도했다
-  } else if (open.status === state.displayedStatus && 'retryable' in open) {
-    renderRetry(open); // 번역이 끝나는 등으로 다시 시도할 수 있게 되거나 없게 된다
+  } else if (open.status === state.displayedStatus) {
+    if ('retryable' in open) renderRetry(open); // 번역이 끝나는 등으로 다시 시도할 수 있게 되거나 없게 된다
+    if (open.status === 'error') retryKeptResult(open);
   }
 }
 
@@ -854,6 +857,7 @@ export async function syncOpenJob() {
 export function renderJob(job) {
   state.currentWorkflow = job.workflow === 'markdown_zip' ? 'markdown_zip' : 'reader';
   state.displayedStatus = job.status;
+  state.keptResult = null;
   noteQueuePosition(job.status, job.queue_position);
 
   el.jobFilename.textContent = job.filename || '(이름 없음)';
@@ -916,6 +920,7 @@ export function renderJob(job) {
   }
   if (failed) renderError(job.error, false);
   renderRetry(job);
+  if (failed) showKeptResult(job);
 }
 
 /* ============================ 잡 품질 경고 ============================ */

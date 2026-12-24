@@ -412,6 +412,18 @@ def test_lines_outside_the_blocks_are_found_on_any_paper(tmp_path, variant):
     assert _coverage(tmp_path, image, [[90, 70, 500, 960]]).poor
 
 
+def test_missing_headers_and_footers_do_not_make_a_short_page_incomplete(tmp_path):
+    """모델은 머리글·바닥글을 흔히 뺀다 — 본문이 몇 줄뿐인 페이지에서도 유실이 아니다."""
+    image = Image.new("RGB", (WIDTH, HEIGHT), "white")
+    draw = ImageDraw.Draw(image)
+    font = ImageFont.load_default(24)
+    for y in (60, 1690, *(_top(i) for i in range(3))):
+        draw.text((120, y), _line(1, y), fill="black", font=font)
+
+    assert not _coverage(tmp_path, image, [_box(i) for i in range(3)]).poor
+    assert _coverage(tmp_path, image, [_box(0)]).poor
+
+
 def test_a_block_without_content_covers_nothing(tmp_path):
     path = tmp_path / "page.png"
     _page_image(1).save(path)

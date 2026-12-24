@@ -14,8 +14,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <title>PDF OCR Translator — PDF 그대로 읽고 번역하기</title>
-  <link rel="stylesheet" href="./styles.css">
-  <link rel="stylesheet" href="./vendor/katex/katex.min.css">
+  <!-- /assets는 이 디렉터리와 같다(main.py). 0.1.0을 연 브라우저에 남은 옛 파일을 피하려고 그
+       버전에 없던 주소로 부른다 -->
+  <link rel="stylesheet" href="./assets/styles.css">
+  <link rel="stylesheet" href="./assets/vendor/katex/katex.min.css">
   <!-- 테마 부트스트랩 — 첫 페인트 전에 실행돼야 하므로 defer 없이 동기로 읽는다 -->
   <script src="./theme-init.js"></script>
 </head>
@@ -586,8 +588,8 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-  <script defer src="./vendor/katex/katex.min.js"></script>
-  <script defer src="./layout-fit.js"></script>
-  <script type="module" src="./app.js"></script>
+  <script defer src="./assets/vendor/katex/katex.min.js"></script>
+  <script defer src="./assets/layout-fit.js"></script>
+  <script type="module" src="./assets/app.js"></script>
 </body>
 </html>

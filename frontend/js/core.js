@@ -1044,11 +1044,11 @@ export function katexStyleOversized(style, limitEm = KATEX_MAX_BOX_EM) {
 
 /* ── 리더 인용·하이라이트 (순수 — tests/에서 검증) ────────────────────────────
  * 잡별 localStorage 저장 형식: {v:1, updated, items:[{id, kind, page, lang, text, at}]}.
- * kind는 'highlight' | 'citation', lang은 그 메모를 만든 레일 언어('orig' | 'ko').
+ * kind는 'highlight' | 'citation' | 'answer'(질문 탭의 문답), lang은 그 메모를 만든 레일 언어('orig' | 'ko').
  * 저장소는 사용자가 손댈 수 있는 입력이다 — 읽을 때마다 검증·정리한다.
  */
-export const READER_NOTE_KINDS = ['highlight', 'citation'];
-const NOTE_KIND_LABEL = { highlight: '하이라이트', citation: '인용' };
+export const READER_NOTE_KINDS = ['highlight', 'citation', 'answer'];
+const NOTE_KIND_LABEL = { highlight: '하이라이트', citation: '인용', answer: '질문 답변' };
 const NOTE_LANG_LABEL = { orig: '원문', ko: '한국어' };
 
 export function normalizeReaderNotes(raw) {
@@ -1058,7 +1058,9 @@ export function normalizeReaderNotes(raw) {
   for (const item of list) {
     if (!item || typeof item !== 'object') continue;
     const kind = READER_NOTE_KINDS.includes(item.kind) ? item.kind : '';
-    const text = String(item.text == null ? '' : item.text).replace(/\s+/g, ' ').trim()
+    // 문답은 줄바꿈이 뜻을 갖는다(목록·표). 본문에서 고른 문장은 한 줄로 만든다.
+    const raw = String(item.text == null ? '' : item.text);
+    const text = (kind === 'answer' ? raw : raw.replace(/\s+/g, ' ')).trim()
       .slice(0, READER_NOTE_MAX_CHARS);
     const page = Math.floor(Number(item.page));
     const id = String(item.id == null ? '' : item.id);
@@ -1091,8 +1093,32 @@ export function removeReaderNote(items, id) {
   return (Array.isArray(items) ? items : []).filter((n) => n.id !== id);
 }
 
+export function readerNoteKindLabel(kind) { return NOTE_KIND_LABEL[kind] || '메모'; }
+
 export function readerNoteLabel(note) {
-  return `${NOTE_KIND_LABEL[note.kind] || '메모'} · ${note.page}페이지 · ${NOTE_LANG_LABEL[note.lang] || '원문'}`;
+  return `${readerNoteKindLabel(note.kind)} · ${notePlace(note)}`;
+}
+
+// 문답은 고른 문장이 아니라 페이지에 대한 것이라 언어를 적지 않는다.
+function notePlace(note) {
+  return note.kind === 'answer' ? `${note.page}페이지`
+    : `${note.page}페이지 · ${NOTE_LANG_LABEL[note.lang] || '원문'}`;
+}
+
+// 긴 글을 max자(UTF-16) 안으로 — 서로게이트 쌍을 반으로 자르지 않는다.
+function cutText(text, max) {
+  return text.length <= max ? text : text.slice(0, max).replace(/[\uD800-\uDBFF]$/, '').trimEnd();
+}
+
+const ANSWER_NOTE_QUESTION_MAX = 300;
+
+// 문답 하나를 메모 문장으로. cut이면 상한 때문에 답변이나 질문을 잘랐다.
+export function answerNoteText(question, answer) {
+  const asked = String(question).trim();
+  const head = `Q. ${cutText(asked, ANSWER_NOTE_QUESTION_MAX)}\nA. `;
+  const full = head + String(answer).trim();
+  const text = cutText(full, READER_NOTE_MAX_CHARS);
+  return { text, cut: text !== full || asked.length > ANSWER_NOTE_QUESTION_MAX };
 }
 
 // Markdown 줄머리에서 제목·목록·인용으로 해석될 문자를 무력화한다.
@@ -1100,17 +1126,18 @@ function escapeMarkdownLineStart(text) {
   return String(text).replace(/^(\s*)([#>+*-]|\d+[.)])/, '$1\\$2');
 }
 
-// 인용·하이라이트 Markdown 내보내기. 페이지 순(같은 페이지는 저장 순)으로 묶는다.
+// 메모 Markdown 내보내기. 페이지 순(같은 페이지는 저장 순)으로 묶는다.
 export function readerNotesMarkdown(title, items) {
   const notes = normalizeReaderNotes(items).sort((a, b) => a.page - b.page || a.at - b.at);
-  const lines = [`# ${String(title || '문서').trim() || '문서'} — 인용·하이라이트`, ''];
-  if (!notes.length) lines.push('저장한 인용·하이라이트가 없습니다.', '');
-  for (const kind of ['citation', 'highlight']) {
+  const lines = [`# ${String(title || '문서').trim() || '문서'} — 메모`, ''];
+  if (!notes.length) lines.push('저장한 메모가 없습니다.', '');
+  for (const kind of ['citation', 'highlight', 'answer']) {
     const group = notes.filter((n) => n.kind === kind);
     if (!group.length) continue;
     lines.push(`## ${NOTE_KIND_LABEL[kind]} (${group.length})`, '');
     for (const n of group) {
-      lines.push(`> ${escapeMarkdownLineStart(n.text)}`, '', `— ${n.page}페이지 · ${NOTE_LANG_LABEL[n.lang]}`, '');
+      const quote = kind === 'answer' ? n.text.split('\n') : [escapeMarkdownLineStart(n.text)];
+      lines.push(...quote.map((line) => `> ${line}`.trimEnd()), '', `— ${notePlace(n)}`, '');
     }
   }
   return `${lines.join('\n').trimEnd()}\n`;

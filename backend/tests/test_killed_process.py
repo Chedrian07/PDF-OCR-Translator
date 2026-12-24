@@ -85,9 +85,11 @@ def test_a_delete_that_was_cut_off_leaves_no_unreadable_job(tmp_path, operation,
         assert not list(tmp_path.glob("j_*")) and not list(tmp_path.glob(".delete*"))
 
 
-def test_a_delete_whose_record_may_be_lost_keeps_the_files(tmp_path):
-    """삭제 표식은 보이지만 확정되기 전이다 — 저장 장치 오류와 구분할 수 없어 지우지 않는다."""
-    _killed(tmp_path, "replace", ".deleted-", "after", _FINISHED + "store.delete_dir(job)")
+@pytest.mark.parametrize("wanted", [".delete-pending-", ".deleted-"])
+def test_a_delete_whose_record_may_be_lost_keeps_the_files(tmp_path, wanted):
+    """표식은 보이지만 디렉터리에 확정되기 전이다 — 저장 장치 오류로 쓰기가 모두 막혀 격리됐다고
+    답한 경우와 디스크의 모습이 같아, 지우지도 목록에 되돌리지도 않는다."""
+    _killed(tmp_path, "replace", wanted, "after", _FINISHED + "store.delete_dir(job)")
     store = _restart(tmp_path)
     assert store.list() == [] and store.quarantined_jobs == 1
     assert next((tmp_path / ".recovery").glob("j_*/source.pdf")).read_bytes() == b"%PDF-1.4 kept"

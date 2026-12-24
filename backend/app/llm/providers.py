@@ -71,14 +71,30 @@ class GenerationResult:
         return self.provider in _REMOTE_PROVIDERS
 
 
-def _api_error(response: httpx.Response) -> str:
+# 이보다 짧은 키는 가리지 않는다 — 로컬 서버의 더미 키('x')를 가리면 오류 문구의 평범한 글자까지
+# 지워진다. 번역 클라이언트(translate/client.py)와 같은 값이다.
+_MIN_CREDENTIAL_LEN = 6
+
+
+def _redact(text: str, api_key: str) -> str:
+    """오류 문구에서 설정된 키 원문을 가린다.
+
+    문구는 인증 없는 /qa 응답으로 나가는데, 서버·게이트웨이가 받은 Authorization 값을 오류에
+    되울리기도 한다. 제어 문자가 든 키는 httpx가 이스케이프한 표기로 인용한다."""
+    if len(api_key) < _MIN_CREDENTIAL_LEN:
+        return text
+    return text.replace(api_key, "<redacted>").replace(repr(api_key)[1:-1], "<redacted>")
+
+
+def _api_error(response: httpx.Response, api_key: str = "") -> str:
+    """업스트림 오류 본문의 앞부분 — 자르기 전에 키를 가린다(경계에 걸친 앞부분이 남지 않게)."""
     try:
         error = response.json().get("error", {})
         if isinstance(error, dict) and error.get("message"):
-            return str(error["message"])[:600]
+            return _redact(str(error["message"]), api_key)[:600]
     except (ValueError, TypeError, AttributeError):
         pass
-    return response.text[:600] or f"HTTP {response.status_code}"
+    return _redact(response.text, api_key)[:600] or f"HTTP {response.status_code}"
 
 
 def _response_object(response: httpx.Response) -> dict:
@@ -111,7 +127,7 @@ def _finish_value(reason) -> str:
     return "stop" if reason in (None, "") else str(reason).strip().lower()
 
 
-def _chat_text(data: dict, provider: str) -> str:
+def _chat_text(data: dict, provider: str, api_key: str = "") -> str:
     choices = _objects(data.get("choices"))
     if not choices:
         raise LlmError(f"{provider} returned an empty response")
@@ -122,7 +138,8 @@ def _chat_text(data: dict, provider: str) -> str:
         raise LlmError(f"{provider} answer was cut off at max_tokens. Ask a narrower question.")
     if finish not in _FINISH_STOP:
         raise LlmError(
-            f"{provider} did not complete the answer (finish_reason: {str(reason)[:60]})"
+            f"{provider} did not complete the answer "
+            f"(finish_reason: {_redact(str(reason), api_key)[:60]})"
         )
     message = choice.get("message")
     if not isinstance(message, dict):
@@ -195,9 +212,13 @@ class OpenAIClient:
                 response = await client.post(f"{self.base_url}{path}", json=payload)
                 response.raise_for_status()
         except httpx.HTTPStatusError as exc:
-            raise LlmError(f"OpenAI API rejected the request: {_api_error(exc.response)}") from exc
+            raise LlmError(
+                f"OpenAI API rejected the request: {_api_error(exc.response, self.api_key)}"
+            ) from exc
         except httpx.HTTPError as exc:
-            raise LlmError(f"OpenAI API request failed: {exc}") from exc
+            raise LlmError(
+                f"OpenAI API request failed: {_redact(str(exc), self.api_key)}"
+            ) from exc
         return _response_object(response)
 
     @staticmethod
@@ -280,7 +301,7 @@ class OpenAIClient:
             if thinking and reasoning_effort != "default":
                 payload["reasoning_effort"] = reasoning_effort
             data = await self._post("/chat/completions", payload)
-            content = _chat_text(data, provider)
+            content = _chat_text(data, provider, self.api_key)
             summary = None
 
         if not content:
@@ -522,13 +543,16 @@ class LocalOpenAIClient:
             ) from exc
         except httpx.HTTPStatusError as exc:
             raise LlmError(
-                f"Local OpenAI-compatible server rejected the request: {_api_error(exc.response)}"
+                "Local OpenAI-compatible server rejected the request: "
+                f"{_api_error(exc.response, self.api_key)}"
             ) from exc
         except httpx.HTTPError as exc:
-            raise LlmError(f"Local OpenAI-compatible request failed: {exc}") from exc
+            raise LlmError(
+                f"Local OpenAI-compatible request failed: {_redact(str(exc), self.api_key)}"
+            ) from exc
 
         data = _response_object(response)
-        content = _chat_text(data, "local-openai")
+        content = _chat_text(data, "local-openai", self.api_key)
         if not content:
             raise LlmError("local-openai returned an empty response")
         return GenerationResult(

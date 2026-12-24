@@ -1486,6 +1486,10 @@ if (VERIFY_MOCK_LLM) {
   check('mock Q&A: 브라우저 답변 렌더', await page.evaluate(() =>
     document.getElementById('qa-log').innerText.includes('모의 Q&A 응답')));
   await page.screenshot({ path: path.join(OUT, 'mock-translation-qa.png') });
+  await page.reload({ waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('#job-view:not([hidden]) #qa-log .qa-actions', { state: 'attached', timeout: 20_000 });
+  check('mock Q&A: 새로고침해도 문답이 남는다', await page.evaluate(() =>
+    document.getElementById('qa-log').textContent.includes('모의 Q&A 응답')));
 
   // 정렬 API만 일시 장애여도 본문 자체는 /html 폴백으로 읽을 수 있어야 하며,
   // 재시도는 0.8/1.6초 두 번으로 제한되어 빠른 5xx 요청 루프가 생기면 안 된다.
@@ -1736,6 +1740,48 @@ if (layoutCap !== 'figure_only') {
     railGrowth.current === 1 && railGrowth.outside.length === 0,
     `total=${railGrowth.total}, boxes=${railGrowth.boxes}, pages=[${railGrowth.boxPages}]`);
   await railCtx.close();
+}
+
+/* 본문에서 찾기 — 휴대전화 폭에서는 본문이 원문 면 아래에 쌓인다. 아직 그리지 않은 마지막 쪽의
+   결과로 옮긴 뒤, 좌표 카드가 늦게 와 레일 높이가 바뀌어도 결과와 찾기 줄이 화면에 남는가. */
+{
+  const html = await (await fetch(`${BASE}/api/jobs/${jobHash.replace(/^#/, '')}/html`)).text();
+  const lastPage = html.split('<section class="doc-page"').at(-1);
+  const query = (lastPage.match(/<h\d[^>]*>([^<&]+)</)?.[1] || '').trim();
+  if (query) {
+    const findCtx = await freshContext({
+      viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true,
+    }, 'reader-find');
+    const findPage = await findCtx.newPage();
+    await findPage.goto(`${BASE}/${jobHash}`, { waitUntil: 'domcontentloaded' });
+    await findPage.waitForSelector('#reader-content .reader-rail-page', { timeout: 20_000 });
+    await findPage.fill('#reader-find-input', query.toUpperCase());
+    await findPage.press('#reader-find-input', 'Shift+Enter');
+    if ((await findPage.textContent('#reader-find-status')).startsWith('1 / ')) {
+      await findPage.press('#reader-find-input', 'Shift+Enter'); // 처음에서 거꾸로 돌면 마지막 결과
+    }
+    await findPage.waitForTimeout(1_500);
+    const found = await findPage.evaluate(() => {
+      const [hit] = CSS.highlights.get('reader-find-current') || [];
+      if (!hit) return { status: document.getElementById('reader-find-status').textContent };
+      const range = document.createRange();
+      range.setStart(hit.startContainer, hit.startOffset);
+      range.setEnd(hit.endContainer, hit.endOffset);
+      const inside = (rect) => rect.top >= 0 && rect.bottom <= innerHeight;
+      return {
+        status: document.getElementById('reader-find-status').textContent,
+        text: range.toString(),
+        page: Number(hit.startContainer.parentElement.closest('.reader-rail-page').dataset.page),
+        total: document.querySelectorAll('.reader-rail-page').length,
+        hitVisible: inside(range.getBoundingClientRect()),
+        fieldVisible: inside(document.getElementById('reader-find-input').getBoundingClientRect()),
+      };
+    });
+    check('본문에서 찾기: 마지막 쪽의 결과와 찾기 줄이 휴대전화 화면에 함께 보인다',
+      found.text?.toUpperCase() === query.toUpperCase() && found.page === found.total
+        && found.hitVisible && found.fieldVisible, JSON.stringify(found));
+    await findCtx.close();
+  }
 }
 
 /* 레일 흐름형 본문(정렬 좌표 없이 /html로 그린 본문)의 그림은 뒤늦게 로드되며

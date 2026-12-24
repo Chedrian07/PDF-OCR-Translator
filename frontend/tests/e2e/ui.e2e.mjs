@@ -1742,17 +1742,23 @@ if (layoutCap !== 'figure_only') {
   await railCtx.close();
 }
 
-/* 본문에서 찾기 — 휴대전화 폭에서는 본문이 원문 면 아래에 쌓인다. 아직 그리지 않은 마지막 쪽의
-   결과로 옮긴 뒤, 좌표 카드가 늦게 와 레일 높이가 바뀌어도 결과와 찾기 줄이 화면에 남는가. */
+/* 본문에서 찾기 — 휴대전화 폭에서는 본문이 원문 면 아래에 쌓이고, 넓은 화면에서는 본문 칸이 창
+   아래까지 이어진다. 아직 그리지 않은 마지막 쪽의 결과로 옮긴 뒤, 본문보다 짧은 좌표 카드가 늦게 와
+   결과가 칸의 아래쪽으로 밀려도 결과와 찾기 줄이 화면에 남는가. */
 {
   const html = await (await fetch(`${BASE}/api/jobs/${jobHash.replace(/^#/, '')}/html`)).text();
   const lastPage = html.split('<section class="doc-page"').at(-1);
   const query = (lastPage.match(/<h\d[^>]*>([^<&]+)</)?.[1] || '').trim();
-  if (query) {
-    const findCtx = await freshContext({
-      viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true,
-    }, 'reader-find');
+  for (const [where, options] of query ? [
+    ['휴대전화', { viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true }],
+    ['넓은', { viewport: { width: 1366, height: 768 } }],
+  ] : []) {
+    const findCtx = await freshContext(options, `reader-find-${options.viewport.width}`);
     const findPage = await findCtx.newPage();
+    await findPage.route(/\/alignment|\/viewer\/pages/, async (route) => {
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      await route.fallback();
+    });
     await findPage.goto(`${BASE}/${jobHash}`, { waitUntil: 'domcontentloaded' });
     await findPage.waitForSelector('#reader-content .reader-rail-page', { timeout: 20_000 });
     await findPage.fill('#reader-find-input', query.toUpperCase());
@@ -1760,7 +1766,7 @@ if (layoutCap !== 'figure_only') {
     if ((await findPage.textContent('#reader-find-status')).startsWith('1 / ')) {
       await findPage.press('#reader-find-input', 'Shift+Enter'); // 처음에서 거꾸로 돌면 마지막 결과
     }
-    await findPage.waitForTimeout(1_500);
+    await findPage.waitForTimeout(2_500);
     const found = await findPage.evaluate(() => {
       const [hit] = CSS.highlights.get('reader-find-current') || [];
       if (!hit) return { status: document.getElementById('reader-find-status').textContent };
@@ -1777,9 +1783,32 @@ if (layoutCap !== 'figure_only') {
         fieldVisible: inside(document.getElementById('reader-find-input').getBoundingClientRect()),
       };
     });
-    check('본문에서 찾기: 마지막 쪽의 결과와 찾기 줄이 휴대전화 화면에 함께 보인다',
+    check(`본문에서 찾기: 마지막 쪽의 결과와 찾기 줄이 ${where} 화면에 함께 보인다`,
       found.text?.toUpperCase() === query.toUpperCase() && found.page === found.total
         && found.hitVisible && found.fieldVisible, JSON.stringify(found));
+    if (options.isMobile) {
+      // 카드가 오기 전에 사용자가 위로 올라갔으면, 카드가 와도 화면을 되돌리지 않는다
+      const latePage = await findCtx.newPage();
+      let release;
+      const cards = new Promise((resolve) => { release = resolve; });
+      await latePage.route(/\/alignment|\/viewer\/pages/, async (route) => { await cards; await route.fallback(); });
+      await latePage.goto(`${BASE}/${jobHash}`, { waitUntil: 'domcontentloaded' });
+      await latePage.waitForSelector('#reader-content .reader-rail-page[data-mode]', { timeout: 20_000 });
+      await latePage.fill('#reader-find-input', query);
+      await latePage.waitForTimeout(1_500);
+      const jumped = await latePage.evaluate(() => scrollY);
+      const field = await latePage.locator('#reader-find-input').boundingBox();
+      await latePage.mouse.move(field.x + 20, field.y + 10);
+      await latePage.mouse.wheel(0, -500);
+      await latePage.waitForTimeout(500);
+      const left = await latePage.evaluate(() => scrollY);
+      release();
+      await latePage.waitForSelector('#reader-content .reader-map-card', { timeout: 20_000 });
+      await latePage.waitForTimeout(1_000);
+      const after = await latePage.evaluate(() => scrollY);
+      check('본문에서 찾기: 사용자가 옮긴 화면을 늦게 온 카드가 되돌리지 않는다',
+        jumped - left > 300 && Math.abs(after - left) < 100, [jumped, left, after].map(Math.round).join(' → '));
+    }
     await findCtx.close();
   }
 }

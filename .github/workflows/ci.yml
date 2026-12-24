@@ -1,4 +1,4 @@
-# CI — backend pytest(+커버리지)·backend×native 통합·native 패리티·frontend
+# CI — backend pytest(+커버리지)·backend×native 통합·MLX 엔진(mlx CPU 휠)·native 패리티·frontend
 # node --test·Unlimited-OCR-2 계약 검사 + ruff 린트(backend·services) + 의존성 감사(pip-audit)
 # + CPU 이미지 빌드·하드닝 스모크(amd64·arm64, push 없음). PR을 뺀 모든 실행(main
 # push·nightly·수동)에서는 hermetic 브라우저
@@ -111,6 +111,38 @@ jobs:
           print('uocr_native OK')"
       - name: pytest (네이티브 설치 상태 전체 스위트)
         run: .venv/bin/python -m pytest -n auto --dist loadfile --durations=25
+
+  # MLX 엔진의 모델 계산은 Apple Silicon 전용이라 다른 잡에서는 검사 대부분이 skip된다.
+  # `mlx[cpu]` 휠로 Linux에서 실제로 돌린다 — Metal 커널과 실가중치 패리티는 여기서 볼 수 없다.
+  backend-mlx:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - name: Install (torch CPU 휠)
+        run: uv sync --locked --extra cpu
+      # lock 밖 패키지라 이후 스텝은 uv run 대신 .venv/bin/python을 부른다 (backend-native와 같다).
+      # 버전은 pyproject.toml의 mlx extra와 같아야 한다.
+      - name: Install mlx CPU 휠 into backend venv
+        run: uv pip install --python .venv/bin/python "mlx[cpu]==0.32.3"
+      - name: mlx 사용 가능 단언 (조용한 skip 방지)
+        run: >-
+          PYTHONPATH=tests .venv/bin/python -c
+          "from mlx_support import mlx_status;
+          ok, why = mlx_status();
+          assert ok, why;
+          print(why)"
+      - name: pytest (MLX 엔진)
+        run: .venv/bin/python -m pytest tests/test_mlx_*.py --durations=10
 
   lint:
     runs-on: ubuntu-latest

@@ -466,6 +466,110 @@ def test_field_under_part_of_a_cell_keeps_only_that_cell(tmp_path):
     assert "Date:" in text and "날짜" not in text and "서명" in text
 
 
+CELL_BOX = (66, 106, 78, 118)
+TABLE_HTML = "<table><tr><td>{}</td><td>{}</td></tr><tr><td>{}</td><td>{}</td></tr></table>"
+
+
+def _form_table(texts):
+    """첫 칸만 양식인 2×2 표 — texts: 첫 칸의 (x, 글[, 글꼴])."""
+    doc = fitz.open()
+    page = doc.new_page()
+    for x in (60, 240, 420):
+        page.draw_line((x, 100), (x, 148))
+    for y in (100, 124, 148):
+        page.draw_line((60, y), (420, y))
+    for x, text, *font in texts:
+        page.insert_text((x, 116), text, fontsize=11, fontname=font[0] if font else "helv")
+    for x, y, text in ((246, 116, "Occupation"), (66, 140, "Signature"), (246, 140, "Comment")):
+        page.insert_text((x, y), text, fontsize=11)
+    return doc, page
+
+
+def _table_block(source, translated):
+    return ("table", (60, 100, 420, 148),
+            TABLE_HTML.format(source, "Occupation", "Signature", "Comment"),
+            TABLE_HTML.format(translated, "직업", "서명", "의견"))
+
+
+@pytest.mark.parametrize("printed", [False, True])
+@pytest.mark.parametrize("checked", [False, True])
+def test_check_box_label_in_a_table_cell_is_translated_beside_the_box(tmp_path, checked, printed):
+    if printed:
+        doc, page = _form_table([(67, "o", "zadb"), (84, "Yes")])
+        style = {}
+    else:
+        doc, page = _form_table([(84, "Yes")])
+        style = BOX
+    _field(page, "yes", CELL_BOX, fitz.PDF_WIDGET_TYPE_CHECKBOX, field_value=checked, **style)
+    doc = _reopened(doc)
+    before = _pixels(doc[0], CELL_BOX)
+    mark = "☑" if checked else "☐"
+    result, exported = _build(tmp_path, doc, [_table_block(f"{mark} Yes", f"{mark} 예")])
+
+    assert (result.table_cells_replaced, result.kept, result.warnings) == (4, 0, [])
+    out = exported[0]
+    assert "Yes" not in out.get_text() and mark not in out.get_text()
+    [label] = [span for span in _korean_spans(out) if "예" in span["text"]]
+    assert label["origin"] == pytest.approx((84, 116), abs=1)
+    assert _pixels(out, CELL_BOX) == before
+
+
+def test_table_cell_with_several_check_boxes_keeps_only_that_cell(tmp_path):
+    doc, page = _form_table([(84, "Yes"), (134, "No")])
+    for box in (CELL_BOX, (116, 106, 128, 118)):
+        _field(page, f"box{box[0]}", box, fitz.PDF_WIDGET_TYPE_CHECKBOX, **BOX)
+    result, exported = _build(
+        tmp_path, _reopened(doc), [_table_block("☐ Yes ☐ No", "☐ 예 ☐ 아니오")],
+    )
+
+    assert (result.table_cells_replaced, result.kept_reasons) == (3, {"form_field": 1})
+    text = exported[0].get_text()
+    assert "Yes" in text and "No" in text and "아니오" not in text and "직업" in text
+
+
+@pytest.mark.parametrize("line_font", ["helv", "cour"])
+def test_underline_beneath_a_field_in_a_table_cell_is_not_replaced(tmp_path, line_font):
+    """밑줄이 라벨과 다른 글꼴이면 필드가 그 글자를 통째로 덮는다 — 투명한 버튼이 아니다."""
+    doc, page = _form_table([(66, "Date:"), (100, "____________", line_font)])
+    field = (98, 103, 190, 121)
+    _field(page, "date", field)
+    doc = _reopened(doc)
+    before = _pixels(doc[0], field)
+    result, exported = _build(
+        tmp_path, doc, [_table_block("Date: ____________", "날짜: ____________")],
+    )
+
+    assert (result.table_cells_replaced, result.kept_reasons) == (3, {"form_field": 1})
+    assert "Date:" in exported[0].get_text()
+    assert _pixels(exported[0], field) == before
+
+
+@pytest.mark.parametrize("translated, replaced", [("성명", 4), ("신청인의 성명 전체", 0)])
+def test_cell_translation_is_not_printed_over_an_empty_field(tmp_path, translated, replaced):
+    field = fitz.Rect(100, 103, 238, 121)
+    doc, page = _form_table([(66, "Name")])
+    _field(page, "name", field, **BOX)
+    result, exported = _build(tmp_path, _reopened(doc), [_table_block("Name", translated)])
+
+    assert (result.table_cells_replaced, result.kept) == (replaced, 4 - replaced), result.report()
+    assert all(not _ink(span).intersects(field) for span in _korean_spans(exported[0]))
+
+
+def test_label_box_that_overlaps_the_field_value_is_translated(tmp_path):
+    """라벨의 상자가 아래 필드에 걸쳐 값까지 안아도, 라벨에 그 값이 없으면 라벨만의 블록이다."""
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((60, 98), LABEL, fontsize=11)
+    _field(page, "reason", FIELD, field_value="N/A")
+    doc = _reopened(doc)
+    before = _pixels(doc[0], FIELD)
+    result, exported = _build(tmp_path, doc, [("text", (60, 87, 180, 118), LABEL, LABEL_KO)])
+
+    assert (result.replaced, result.kept, result.warnings) == (1, 0, []), result.report()
+    assert LABEL_KO in exported[0].get_text().replace("\xa0", " ")
+    assert _pixels(exported[0], FIELD) == before
+
+
 @pytest.mark.parametrize("rotation", [0, 90, 180, 270])
 def test_field_rects_share_the_coordinates_of_the_text(rotation):
     doc = fitz.open()

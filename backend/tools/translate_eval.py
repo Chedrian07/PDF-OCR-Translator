@@ -37,7 +37,14 @@ from app.pipeline.page_index import index_path, read_markdown_text, read_pages
 from app.translate.client import OpenAICompatClient
 from app.translate.glossary import Glossary
 from app.translate.masking import mask, should_skip
-from app.translate.segment import layout_line_map, layout_units, line_runs, map_unit_lines, split_markdown
+from app.translate.segment import (
+    follow_layout_references,
+    layout_line_map,
+    layout_units,
+    line_runs,
+    map_unit_lines,
+    split_markdown,
+)
 from app.translate.types import PROMPT_V, TranslateConfig, cache_key
 
 # 메타에 구분자가 없는 구형 잡의 기본값.
@@ -202,6 +209,7 @@ def reconstruct(job: Job) -> Recon:
         return rec
     md_units = split_markdown(job.md_text, job.separator, pages=job.md_pages)
     lay_units = layout_units(job.layout_pages) if job.layout_pages else []
+    follow_layout_references(md_units, lay_units)
     rec.units = md_units + lay_units
     rec.md_ids = [u.id for u in md_units]
     rec.by_id = {u.id: u for u in rec.units}

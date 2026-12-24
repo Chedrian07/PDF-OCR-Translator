@@ -142,11 +142,13 @@ test('불러오지 못하면 안내가 보이는 자리에 남고, 다시 시도
 });
 
 test('사라진 작업을 누르면 목록에 남은 이웃 줄로 돌아간다', async (t) => {
-  const { doc, row, tap } = setup(t, {
+  const { doc, scrolls, row, watchRow, tap } = setup(t, {
     jobs: [job('a'), job('b'), job('c')], detail: () => new Response('{"detail":"없음"}', { status: 404 }),
   });
+  watchRow('c');
   tap('b');
   await flush();
+  assert.deepEqual(names(scrolls), ['openStatus', 'row:c']);
   assert.equal(row('b'), undefined);
   assert.ok(doc.activeElement === row('c').querySelector('.ji-open'));
 });

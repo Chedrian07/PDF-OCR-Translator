@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+import random
+
 import pymupdf as fitz
 import pytest
 
@@ -829,3 +831,133 @@ def test_check_mark_read_from_the_box_is_not_printed_when_lines_are_set_one_by_o
     assert sorted(texts) == sorted(NEWSLETTER)
     assert _pixels(exported[0], rect) == before
 
+
+
+def _scanned_label(end, *, after="", speck=None, frame=None, noise=False):
+    """'City:'와 `end`까지 그은 밑줄이 스캔에 인쇄된 줄 — 필드는 88–235pt다."""
+    drawn = fitz.open()
+    page = drawn.new_page()
+    page.insert_text((60, 200), "City:", fontsize=11)
+    page.draw_line((88, 202), (end, 202), width=1)
+    if after:
+        page.insert_text((max(end, 235) + 5, 200), after, fontsize=11)
+    if speck:
+        page.draw_rect(speck, color=None, fill=(0, 0, 0))
+    if frame:
+        page.draw_line((frame, 170), (frame, 215), width=1)
+    pixmap = page.get_pixmap(dpi=150, colorspace=fitz.csGRAY)
+    if noise:
+        rng = random.Random(1)
+        samples = bytes(
+            min(255, max(0, value * 235 // 255 + int(rng.gauss(0, 6)))) for value in pixmap.samples
+        )
+        pixmap = fitz.Pixmap(fitz.csGRAY, pixmap.width, pixmap.height, samples, False)
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_image(page.rect, pixmap=pixmap)
+    _field(page, "city", (88, 186, 235, 204))
+    right = max(end, 235, frame or 0) + (50 if after else 1)
+    return _reopened(doc), [(
+        "text", (60, 189, right, 204), f"City: ______________________ {after}".strip(),
+        f"도시: ______________________ {after}".strip(),
+    )]
+
+
+def _scan_pixels(page, rect):
+    """쪽 전체를 스캔 해상도로 그려 자른 픽셀 — 스캔을 `clip`으로 축소해 그리면 가장자리가 달라진다."""
+    pixmap = page.get_pixmap(dpi=150, colorspace=fitz.csGRAY)
+    x0, y0, x1, y1 = (round(value * 150 / 72) for value in rect)
+    return [pixmap.samples[y * pixmap.stride:][x0:x1] for y in range(y0, y1)]
+
+
+@pytest.mark.parametrize("end, options", [
+    (241, {}), (245, {}), (300, {}), (300, {"noise": True}),
+    (245, {"speck": (241, 193, 242.5, 194.5)}),
+    (235, {"frame": 245}),
+])
+def test_scanned_rule_past_the_field_is_not_text(tmp_path, end, options):
+    """필드 뒤로 이어진 밑줄·칸의 테두리·티끌은 글자가 아니다 — 라벨은 번역하고 선은 남는다."""
+    doc, blocks = _scanned_label(end, **options)
+    behind = (235, 186, blocks[0][1][2] + 4, 204)
+    before = _scan_pixels(doc[0], behind)
+    result, exported = _build(tmp_path, doc, blocks)
+
+    assert (result.replaced, result.kept, result.warnings) == (1, 0, []), result.report()
+    [label] = _korean_spans(exported[0])
+    assert label["text"].strip() == "도시:" and label["bbox"][2] <= 88
+    assert _scan_pixels(exported[0], behind) == before
+
+
+@pytest.mark.parametrize("end", [235, 255])
+@pytest.mark.parametrize("after", ["USD", "km", "1"])
+def test_scanned_text_after_the_field_still_keeps_the_label(tmp_path, end, after):
+    doc, blocks = _scanned_label(end, after=after)
+    result, exported = _build(tmp_path, doc, blocks)
+
+    assert (result.replaced, result.kept_reasons) == (0, {"form_field": 1}), result.report()
+    assert not _korean_spans(exported[0])
+
+
+def test_scanned_rule_below_the_field_stays(tmp_path):
+    """필드가 밑줄보다 조금 위에 있어도 밑줄은 통째로 남는다."""
+    drawn = fitz.open()
+    page = drawn.new_page()
+    page.insert_text((60, 200), "City:", fontsize=11)
+    page.draw_line((88, 202), (300, 202), width=1)
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_image(page.rect, pixmap=drawn[0].get_pixmap(dpi=150, colorspace=fitz.csGRAY))
+    _field(page, "city", (88, 190, 235, 199))
+    doc = _reopened(doc)
+    rule = (89, 200, 302, 205)
+    before = _scan_pixels(doc[0], rule)
+    result, exported = _build(tmp_path, doc, [
+        ("text", (60, 189, 301, 205), "City: ______________", "도시: ______________"),
+    ])
+
+    assert (result.replaced, result.kept) == (1, 0), result.report()
+    assert _scan_pixels(exported[0], rule) == before
+
+
+def test_scanned_label_taller_than_its_box_is_erased_completely(tmp_path):
+    """상자 위아래의 띠에 걸린 글자 끝을 선으로 보고 남기지 않는다."""
+    drawn = fitz.open()
+    page = drawn.new_page()
+    page.draw_rect((60, 194, 66, 200), width=0.7)
+    page.insert_text((75, 202), "I fully agree with the tall terms", fontsize=14)
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_image(page.rect, pixmap=drawn[0].get_pixmap(dpi=150, colorspace=fitz.csGRAY))
+    _field(page, "agree", (60, 194, 66, 200), fitz.PDF_WIDGET_TYPE_CHECKBOX)
+    result, exported = _build(tmp_path, _reopened(doc), [
+        ("text", (59, 188, 290, 206), "I fully agree with the tall terms", "동의"),
+    ])
+
+    assert (result.replaced, result.kept) == (1, 0), result.report()
+    [label] = _korean_spans(exported[0])
+    rest = _scan_pixels(exported[0], (label["bbox"][2] + 2, 180, 300, 215))
+    assert set(b"".join(rest)) == {255}
+
+
+@pytest.mark.parametrize("rotation", [90, 180, 270])
+def test_scanned_label_on_a_rotated_page_stays_before_its_rule(tmp_path, rotation):
+    doc, blocks = _scanned_label(300)
+    image = doc[0].get_pixmap(dpi=150, colorspace=fitz.csGRAY, annots=False)
+    turned = fitz.open()
+    size = doc[0].rect
+    turned.new_page(
+        width=size.height if rotation % 180 else size.width,
+        height=size.width if rotation % 180 else size.height,
+    ).set_rotation(rotation)
+    page = turned[0]
+    page.insert_image(
+        (page.rect * page.derotation_matrix).normalize(), pixmap=image, rotate=rotation,
+    )
+    _field(page, "city", (fitz.Rect(88, 186, 235, 204) * page.derotation_matrix).normalize())
+    result, exported = _build(tmp_path, _reopened(turned), blocks)
+
+    assert (result.replaced, result.kept) == (1, 0), result.report()
+    [label] = _korean_spans(exported[0])
+    shown = (fitz.Rect(label["bbox"]) * exported[0].rotation_matrix).normalize()
+    assert label["text"].strip() == "도시:"
+    assert 59 <= shown.x0 and shown.x1 <= 89 and 180 < shown.y0 and shown.y1 < 210

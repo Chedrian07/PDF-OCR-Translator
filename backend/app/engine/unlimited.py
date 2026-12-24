@@ -55,12 +55,10 @@ NGRAM_SIZE = 35
 MULTI_NGRAM_WINDOW = 1024
 SINGLE_NGRAM_WINDOW = 128
 
-# 영역 재처리(run_single_rescue) 예산 — CPU는 한 쪽에 몇 분이 걸려 고정 시간을 줄 수 없다. 실패한
-# 단독 읽기에 걸린 시간의 배수로 주되, 빠른 장치의 하한과 한 쪽의 상한을 둔다. 작은 크롭도 이미지
-# 인코딩에 페이지와 비슷한 시간이 들어(CPU 실측: 크롭마다 25~70초) 배수가 작으면 반도 못 읽는다.
+# 영역 재처리(run_single_rescue) 예산 — 한 쪽의 상한이고, 다 읽으면 바로 끝난다. CPU는 작은 크롭도
+# 이미지 인코딩에 수십 초가 들어(실측) 걸리는 시간이 페이지 길이보다 크롭 수에 달렸다. 그래서 실패한
+# 읽기 시간의 배수로 줄이지 않는다.
 RESCUE_MAX_CALLS = 40
-RESCUE_PAGE_TIMES = 5.0
-RESCUE_MIN_SECONDS = 240.0
 RESCUE_MAX_SECONDS = 900.0
 # 크롭 하나를 읽는 동안에도 이 간격(초)으로 진행을 알린다 — 워커 생존 신호이기도 하다
 RESCUE_PROGRESS_S = 5.0
@@ -179,7 +177,6 @@ class UnlimitedEngine(OCREngine):
         self.torch_device = torch_device_name(settings.device)
         self._model = None
         self._tokenizer = None
-        self._single_seconds = 0.0  # 직전 run_single에 걸린 시간 — 영역 재처리 예산의 기준
         self.dtype_name = ""
         if self.device == "metal" and _TORCH_LOADED_WITHOUT_MPS_FALLBACK:
             # 기본값은 모듈 임포트 때 둔다(_default_mps_fallback_env) — 그보다 먼저 torch를
@@ -411,11 +408,7 @@ class UnlimitedEngine(OCREngine):
         return self._run(image_paths, out_dir, sink, cancel, single=False)
 
     def run_single(self, image_path, out_dir, sink, cancel):
-        started = time.monotonic()
-        try:
-            return self._run([image_path], out_dir, sink, cancel, single=True)
-        finally:
-            self._single_seconds = time.monotonic() - started
+        return self._run([image_path], out_dir, sink, cancel, single=True)
 
     def run_single_rescue(
         self, model_image, page_image, out_dir, sink, cancel, on_region=None, line_text=None
@@ -427,9 +420,7 @@ class UnlimitedEngine(OCREngine):
             raise JobCanceled()
         self.load()
         s = self._settings
-        deadline = time.monotonic() + min(
-            RESCUE_MAX_SECONDS, max(RESCUE_MIN_SECONDS, RESCUE_PAGE_TIMES * self._single_seconds)
-        )
+        deadline = time.monotonic() + RESCUE_MAX_SECONDS
         calls = 0
 
         def progress(count):

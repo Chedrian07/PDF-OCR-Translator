@@ -2204,6 +2204,9 @@ def job_viewer_pages(
     }, headers=_viewer_cache_headers(revision))
 
 
+_OUTLINE_MAX_LEVEL = 3  # 리더의 목차가 들여 쓰는 단계 수(frontend/styles.css .reader-outline)
+
+
 @router.get("/jobs/{job_id}/outline")
 @_steady_result
 def job_outline(request: Request, job_id: str, lang: str | None = None) -> dict:
@@ -2226,7 +2229,9 @@ def job_outline(request: Request, job_id: str, lang: str | None = None) -> dict:
             if not text:
                 continue
             level = block.get("level")  # 본문의 `#` 수와 같다
-            if level is None:
+            if level is not None:
+                level = min(level, _OUTLINE_MAX_LEVEL)
+            else:
                 # 깊이를 남기지 않은 옛 결과 — 글자 크기로 짐작한다
                 fs = block.get("fs")
                 level = 1 if not items else (2 if isinstance(fs, (int, float)) and fs >= 2.2 else 3)

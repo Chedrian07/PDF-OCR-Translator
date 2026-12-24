@@ -9,9 +9,10 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import { PREVIEW_RENDER_CONCURRENCY } from '../js/constants.js';
-import { renderPagesInOrder } from '../js/core.js';
+import { planPreviewRender, renderPagesInOrder } from '../js/core.js';
 import { EL_IDS, el, state } from '../js/state.js';
 import { runPreviewRender } from '../js/live.js';
 import { installFakeDom, mount } from './helpers/fake-dom.mjs';
@@ -143,6 +144,53 @@ test('백로그 중 한 장이 실패해도 앞서 받은 페이지는 남고, �
   assert.equal(state.previewPageCache.length, 5);
   assert.equal(state.previewTailMd, 'tail');
   assert.equal(state.previewFails, 0);
+});
+
+/* ---------------- 런타임: 결과와 같은 본문 ---------------- */
+
+// 저장되는 결과는 모델의 제어 태그(backend/app/pipeline/layout.py CONTROL_TAG)만 지운다.
+const SPECIALS_RAW = '<PAGE><|det|>text [1,1,9,9]<|/det|>프롬프트는 <|im_start|>user로 시작해 <|im_end|>로 끝난다.<|/det|>'
+  + '<|grounding|>\n<|det|>text [1,2,9,9]<|/det|>F#의 f <| x 는 f(x)다.';
+const SPECIALS_MD = '프롬프트는 <|im_start|>user로 시작해 <|im_end|>로 끝난다.\n\nF#의 f <| x 는 f(x)다.';
+
+test('미리보기는 모델의 제어 태그만 지우고 문서가 설명하는 <|…|>는 남긴다', async (t) => {
+  const { bodies } = setup(t, () => 200);
+  state.rawText = SPECIALS_RAW; // 아직 확정되지 않은 꼬리
+  await runPreviewRender();
+  assert.deepEqual(bodies, [SPECIALS_MD]);
+  assert.equal(planPreviewRender(`${SPECIALS_RAW}<PAGE>`, [], '', false).newPages[1].md, SPECIALS_MD, '확정된 페이지');
+});
+
+test('제어 태그가 어디서 끊겨 도착해도 조각이 새지 않고, 문서의 글자는 붙잡지 않는다', () => {
+  const layout = readFileSync(new URL('../../backend/app/pipeline/layout.py', import.meta.url), 'utf8');
+  const names = layout.match(/^CONTROL_TAG = re\.compile\(r"<\\\|\(\?:(.+)\)\\\|>"\)$/m)[1].split('|');
+  const tags = names.flatMap((name) => (name.startsWith('/?') ? [name.slice(2), `/${name.slice(2)}`] : [name]))
+    .map((name) => `<|${name}|>`);
+  assert.ok(tags.includes('<|/det|>') && tags.length >= 5, `${tags}`);
+  for (const tag of tags) {
+    assert.equal(planPreviewRender(`<PAGE>본문${tag}<PAGE>`, [''], '', false).newPages[0].md, '본문', tag);
+    for (let cut = 1; cut < tag.length; cut += 1) {
+      assert.equal(planPreviewRender(`<PAGE>본문 ${tag.slice(0, cut)}`, [''], '', false).tailMd, '본문', tag.slice(0, cut));
+    }
+  }
+  const seen = [];
+  for (let end = 6; end <= SPECIALS_RAW.length; end += 1) {
+    seen.push(planPreviewRender(SPECIALS_RAW.slice(0, end), [''], '', false).tailMd);
+  }
+  assert.equal(seen.at(-1), SPECIALS_MD);
+  for (const md of seen) assert.ok(SPECIALS_MD.startsWith(md), md);
+  assert.ok(seen.includes('프롬프트는 <|im_sta'), '제어 태그가 될 수 없는 글자는 바로 보인다');
+});
+
+test('글자 수 상한을 채운 한글 한 쪽도 서버의 미리보기 본문 상한 안에 든다', async (t) => {
+  const source = readFileSync(new URL('../../backend/app/api.py', import.meta.url), 'utf8');
+  const limit = Number(source.match(/^_PREVIEW_MAX_BYTES = (\d+) \* 1024$/m)[1]) * 1024;
+  const { bodies } = setup(t, () => 200);
+  const page = '가'.repeat(16_384); // MAX_PAGE_OUTPUT_CHARS 기본값
+  state.rawText = `<PAGE>${page}<PAGE>${page}`;
+  await runPreviewRender();
+  assert.equal(bodies.length, 2, '한 번에 한 쪽씩 보낸다');
+  for (const body of bodies) assert.ok(new TextEncoder().encode(body).length <= limit);
 });
 
 /* ---------------- 런타임: 429 백오프 ---------------- */

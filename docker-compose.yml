@@ -5,6 +5,9 @@
 # CUDA → CPU
 #   docker compose --profile cuda stop ocr-cuda unlimited-ocr2
 #   docker compose up -d --build ocr-cpu
+# Upgrading from 0.1.0: stop every old service from the OLD checkout first, without -v:
+#   docker compose --profile ovis --profile paddle --profile cuda down
+# A 0.1.0 backend does not know the storage lock. See "0.1.0에서 업그레이드" in README.md.
 x-logging: &default-logging
   driver: json-file
   options:

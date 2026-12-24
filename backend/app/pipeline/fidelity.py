@@ -119,8 +119,10 @@ _MIN_WORD_SHARE = 0.30
 # 보이지 않는 글자(렌더 모드 3, 스캔 이미지에 덮임)가 이 비율을 넘는 레이어는 정답으로 쓰지
 # 않는다 — 그 글자가 전부 틀리면 완벽한 전사도 기본 임계값(0.70)에 못 미친다.
 _HIDDEN_LAYER_SHARE = 0.30
-# 이미지가 페이지를 이만큼 덮고 글자가 거의 없으면 스캔 페이지다.
+# 이미지가 페이지를 이만큼 덮고 보이는 글자가 거의 없으면 스캔 페이지다. 배경 이미지를 깐
+# 슬라이드는 글자가 적어도 스캔이 아니다 — 스캔에 찍힌 도장·꼬리말만큼만 봐준다.
 _SCAN_IMAGE_COVER = 0.60
+_SCAN_MAX_VISIBLE_CHARS = 40
 # 과생성 허용 배수. 1.0이면 정답보다 조금만 길어도 깎여 LaTeX 전개가 많은 문서가
 # 억울해진다. 실측 최적은 1.2(마진 0.357)지만 그 여유를 사서 1.3을 쓴다(마진 0.319).
 # 이 값이 발동하는 페이지는 46쪽 중 중복 전사된 p37 하나뿐이다.
@@ -406,13 +408,17 @@ def _hidden_share(fitz, page, spans: list[dict]) -> float:
     return sum(len(r.text) for r in records if not r.visible) / total
 
 
-def _is_scan(page) -> bool:
+def _is_scan(fitz, page) -> bool:
     page_area = abs(page.rect.get_area()) or 1.0
     drawn = sum(
         max(0.0, x1 - x0) * max(0.0, y1 - y0)
         for x0, y0, x1, y1 in (info["bbox"] for info in _image_infos(page))
     )
-    return drawn >= page_area * _SCAN_IMAGE_COVER
+    if drawn < page_area * _SCAN_IMAGE_COVER:
+        return False
+    lines = _spans_outside(fitz, page, [])
+    hidden = _hidden_share(fitz, page, [span for line in lines for span in line])
+    return len(normalize(_lines_text(lines))) * (1 - hidden) < _SCAN_MAX_VISIBLE_CHARS
 
 
 def _spans_outside(fitz, page, rects: list) -> list[list[dict]]:
@@ -493,7 +499,7 @@ def page_fidelity_blocks(
         return PageFidelity(page_number, None, len(truth), len(ocr), untrusted)
     if len(truth) < MIN_TRUTH_CHARS:
         return PageFidelity(
-            page_number, None, len(truth), len(ocr), "정답 텍스트 부족", scanned=_is_scan(page),
+            page_number, None, len(truth), len(ocr), "정답 텍스트 부족", scanned=_is_scan(fitz, page),
         )
     if _hidden_share(fitz, page, [sp for line in lines for sp in line]) > _HIDDEN_LAYER_SHARE:
         return PageFidelity(

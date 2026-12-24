@@ -482,17 +482,17 @@
                       <button id="reader-cite" class="reader-tool" type="button" disabled>인용 저장</button>
                     </div>
                     <p id="reader-selection" class="reader-selection">오른쪽 텍스트에서 문장을 선택하세요.</p>
-                    <!-- 저장한 인용·하이라이트 — 잡별로 이 브라우저(localStorage)에만 남는다 (JS가 채움) -->
+                    <!-- 저장한 인용·하이라이트·질문 답변 — 잡별로 이 브라우저(localStorage)에만 남는다 (JS가 채움) -->
                     <section class="reader-notes" aria-labelledby="reader-notes-title">
                       <div class="reader-notes-head">
-                        <strong id="reader-notes-title">저장한 인용·하이라이트</strong>
+                        <strong id="reader-notes-title">저장한 메모</strong>
                         <span class="reader-notes-actions">
                           <button id="reader-notes-copy" class="btn btn-small" type="button" disabled>Markdown 복사</button>
                           <button id="reader-notes-export" class="btn btn-small" type="button" disabled>내보내기</button>
                         </span>
                       </div>
                       <ol id="reader-notes-list" class="reader-notes-list"></ol>
-                      <p id="reader-notes-empty" class="reader-notes-empty muted">아직 저장한 항목이 없습니다 — 문장을 선택한 뒤 [하이라이트]나 [인용 저장]을 누르세요. 이 브라우저에만 저장됩니다.</p>
+                      <p id="reader-notes-empty" class="reader-notes-empty muted">아직 저장한 항목이 없습니다 — 문장을 선택한 뒤 [하이라이트]나 [인용 저장]을, 질문 탭의 답변에서 [메모에 저장]을 누르세요. 이 브라우저에만 저장됩니다.</p>
                     </section>
                   </details>
                 </aside>
@@ -558,6 +558,7 @@
                   <button class="qa-suggestion" type="button">수식/표가 있다면 의미를 설명해줘</button>
                 </div>
                 <div id="qa-log" class="qa-log" role="log" aria-live="polite" aria-label="질문/답변 로그"></div>
+                <p class="qa-hint">문답은 서버에 저장하지 않고 이 브라우저 탭을 닫을 때까지만 남습니다. 계속 둘 답변은 메모에 저장하세요.</p>
                 <form id="qa-form" class="qa-form">
                   <textarea id="qa-input" rows="2" maxlength="2000" placeholder="현재 페이지에 대해 질문하기…" aria-label="질문 입력"></textarea>
                   <button id="qa-cancel" class="btn btn-secondary" type="button" hidden>질문 취소</button>

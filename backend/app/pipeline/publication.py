@@ -141,17 +141,20 @@ def prune_exports(root: Path, lang: str) -> None:
     next call.
     """
     try:
+        runs = artifacts.translate_dir(root, lang) / "runs"
+        exports = {}
+        for folder in [root, *(p for p in runs.iterdir() if _RUN_ID.fullmatch(p.name))]:
+            files = [f for f in (artifacts.export_pdf(folder, lang), artifacts.export_dual_pdf(folder, lang))
+                     if f.is_file()]
+            if files:
+                exports[folder] = files
+        # Read the pointer after the listing: only published runs have exports,
+        # so a listed run that is not current now has been superseded for good.
         success = last_success(root, lang, state_for(root, lang))
         if not success:
             return
-        current = root if success.get("legacy") else run_dir(root, lang, success.get("run_id"))
-        runs = artifacts.translate_dir(root, lang) / "runs"
-        folders = [root, *(p for p in runs.iterdir() if _RUN_ID.fullmatch(p.name))]
-        for folder in folders:
-            files = [f for f in (artifacts.export_pdf(folder, lang), artifacts.export_dual_pdf(folder, lang))
-                     if folder != current and f.is_file()]
-            if not files:
-                continue
+        exports.pop(root if success.get("legacy") else run_dir(root, lang, success.get("run_id")), None)
+        for folder, files in exports.items():
             with _readers_lock:
                 if any(s.published == folder and s.lang == lang for s in _readers):
                     continue

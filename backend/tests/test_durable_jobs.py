@@ -412,3 +412,63 @@ def test_delete_confirmation_failure_rolls_back_the_prepared_marker(client, samp
     restarted = JobStore(store.jobs_dir)
     restarted.load_existing()
     assert (restarted.get(jid).dir / "source.pdf").read_bytes() == sample_pdf
+
+
+def test_files_of_interrupted_writes_are_removed_at_the_next_start(client, sample_pdf):
+    """프로세스가 죽으면 쓰다 만 임시 파일이 남는다 — 이 프로그램이 짓는 이름과 정확히 같은 것만 치운다."""
+    jid = upload(client, sample_pdf).json()["job_id"]
+    wait_done(client, jid)
+    store = client.app.state.store
+    root = store.jobs_dir / jid
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    activity = (root / "meta.json").stat().st_mtime_ns
+    unique = "0123456789abcdef" * 2
+    run = root / "translations" / "ko" / "runs" / unique
+    leftovers = [
+        *(root / f".{name}.{unique}.tmp" for name in (
+            "meta.json", "resume.json", "result.pages.json", "archive", "archive.original", "layout",
+            "export.ko", "export.ko.dual")),
+        root / ".result.md.tmp", root / ".layout.json.tmp", root / "images" / ".boxes.json.tmp",
+        root / "pages" / f".render_failures.json.{unique}.tmp",
+        root / "translations" / "ko" / f".state.json.{unique}.tmp",
+        run / f".published.json.{unique}.tmp",
+        run / "rendered" / f".ko.{unique}.tmp" / "page_0001.png",
+        root / ".page-retry-a1b2_c3d" / "page_0001.png",
+        root / "resume.json", root / "work" / "chunk_00" / "result.md",
+    ]
+    kept = [
+        root / "note.tmp", root / ".note.tmp", root / f"meta.json.{unique}.tmp",
+        root / f".meta.json.{unique[:-1]}.tmp", root / f".meta.json.{unique}.tmp.txt",
+        root / ".page-retry", run / "result.ko.md",
+    ]
+    outside = store.jobs_dir / f".meta.json.{unique}.tmp"
+    for path in [*leftovers, *kept, outside]:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"left")
+    linked = store.jobs_dir.parent / "linked"
+    linked.mkdir()
+    (linked / f".x.{unique}.tmp").write_bytes(b"not ours")
+    (root / "elsewhere").symlink_to(linked, target_is_directory=True)
+
+    restarted = JobStore(store.jobs_dir)
+    assert restarted.load_existing() == []
+    assert restarted.get(jid).status == "done"
+    assert [path for path in leftovers if path.exists()] == []
+    assert all(path.read_bytes() == b"left" for path in [*kept, outside])
+    assert (linked / f".x.{unique}.tmp").exists()
+    assert not (root / "work").exists() and not (root / ".page-retry-a1b2_c3d").exists()
+    assert {path: path.read_bytes() for path in before} == before
+    assert (root / "meta.json").stat().st_mtime_ns == activity
+
+
+def test_a_canceled_job_keeps_the_point_to_continue_from(tmp_path):
+    store = JobStore(tmp_path)
+    job = store.create("a.pdf", "multi", 72)
+    (job.dir / "source.pdf").write_bytes(b"%PDF-1.4")
+    (job.dir / "resume.json").write_text("{}", encoding="utf-8")
+    (job.dir / "work").mkdir()
+    store.finish(job, "canceled", "취소")
+    restarted = JobStore(tmp_path)
+    restarted.load_existing()
+    assert restarted.get(job.id).retryable()
+    assert (job.dir / "resume.json").is_file() and not (job.dir / "work").exists()

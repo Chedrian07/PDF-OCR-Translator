@@ -6,7 +6,6 @@ import asyncio
 import base64
 import concurrent.futures
 import json
-import shutil
 import threading
 import time
 import uuid
@@ -32,7 +31,7 @@ from .postprocess import (
     save_results_multi,
     save_results_single,
 )
-from .region_rescue import RegionOutput, rescue_page
+from .region_rescue import RegionOutput, rescue_files
 from .repetition import SemanticRepetitionDetector
 from .image_input import normalize_model_image
 
@@ -53,10 +52,6 @@ HEALTH_PROBE_WAIT_S = 1.0
 # 최악 페이지가 29회·114초였다(24회 상한에서는 줄 6개를 비운 채 0.387로 게이트에 걸렸다).
 RESCUE_MAX_CALLS = 40
 RESCUE_MAX_SECONDS = 240.0
-# 영역 상한은 높이에 비례해 줄인다(+50% 여유) — 상한 루프가 작은 영역에서도 페이지 상한(6,144토큰
-# ≈25초)까지 돌지 않게. 한 줄 영역도 이 아래로는 줄이지 않는다.
-REGION_MIN_TOKENS = 768
-REGION_MIN_CHARS = 2_048
 
 
 class SGLangUnavailable(EngineError):
@@ -466,33 +461,14 @@ class SGLangEngine(OCREngine):
     def run_single_rescue(
         self, model_image, page_image, out_dir, sink, cancel, on_region=None, line_text=None
     ):
-        """반복 생성으로 실패한 페이지를 영역 단위로 다시 읽는다 — 알고리즘은 region_rescue 참조.
-
-        영역 호출은 라이브로 흘리지 않는다: 크롭 좌표의 박스가 라이브 레이아웃에 잘못 그려진다.
-        다 읽은 뒤 페이지 좌표로 합친 출력을 한 번에 sink에 넣는다."""
+        """반복 생성으로 실패한 페이지를 영역 단위로 다시 읽는다 — 알고리즘은 region_rescue 참조."""
         if cancel.is_set():
             raise JobCanceled()
         self.load()
         s = self._settings
-        page_cap = s.max_page_output_tokens or 20000
-        work = Path(out_dir) / "regions"
-        work.mkdir(parents=True, exist_ok=True)
         started = time.monotonic()
-        with Image.open(model_image) as source:
-            image = source.convert("RGB")
-        calls = 0
 
-        def read_region(crop, rect, _pad):
-            nonlocal calls
-            if cancel.is_set():
-                raise JobCanceled()
-            share = min(1.0, rect.height / image.height)
-            cap = min(page_cap, max(REGION_MIN_TOKENS, int(page_cap * 1.5 * share)))
-            chars = s.max_page_output_chars
-            if chars is not None:
-                chars = min(chars, max(REGION_MIN_CHARS, int(chars * 1.5 * share)))
-            path = work / f"region_{rect.x0}_{rect.y0}_{rect.x1}_{rect.y1}.png"
-            crop.save(path, format="PNG", compress_level=1)
+        def read_crop(path, cap, chars):
             payload = self.payload(
                 [path], single=True, rid=uuid.uuid4().hex, max_page_tokens=cap
             )
@@ -517,30 +493,12 @@ class SGLangEngine(OCREngine):
                 raise SGLangUnavailable("SGLang OCR connection/stream failed") from exc
             finally:
                 path.unlink(missing_ok=True)
-            if cancel.is_set():
-                raise JobCanceled()
-            calls += 1
-            if on_region is not None:
-                on_region(calls)
             return output
 
-        try:
-            result = rescue_page(
-                image, read_region, max_calls=RESCUE_MAX_CALLS,
-                deadline=lambda: time.monotonic() - started > RESCUE_MAX_SECONDS,
-                line_text=line_text,
-            )
-        finally:
-            image.close()
-            shutil.rmtree(work, ignore_errors=True)
-        body = "\n".join(_split_multi_pages(result.raw))
-        with Image.open(page_image) as page:
-            stored = page.convert("RGB")
-        try:
-            result.markdown = save_results_single(body, stored, str(out_dir))
-        finally:
-            stored.close()
-        stream = BlockStream(sink)
-        stream.on_text(result.raw)
-        stream.end()
-        return result
+        return rescue_files(
+            model_image, page_image, out_dir, sink, cancel, read_crop,
+            page_tokens=s.max_page_output_tokens or 20000, page_chars=s.max_page_output_chars,
+            max_calls=RESCUE_MAX_CALLS,
+            deadline=lambda: time.monotonic() - started > RESCUE_MAX_SECONDS,
+            on_region=on_region, line_text=line_text,
+        )

@@ -2407,7 +2407,7 @@ load_existing)과 같은 사상 — 좀비 running을 사용자에게 보이지 
 
 #### 이번 업그레이드(0.1.0 → 현재)에서 운영자가 보게 되는 것
 
-- **내보내기 캐시 1회 재생성**: `PDF_EXPORT_FORMAT_VERSION` 19과 새 빌드 스탬프(§5 `/pdf` —
+- **내보내기 캐시 1회 재생성**: `PDF_EXPORT_FORMAT_VERSION` 19와 새 빌드 스탬프(§5 `/pdf` —
   옛 `export.{lang}.font.txt`는 스탬프가 아니라 무효), `archive.zip`의 내용 서명 때문에 잡마다
   번역 PDF·대조 PDF·ZIP을 한 번씩 다시 만든다. `ENRICH_VERSION` 6이라 layout 폰트 메타도 잡마다
   한 번 다시 주입된다(회전 페이지 수정).

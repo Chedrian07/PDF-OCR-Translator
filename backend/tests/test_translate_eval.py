@@ -243,11 +243,12 @@ def test_합쇼체_검출(tmp_path, cfg):
 
 def test_캐시_비면_전부_미확인(job):
     before = evaluate(job)["quality"]
+    from_layout = reconstruct(load_job(job)).layout_derived   # 제목 — layout 번역을 그대로 받는다
     (job / "translations" / "ko" / "units.json").write_text("{}", encoding="utf-8")
 
     after = evaluate(job)["quality"]
     assert after["found"] == 0
-    assert after["unverified"] == before["found"]   # 대상 유닛 전부 미확인으로 이동
+    assert after["unverified"] == before["found"] + len(from_layout)   # 대상 유닛 전부 미확인으로 이동
     assert after["skipped"] == before["skipped"]     # 스킵 분류는 캐시와 무관
 
 

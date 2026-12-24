@@ -368,6 +368,60 @@ def test_줄을_합친_인용문에_인용_기호가_문장_가운데_남지_않
     assert out == koreanize(quote).replace("\n> ", " ")
 
 
+SIGNED = (
+    "> We found that p>0.05 in all the experiments that we ran for this study.\n",
+    "> We found that p>0.05 in all the experiments that we ran for this study.\n"
+    "> The second line of the quote continues the same sentence here as well.\n",
+)
+
+
+def _spaced(src: str) -> str:
+    """번역하면서 비교 기호 둘레에 공백을 넣는 모델."""
+    return re.sub(r"(?<=[가-힣])>(?=\d)", " > ", koreanize(src))
+
+
+@pytest.mark.parametrize("quote", SIGNED)
+def test_띄어_쓴_부등호를_인용_기호로_보고_지우지_않는다(tmp_path, cfg, quote):
+    result, _, out = _run_md(tmp_path, cfg, quote, FunctionClient(_spaced))
+    assert result.kept_original == [] and out == _spaced(quote) and " > 0.05" in out
+    again = FunctionClient(_spaced)
+    result, report, out = _run_md(tmp_path, cfg, quote, again)
+    assert again.unit_calls == 0 and report["cache_rejected"] == 0 and out == _spaced(quote)
+
+
+def test_줄을_합친_인용문에서_부등호는_두고_인용_기호만_뺀다(tmp_path, cfg):
+    client = FunctionClient(lambda src: _spaced(src).replace("\n", " "))
+    result, _, out = _run_md(tmp_path, cfg, SIGNED[1], client)
+    assert result.kept_original == [] and client.unit_calls == 1
+    assert out == _spaced(SIGNED[1]).replace("\n> ", " ") and out.count(">") == 2
+
+
+def test_목록_안_인용문의_줄을_합쳐도_인용_기호가_남지_않는다(tmp_path, cfg):
+    md = "- The item introduces the following quote.\n" + "".join(f"  {ln}\n" for ln in SIGNED[1].splitlines())
+    client = FunctionClient(lambda src: re.sub(r"\n(?=<k2)", " ", _spaced(src)))
+    result, _, out = _run_md(tmp_path, cfg, md, client)
+    first, second, third = _spaced(md).splitlines()
+    assert result.kept_original == []
+    assert out == f"{first}\n{second} {third.removeprefix('  > ')}\n"
+
+
+def test_문장_첫머리로_온_부등호는_본문에_남는다(tmp_path, cfg):
+    quote = "> We only include the documents with >100 pages in the evaluation set.\n"
+    client = FunctionClient(lambda src: src[:src.index(" We")] + " >100쪽인 문서만 평가 집합에 넣는다.")
+    result, _, out = _run_md(tmp_path, cfg, quote, client)
+    assert result.kept_original == [] and out == "> \\>100쪽인 문서만 평가 집합에 넣는다.\n"
+
+
+def test_이전_실행이_남긴_줄_합친_인용문은_다시_번역한다(tmp_path, cfg):
+    _run_md(tmp_path, cfg, SIGNED[1], FunctionClient(koreanize))
+    units = tmp_path / "translations/ko/units.json"
+    [(key, text)] = json.loads(units.read_text(encoding="utf-8")).items()
+    units.write_text(json.dumps({key: text.replace("\n", " ")}), encoding="utf-8")
+    client = FunctionClient(koreanize)
+    result, report, out = _run_md(tmp_path, cfg, SIGNED[1], client)
+    assert client.unit_calls == 1 and report["cache_rejected"] == 1 and out == koreanize(SIGNED[1])
+
+
 def test_반만_번역된_인용문은_쓰지_않는다(tmp_path, cfg):
     """둘째 줄이 통째로 코드 토큰이 된 인용문 — 합친 번역에는 영어 줄이 문장 뒤에 붙는다."""
     quote = (

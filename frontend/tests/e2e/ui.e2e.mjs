@@ -684,8 +684,8 @@ const jobId = jobHash.replace(/^#/, '');
 // (b) 5초 목록 폴링이 목록을 다시 그려도 키보드 포커스·2단계 삭제 무장이 유지된다(frontend-4).
 {
   const kept = await page.evaluate(async () => {
-    const { state } = await import('/js/state.js');
-    const { refreshJobs, renderJobList } = await import('/js/jobs.js');
+    const { state } = await import('/assets/js/state.js');
+    const { refreshJobs, renderJobList } = await import('/assets/js/jobs.js');
     const del = document.querySelector('#job-list .job-item.active .ji-del')
       || document.querySelector('#job-list .ji-del');
     del.focus();
@@ -1004,7 +1004,7 @@ if (layoutCap !== 'figure_only') {
       observer.observe(document.getElementById(id),
         { subtree: true, childList: true, characterData: true, attributes: true });
     }
-    const { loadHealth } = await import('/js/health.js');
+    const { loadHealth } = await import('/assets/js/health.js');
     await loadHealth();
     await loadHealth();
     await new Promise((resolve) => setTimeout(resolve, 50));
@@ -1047,7 +1047,7 @@ if (layoutCap !== 'figure_only') {
       && starting.notice && !starting.noticeError
       && starting.noticeText.includes('모델을 불러오는 중'), JSON.stringify(starting));
   providerStatus = 'unavailable';
-  await sidecarPage.evaluate(async () => { const { loadHealth } = await import('/js/health.js'); await loadHealth(); });
+  await sidecarPage.evaluate(async () => { const { loadHealth } = await import('/assets/js/health.js'); await loadHealth(); });
   const lost = await view();
   await sidecarPage.screenshot({ path: path.join(OUT, 'health-sidecar-lost.png') });
   check('health: 준비된 뒤 끊긴 SGLang은 연결 안 됨 배지와 사유가 담긴 업로드 안내(로딩 중 아님)',
@@ -1147,9 +1147,9 @@ if (VERIFY_MOCK_LLM) {
     await translateStarted;
     // 실제 health 로더로 프로바이더 false→true 전이를 재현한다. POST를 기다리는
     // 중에도 가용성 갱신이 메인/리더 버튼 잠금을 풀면 중복 번역이 시작될 수 있다.
-    await page.evaluate(async () => { const { loadHealth } = await import('/js/health.js'); await loadHealth(); });
+    await page.evaluate(async () => { const { loadHealth } = await import('/assets/js/health.js'); await loadHealth(); });
     available = true;
-    await page.evaluate(async () => { const { loadHealth } = await import('/js/health.js'); await loadHealth(); });
+    await page.evaluate(async () => { const { loadHealth } = await import('/assets/js/health.js'); await loadHealth(); });
     const pendingControls = await page.evaluate(() => ({
       main: document.getElementById('translate-btn').disabled,
       reader: document.getElementById('reader-translate-btn').disabled,

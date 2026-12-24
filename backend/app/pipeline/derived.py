@@ -160,6 +160,47 @@ def _busy_error() -> PdfExportBusyError:
     return PdfExportBusyError(retry_after=max(1, int(_export_queue_timeout())))
 
 
+# ── 내보내기를 기다리는 요청 수 ───────────────────────────────────────────
+# 예산은 한 요청이 **얼마나** 기다리는지만 묶는다. 동기 라우트는 기다리는 동안 공용 스레드풀
+# (기본 40)의 스레드를 쥐므로, 한 PDF를 기다리는 요청이 40건이면 첫 화면·/api/health·업로드까지
+# 빌드가 끝날 때까지 멈췄다(클라이언트가 끊어도 스레드는 남는다). 빌드 중이거나 기다리는 요청의
+# 수에도 상한을 두고, 넘치면 기다리지 않고 바로 PdfExportBusyError(503 + Retry-After)를 낸다.
+_EXPORT_WAITING_MAX = 8
+_EXPORT_REQUESTS = 0
+_EXPORT_REQUESTS_GUARD = threading.Lock()
+
+
+def _export_request_limit() -> int:
+    """설정한 동시 빌드 수 + 대기 몫. 동시 빌드는 export 풀 크기(최대 8)를 넘지 않는다."""
+    builds = _env_int(PDF_EXPORT_MAX_CONCURRENT_ENV, _PDF_EXPORT_MAX_CONCURRENT_DEFAULT)
+    return _EXPORT_WAITING_MAX + (min(builds, 8) if builds > 0 else 8)
+
+
+def hold_request_place() -> None:
+    """이 요청의 자리를 잡는다 — `export_wait_budget` 안에서 부르고, 그 바깥 예산이 돌려준다.
+
+    요청마다 한 자리다: 잡 락이 겹치거나(facsimile → 번역 PDF) 두 빌드를 잇는(view=dual) 요청도
+    처음 한 번만 센다. 예열 스레드는 요청이 아니라 세지 않는다. 캐시 적중은 여기까지 오지 않는다.
+    """
+    global _EXPORT_REQUESTS
+    if getattr(_EXPORT_WAIT, "warm", False) or getattr(_EXPORT_WAIT, "place", False):
+        return
+    limit = _export_request_limit()
+    with _EXPORT_REQUESTS_GUARD:
+        if _EXPORT_REQUESTS >= limit:
+            raise _busy_error()
+        _EXPORT_REQUESTS += 1
+    _EXPORT_WAIT.place = True
+
+
+def _release_request_place() -> None:
+    global _EXPORT_REQUESTS
+    if getattr(_EXPORT_WAIT, "place", False):
+        _EXPORT_WAIT.place = False
+        with _EXPORT_REQUESTS_GUARD:
+            _EXPORT_REQUESTS -= 1
+
+
 @contextlib.contextmanager
 def export_wait_budget(seconds: float | None = None):
     """이 스레드의 대기 예산을 연다 — 이미 열려 있으면 그대로 공유한다(중첩 안전).
@@ -190,6 +231,7 @@ def export_wait_budget(seconds: float | None = None):
         if owner:
             _EXPORT_WAIT.remaining = None
             _EXPORT_WAIT.waited = 0.0
+            _release_request_place()
 
 
 @contextlib.contextmanager
@@ -353,7 +395,7 @@ def _after_job_lock(job_id: str, callback) -> None:
 
 
 @contextlib.contextmanager
-def _job_render_guard(job_id: str):
+def _job_render_guard(job_id: str, *, request: bool = True):
     """잡 단위 렌더 락 진입 + 사용 수 추적.
 
     락 dict은 잡이 늘어날수록 무한히 커진다(TTL GC로 사라진 잡은 DELETE 훅도
@@ -363,6 +405,8 @@ def _job_render_guard(job_id: str):
     획득 순서는 잡 락 → 전역 슬롯을 유지하고(순환 대기 없음), 잡 락 대기도 슬롯과
     같은 예산 아래 둔다 — 예전에는 무한 대기라 동시 K건의 대기가 K배로 누적됐다.
 
+    request=False는 서버 자신의 백그라운드 작업이다 — 요청 자리(hold_request_place)를 쓰지 않는다.
+
     가장 바깥 락을 놓은 뒤에는 그 안에서 미뤄 둔 일(`_after_job_lock` — 재예열)을 한다."""
     with _FACSIMILE_LOCKS_GUARD:
         lock = _FACSIMILE_LOCKS.setdefault(job_id, threading.RLock())
@@ -370,6 +414,8 @@ def _job_render_guard(job_id: str):
     deferred: list = []
     try:
         with export_wait_budget():
+            if request:
+                hold_request_place()
             if not _acquire_within_budget(lock.acquire):
                 raise _busy_error()
             held = _held_job_locks()

@@ -1,12 +1,15 @@
 import {
   clampReaderPage, docLayoutIsFigureOnly, failedPages, failedPagesText, hasConvertedPage,
-  jobRetryLabel, langFetchVerdict,
+  jobRetryLabel, langFetchVerdict, rereadProgress,
 } from './core.js';
 import { captureView, currentView } from './document.js';
 import { el, state } from './state.js';
 import { h, setDownload } from './ui.js';
 import { POLL_TIMEOUT_MS, fetchTextWithBusyRetry } from './api.js';
-import { applyDownloadLangs, initTranslateForJob, resetTranslateUI } from './translate.js';
+import {
+  applyDownloadLangs, applyTranslateAvailability, forgetReaderText, initTranslateForJob,
+  reloadLanguageView, resetTranslateUI,
+} from './translate.js';
 import { initQaForJob, showQaPlaceholder } from './qa.js';
 import { applyPdfExport, restoreReaderPosition } from './reader.js';
 import { applyViewerIntent } from './viewer.js';
@@ -31,7 +34,8 @@ export function applyWorkflowResult(job) {
   return compact;
 }
 
-export function renderResult(job) {
+// 작업 정보에서 바로 나오는 것 — 번역 UI 초기화, 내려받기 주소, 이미지 목록.
+function applyResult(job) {
   const r = job.result || {};
   const base = baseName(job.filename);
 
@@ -63,6 +67,21 @@ export function renderResult(job) {
 
   renderThumbGrid(el.layoutsGrid, r.layouts, '레이아웃 이미지가 없습니다.');
   renderThumbGrid(el.pagesGrid, r.pages, '원본 페이지 이미지가 없습니다.');
+  return compact;
+}
+
+// 열어 둔 결과의 일부 쪽을 새로 읽었다 — 보던 탭·쪽·전체 화면과 질문은 그대로 두고 본문을 다시
+// 받는다. 서버는 원문이 바뀐 번역을 거두므로 번역 상태도 새로 묻는다.
+export function refreshResult(job) {
+  const compact = applyResult(job);
+  forgetReaderText('orig');
+  forgetReaderText('ko');
+  reloadLanguageView();
+  if (!compact) initTranslateForJob();
+}
+
+export function renderResult(job) {
+  const compact = applyResult(job);
 
   // reset lazy caches for the newly opened result
   state.previewLoaded = false;
@@ -204,6 +223,32 @@ export function renderRetry(job) {
     if (label) el.jobRetry.textContent = label;
     renderErrorHint(job.status === 'canceled', !!label);
   }
+}
+
+// 읽지 못한 쪽을 다시 읽는 동안의 진행 줄. 없으면(null) 숨기고, 번역 버튼의 잠금도 함께 맞춘다.
+export function renderReread(reread) {
+  if (!reread && !state.reread) { el.jobReread.hidden = true; return; }
+  if (!state.reread) state.cancelRequestedFor = null; // 앞선 변환을 멈추려던 요청이 남아 있을 수 있다
+  state.reread = reread || null;
+  if (reread) {
+    const { text, count, percent } = rereadProgress(reread);
+    if (el.jobRereadPhase.textContent !== text) el.jobRereadPhase.textContent = text; // role=status
+    el.jobRereadCount.textContent = count;
+    el.jobRereadTrack.classList.toggle('indeterminate', percent == null);
+    el.jobRereadFill.style.width = percent == null ? '' : `${percent}%`;
+    const canceling = state.cancelRequestedFor === state.currentJobId;
+    el.jobRereadStop.textContent = canceling ? '취소 중…' : '정지';
+    if (canceling) el.jobRereadStop.setAttribute('aria-busy', 'true');
+    else el.jobRereadStop.removeAttribute('aria-busy');
+  } else {
+    state.cancelRequestedFor = null;
+    // 사라지는 [정지]에 있던 키보드 포커스를 넘긴다
+    if (document.activeElement === el.jobRereadStop) {
+      (el.jobFailedPages.hidden ? el.jobFilename : el.jobRetryPages).focus({ preventScroll: true });
+    }
+  }
+  el.jobReread.hidden = !reread;
+  applyTranslateAvailability();
 }
 
 // 목록 폴링마다 불린다 — 오류 상자는 role=alert라 같은 글을 다시 넣으면 또 읽힌다.

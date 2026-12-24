@@ -1809,7 +1809,7 @@ def _plan_table_cells(
             )
         room, source_line = beside_boxes.get(cell_index, (cell_rect, ()))
         if cell_index in beside_boxes:
-            new_text = new_text.strip(_CHECK_MARKS) or new_text
+            new_text = _without_box_marks(new_text)
             cell_align = 0
         elif in_rules:
             source_line = _spans_in(cell_rect, ctx.source_records)
@@ -1999,10 +1999,14 @@ def _plan_text_block(
             result.keep("form_field")
             return None
         ctx.fields_over.setdefault(block_index, set()).update(covering)
-    beside = (ctx.source_ownership.get(block_index, []), ctx.field_obstacles(block_index))
+    owned_records = ctx.source_ownership.get(block_index, [])
+    beside = (owned_records, ctx.field_obstacles(block_index))
     room = _beside_fields(ctx, rect, *beside)
-    old_lines, new_lines = old, new
     split = _fields_split_text(ctx, rect, *beside)
+    boxes = [box for box in ctx.check_boxes if box.intersects(rect)]
+    if not split and _marks_are_boxes(old, owned_records, boxes):
+        old, new = _without_box_marks(old), _without_box_marks(new)
+    old_lines, new_lines = old, new
     right_limit = rect.x1
     if split and not ctx.page.rotation:
         # 상자마다 제 라벨이 있다 — 글자로 읽은 상자에서도 줄을 나눠 라벨을 원문 자리에 하나씩 놓는다.
@@ -2012,7 +2016,7 @@ def _plan_text_block(
         right_limit = max(
             right_limit, _page_bounds(ctx.page).x1 - _BLOCK_GAP_PT if box is None else box.x1,
         )
-    if room != rect and any(box.intersects(rect) for box in ctx.check_boxes):
+    if room != rect and boxes:
         new = new.strip(_CHECK_MARKS) or new
     if room.x1 < rect.x1 and block_index in ctx.raster_blocks:
         new = _FILL_IN_RE.sub("", new) or new    # 필드 밑의 밑줄은 덮지 않아 스캔에 남아 있다
@@ -2050,7 +2054,6 @@ def _plan_text_block(
         align_value = "center"
     align = {"center": 1, "right": 2, "justify": 3}.get(align_value, 0)
     bold = bool(ob.get("bold")) or block_type == "title"
-    owned_records = ctx.source_ownership.get(block_index, [])
     # 줄 구조 판단(시각 줄 수·리스팅 정렬·굵은 접두)에는 블록 줄의 span만 — 줄 밖으로 튀어나와
     # 붙인 기호(edge)는 교체할 때 함께 지우기만 한다.
     line_records = [span for span in owned_records if not span.edge]
@@ -2080,6 +2083,12 @@ def _plan_text_block(
         if reflow_text is not None or split
         else ()
     )
+    if split and any(
+        segment.text != segment.original and _field_between(ctx, segment.spans, beside[1])
+        for segment in listing_segments
+    ):
+        result.keep("form_field")        # 'Sex: M F'를 이어 찍으면 둘째 상자부터 라벨이 없다
+        return None
     listing_dropped = _listing_dropped_lines(old_lines, new_lines, listing_segments)
     if listing_segments:
         listing_avoid = [span.rect for span in ctx.unowned_source]
@@ -2152,6 +2161,9 @@ _FIELD_RASTER_GAP_PT = 3.0
 # 라벨 앞의 체크 상자를 글자로 읽은 것 — 상자가 그대로 남으므로 번역문에는 찍지 않는다.
 _CHECK_MARKS = "☐☑☒□■✓✔✗✘ "
 _CHECK_MARK_BREAK_RE = re.compile(rf"[{_CHECK_MARKS}\s]*[{_CHECK_MARKS.strip()}\n][{_CHECK_MARKS}\s]*")
+_EDGE_MARK_RE = re.compile(
+    rf"^ *[{_CHECK_MARKS.strip()}][{_CHECK_MARKS}]*|[{_CHECK_MARKS}]*[{_CHECK_MARKS.strip()}] *$", re.MULTILINE,
+)
 # 상자·동그라미가 글자 코드로 들어 있는 글꼴(ZapfDingbats·Wingdings) — 'o'가 네모로 찍힌다.
 _SYMBOL_FONT_RE = re.compile(r"ding|symbol", re.IGNORECASE)
 # 필드가 놓일 자리를 그린 줄 끝의 글자('성명: ______').
@@ -2166,6 +2178,35 @@ def _is_printed_box(span: _SourceSpan, check_boxes) -> bool:
         and (not text.isalnum() or _SYMBOL_FONT_RE.search(span.font) is not None)
         and any(box.contains((span.rect.tl + span.rect.br) / 2) for box in check_boxes)
     )
+
+
+def _marks_are_boxes(text: str, spans, boxes) -> bool:
+    """OCR이 읽은 체크 표시가 모두 블록의 체크 상자(`boxes`)인가 — 페이지에 글자로 찍힌 표시가 섞이지 않았다."""
+    marks = set(_CHECK_MARKS.strip())
+    return 0 < sum(char in marks for char in text) <= len(boxes) and not any(
+        marks & set(span.text)
+        or len(span.text.strip()) == 1 and _SYMBOL_FONT_RE.search(span.font)
+        for span in spans
+    )
+
+
+def _without_box_marks(text: str) -> str:
+    """줄 앞뒤의 체크 표시를 뺀다 — 표시뿐인 줄은 없앤다."""
+    lines = ((line, _EDGE_MARK_RE.sub("", line)) for line in text.split("\n"))
+    return "\n".join(bare for line, bare in lines if bare or not line) or text
+
+
+def _field_between(ctx: _PageContext, spans, fields) -> bool:
+    """한 줄로 묶인 `spans` 사이에 필드가 놓였는가."""
+    matrix = ctx.page.rotation_matrix if ctx.page.rotation else None
+    words = [_shown_rect(span.rect, matrix) for span in spans]
+    for field_rect in fields:
+        shown = _shown_rect(field_rect, matrix)
+        middle = (shown.x0 + shown.x1) / 2
+        beside = [word for word in words if shown.y0 < (word.y0 + word.y1) / 2 < shown.y1]
+        if any(word.x1 <= middle for word in beside) and any(word.x0 >= middle for word in beside):
+            return True
+    return False
 
 
 def _fields_split_text(ctx: _PageContext, rect, spans, fields) -> bool:
@@ -2240,7 +2281,10 @@ def _beside_fields(ctx: _PageContext, rect, spans, fields):
 
 
 def _fields_on_text(ctx: _PageContext, block_index: int, spans) -> dict[int, float]:
-    """블록의 이 글자들 일부를 덮은 필드 — {필드 인덱스: 화면에서 글자가 시작한 곳부터 필드까지의 거리}."""
+    """블록의 이 글자들 일부를 덮은 필드 — {필드 인덱스: 화면에서 라벨이 시작한 곳부터 필드까지의 거리}.
+
+    같은 span의 글자가 필드 뒤로도 이어지면('Amount ____ USD') 라벨이 필드에서 나뉘므로 0이다.
+    """
     matrix = ctx.page.rotation_matrix if ctx.page.rotation else None
     out: dict[int, float] = {}
     if not ctx.fields:
@@ -2248,13 +2292,17 @@ def _fields_on_text(ctx: _PageContext, block_index: int, spans) -> dict[int, flo
     for span in spans:
         shown = _shown_rect(span.rect, matrix)
         middle = (shown.y0 + shown.y1) / 2
+        written, whole = (
+            ctx.fitz.get_text_length(text) for text in (_FILL_IN_RE.sub("", span.text), span.text)
+        )
+        end = shown.x0 + shown.width * written / max(whole, 0.01)      # 줄 끝의 밑줄을 뺀 글자의 끝
         for index, field_rect in enumerate(ctx.fields):
             if index in ctx.fields_over.get(block_index, ()):
                 continue
             field_shown = _shown_rect(field_rect, matrix)
             covered = min(shown.x1, field_shown.x1) - max(shown.x0, field_shown.x0)
             if field_shown.y0 < middle < field_shown.y1 and covered > span.size / 2:
-                room = field_shown.x0 - shown.x0
+                room = 0.0 if end > field_shown.x1 + span.size / 2 else field_shown.x0 - shown.x0
                 out[index] = min(room, out.get(index, room))
     return out
 

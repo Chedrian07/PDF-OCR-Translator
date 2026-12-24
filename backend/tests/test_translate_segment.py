@@ -519,6 +519,7 @@ def _assemble_one(source: str, translated: str) -> tuple[str, set[str]]:
     # 여러 줄 인용문을 한 줄로
     ("> A quoted sentence that\n> wraps twice\n> in the source.\n", "> 인용문 한 줄.", "> 인용문 한 줄.\n"),
     ("> A quoted sentence that\n> wraps.\n", "인용문 한 줄.", "> 인용문 한 줄.\n"),
+    ("- One item that\n  wraps\n", "항목 하나", "- 항목 하나\n"),
     # 표시 없이 줄 수만 맞는 번역은 전처럼 표시를 되살린다
     ("- One item\n- Two items\n", "항목 하나\n항목 둘", "- 항목 하나\n- 항목 둘\n"),
 ])

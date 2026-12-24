@@ -77,27 +77,29 @@ export function onReaderFindKey(ev) {
 }
 
 export function stepReaderFind(delta) {
-  if (timer) { search(); return; } // 아직 찾지 않은 검색어 — 첫 결과로 간다
+  if (timer && search()) return; // 아직 찾지 않은 검색어 — 첫 결과로 간다
   if (!hits.length) return;
   if (current >= 0) goTo((current + delta + hits.length) % hits.length);
   else goTo(delta > 0 ? hitFrom(state.readerPage, 0) : (hitFrom(state.readerPage, 0) + hits.length - 1) % hits.length);
 }
 
+// 검색어가 그대로면 아무것도 옮기지 않고 false.
 function search() {
   clearTimeout(timer);
   timer = 0;
   scope = currentScope();
   const next = foldSearchText(el.readerFindInput.value.replaceAll(SEARCH_BREAK, '')).trim();
-  if (next === needle && hits.length) return;
+  if (next === needle && hits.length) return false;
   // 검색어를 이어 쓰는 동안에는 찾은 자리에서, 처음이면 보고 있는 페이지부터 찾는다.
   const from = hits[current] || { page: state.readerPage, at: 0 };
   needle = next;
   collect();
   current = -1;
-  if (hits.length) { goTo(hitFrom(from.page, from.at)); return; }
+  if (hits.length) { goTo(hitFrom(from.page, from.at)); return true; }
   following = false;
   repaintReaderFind();
   renderStatus();
+  return true;
 }
 
 function collect() {

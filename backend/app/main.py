@@ -558,10 +558,12 @@ def _assemble_app(settings: Settings, owner_lock: JobsDirLock) -> FastAPI:
             gc_stop.set()
             with _app.state.translate_lock:
                 for task in _app.state.translate_tasks.values():
-                    if task.get("cancel") is not None:
-                        task["cancel"].set()
-            if current := cancel_events.get(worker.current_job_id):
-                current.set()
+                    cancel = task.get("cancel")
+                    if cancel is not None and not cancel.is_set():
+                        # 사용자 취소와 같은 이벤트라, 멈춘 이유를 따로 남긴다
+                        task["interrupted"] = True
+                        cancel.set()
+            worker.interrupt()
             # to_thread로 실행 중인 GC도 디렉터리를 쓰므로 취소만 하고 놓지 않는다.
             if gc_task is not None:
                 await gc_task

@@ -12,6 +12,7 @@ import re
 import tempfile
 import uuid
 from bisect import bisect_left, bisect_right
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from statistics import median
@@ -1065,6 +1066,15 @@ _INK_SHARE = 0.02
 _INK_PIXELS = 4
 
 
+# 글자인지 선·티끌인지 모양을 볼 때의 배율.
+_SHAPE_ZOOM = 2.0
+# 이보다 넓은 쪽(A1 남짓, 제곱pt)은 크게 렌더하지 않고 그려진 것을 모두 글자로 본다.
+_SHAPE_MAX_AREA = 4_500_000
+# 번짐까지 더한 선의 굵기와 티끌의 크기(pt) — 6pt 글자의 소문자도 티끌보다 높다.
+_RULE_INK_PT = 2.0
+_SPECK_PT = 2.5
+
+
 class _Backdrop:
     """글자가 놓일 바탕 — 지금 페이지를 처음 물을 때 한 번 낮은 해상도로 렌더해 픽셀로 본다."""
 
@@ -1072,6 +1082,8 @@ class _Backdrop:
         self._page = page
         self._pixmap = None
         self._rendered = False
+        self._shapes = None                  # (상자, 줄 간격, 밝기) — _SHAPE_ZOOM배 회색 렌더
+        self._texts: dict[tuple, bool] = {}
 
     def unreadable_share(
         self, region, paint: _TextPaint, ink: _TextPaint | None = None,
@@ -1110,6 +1122,67 @@ class _Backdrop:
         ground = max(colors, key=lambda item: item[1])[0]
         ink = sum(count for color, count in colors if _contrast(color, ground) >= _MIN_CONTRAST)
         return ink > min(_INK_PIXELS, sum(count for _color, count in colors) * _INK_SHARE)
+
+    def has_text(self, region) -> bool:
+        """`region`에 그려진 것이 글자인가 — 밑줄·칸의 테두리 같은 선과 티끌은 글자가 아니다."""
+        key = tuple(region)
+        if key not in self._texts:
+            self._texts[key] = self.has_ink(region) and self._looks_like_text(region)
+        return self._texts[key]
+
+    def _looks_like_text(self, region) -> bool:
+        fitz, edge = quiet_fitz(), 72.0 / _RASTER_SAMPLE_DPI
+        bounds = self._page.rect
+        if self._shapes is None and bounds.width * bounds.height <= _SHAPE_MAX_AREA:
+            try:
+                pixmap = self._page.get_pixmap(
+                    matrix=fitz.Matrix(_SHAPE_ZOOM, _SHAPE_ZOOM), colorspace=fitz.csGRAY, alpha=False,
+                )
+                self._shapes = fitz.IRect(pixmap.irect), pixmap.stride, pixmap.samples
+            except Exception:  # noqa: BLE001 — 모양을 모르면 글자로 본다
+                logger.warning("PDF 내보내기: 스캔의 선과 글자를 가르는 렌더 실패")
+        if self._shapes is None:
+            return True
+        page_box, stride, samples = self._shapes
+        shown = _shown_rect(region + (edge, edge, -edge, -edge), self._page.rotation_matrix)
+        clip = fitz.IRect(shown * fitz.Matrix(_SHAPE_ZOOM, _SHAPE_ZOOM)) & page_box
+        if clip.is_empty:
+            return False
+        height = clip.height
+        rows = [
+            samples[start:start + clip.width]
+            for start in (
+                (y - page_box.y0) * stride + clip.x0 - page_box.x0 for y in range(clip.y0, clip.y1)
+            )
+        ]
+        ground = Counter(b"".join(rows)).most_common(1)[0][0]
+        inks = {
+            value for value in set(b"".join(rows))
+            if _contrast((value / 255,) * 3, (ground / 255,) * 3) >= _MIN_CONTRAST
+        }
+        left = {
+            (x, y) for y, row in enumerate(rows) for x, value in enumerate(row) if value in inks
+        }
+        while left:                          # 이어진 픽셀 덩어리마다 크기를 잰다
+            stack = [left.pop()]
+            xs, ys = [], []
+            while stack:
+                x, y = stack.pop()
+                xs.append(x)
+                ys.append(y)
+                near = {(x + dx, y + dy) for dx in (-1, 0, 1) for dy in (-1, 0, 1)} & left
+                left -= near
+                stack.extend(near)
+            wide = (max(xs) - min(xs) + 1) / _SHAPE_ZOOM
+            tall = (max(ys) - min(ys) + 1) / _SHAPE_ZOOM
+            if not (
+                max(wide, tall) <= _SPECK_PT
+                or tall <= _RULE_INK_PT and wide > tall
+                or tall <= 2 * _RULE_INK_PT and wide >= 12 * tall        # 조금 기운 스캔의 밑줄
+                or wide <= _RULE_INK_PT and tall >= 0.9 * height / _SHAPE_ZOOM
+            ):
+                return True
+        return False
 
     def _colors(self, region) -> list[tuple[list[float], int]]:
         """`region`의 (색, 픽셀 수) 목록 — 렌더하지 못했거나 페이지 밖이면 비어 있다."""
@@ -2018,7 +2091,8 @@ def _plan_text_block(
         )
     if room != rect and boxes:
         new = new.strip(_CHECK_MARKS) or new
-    if room.x1 < rect.x1 and block_index in ctx.raster_blocks:
+    turn = ctx.page.rotation_matrix if ctx.page.rotation else None
+    if block_index in ctx.raster_blocks and _shown_rect(room, turn).x1 < _shown_rect(rect, turn).x1:
         new = _FILL_IN_RE.sub("", new) or new    # 필드 밑의 밑줄은 덮지 않아 스캔에 남아 있다
     if block_type != "title":
         new = _protect_trailing_words(new)
@@ -2229,7 +2303,7 @@ def _fields_split_text(ctx: _PageContext, rect, spans, fields) -> bool:
         alone = not _union_rect(words).contains((middle.tl + middle.br) / 2)
 
     def has_text(x0, y0, x1, y1) -> bool:
-        """화면의 이 자리에 글자가 있는가 — 글자가 픽셀이면 그려진 것으로 본다."""
+        """화면의 이 자리에 글자가 있는가."""
         area = ctx.fitz.Rect(x0, y0, x1, y1)
         if area.is_empty:
             return False
@@ -2237,7 +2311,7 @@ def _fields_split_text(ctx: _PageContext, rect, spans, fields) -> bool:
             return any(area.contains((word.tl + word.br) / 2) for word in words)
         if matrix is not None:
             area = _shown_rect(area, ctx.page.derotation_matrix)
-        return ctx.analysis["backdrop"].has_ink(area)
+        return ctx.analysis["backdrop"].has_text(area)
 
     gap = 0.0 if words else _FIELD_RASTER_GAP_PT       # 스캔에 인쇄된 상자의 테두리는 글자가 아니다
     for field_rect in fields:
@@ -2257,27 +2331,51 @@ def _fields_split_text(ctx: _PageContext, rect, spans, fields) -> bool:
 
 def _beside_fields(ctx: _PageContext, rect, spans, fields):
     """블록·표 칸에서 원문 글자의 옆·위아래에 걸친 양식 필드(라벨 앞의 체크 상자)를 뺀 자리."""
+    matrix = None
     if spans:
         ink = _union_rect(span.rect for span in spans)
         gap = _FIELD_GAP_PT
-    else:                                    # 글자가 픽셀이면 블록 가운데를 글자로 본다
-        middle = (rect.tl + rect.br) / 2
-        ink, gap = ctx.fitz.Rect(middle, middle), _FIELD_RASTER_GAP_PT
-    room = +rect
+    else:                                    # 글자가 픽셀이면 화면에서 블록 가운데를 글자로 본다
+        matrix = ctx.page.rotation_matrix if ctx.page.rotation else None
+        gap = _FIELD_RASTER_GAP_PT
+    block = _shown_rect(rect, matrix)
+    if not spans:
+        middle = (block.tl + block.br) / 2
+        ink = ctx.fitz.Rect(middle, middle)
+
+    def has_text(x0, field_rect, x1) -> bool:
+        area = ctx.fitz.Rect(x0, field_rect.y0, max(x0, x1), field_rect.y1)
+        if matrix is not None:
+            area = _shown_rect(area, ctx.page.derotation_matrix)
+        return ctx.analysis["backdrop"].has_text(area)
+
+    room = +block
     for field_rect in fields:
+        if not field_rect.intersects(rect):
+            continue
+        field_rect = _shown_rect(field_rect, matrix)
         if not field_rect.intersects(room):
             continue
         center = (field_rect.tl + field_rect.br) / 2
+        before, after = center.x <= ink.x0, center.x >= ink.x1
+        if not spans:
+            # 밑줄이 필드보다 길면 블록 가운데는 라벨이 아니다 — 한쪽에만 글자가 있으면 그쪽이 라벨이다.
+            left = has_text(block.x0, field_rect, field_rect.x0 - gap)
+            right = has_text(field_rect.x1 + gap, field_rect, block.x1)
+            if left != right:
+                before, after = right, left
         # 글자가 span이면 원문이 시작하던 자리에 맞춘다.
-        if center.x <= ink.x0:
+        if before:
             room.x0 = max(room.x0, field_rect.x1 + gap, ink.x0 if spans else room.x0)
-        elif center.x >= ink.x1:
+        elif after:
             room.x1 = min(room.x1, field_rect.x0 - gap)
         elif center.y <= ink.y0:
             room.y0 = max(room.y0, field_rect.y1 + gap)
         elif center.y >= ink.y1:
             room.y1 = min(room.y1, field_rect.y0 - gap)
-    return rect if room.is_empty else room
+    if room.is_empty or room == block:
+        return rect
+    return room if matrix is None else _shown_rect(room, ctx.page.derotation_matrix)
 
 
 def _fields_on_text(ctx: _PageContext, block_index: int, spans) -> dict[int, float]:
@@ -3210,6 +3308,36 @@ _RASTER_ERASE_MIN_PIECE_PT = 2 * _RASTER_ERASE_PAD_PT + 0.01
 _FIELD_BORDER_PT = 1.5
 
 
+def _rules_past_fields(ctx: _PageContext, backdrop: _Backdrop, region) -> list:
+    """`region`에서 라벨의 반대쪽, 필드부터 끝까지 선만 있는 자리들 — 필드 밑과 뒤의 밑줄이다.
+
+    필드 위아래의 얇은 띠는 잘린 글자 끝이 선처럼 보이므로, `region`의 높이 전체로 판정한다.
+    """
+    matrix = ctx.page.rotation_matrix if ctx.page.rotation else None
+    whole = _shown_rect(region, matrix)
+
+    def column(x0, x1):
+        x0, x1 = max(whole.x0, x0), min(whole.x1, x1)
+        shown = ctx.fitz.Rect(x0, whole.y0, max(x0, x1), whole.y1)
+        return shown if matrix is None else _shown_rect(shown, ctx.page.derotation_matrix)
+
+    kept = []
+    for field_rect in ctx.fields:
+        if not field_rect.intersects(region):
+            continue
+        field_rect = _shown_rect(field_rect, matrix)
+        x0, x1 = field_rect.x0 - _FIELD_BORDER_PT, field_rect.x1 + _FIELD_BORDER_PT
+        left, right = column(whole.x0, x0), column(x1, whole.x1)
+        for label, rests in (
+            (left, (column(x0, whole.x1), right)), (right, (column(whole.x0, x1), left)),
+        ):
+            if backdrop.has_text(label):
+                kept.extend([
+                    rest for rest in rests if backdrop.has_ink(rest) and not backdrop.has_text(rest)
+                ][:1])
+    return kept
+
+
 def _raster_erase_regions(ctx: _PageContext, targets) -> tuple[list, list, set[int]]:
     """원문이 래스터인 교체 대상마다 덮을 원래 영역(번역이 옮겨 가도 원래 자리).
 
@@ -3255,6 +3383,7 @@ def _raster_erase_regions(ctx: _PageContext, targets) -> tuple[list, list, set[i
     samples: list = []
     uncovered: set[int] = set()
     seen: set[tuple] = set()
+    backdrop = _Backdrop(ctx.page)
     for target in targets:
         if target.block_index not in ctx.raster_blocks:
             continue
@@ -3275,6 +3404,9 @@ def _raster_erase_regions(ctx: _PageContext, targets) -> tuple[list, list, set[i
         pieces = [piece for piece in pieces if not piece.is_empty]
         if not pieces:
             continue
+        if target.kind != "table":
+            for keep_out in _rules_past_fields(ctx, backdrop, pieces[0]):
+                pieces = [part for piece in pieces for part in _subtract_rect(fitz, piece, keep_out)]
         for index, keep_out in protected:
             if index != target.block_index:
                 pieces = [

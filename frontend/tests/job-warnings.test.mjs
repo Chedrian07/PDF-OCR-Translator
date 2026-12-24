@@ -45,6 +45,11 @@ test('warningSegments: 실제 경고 문구의 페이지 언급을 링크 조각
   assert.deepEqual(pages('3페이지: single OCR 실패 후 PDF 내장 텍스트 레이어로 복구'), [3]);
   assert.deepEqual(pages('3–5페이지: 변환 실패로 플레이스홀더 삽입 (RuntimeError: boom)'), [3]);
   assert.deepEqual(pages('충실도 미달이지만 재처리 예산이 모자라 건너뛴 페이지: 3, 5, 17 (상한 조정)'), [3, 5, 17]);
+  // 다시 읽을 여유가 없던 쪽과 스캔이라 대조하지 못한 쪽 (backend/app/pipeline/runner.py _GateState.report)
+  assert.deepEqual(pages('충실도 미달이지만 재처리 예산이 모자라 건너뛴 페이지: 5, 6 '
+    + '(차례로 0.45, 0.46; OCR_FIDELITY_MAX_RETRY_RATIO로 상한 조정)'), [5, 6]);
+  assert.deepEqual(pages('1–8페이지, 12페이지: 스캔처럼 이미지로 된 페이지라 원본 글자와 대조하지 못했습니다'
+    + ' — 빠진 글자 줄이 있는지만 이미지로 확인했습니다'), [1, 12]);
   assert.deepEqual(pages('1페이지 청크: 페이지 마커 3개 (기대 4) — 빈 페이지로 보정'), [1]);
 });
 
@@ -142,6 +147,16 @@ test('참고(notices)만 있으면 흐린 "참고 N건" 칩과 별도 목록', (
   assert.equal(el.jobNotices.hidden, false);
   assert.equal(el.jobNoticesList.querySelectorAll('li').length, 1);
   assert.equal(el.jobWarningsList.querySelectorAll('li').length, 0);
+});
+
+test('참고의 "1–8페이지, 12페이지"도 읽기 탭으로 가는 링크다', (t) => {
+  setup(t);
+  renderJobWarnings({ job_id: 'job-a', status: 'done', warnings: [],
+    notices: ['1–8페이지, 12페이지: 스캔처럼 이미지로 된 페이지라 원본 글자와 대조하지 못했습니다'] });
+  const links = el.jobNoticesList.querySelectorAll('.warning-page-link');
+  assert.deepEqual(links.map((link) => link.textContent), ['1–8페이지', '12페이지']);
+  links[1].click();
+  assert.equal(state.readerPage, 12);
 });
 
 test('경고가 없는 잡으로 바뀌면 칩과 목록을 숨긴다', (t) => {

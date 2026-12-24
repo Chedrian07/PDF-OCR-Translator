@@ -70,11 +70,11 @@ def server(client, translated):
         thread.join(10)
 
 
-def _crowd(get, jid: str) -> tuple[list[threading.Thread], list[tuple[int, dict]]]:
+def _crowd(get, jid: str, routes=_ROUTES) -> tuple[list[threading.Thread], list[tuple[int, dict]]]:
     answers: list[tuple[int, dict]] = []
 
     def _one(index: int) -> None:
-        status, headers, _body = get(f"/api/jobs/{jid}/{_ROUTES[index % len(_ROUTES)]}")
+        status, headers, _body = get(f"/api/jobs/{jid}/{routes[index % len(routes)]}")
         answers.append((status, headers))
 
     threads = [threading.Thread(target=_one, args=(i,), daemon=True) for i in range(_REQUESTS)]
@@ -122,11 +122,11 @@ def test_the_site_answers_while_a_crowd_waits_for_one_build(server, translated, 
         assert server(f"/api/jobs/{translated.id}/{route}")[0] == 200
 
 
-def test_the_site_answers_while_a_crowd_waits_for_font_metadata(server, translated, monkeypatch):
-    """옛 잡의 첫 내보내기는 빌드 전에 레이아웃 폰트 백필을 기다린다 — 같은 풀을 쓴다."""
+@pytest.fixture
+def held_backfill(translated, monkeypatch):
+    """폰트 메타가 구버전인 옛 잡 — 백필은 돌려주는 이벤트를 켤 때까지 끝나지 않는다."""
     from app.pipeline import pdf_fonts
 
-    monkeypatch.setenv("PDF_EXPORT_QUEUE_TIMEOUT_S", "60")
     for name in ("layout.json", "layout.ko.json"):
         pages = json.loads((translated.dir / name).read_text(encoding="utf-8"))
         for page in pages:
@@ -139,6 +139,16 @@ def test_the_site_answers_while_a_crowd_waits_for_font_metadata(server, translat
         return False
 
     monkeypatch.setattr(pdf_fonts, "enrich_layout_fonts", _held)
+    yield release
+    release.set()
+
+
+def test_the_site_answers_while_a_crowd_waits_for_font_metadata(
+    server, translated, held_backfill, monkeypatch,
+):
+    """옛 잡의 첫 내보내기는 빌드 전에 레이아웃 폰트 백필을 기다린다 — 같은 풀을 쓴다."""
+    monkeypatch.setenv("PDF_EXPORT_QUEUE_TIMEOUT_S", "60")
+    release = held_backfill
     threads, answers = _crowd(server, translated.id)
     try:
         _assert_site_answers(server, answers)
@@ -148,6 +158,37 @@ def test_the_site_answers_while_a_crowd_waits_for_font_metadata(server, translat
     for thread in threads:
         thread.join(60)
     assert {status for status, _headers in answers} == {200, 503}
+
+
+@pytest.mark.parametrize("route, expected", [
+    ("outline", {200}),
+    ("layout", {200, 503}),
+    ("layout?lang=ko", {200, 503}),
+    ("document.html?lang=ko", {200, 503}),
+])
+def test_the_site_answers_during_the_grace_wait_for_font_metadata(
+    server, translated, held_backfill, monkeypatch, route, expected,
+):
+    """레이아웃을 읽는 라우트도 백필을 잠깐 기다린다 — 한 라우트에 몰리면 그 유예가 풀을 다 쓴다.
+    유예를 길게 늘려 풀이 막히면 확실히 드러나게 한다."""
+    import app.api as api_mod
+
+    monkeypatch.setattr(api_mod, "_FONT_BACKFILL_GRACE_S", 40.0)
+    threads, answers = _crowd(server, translated.id, (route,))
+    try:
+        _assert_site_answers(server, answers)
+        assert not held_backfill.is_set()
+    finally:
+        held_backfill.set()
+    for thread in threads:
+        thread.join(60)
+    assert len(answers) == _REQUESTS
+    assert {status for status, _headers in answers} <= expected
+    # 유예의 자리가 모두 돌아왔다
+    slots = [api_mod._FONT_GRACE_SLOTS.acquire(blocking=False) for _ in range(api_mod._FONT_GRACE_WAITERS)]
+    for _ in filter(None, slots):
+        api_mod._FONT_GRACE_SLOTS.release()
+    assert all(slots)
 
 
 @pytest.mark.parametrize("route", _ROUTES)

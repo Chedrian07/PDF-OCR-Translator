@@ -20,12 +20,18 @@ temperature>0은 이 SGLang 이미지의 sampling 커널 JIT 빌드가 실패해
 4. 줄이 MAX_MARKER_LINES 이하인 작은 영역이 끝까지 루프면 그 줄만 '인식 불가'로 남긴다.
    더 큰 영역을 자를 수 없거나 호출 예산을 넘기면 구조 전체를 실패로 돌린다(그 페이지는
    지금처럼 자리표시자가 된다) — 페이지 절반을 '인식 불가'로 비워 둔 채 살렸다고 하지 않는다.
+   keep_partial이면 예산이 끝나도 그때까지 읽은 내용을 두고 못 읽은 영역을 '인식 불가'로 남긴다
+   (느린 CPU). 그 페이지를 채택할지는 호출자가 unreadable_share와 충실도로 정한다.
+5. 정상 종료했는데 내용이 없는 영역은, 잉크가 글자처럼 보이면 실패한 읽기다. 다르게 잘라(한 줄이면
+   여백을 넓혀) 한 번 더 읽고, 그래도 비면 '인식 불가'로 남긴다. 괘선·테두리·채운 띠뿐이면
+   읽을 것이 없는 영역이다.
 
 ## 인식 불가 줄
 모델이 끝내 못 읽은 줄은 두 블록이 된다: 그 줄의 원본 이미지(`image` — 벤더 크롭 경로가 잘라
 `![](images/…)`로 낸다)와 안내 블록(UNREADABLE_LABEL). 호출자가 line_text를 주면(원본 PDF에
 텍스트 레이어가 있을 때) 그 줄 상자 안의 텍스트를 안내 블록에 함께 싣는다 — 이미지가 원본이고
-텍스트는 검색·복사용이다(렌더된 수식은 텍스트 레이어의 구조가 깨져 있을 수 있다).
+텍스트는 검색·복사용이다(렌더된 수식은 텍스트 레이어의 구조가 깨져 있을 수 있다). 두 줄을 넘는
+영역은 통째로 이미지 하나가 되고 원본 텍스트로 채우지 않는다(문단 단위 대체는 하지 않는다).
 
 ## 다단 페이지
 이어 읽기(루프 블록 아래 전폭)와 전폭 자르기는 2단 페이지에서 단을 섞거나(왼위·오른위·왼아래…)
@@ -41,16 +47,31 @@ temperature>0은 이 SGLang 이미지의 sampling 커널 JIT 빌드가 실패해
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+import shutil
+from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Callable
 
 import numpy as np
 from PIL import Image, ImageOps
 
+from .base import JobCanceled
+from .postprocess import STOP_STR, BlockStream, _split_multi_pages, save_results_single
+
 # 이보다 어두운 화소를 잉크로 본다 — 옅은 상자 배경(실측 ~242)과 여백(255)은 잉크가 아니다
 INK_LEVEL = 200
 # 영역 크롭에 두르는 흰 여백(px) — 가장자리에 붙은 줄을 모델이 잘린 줄로 읽지 않게
 PAD = 48
+# 자를 수 없는 한 줄이 빈 결과로 돌아왔을 때 다시 읽는 여백(px) — 모델에 들어가는 배율과 타일이 바뀐다
+RETRY_PAD = 3 * PAD
+# 영역 상한은 높이에 비례해 줄인다(+50% 여유) — 상한 루프가 작은 영역에서도 페이지 상한(6,144토큰
+# ≈25초)까지 돌지 않게. 한 줄 영역도 이 아래로는 줄이지 않는다.
+REGION_MIN_TOKENS = 768
+REGION_MIN_CHARS = 2_048
+# 가로·세로로 이보다 길게 이어진 잉크(페이지 긴 변의 비율)는 글자 획이 아니라 괘선·테두리·채운 띠다
+RULE_MIN_LENGTH = 0.05
+# 그런 잉크를 지우고 남은 띠가 이보다 낮으면(페이지 높이 비율) 점선·괘선 부스러기다
+TEXT_MIN_HEIGHT = 0.0025
 # 끝까지 루프인 영역을 '인식 불가'로 남길 수 있는 최대 줄 수·높이(페이지 높이 비율)
 MAX_MARKER_LINES = 2
 MAX_MARKER_HEIGHT = 0.04
@@ -61,6 +82,7 @@ BAND_MIN_GAP = 0.012
 # 줄 간격이 좁으면 이웃 줄 잉크까지 거리의 절반만 넓힌다(InkMap.line_band).
 MARKER_MARGIN = 0.006
 UNREADABLE_TEXT = "> ⚠️ 이 줄은 인식하지 못해 원본 이미지로 넣었습니다"
+UNREADABLE_REGION_TEXT = "> ⚠️ 이 부분은 인식하지 못해 원본 이미지로 넣었습니다"
 # 원본 PDF 텍스트 레이어에서 그 줄을 찾았을 때 — 텍스트는 이 뒤에 한 줄로 붙는다
 UNREADABLE_FILLED = "> ⚠️ 인식하지 못한 줄 — 원본 PDF 텍스트: "
 _FILLED_MAX_CHARS = 1_000
@@ -70,6 +92,13 @@ _FILLED_MAX_CHARS = 1_000
 UNREADABLE_LABEL = "unreadable"
 
 _HEAD = re.compile(r"<BLOCK>\s*([\w-]+)((?:<LEVEL[1-6]>)?)\s*\[([^\]<>]{1,300})\]\s*<FORK>")
+# 좌표가 없거나 끝나지 않은 블록 머리 — 뒤따르는 글은 내용이지만 머리는 아니다
+_BROKEN_HEAD = re.compile(
+    r"<BLOCK>[^<>]{0,300}(?:<LEVEL[1-6]>[^<>]{0,300})?<FORK>"
+    r"|<BLOCK>\s*[\w-]*(?:<LEVEL[1-6]>)?\s*\[[\d\s,.\]-]*\Z"
+)
+# 본문 없이 상자만으로 내용인 라벨(postprocess.normalize_blocks가 image로 모으는 것과 같다)
+_PICTURES = frozenset({"image", "figure", "chart"})
 # 채운 텍스트가 블록·참조 문법(<BLOCK>·<FORK>·<PAGE>·<LEVELn>·<|…|>)으로 읽히지 않게 한다
 _GRAMMAR = re.compile(r"<(?=\||/?(?:BLOCK|FORK|PAGE|LEVEL[1-6])>)")
 
@@ -96,6 +125,8 @@ class Block:
     level: str
     box: tuple[float, float, float, float] | None  # 페이지 대비 0~999
     text: str
+    lines: int = 0  # 인식 불가 안내 블록이 대신하는 줄 수
+    rows: int = 0  # 그 줄들의 높이 합(px)
 
 
 @dataclass(frozen=True)
@@ -110,7 +141,7 @@ class RegionOutput:
 @dataclass
 class RescueResult:
     raw: str  # 페이지 한 장 분량의 '<PAGE><BLOCK>…' 출력(페이지 좌표)
-    unreadable: int = 0
+    unreadable: int = 0  # 인식 불가로 남긴 줄 수
     calls: int = 0
     regions: list[str] = field(default_factory=list)
     markdown: str = ""  # 엔진이 산출물을 쓴 뒤 채운다(run_single과 같은 처리된 마크다운)
@@ -118,10 +149,27 @@ class RescueResult:
     filled: int = 0  # 인식 불가 줄 중 원본 PDF 텍스트를 함께 실은 줄 수
 
 
-# (crop 이미지, 영역, 여백 여부) → RegionOutput. 엔진이 SGLang 호출로 채운다.
+# (crop 이미지, 영역, 여백 px) → RegionOutput
 RegionOCR = Callable[[Image.Image, Rect, int], RegionOutput]
+# (영역 크롭 PNG, 토큰 상한, 문자 상한) → RegionOutput. 엔진마다 다른 것은 이 호출뿐이다(rescue_files).
+# 예산이 끝나 멈췄으면 그때까지의 출력을 ok=False로 낸다. 파일은 읽은 쪽이 지운다.
+ReadCrop = Callable[[Path, int, "int | None"], RegionOutput]
 # 인식 불가 줄 상자들(페이지 대비 0~999) → 줄마다 원본 텍스트(없으면 ""). 한 번에 부른다.
 LineText = Callable[[list[tuple[float, float, float, float]]], list[str]]
+
+
+def _long_runs(mask: np.ndarray, length: int) -> np.ndarray:
+    """행마다 length px 이상 이어진 구간에 든 화소."""
+    height, width = mask.shape
+    if length > width:
+        return np.zeros_like(mask)
+    total = np.zeros((height, width + 1), dtype=np.int32)
+    np.cumsum(mask, axis=1, out=total[:, 1:])
+    full = total[:, length:] - total[:, :-length] == length  # 여기서 시작하는 length px가 모두 잉크
+    edges = np.zeros((height, width + 1), dtype=np.int32)
+    edges[:, : full.shape[1]] += full
+    edges[:, length:] -= full
+    return np.cumsum(edges, axis=1)[:, :width] > 0
 
 
 class InkMap:
@@ -152,6 +200,25 @@ class InkMap:
         if start is not None:
             out.append((start, rect.y1))
         return out
+
+    def has_text(self, rect: Rect) -> bool:
+        """괘선·테두리·채운 띠를 지우고도 글자 높이의 잉크 띠가 남는가. 그림도 True다 —
+        장식으로 잘못 보면 내용이 조용히 사라지므로, 확실한 장식만 False로 본다."""
+        area = self.ink[rect.y0:rect.y1, rect.x0:rect.x1]
+        length = max(8, int(max(self.height, self.width) * RULE_MIN_LENGTH))
+        strokes = area & ~_long_runs(area, length)
+        if rect.height > length // 2:
+            # 페이지를 자른 영역에서는 세로 테두리도 영역 높이만큼만 보인다
+            strokes &= ~_long_runs(area.T, min(length, int(rect.height * 0.9))).T
+        # 채운 띠 위의 흰 글자 — 띠가 있는 행에서 짧게 끊긴 바탕
+        blank = np.pad(~area, ((0, 0), (length, length)), constant_values=True)
+        holes = blank & ~_long_runs(blank, length) & (area.mean(axis=1) > 0.3)[:, None]
+        tall = max(2, round(self.height * TEXT_MIN_HEIGHT))
+        speck = max(1, (rect.x1 - rect.x0) // 500)
+        return any(
+            bool(_long_runs(marks.sum(axis=1)[None] > speck, tall).any())
+            for marks in (strokes, holes)
+        )
 
     def middle_cut(self, rect: Rect) -> int | None:
         """영역 가운데에 가장 가까운 줄 사이 빈 행 — 줄이 둘 미만이면 None."""
@@ -296,6 +363,10 @@ def parse_blocks(raw: str, rect: Rect, crop_size: tuple[int, int], pad: int,
     return out
 
 
+def has_content(blocks: list[Block]) -> bool:
+    return any(b.text.strip() or b.label.lower() in _PICTURES for b in blocks)
+
+
 def format_blocks(blocks: list[Block]) -> str:
     def header(block: Block) -> str:
         if block.box is None:
@@ -338,52 +409,92 @@ def sane(blocks: list[Block]) -> bool:
 
 class _Solver:
     def __init__(self, image: Image.Image, ocr: RegionOCR, max_calls: int,
-                 deadline: Callable[[], bool]) -> None:
+                 deadline: Callable[[], bool], keep_partial: bool = False) -> None:
         self.image = image
         self.ocr = ocr
         self.ink = InkMap(image)
         self.max_calls = max_calls
         self.deadline = deadline
+        self.keep_partial = keep_partial
         self.calls = 0
-        self.unreadable = 0
-        self.unreadable_rows = 0
+        self.lost = False  # 루프가 아니라 빈 결과·예산 때문에 못 읽은 영역이 있다
         self.trace: list[str] = []
 
     @property
     def page_size(self) -> tuple[int, int]:
         return self.image.width, self.image.height
 
-    def _read(self, rect: Rect, pad: bool) -> tuple[RegionOutput, list[Block]]:
-        if self.calls >= self.max_calls or self.deadline():
+    def _spent(self) -> bool:
+        return self.calls >= self.max_calls or self.deadline()
+
+    def _read(self, rect: Rect, pad: int) -> tuple[RegionOutput, list[Block]]:
+        if self._spent():
             raise RescueFailed("영역 재처리 예산 초과")
         crop = self.image.crop((rect.x0, rect.y0, rect.x1, rect.y1))
         try:
             if pad:
-                padded = ImageOps.expand(crop, border=PAD, fill="white")
+                padded = ImageOps.expand(crop, border=pad, fill="white")
                 crop.close()
                 crop = padded
             self.calls += 1
-            result = self.ocr(crop, rect, PAD if pad else 0)
-            blocks = parse_blocks(result.raw, rect, crop.size, PAD if pad else 0, self.page_size)
+            result = self.ocr(crop, rect, pad)
+            blocks = parse_blocks(result.raw, rect, crop.size, pad, self.page_size)
         finally:
             crop.close()
+        if result.ok:
+            blocks = self._keep_loose_text(result.raw, rect, blocks)
         self.trace.append(f"{rect.y0}-{rect.y1}:{result.reason}")
         return result, blocks
 
     def _px(self, value: float) -> int:
         return int(round(value / 999 * self.image.height))
 
+    def _keep_loose_text(self, raw: str, rect: Rect, blocks: list[Block]) -> list[Block]:
+        """첫 블록 머리 앞의 글(머리가 없으면 출력 전체)을 문단 블록으로 살린다. 좌표를 읽지 못한
+        블록에는 영역의 잉크 상자를 준다 — 상자가 없으면 페이지 전체를 덮는 블록이 된다."""
+        body = raw.replace("<PAGE>", "").replace(STOP_STR, "")
+        head = _HEAD.search(body)
+        text = _BROKEN_HEAD.sub("", body[: head.start()] if head else body).strip()
+        if not text and all(b.box is not None for b in blocks):
+            return blocks
+        width, height = self.page_size
+        lines = self.ink.lines(rect) or [(rect.y0, rect.y1)]
+        x0, x1 = self.ink.ink_x_extent(rect)
+        top = lines[0][0] / height * 999
+        box = (x0 / width * 999, top, x1 / width * 999, lines[-1][1] / height * 999)
+        blocks = [b if b.box is not None else replace(b, box=box) for b in blocks]
+        if not text:
+            return blocks
+        if blocks and blocks[0].box[1] > top:
+            box = (*box[:3], min(box[3], blocks[0].box[1]))
+        return [Block("text", "", box, text), *blocks]
+
+    def _is_small(self, rect: Rect) -> bool:
+        # 높이는 잉크로 잰다 — 페이지 끝 줄은 영역에 페이지 여백이 붙는다
+        lines = self.ink.lines(rect)
+        return not lines or (
+            len(lines) <= MAX_MARKER_LINES
+            and lines[-1][1] - lines[0][0] <= MAX_MARKER_HEIGHT * self.image.height
+        )
+
     def _marker(self, rect: Rect) -> list[Block]:
+        if not self._is_small(rect):
+            raise RescueFailed("자를 수 없는 큰 영역이 끝까지 반복 생성")
+        return self._original(rect)
+
+    def _lost(self, rect: Rect) -> list[Block]:
+        """빈 결과나 예산 때문에 못 읽은 영역 — 크기와 무관하게 원본 이미지로 남긴다."""
+        if not self.ink.has_text(rect):
+            return []
+        self.lost = True
+        return self._original(rect)
+
+    def _original(self, rect: Rect) -> list[Block]:
         lines = self.ink.lines(rect)
         if not lines:
             return []  # 빈 영역 — 잃을 내용이 없다
-        if (
-            len(lines) > MAX_MARKER_LINES
-            or rect.height > MAX_MARKER_HEIGHT * self.image.height
-        ):
-            raise RescueFailed("자를 수 없는 큰 영역이 끝까지 반복 생성")
-        self.unreadable += 1
-        self.unreadable_rows += lines[-1][1] - lines[0][0]
+        rows = sum(bottom - top for top, bottom in lines)
+        note = UNREADABLE_TEXT if self._is_small(rect) else UNREADABLE_REGION_TEXT
         width, height = self.page_size
         margin = max(4, round(MARKER_MARGIN * height))
         x0, x1 = self.ink.ink_x_extent(rect)
@@ -391,14 +502,34 @@ class _Solver:
         top, bottom = self.ink.line_band(x0, x1, lines[0][0], lines[-1][1], margin)
         box = (x0 / width * 999, top / height * 999, x1 / width * 999, bottom / height * 999)
         # 원본 줄 이미지 + 안내 — 이미지는 벤더 크롭 경로가 잘라 낸다(내용 없는 image 블록)
-        return [Block("image", "", box, ""), Block(UNREADABLE_LABEL, "", box, UNREADABLE_TEXT)]
+        return [Block("image", "", box, ""), Block(UNREADABLE_LABEL, "", box, note, len(lines), rows)]
 
-    def solve(self, rect: Rect, pad: bool, first: tuple | None = None) -> list[Block]:
+    def _empty(self, rect: Rect, retried: bool) -> list[Block]:
+        """정상 종료했지만 내용이 없는 영역 — 글자가 있으면 다르게 잘라 한 번만 더 읽는다."""
+        if not self.ink.has_text(rect):
+            return []
+        if not retried and not self._spent():
+            try:
+                if self.ink.middle_cut(rect) is None:
+                    result, blocks = self._read(rect, RETRY_PAD)
+                    return blocks if result.ok and has_content(blocks) else self._lost(rect)
+                blocks = self.split(rect, retried=True)
+            except RescueFailed:
+                return self._lost(rect)  # 이 영역을 더 읽으려다 페이지 전체를 버리지 않는다
+            markers = sum(b.label == UNREADABLE_LABEL for b in blocks)
+            # 두 조각 다 못 읽었으면 한 영역이다 — 이미지를 조각내지 않는다
+            return self._lost(rect) if markers > 1 and len(blocks) == 2 * markers else blocks
+        return self._lost(rect)
+
+    def solve(self, rect: Rect, pad: int, first: tuple | None = None,
+              retried: bool = False) -> list[Block]:
         if rect.height < 4 or not self.ink.lines(rect):
             return []
+        if first is None and (self.keep_partial or retried) and self._spent():
+            return self._lost(rect)
         result, blocks = first if first is not None else self._read(rect, pad)
         if result.ok:
-            return blocks
+            return blocks if has_content(blocks) else self._empty(rect, retried)
         done, trap = blocks[:-1], (blocks[-1] if blocks else None)
         if trap is not None and trap.box is not None and done and sane(blocks):
             t0, t1 = self.ink.expand_to_blank(rect, self._px(trap.box[1]), self._px(trap.box[3]) + 1)
@@ -406,24 +537,28 @@ class _Solver:
             if above and t1 > t0 and (t1 - t0) < rect.height / 2:
                 trap_rect = Rect(rect.x0, max(t0, rect.y0), rect.x1, t1)
                 rest = Rect(rect.x0, t1, rect.x1, rect.y1)
-                return done + self.solve_isolated(trap_rect) + self.solve(rest, True)
+                return done + self.solve_isolated(trap_rect) + self.solve(rest, PAD)
         return self.split(rect)
 
     def solve_isolated(self, rect: Rect) -> list[Block]:
         if rect.height < 4 or not self.ink.lines(rect):
             return []
-        result, blocks = self._read(rect, True)
+        if self.keep_partial and self._spent():
+            return self._lost(rect)
+        result, blocks = self._read(rect, PAD)
         if result.ok:
-            return blocks
+            return blocks if has_content(blocks) else self._empty(rect, False)
         return self.split(rect)
 
-    def split(self, rect: Rect) -> list[Block]:
+    def split(self, rect: Rect, retried: bool = False) -> list[Block]:
+        if self.keep_partial and self._spent():
+            return self._lost(rect)
         cut = self.ink.middle_cut(rect)
         if cut is None:
             return self._marker(rect)
         return (
-            self.solve(Rect(rect.x0, rect.y0, rect.x1, cut), True)
-            + self.solve(Rect(rect.x0, cut, rect.x1, rect.y1), True)
+            self.solve(Rect(rect.x0, rect.y0, rect.x1, cut), PAD, retried=retried)
+            + self.solve(Rect(rect.x0, cut, rect.x1, rect.y1), PAD, retried=retried)
         )
 
 
@@ -436,8 +571,13 @@ def _filled(text: str) -> str:
 
 
 def fill_unreadable(blocks: list[Block], line_text: LineText) -> tuple[list[Block], int]:
-    """인식 불가 블록마다 line_text가 찾은 원본 텍스트를 싣는다. (블록, 채운 줄 수)."""
-    targets = [i for i, b in enumerate(blocks) if b.label == UNREADABLE_LABEL and b.box]
+    """인식 불가 줄마다 line_text가 찾은 원본 텍스트를 싣는다. (블록, 채운 줄 수).
+
+    그보다 큰 영역(UNREADABLE_REGION_TEXT)은 채우지 않는다 — 한 줄로 접은 문단은 원본 이미지보다 나을 것이 없다."""
+    targets = [
+        i for i, b in enumerate(blocks)
+        if b.label == UNREADABLE_LABEL and b.box and b.text == UNREADABLE_TEXT
+    ]
     if not targets:
         return blocks, 0
     texts = line_text([blocks[i].box for i in targets])
@@ -447,9 +587,8 @@ def fill_unreadable(blocks: list[Block], line_text: LineText) -> tuple[list[Bloc
     for i, text in zip(targets, texts):
         content = _filled(text)
         if content:
-            b = out[i]
-            out[i] = Block(b.label, b.level, b.box, content)
-            filled += 1
+            out[i] = replace(out[i], text=content)
+            filled += out[i].lines
     return out, filled
 
 
@@ -460,14 +599,16 @@ def rescue_page(
     max_calls: int,
     deadline: Callable[[], bool] = lambda: False,
     line_text: LineText | None = None,
+    keep_partial: bool = False,
 ) -> RescueResult:
     """페이지 이미지 한 장을 영역 구조로 읽는다. 살리지 못하면 RescueFailed.
 
-    line_text를 주면 인식 불가 줄에 원본 텍스트를 함께 싣는다(fill_unreadable)."""
-    solver = _Solver(image, ocr, max_calls, deadline)
+    line_text를 주면 인식 불가 줄에 원본 텍스트를 함께 싣는다(fill_unreadable). keep_partial이면
+    예산이 끝났을 때 실패하지 않고, 못 읽은 영역만 원본 이미지로 남긴다."""
+    solver = _Solver(image, ocr, max_calls, deadline, keep_partial)
     page = Rect(0, 0, image.width, image.height)
-    first = solver._read(page, False)
-    if first[0].ok:
+    first = solver._read(page, 0)
+    if first[0].ok and has_content(first[1]):
         blocks = first[1]
     else:
         columns = column_regions(solver.ink, page)
@@ -475,16 +616,85 @@ def rescue_page(
             # 다단 — 부분 출력의 읽기 순서를 믿고 이어 읽으면 단을 건너뛴다. 단마다 처음부터 푼다.
             blocks = []
             for column in columns:
-                blocks += solver.solve(column, True)
+                blocks += solver.solve(column, PAD)
         else:
-            blocks = solver.solve(page, False, first=first)
-    if not any(block.text.strip() for block in blocks):
+            blocks = solver.solve(page, 0, first=first)
+    read = any(b.text.strip() for b in blocks if b.label != UNREADABLE_LABEL)
+    unreadable = sum(b.lines for b in blocks)
+    if not read and (solver.lost or not unreadable):
         raise RescueFailed("영역 재처리 결과가 비었다")
     filled = 0
-    if line_text is not None and solver.unreadable:
+    if line_text is not None and unreadable:
         blocks, filled = fill_unreadable(blocks, line_text)
     return RescueResult(
-        raw=format_blocks(blocks), unreadable=solver.unreadable,
+        raw=format_blocks(blocks), unreadable=unreadable,
         calls=solver.calls, regions=solver.trace,
-        unreadable_share=solver.unreadable_rows / max(image.height, 1), filled=filled,
+        unreadable_share=sum(b.rows for b in blocks) / max(image.height, 1), filled=filled,
     )
+
+
+def rescue_files(
+    model_image: Path,
+    page_image: Path,
+    out_dir: Path,
+    sink,
+    cancel,
+    read_crop: ReadCrop,
+    *,
+    page_tokens: int,
+    page_chars: int | None,
+    max_calls: int,
+    deadline: Callable[[], bool],
+    keep_partial: bool = False,
+    on_region: Callable[[int], None] | None = None,
+    line_text: LineText | None = None,
+) -> RescueResult:
+    """run_single_rescue의 엔진 공통 부분 — 크롭 저장, 영역별 상한, 취소, 진행 알림, 산출물 저장.
+
+    영역 호출은 라이브로 흘리지 않는다: 크롭 좌표의 박스가 라이브 레이아웃에 잘못 그려진다.
+    다 읽은 뒤 페이지 좌표로 합친 출력을 한 번에 sink에 넣는다."""
+    work = Path(out_dir) / "regions"
+    work.mkdir(parents=True, exist_ok=True)
+    with Image.open(model_image) as source:
+        image = source.convert("RGB")
+    calls = 0
+
+    def read_region(crop: Image.Image, rect: Rect, _pad: int) -> RegionOutput:
+        nonlocal calls
+        if cancel.is_set():
+            raise JobCanceled()
+        share = min(1.0, rect.height / image.height)
+        tokens = min(page_tokens, max(REGION_MIN_TOKENS, int(page_tokens * 1.5 * share)))
+        chars = page_chars
+        if chars is not None:
+            chars = min(chars, max(REGION_MIN_CHARS, int(chars * 1.5 * share)))
+        path = work / f"region_{rect.x0}_{rect.y0}_{rect.x1}_{rect.y1}.png"
+        crop.save(path, format="PNG", compress_level=1)
+        output = read_crop(path, tokens, chars)
+        if cancel.is_set():
+            raise JobCanceled()
+        calls += 1
+        if on_region is not None:
+            on_region(calls)
+        return output
+
+    try:
+        result = rescue_page(
+            image, read_region, max_calls=max_calls, deadline=deadline,
+            line_text=line_text, keep_partial=keep_partial,
+        )
+    finally:
+        image.close()
+        shutil.rmtree(work, ignore_errors=True)
+    with Image.open(page_image) as page:
+        stored = page.convert("RGB")
+    try:
+        result.markdown = save_results_single(
+            "\n".join(_split_multi_pages(result.raw)), stored, str(out_dir)
+        )
+    finally:
+        stored.close()
+    stream = BlockStream(sink)
+    stream.on_text(result.raw)
+    stream.end()
+    return result

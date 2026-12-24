@@ -1403,7 +1403,7 @@ auto·cpu·cuda·metal·mlx)과 엔진 이름(`unlimited2`, 테스트 전용 `fa
 | `MAX_UPLOAD_MB` | `100` | 업로드 상한 (1 이상) |
 | `MAX_LENGTH` | `32768` | 요청 하나의 생성 총 길이 상한 (1 이상) |
 | `MAX_PAGE_OUTPUT_CHARS` | `16384` | `<PAGE>` 기준 페이지별 출력 **내용** 문자 hard limit — 레이아웃 태그(`<\|ref\|>`/`<\|det\|>` 블록)·HTML 표 태그는 세지 않는다(태그가 델타 사이에 걸치면 닫힐 때까지 최대 512자 보류). single에도 동일 적용, 0 이하=비활성 |
-| `MAX_PAGE_OUTPUT_TOKENS` | `6144` | 페이지별 생성 토큰 hard limit. 0 이하=비활성(cuda는 서버 상한 20,000). 마크업만 반복하는 폭주는 이 상한이 멈춘다 |
+| `MAX_PAGE_OUTPUT_TOKENS` | `6144` | 페이지별 생성 토큰 hard limit. 0 이하로 끌 수 있는 것은 MLX뿐이다 — torch(cpu·metal)와 SGLang(cuda)은 그때도 페이지를 20,000토큰에서 끊는다. 마크업만 반복하는 폭주는 이 상한이 멈춘다 |
 | `PAGE_SEPARATOR` | `\n\n---\n\n` | 병합 시 페이지 구분자. 백슬래시 이스케이프(`\n`·`\t`·`\uXXXX`)를 해석하고 한글 등 비ASCII는 그대로 보존 |
 | `OCR_CPU_THREADS` | `0` | (cpu) torch 스레드 수 (0=torch 기본) |
 | `FAKE_DELAY` | `0.02` | FakeEngine 페이지당 지연(초, 0 이상) — 테스트 전용 |
@@ -2154,6 +2154,9 @@ translations/{lang}/runs/{run_id}/ 실행 하나의 산출물 — 게시된 뒤�
   - 상태가 done이면 사유별 집계 **`skip_reasons`·`kept_reasons`·`reference_rule`**를
     응답에 덧붙인다(§13.2) — 상태 폴링 한 번으로 "왜 원문이 그대로인가"를 알 수 있게.
     `gate_reasons`는 진단용이라 state에 붙이지 않고 아래 `/translate/report`로만 노출한다.
+  - 같은 때에 리포트의 `translated`·`cached`·`skipped`(`counts`의 같은 이름과 같은 수)와
+    `no_targets`·`no_target_reason`(번역할 본문이 없었던 이유. 본문이 있었으면 빈 문자열)도
+    최상위에 붙인다.
   - 리포트 경고(용어집 LLM 판정 실패·참고문헌 규칙 불일치·캐시 전량 무효 등)는 **`warnings`**
     (문자열 목록, 최대 50건·건당 1,000자)로 덧붙인다 — 경고가 없으면 키가 없다. 사유 집계와
     같이 **마지막으로 완료된 번역**의 것이다. 프런트는 '번역 참고 사항 N건' 목록으로 보인다.

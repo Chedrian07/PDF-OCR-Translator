@@ -604,6 +604,7 @@ button.chip { appearance: none; font-family: inherit; cursor: pointer; }
 /* ---- Job view ----------------------------------------------------------- */
 .job-view { display: flex; flex-direction: column; gap: 16px; max-width: 1400px; margin: 0 auto; }
 .job-view > .result-section { width: 100%; max-width: 960px; margin: 0 auto; }
+.job-back { display: none; align-self: flex-start; }
 .job-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
 .job-head-info { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
 .job-filename { font-size: 16px; font-weight: 650; letter-spacing: -0.01em; word-break: break-all; }
@@ -1191,6 +1192,8 @@ button.chip { appearance: none; font-family: inherit; cursor: pointer; }
   .layout { grid-template-columns: 1fr; overflow: visible; }
   .sidebar { border-right: none; border-bottom: 1px solid var(--border); overflow-y: visible; }
   .main { overflow-y: visible; padding: 16px; }
+  .job-back { display: inline-flex; }
+  .job-view, .open-status { scroll-margin-top: 12px; }
   .app-title .title-sub, .title-sep { display: none; }
   .badge-model { display: none; }
   .empty-state { margin-top: 4vh; }

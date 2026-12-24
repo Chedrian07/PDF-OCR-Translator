@@ -19,6 +19,7 @@ from pathlib import Path
 from statistics import median
 from urllib.parse import quote
 
+from .. import pdf_worker
 from ..layout import estimate_font_size_cqw
 from ..pdf import quiet_fitz
 from .active_content import strip_active_content
@@ -4088,12 +4089,16 @@ def _sweep_build_leftovers(directory: Path, patterns: tuple[str, ...]) -> None:
             leftover.unlink(missing_ok=True)
 
 
+def _memory_error(what: str) -> PdfExportError:
+    return PdfExportError(
+        f"{what} 중 메모리가 부족했던 것 같습니다 — {pdf_worker.OUT_OF_MEMORY_ADVICE}"
+    )
+
+
 def _run_isolated_build(
     target: str, args: tuple, *, what: str, leftovers: tuple[Path, tuple[str, ...]],
 ):
     """빌드 작업을 export 풀 워커에서 — 상한 초과·워커 사망·옮길 수 없는 예외는 PdfExportError."""
-    from .. import pdf_worker
-
     timeout = pdf_worker.export_build_timeout()
     try:
         return pdf_worker.run(target, args, pool=pdf_worker.POOL_EXPORT, timeout=timeout)
@@ -4106,12 +4111,21 @@ def _run_isolated_build(
         ) from error
     except pdf_worker.PdfWorkerCrashed as error:
         _sweep_build_leftovers(*leftovers)
+        if error.out_of_memory:
+            raise _memory_error(what) from error
         raise PdfExportError(
             f"{what} 중 처리 프로세스가 비정상 종료했습니다 — 손상되었거나 처리할 수 없는 "
             "PDF입니다"
         ) from error
-    except pdf_worker.PdfWorkerRemoteError as error:
-        raise PdfExportError(f"{what}에 실패했습니다 ({error.type_name})") from error
+    except PdfExportError:
+        raise
+    except Exception as error:  # noqa: BLE001 — 메모리가 모자라면 작업의 임포트·오류 처리도 실패한다
+        if pdf_worker.out_of_memory(error):
+            _sweep_build_leftovers(*leftovers)
+            raise _memory_error(what) from error
+        if isinstance(error, pdf_worker.PdfWorkerRemoteError):
+            raise PdfExportError(f"{what}에 실패했습니다 ({error.type_name})") from error
+        raise
 
 
 def build_translated_pdf(
@@ -4140,10 +4154,14 @@ def translated_pdf_local(job_dir: Path, lang: str, fontfile: str = "", output_di
     """
     try:
         return _build_translated_pdf(job_dir, lang, fontfile=fontfile, output_dir=output_dir)
-    except PdfExportError:
-        raise
     except Exception as error:  # noqa: BLE001 — MuPDF·조판 예외를 사용자 메시지로 정규화
+        # 원인 사슬은 부모 프로세스로 넘어가지 않는다 — 메모리 부족은 여기서 가린다
+        starved = pdf_worker.out_of_memory(error)
+        if isinstance(error, PdfExportError) and not starved:
+            raise
         logger.warning("번역 PDF 생성 실패(lang=%s): %s", lang, type(error).__name__, exc_info=True)
+        if starved:
+            raise _memory_error("번역 PDF 생성") from error
         raise PdfExportError(
             f"번역 PDF를 만들 수 없습니다 — PDF 처리 중 오류가 났습니다 ({type(error).__name__})"
         ) from error
@@ -4286,7 +4304,9 @@ def _open_as_shown(fitz, path: Path):
     try:
         _settle_annots(fitz, doc)
         doc.bake()
-    except Exception:  # noqa: BLE001 — MuPDF 예외 타입이 다양함
+    except Exception as error:  # noqa: BLE001 — MuPDF 예외 타입이 다양함
+        if pdf_worker.out_of_memory(error):
+            raise
         logger.warning("대조 PDF: 주석·양식 값을 옮기지 못했습니다: %s", path.name, exc_info=True)
         doc.close()
         doc = fitz.open(str(path))
@@ -4404,7 +4424,9 @@ def _best_effort(what: str, default, build, *args):
     """링크·책갈피는 부가 정보다 — 손상돼 읽지 못해도 대조 PDF는 만든다."""
     try:
         return build(*args)
-    except Exception:  # noqa: BLE001 — MuPDF 예외 타입이 다양함
+    except Exception as error:  # noqa: BLE001 — MuPDF 예외 타입이 다양함
+        if pdf_worker.out_of_memory(error):
+            raise
         logger.warning("대조 PDF: %s 옮기지 못했습니다", what, exc_info=True)
         return default
 
@@ -4489,6 +4511,8 @@ def dual_pdf_local(source_pdf: Path, translated_pdf: Path, out: Path) -> Path:
     except PdfExportError:
         raise
     except Exception as error:  # noqa: BLE001 — MuPDF 오류를 사용자 메시지로 정규화
+        if pdf_worker.out_of_memory(error):
+            raise _memory_error("원문·번역 대조 PDF 생성") from error
         raise PdfExportError("원문·번역 대조 PDF를 만들 수 없습니다") from error
     finally:
         if dual is not None:

@@ -18,9 +18,9 @@ import {
 import { onJobError, startStream, teardownConnections } from './sse.js';
 import { renderError, renderPartialResult, renderResult, renderRetry } from './results.js';
 import {
-  readerIsActive, readerLangKey, readerTotal, resetReaderForJob, setReaderPage,
+  readerIsActive, readerLangKey, readerScrollBehavior, readerTotal, resetReaderForJob, setReaderPage,
 } from './reader.js';
-import { closeViewer, openViewer } from './viewer.js';
+import { closeViewer, narrowViewer, openViewer } from './viewer.js';
 import { activateTab } from './tabs.js';
 import { forgetReaderNotes } from './notes.js';
 import { cancelJobDownloads } from './downloads.js';
@@ -389,7 +389,7 @@ export function jobListItem(job) {
   // 스크린리더가 내부 삭제 버튼에 진입할 수 없다(중첩 인터랙티브 컨트롤 금지).
   const open = h('button', { class: 'ji-open', type: 'button' },
     h('span', { class: 'ji-main' }, name, sub));
-  open.addEventListener('click', () => openJob(job.job_id));
+  open.addEventListener('click', () => openJob(job.job_id, { reveal: true }));
 
   // 완료된 잡은 목록에서 한 번에 논문 뷰어로 — 잡 열기 → 뷰어 열기 2단계를 없앤다.
   const read = status === 'done' && job.workflow !== 'markdown_zip' ? jobReadButton(job, fname) : null;
@@ -466,7 +466,7 @@ export function openJobInViewer(id) {
     openViewer();
     return;
   }
-  openJob(id, { viewer: intent });
+  openJob(id, { viewer: intent, reveal: true });
 }
 
 export function disarmDeleteBtn(btn) {
@@ -639,18 +639,56 @@ function showOpening(id, retry, error = '') {
   el.openRetry.hidden = !error;
   el.openRetry.onclick = retry;
   el.openCancel.textContent = error ? '닫기' : '취소';
-  el.openCancel.onclick = cancelOpen;
+  el.openCancel.onclick = () => {
+    cancelOpen();
+    if (narrowViewer()) returnToJobList(id);
+  };
   el.openStatus.hidden = false;
 }
 
+/* ── 좁은 화면: 목록 아래에 작업이 쌓인다 ── */
+
+// 사용자가 연 작업을 화면에 보인다 — 불러오는 중이면 그 안내를, 열렸으면 작업을 보이고 제목에
+// 포커스를 둔다. 넓은 화면은 목록 옆에 이미 보이므로 아무것도 옮기지 않는다.
+export function revealJob(id) {
+  if (!narrowViewer() || state.viewerOpen) return;
+  if (state.opening) {
+    if (state.opening.id !== id) return;
+    state.opening.reveal = true; // 다 열리면 한 번 더 — 그때 제목이 생긴다
+    el.openStatus.scrollIntoView({ block: 'start', behavior: readerScrollBehavior() });
+  } else if (state.currentJobId === id) {
+    el.jobFilename.focus({ preventScroll: true });
+    el.jobView.scrollIntoView({ block: 'start', behavior: readerScrollBehavior() });
+  }
+}
+
+// before 뒤로 다른 입력란에 들어갔는가 — 기다리는 사이 입력을 시작한 사용자를 끌고 가지 않는다.
+export function startedTyping(before) {
+  const active = document.activeElement;
+  return !!active && active !== before && ['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName);
+}
+
+// [목록으로] — 연 작업의 줄로 돌아간다. 검색 등으로 그 줄이 없으면 포커스가 남은 줄이나 첫 줄로.
+export function returnToJobList(id = state.currentJobId) {
+  const rows = [...el.jobList.children];
+  const row = rows.find((li) => li.dataset.jobId === id)
+    || rows.find((li) => li.contains(document.activeElement)) || rows[0];
+  const target = row ? row.querySelector('.ji-open') : el.jobSearch;
+  target.focus({ preventScroll: true });
+  (row || el.jobSearch).scrollIntoView({ block: 'center', behavior: readerScrollBehavior() });
+}
+
+// options.reveal: 사용자가 연 작업 — 좁은 화면에서 그 작업이 보이는 곳으로 옮긴다.
 export async function openJob(id, options = {}) {
   if (!id) return;
   if (state.opening) state.opening.controller.abort();
   if (id === state.currentJobId) {
     cancelOpen();
+    if (options.reveal) revealJob(id);
     return;
   }
-  const request = { id, controller: new AbortController() };
+  const focused = document.activeElement;
+  const request = { id, controller: new AbortController(), reveal: false };
   state.opening = request;
   const intent = options.viewer || (typeof location !== 'undefined'
     ? parseViewerSearch(location.search)
@@ -669,8 +707,9 @@ export async function openJob(id, options = {}) {
   for (const item of el.jobList.children) {
     if (item._row) item._row.del.disabled = true;
   }
-  const retry = () => openJob(id, options);
+  const retry = () => openJob(id, { ...options, reveal: true });
   showOpening(id, retry);
+  if (options.reveal) revealJob(id);
   let job;
   try {
     job = await fetchJob(id, request.controller.signal);
@@ -681,6 +720,7 @@ export async function openJob(id, options = {}) {
     if (error.status === 404) {
       removeJobFromList(id);
       showToast('해당 작업을 찾을 수 없습니다.', 'warn');
+      if (request.reveal) returnToJobList(id);
     } else {
       const message = error.name === 'TimeoutError'
         ? '문서 응답 시간이 초과되었습니다.' : '작업 정보를 불러오지 못했습니다.';
@@ -691,6 +731,7 @@ export async function openJob(id, options = {}) {
   if (state.opening !== request) return;
 
   showJob(job, intent);
+  if (request.reveal && !startedTyping(focused)) revealJob(id);
 }
 
 // Commit the identity, visible header and all action targets in one turn.

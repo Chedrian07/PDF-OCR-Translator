@@ -329,7 +329,7 @@ services:
     security_opt: [no-new-privileges:true]
     logging: *default-logging
     # 0 = 상한 없음. 필요한 메모리를 아직 재지 않아 기본값으로 막지 않는다 — shm_size로 쓰는
-    # 공유 메모리도 이 상한에 포함되므로 작게 잡으면 모델 로드가 죽는다.
+    # 공유 메모리도 이 상한에 포함되므로 작게 잡으면 모델 로드가 죽을 수 있다.
     deploy:
       resources:
         limits:

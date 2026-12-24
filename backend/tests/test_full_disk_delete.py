@@ -120,7 +120,8 @@ def test_interrupted_removal_is_finished_at_the_next_start(
     def dying(action):
         def run(path, *args, **kwargs):
             nonlocal left
-            if Path(path).is_relative_to(store.jobs_dir / jid):
+            # 삭제가 확정된 뒤의 파일 정리만 멈춘다
+            if store.get(jid) is None and Path(path).is_relative_to(store.jobs_dir / jid):
                 if left == 0:
                     raise OSError(errno.EIO, "stopped")
                 left -= 1
@@ -148,13 +149,14 @@ def test_unconfirmed_delete_on_a_full_disk_keeps_the_job(
     store = client.app.state.store
     directory = store.jobs_dir / jid
     full_disk()
-    failures = 1 if rollback else 9
+    failures = 0
 
     def fail_sync(path):
         nonlocal failures
-        if path == directory and failures:
-            failures -= 1
-            raise OSError(errno.EIO, "directory sync failed")
+        if path == directory and (failures or (directory / ".deleted").exists()):
+            failures += 1
+            if failures == 1 or not rollback:
+                raise OSError(errno.EIO, "directory sync failed")
 
     with monkeypatch.context() as m:
         m.setattr(storage, "sync_directory", fail_sync)
@@ -167,6 +169,55 @@ def test_unconfirmed_delete_on_a_full_disk_keeps_the_job(
     kept = directory if rollback else store.jobs_dir / ".recovery" / jid
     assert (kept / "source.pdf").read_bytes() == sample_pdf
     assert json.loads((kept / "meta.json").read_bytes())["status"] == "done"
+
+
+def test_full_disk_turning_read_only_never_purges_an_unconfirmed_delete(
+    client, sample_pdf, monkeypatch, full_disk,
+):
+    """삭제 기록 직후 읽기 전용이 되면 되돌리지도 격리하지도 못한다. 실패로 답한 삭제를
+    다음 시작이 확정된 것으로 보고 파일을 지우면 안 된다."""
+    jid = _done(client, sample_pdf)
+    store = client.app.state.store
+    directory = store.jobs_dir / jid
+    full_disk()
+    readonly = False
+
+    def fail_sync(path):
+        nonlocal readonly
+        if (directory / ".deleted").exists():
+            readonly = True
+            raise OSError(errno.EIO, "filesystem became read-only")
+
+    def if_writable(action):
+        def guarded(*args, **kwargs):
+            if readonly:
+                raise OSError(errno.EROFS, os.strerror(errno.EROFS))
+            return action(*args, **kwargs)
+        return guarded
+
+    with monkeypatch.context() as m:
+        m.setattr(storage, "sync_directory", fail_sync)
+        for name in ("rename", "unlink", "mkdir"):
+            m.setattr(Path, name, if_writable(getattr(Path, name)))
+        response = client.delete(f"/api/jobs/{jid}")
+        assert response.status_code == 507 and "격리" in response.json()["detail"]
+        assert (directory / "source.pdf").read_bytes() == sample_pdf
+    restarted = JobStore(store.jobs_dir)
+    restarted.load_existing()
+    assert restarted.get(jid) is None
+    assert (store.jobs_dir / ".recovery" / jid / "source.pdf").read_bytes() == sample_pdf
+
+
+def test_full_disk_without_hard_links_can_still_delete(client, sample_pdf, monkeypatch, full_disk):
+    jid = _done(client, sample_pdf)
+    full_disk()
+
+    def unsupported(*_args, **_kwargs):
+        raise OSError(errno.EPERM, os.strerror(errno.EPERM))
+
+    monkeypatch.setattr(os, "link", unsupported)
+    assert client.delete(f"/api/jobs/{jid}").status_code == 204
+    assert not (client.app.state.store.jobs_dir / jid).exists()
 
 
 def test_delete_that_cannot_be_recorded_explains_what_to_check(client, sample_pdf, monkeypatch):

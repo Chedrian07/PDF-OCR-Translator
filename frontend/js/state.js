@@ -77,7 +77,7 @@ export const state = {
   markdownLoaded: false,
   // translation (완료된 잡 결과 화면 전용 — 잡 전환 시 초기화)
   currentLang: 'orig',      // 'orig' | 'ko' — 현재 결과 뷰 언어
-  lastSuccess: null,
+  lastSuccess: null,        // 읽을 수 있는 번역본 {run_id|legacy} — 다시 번역하는 동안에도 남는다
   translationRunId: null,
   translateState: 'none',   // none|running|done|error|canceled
   translateSummary: null,   // 원문 유지/건너뜀 요약 (translateKeptSummary 결과, 없으면 null)
@@ -304,6 +304,13 @@ export const EL_IDS = {
   readerOutline: 'reader-outline',
   readerActivity: 'reader-activity',
   readerContent: 'reader-content',
+  translateRetryFailed: 'translate-retry-failed',
+  viewerTranslateRetryFailed: 'viewer-translate-retry-failed',
+  translateAgain: 'translate-again',
+  translateConfirm: 'translate-confirm',
+  translateConfirmText: 'translate-confirm-text',
+  translateConfirmStart: 'translate-confirm-start',
+  translateConfirmCancel: 'translate-confirm-cancel',
   translateSummary: 'translate-summary',
   viewerTranslateSummary: 'viewer-translate-summary',
   translateWarnings: 'translate-warnings',

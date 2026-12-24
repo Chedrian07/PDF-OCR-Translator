@@ -1,4 +1,4 @@
-"""baidu/Unlimited-OCR의 Apple Silicon in-process MLX 엔진 (OCR_DEVICE=mlx · auto의 1순위).
+"""baidu/Unlimited-OCR-2의 Apple Silicon in-process MLX 엔진 (OCR_DEVICE=mlx · auto의 1순위).
 
 계약은 torch 엔진(unlimited.py)과 같다 — 같은 프롬프트·해상도·no-repeat-ngram(35, 창
 1024/128)·MAX_LENGTH, 같은 산출물(result.md·raw_pages.json·boxes.json·images/·

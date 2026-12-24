@@ -18,7 +18,7 @@ import base64
 import hashlib
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 import pytest
 from fastapi.testclient import TestClient
@@ -196,7 +196,7 @@ def test_spa_csp_follows_index_html_changes(settings, tmp_path):
         assert _sha256_source("var a = 1;") not in second
 
 
-@pytest.mark.parametrize("path", ["/", "/index.html", "/app.js", "/js/core.js", "/styles.css"])
+@pytest.mark.parametrize("path", ["/", "/index.html", "/app.js", "/js/core.js", "/styles.css", "/assets/js/core.js"])
 def test_static_frontend_is_revalidated_not_heuristically_cached(spa_client, path):
     """Cache-Control 없이 Last-Modified만 나가면 브라우저가 휴리스틱 신선도로 파일마다
     다른 시점까지 재검증 없이 재사용한다 — 업그레이드 뒤 옛 모듈과 새 모듈이 섞인다."""
@@ -207,6 +207,41 @@ def test_static_frontend_is_revalidated_not_heuristically_cached(spa_client, pat
     assert revalidated.status_code == 304                 # no-cache = 재검증, 대부분 304
     if not path.endswith(".html") and path != "/":
         assert "content-security-policy" not in response.headers   # 문서가 아닌 정적 파일
+
+
+class _Assets(HTMLParser):
+    """문서가 직접 부르는 스크립트와 스타일시트의 주소."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.urls: list[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "script" and a.get("src"):
+            self.urls.append(a["src"])
+        elif tag == "link" and a.get("rel") == "stylesheet":
+            self.urls.append(a["href"])
+
+
+def test_spa_loads_its_files_from_addresses_that_no_browser_cached_unrevalidated(spa_client):
+    """0.1.0은 정적 파일을 Cache-Control 없이 내보냈다. 그때 받아 둔 브라우저는 새로고침해도
+    같은 주소의 옛 모듈을 며칠씩 묻지 않고 재사용해, 새 index.html에서 옛 화면이 돌았다. 그래서
+    문서는 0.1.0에 없던 주소(/assets)로 파일을 부른다. 모듈·글꼴의 상대 주소도 그 아래로 풀린다."""
+    page = _Assets()
+    page.feed(spa_client.get("/").text)
+    assert len(page.urls) >= 5
+    served_by_0_1_0 = ("/app.js", "/layout-fit.js", "/styles.css", "/js/", "/vendor/")
+    for url in page.urls:
+        path = urljoin("/", url)
+        assert not path.startswith(served_by_0_1_0), url
+        response = spa_client.get(path)
+        assert response.status_code == 200, url
+        assert response.headers["cache-control"] == "no-cache", url
+    for path in ("js/core.js", "vendor/katex/fonts/KaTeX_Main-Regular.woff2"):
+        assert spa_client.get(f"/assets/{path}").status_code == 200, path
+    # 이전 주소를 부르는 열린 탭도 계속 받는다
+    assert spa_client.get("/js/core.js").content == spa_client.get("/assets/js/core.js").content
 
 
 @pytest.mark.parametrize(("path", "status"), [

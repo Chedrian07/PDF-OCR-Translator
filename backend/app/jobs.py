@@ -55,6 +55,12 @@ _STOP_SHUTDOWN = "shutdown"
 _REREAD_STOPPED = "실패한 페이지를 다시 읽다가 멈췄습니다"
 # JobStore.create가 만드는 잡 디렉터리 이름 — 재시작 정리가 이 형식만 건드린다.
 _JOB_DIR_NAME = re.compile(r"^j_[0-9a-f]{12}$")
+# 쓰다 만 파일의 이름 — storage.atomic_json과 pipeline.artifacts가 붙이는 임시 이름(점 + 대상 이름 +
+# 32자리 난수 + .tmp), 병합기의 고정된 임시 이름, 페이지 하나를 다시 만드는 임시 디렉터리.
+_INTERRUPTED_WRITE = re.compile(
+    r"\.[^/]+\.[0-9a-f]{32}\.tmp|\.(?:result\.md|layout\.json|boxes\.json)\.tmp"
+    r"|\.page-retry-[a-z0-9_]{8}"
+)
 # SSE 구독자 상한. 브라우저 탭 하나는 채널당 스트림 1개(잡 이벤트·번역 이벤트)라
 # 채널당 8이면 같은 잡을 탭 여덟 개로 봐도 넉넉하다. 전체 상한은 SSE 폴 스레드 예산
 # (api._SSE_LIMITER = 64)과 같게 둔다 — 그 이상은 어차피 폴 차례를 기다린다. 상한이
@@ -925,6 +931,29 @@ class JobStore:
             removed += 1
         return removed
 
+    @staticmethod
+    def _clean_leftovers(job: Job) -> None:
+        """죽은 프로세스가 남겨 아무도 이어 쓰지 않는 파일을 지운다. 이름이 정확히 맞는 것만 건드린다."""
+        for folder, names, files in os.walk(job.dir):
+            for name in filter(_INTERRUPTED_WRITE.fullmatch, [*names, *files]):
+                path = Path(folder, name)
+                try:
+                    if name in names and not path.is_symlink():
+                        shutil.rmtree(path)
+                    else:
+                        path.unlink()
+                except OSError:
+                    logger.warning("쓰다 만 파일을 지우지 못했습니다: %s", path, exc_info=True)
+            names[:] = [name for name in names if not _INTERRUPTED_WRITE.fullmatch(name)]
+        if job.status == "queued":
+            return  # 곧 실행된다 — 작업 파일은 러너가 정리한다
+        shutil.rmtree(job.dir / "work", ignore_errors=True)
+        if not job.rereads:  # 새 결과를 옮기다 멈춘 잡은 .retry를 마저 옮겨야 한다
+            rerun.discard(job.dir)
+        if job.status == "done":
+            with contextlib.suppress(OSError):
+                rerun.forget_checkpoint(job.dir)
+
     def load_existing(self, default_page_separator: str | None = None) -> list[Job]:
         """서버 재시작 시 디스크의 잡 복원. 실행 중이던 잡은 오류로 마킹한다.
 
@@ -1027,6 +1056,7 @@ class JobStore:
                         self._skip(d, exc)
                         continue
                 if resumable:
+                    self._clean_leftovers(job)
                     with self._lock:
                         self._jobs[job.id] = job
                     restored.append(job)
@@ -1058,13 +1088,9 @@ class JobStore:
                 # 상태가 바뀐 잡만 재기록 — 터미널 잡의 meta.json mtime은 TTL GC의
                 # "마지막 갱신" 시계라, 무조건 재저장하면 재시작마다 TTL이 리셋된다.
                 if changed:
-                    # 중단된 잡의 work/ 잔여물 정리 — runner의 finally(터미널 마감
-                    # 시 rmtree)가 돌지 못하고 죽었고, 이 잡은 다시 실행되지 않아
-                    # 어느 경로에서도 정리되지 않는다.
-                    shutil.rmtree(job.dir / "work", ignore_errors=True)
                     self.save(job)
-                    if rereads:
-                        rerun.discard(job.dir)
+                # 기록한 뒤에 치운다 — 먼저 치우고 죽으면 옮기던 결과의 기록을 잃는다
+                self._clean_leftovers(job)
             except Exception:
                 logger.exception("잡 메타 복원 실패: %s", d)
         def order(job: Job) -> int:

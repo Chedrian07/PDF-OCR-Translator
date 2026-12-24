@@ -238,7 +238,7 @@ export const UPLOAD_IDLE_TIMEOUT_MS = 120000;
 export const UPLOAD_RESPONSE_TIMEOUT_MS = 300000;
 
 // XHR 업로드 — fetch에는 업로드 진행 이벤트가 없어 진행률 표시용으로만 XHR을
-// 쓴다. 응답은 fetch 경로와 같은 의미의 {status, text}로 통일하고, 전송 실패
+// 쓴다. 응답은 fetch 경로와 같은 의미의 {status, text, retryAfter}로 통일하고, 전송 실패
 // (네트워크 오류)만 reject한다. HTTP 오류 상태는 resolve — 호출부가 분기한다.
 export function uploadWithProgress(url, form, onProgress, signal) {
   return new Promise((resolve, reject) => {
@@ -265,7 +265,11 @@ export function uploadWithProgress(url, form, onProgress, signal) {
         onProgress(e.lengthComputable && e.total > 0 ? e.loaded / e.total : null);
       });
     }
-    xhr.addEventListener('load', () => resolve({ status: xhr.status, text: xhr.responseText || '' }));
+    xhr.addEventListener('load', () => resolve({
+      status: xhr.status,
+      text: xhr.responseText || '',
+      retryAfter: xhr.getResponseHeader ? xhr.getResponseHeader('Retry-After') : null,
+    }));
     xhr.addEventListener('error', () => reject(new Error('network error')));
     xhr.addEventListener('abort', () => reject(timedOut
       ? new DOMException('Timed out', 'TimeoutError') : new Error('aborted')));

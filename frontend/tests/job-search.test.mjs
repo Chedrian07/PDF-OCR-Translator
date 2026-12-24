@@ -119,9 +119,27 @@ test('이전 검색의 늦은 응답은 새 결과를 덮지 않는다', async (
   });
   await search('old');
   await search('new');
+  assert.deepEqual(calls, ['/api/jobs?limit=50&q=old', '/api/jobs?limit=50&q=new'], '옛 응답을 기다리지 않고 묻는다');
+  assert.deepEqual(ids(), ['new']);
   releaseOld();
   await flush();
-  assert.deepEqual(calls, ['/api/jobs?limit=50&q=old', '/api/jobs?limit=50&q=new']);
+  assert.deepEqual(ids(), ['new']);
+});
+
+test('끊기 직전에 도착한 옛 응답도 새 검색의 결과로 보이지 않는다', async (t) => {
+  const release = {};
+  const { search } = setup(t, (url) => new Promise((resolve) => { // 끊는 신호보다 먼저 끝난 요청
+    const q = new URL(url, 'http://x').searchParams.get('q');
+    release[q] = () => resolve(Response.json(page([job(q)])));
+  }));
+  await search('old');
+  await search('new');
+  release.old();
+  await flush();
+  assert.deepEqual(ids(), []);
+  assert.equal(el.jobSearchStatus.textContent, '찾는 중…');
+  release.new();
+  await flush();
   assert.deepEqual(ids(), ['new']);
 });
 
@@ -184,7 +202,8 @@ test('검색 중에는 이름이 맞는 새 작업만 목록에 끼운다', asyn
 
 test('검색에 맞지 않는 열린 작업은 닫지 않고 대기 순서를 상세로 따라간다', async (t) => {
   const { calls, search } = setup(t, (url) => Response.json(
-    url === '/api/jobs/open' ? job('open', 'queued', { queue_position: 3 }) : page([]),
+    url === '/api/jobs/open' ? job('open', 'queued', { queue_position: 3 })
+      : page([job('zzz')], { has_more: true, total: 90 }), // 다음 쪽에 있을 수도 있다
   ), { currentJobId: 'open', displayedStatus: 'queued', queuePos: 5 });
   await search('zzz');
   assert.ok(calls.includes('/api/jobs/open'));

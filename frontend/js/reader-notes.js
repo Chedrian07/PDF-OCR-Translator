@@ -1,4 +1,4 @@
-import { ICON, readerNotesKey } from './constants.js';
+import { ICON, READER_NOTES_MAX, readerNotesKey } from './constants.js';
 import { addReaderNote, readerNoteLabel, readerNotesMarkdown, removeReaderNote } from './core.js';
 import { el, state } from './state.js';
 import { copyTextToClipboard, downloadTextFile, h, showToast } from './ui.js';
@@ -153,7 +153,8 @@ function persistReaderNote(kind, page, text, lang, id = newReaderNoteId()) {
   const stored = result.added ? storeReaderNotes(jobId, result.items) : { ok: true, evicted: 0 };
   if (!stored.ok) {
     syncReaderNotes(latest); // 이 메모는 못 남겼어도 다른 탭의 변경은 화면에 맞춘다
-    showToast('이 브라우저 저장 공간에 남기지 못했습니다 — 저장 공간을 확인해 주세요.', 'error');
+    showToast('이 브라우저 저장 공간에 남기지 못했습니다 — 저장 공간을 확인해 주세요.'
+      + removalNotice(stored), 'error');
     return null;
   }
   // 방금 저장한(또는 이미 있던 같은) 메모는 호출부가 칠하므로 여기서 다시 칠하지 않는다.
@@ -161,11 +162,17 @@ function persistReaderNote(kind, page, text, lang, id = newReaderNoteId()) {
   return { ...result, evicted: stored.evicted };
 }
 
-// 저장 공간이 모자라 다른 문서의 메모를 지웠으면 저장 안내에 덧붙인다 — 조용히 지우지 않는다.
-function evictionNotice(saved) {
-  return saved && saved.evicted
-    ? ` 저장 공간이 모자라 가장 오래 열지 않은 문서 ${saved.evicted}개의 메모를 지웠습니다.`
-    : '';
+// 자리를 만들려고 지운 메모를 저장 안내에 덧붙인다 — 조용히 지우지 않는다.
+function removalNotice({ dropped, evicted }) {
+  return (dropped
+    ? ` 문서 하나에 ${READER_NOTES_MAX}개까지 남길 수 있어 가장 오래된 메모 ${dropped}개를 지웠습니다.` : '')
+    + (evicted ? ` 저장 공간이 모자라 가장 오래 열지 않은 문서 ${evicted}개의 메모를 지웠습니다.` : '');
+}
+
+// 새 메모를 저장했다고 알린다 — 지운 메모가 있으면 경고로.
+function showNoteSaved(message, saved) {
+  const removed = removalNotice(saved);
+  showToast(message + removed, removed ? 'warn' : '');
 }
 
 // 저장소에서 읽은 목록으로 화면을 맞춘다 — 사라진 메모의 하이라이트는 걷고, 새로 생긴
@@ -385,9 +392,8 @@ export function highlightReaderSelection() {
   state.readerSelectionPage = state.readerPage;
   updateReaderResearchTools();
   if (saved) {
-    showToast(saved.added
-      ? `${page}페이지 하이라이트를 저장했습니다.${evictionNotice(saved)}`
-      : '이미 저장한 하이라이트입니다.');
+    showNoteSaved(saved.added
+      ? `${page}페이지 하이라이트를 저장했습니다.` : '이미 저장한 하이라이트입니다.', saved);
   }
 }
 
@@ -399,9 +405,9 @@ export function saveReaderCitation() {
   const saved = persistReaderNote('citation', page, state.readerSelection, state.readerSelectionLang);
   updateReaderResearchTools();
   if (saved) {
-    showToast(saved.added
-      ? `${page}페이지 인용을 저장했습니다 — [선택 문장 도구]에서 보고 Markdown으로 내보낼 수 있습니다.${evictionNotice(saved)}`
-      : '이미 저장한 인용입니다.');
+    showNoteSaved(saved.added
+      ? `${page}페이지 인용을 저장했습니다 — [선택 문장 도구]에서 보고 Markdown으로 내보낼 수 있습니다.`
+      : '이미 저장한 인용입니다.', saved);
   }
 }
 

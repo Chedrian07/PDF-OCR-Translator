@@ -369,8 +369,8 @@ def output_text(result):
     return path.read_text()
 
 
-def score(folder, truth, annotations=None):
-    text = output_text(folder)
+def text_scores(text, truth):
+    """Metrics that need only the text, not a benchmark result folder."""
     ref = "\n".join(truth["reference_text"])
     a, b = normalized(text), normalized(ref)
     # Long fixture repeats the same known pages; report the complete document,
@@ -384,8 +384,7 @@ def score(folder, truth, annotations=None):
     found = [p for p in positions if p >= 0]
     pairs = len(found) * (len(found) - 1) // 2
     ordered = sum(x < y for i, x in enumerate(found) for y in found[i + 1 :])
-    measurements = json.loads((folder / "measurements.json").read_text())
-    result = {
+    return {
         "normalized_alphanumeric_cer": round(cer, 6),
         "table_shapes": shapes,
         "table_shapes_match": shapes == truth["table_shapes"],
@@ -395,6 +394,14 @@ def score(folder, truth, annotations=None):
         "reading_order_landmarks_found": len(found),
         "reading_order_landmarks_total": len(landmarks),
         "reading_order_pair_accuracy": ordered / pairs if pairs else None,
+    }
+
+
+def score(folder, truth, annotations=None):
+    text = output_text(folder)
+    measurements = json.loads((folder / "measurements.json").read_text())
+    result = {
+        **text_scores(text, truth),
         "page_markers": measurements["runs"][1]["page_markers"],
         "figures": measurements["runs"][1]["figures"],
         "expected_figures": sum(truth["expected_figures"]),

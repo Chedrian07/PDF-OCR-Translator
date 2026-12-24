@@ -1067,6 +1067,12 @@ export function imageSrcAllowed(src, pageOrigin) {
 }
 
 // 원문·한국어 대조 PDF 내보내기 버튼 노출 판정.
+// 지금 읽고 내려받을 수 있는 한국어 번역본이 있으면 'done', 없으면 실제 번역 상태.
+// 다시 번역하는 동안 서버는 이전 성공본(last_success)을 계속 내주므로 화면도 그대로 둔다.
+export function readableTranslation(s) {
+  return s.translateState === 'running' && s.lastSuccess ? 'done' : s.translateState;
+}
+
 // 보임 ⇔ 잡 done ∧ 번역 done ∧ hasLayout !== false (필드 부재는 fail-open —
 // 서버 409가 최후 방어). 번역이 없어 숨겨질 때는 그대로 숨김 유지 — 다음 행동
 // 안내는 다운로드 행의 번역 UI가 이미 담당한다.
@@ -1315,7 +1321,7 @@ export function reasonText(pairs, labels) {
   return pairs.map(([key, n]) => `${labels[key] || key} ${n}`).join(' · ');
 }
 
-// translate/state(또는 done 이벤트) 페이로드 → 표시용 요약.
+// translate/state(또는 done 이벤트·report.json) 페이로드 → 표시용 요약.
 // 근거가 하나도 없으면(구버전 잡·리포트 없음) null — 호출자는 칩을 숨긴다.
 export function translateKeptSummary(data) {
   const d = data && typeof data === 'object' ? data : null;
@@ -1327,8 +1333,9 @@ export function translateKeptSummary(data) {
   const counts = d.counts && typeof d.counts === 'object' ? d.counts : null;
   const keptPairs = reasonPairs(d.kept_reasons);
   const skipPairs = reasonPairs(d.skip_reasons);
+  const keptIds = Array.isArray(d.kept_original) ? d.kept_original.length : 0; // report.json의 목록
   const hasReasons = !!(d.kept_reasons && typeof d.kept_reasons === 'object')
-    || !!(d.skip_reasons && typeof d.skip_reasons === 'object');
+    || !!(d.skip_reasons && typeof d.skip_reasons === 'object') || keptIds > 0;
   if (!counts && !hasReasons) return null;
   const num = (v) => {
     const n = Math.floor(Number(v));
@@ -1336,7 +1343,7 @@ export function translateKeptSummary(data) {
   };
   const sum = (pairs) => pairs.reduce((acc, [, n]) => acc + n, 0);
   // 사유별 합과 총계 중 큰 값 — 한쪽만 오는 페이로드에서도 개수를 잃지 않는다.
-  const kept = Math.max(num(counts && counts.kept_original), sum(keptPairs));
+  const kept = Math.max(num(counts && counts.kept_original), sum(keptPairs), keptIds);
   const skipped = Math.max(num(counts && counts.skipped), sum(skipPairs));
   const total = num(counts && counts.total) || num(d.total);
 

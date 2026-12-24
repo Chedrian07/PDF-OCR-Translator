@@ -51,6 +51,7 @@ from .pipeline.pdf_export import (
     build_translated_pdf,
 )
 from .pipeline.layout import (
+    page_images_fit,
     render_document_standalone,
     render_layout_html,
     render_layout_standalone,
@@ -1421,12 +1422,17 @@ def job_layout_download(
     )
 
 
+# 내려받은 HTML에 원래 있어야 할 이미지가 빠졌다는 표시 — 파일 맨 위의 안내와 함께 나간다.
+_HTML_FALLBACK = {"X-Html-Fallback": "1"}
+
+
 @router.get("/jobs/{job_id}/document.html")
 def job_document_download(request: Request, job_id: str, lang: str | None = None) -> HTMLResponse:
     """주 HTML 내보내기.
 
     완료된 좌표 레이아웃 잡은 PDF와 동일한 facsimile HTML을 내보낸다. 레이아웃이
     없는 figure_only 잡이나 부분 결과만 기존 읽기용 semantic HTML로 폴백한다.
+    크기 상한이나 렌더 실패로 이미지를 뺐으면 X-Html-Fallback: 1을 붙인다.
     """
     from urllib.parse import quote
 
@@ -1448,21 +1454,31 @@ def job_document_download(request: Request, job_id: str, lang: str | None = None
             raise _busy_as_503(e) from e
         if pages_dir is not None:
             stem = Path(job.filename).stem or "document"
-            html = render_layout_standalone(
-                pages,
-                job.dir,
-                stem,
-                st.settings.resolve_frontend_dir(),
-                lang=lang,
-                pages_dir=pages_dir,
-                facsimile=True,
-            )
+            notices: list[str] = []
+            try:
+                with derived.export_wait_budget():
+                    if not page_images_fit(pages_dir, pages):
+                        # 수십~수백 쪽을 다시 인코딩한다 — PDF 빌드처럼 동시 요청 수를 묶는다
+                        derived.hold_request_place()
+                    html = render_layout_standalone(
+                        pages,
+                        job.dir,
+                        stem,
+                        st.settings.resolve_frontend_dir(),
+                        lang=lang,
+                        pages_dir=pages_dir,
+                        facsimile=True,
+                        notices=notices,
+                    )
+            except PdfExportBusyError as e:
+                raise _busy_as_503(e) from e
             suffix = f".{lang}" if lang else ""
             fname = f"{stem}{suffix}.html"
             return HTMLResponse(html, headers={
                 "Content-Disposition":
                     f"attachment; filename=\"document{suffix}.html\"; "
                     f"filename*=UTF-8''{quote(fname)}",
+                **(_HTML_FALLBACK if notices else {}),
             })
     inner = render_document_html(
         text, f"/api/jobs/{job_id}/files",
@@ -1471,18 +1487,20 @@ def job_document_download(request: Request, job_id: str, lang: str | None = None
         pages=_render_pages(job, lang, text, _job_page_separator(job, st.settings)),
     )
     stem = Path(job.filename).stem or "document"
+    notices = []
     if layout_available:
         inner = '<p role="status">페이지 이미지를 만들 수 없어 본문을 표시합니다.</p>' + inner
     elif artifacts.display_failures(artifacts.pages_dir(job.dir)) is None:
         inner = f'<p role="status">{_RENDER_RECORD_WARNING}</p>' + inner
     html = render_document_standalone(
-        inner, job.dir, stem, st.settings.resolve_frontend_dir(), lang=lang,
+        inner, job.dir, stem, st.settings.resolve_frontend_dir(), lang=lang, notices=notices,
     )
     suffix = f".{lang}" if lang else ""
     fname = f"{stem}{suffix}.html"
     return HTMLResponse(html, headers={
         "Content-Disposition":
             f"attachment; filename=\"document{suffix}.html\"; filename*=UTF-8''{quote(fname)}",
+        **(_HTML_FALLBACK if layout_available or notices else {}),
     })
 
 

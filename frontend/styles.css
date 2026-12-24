@@ -283,6 +283,7 @@ a { color: var(--accent); }
   background: var(--bg);
   overflow-y: auto;
   padding: 14px;
+  min-width: 0; /* 좁은 화면의 한 칸 배치에서 긴 파일 이름이 페이지 폭을 넓히지 않게 */
   display: flex;
   flex-direction: column;
   gap: 14px;

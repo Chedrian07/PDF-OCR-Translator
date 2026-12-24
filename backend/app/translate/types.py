@@ -107,6 +107,15 @@ def _host_is_local(host: str) -> bool:
     return not ip.is_global
 
 
+def url_is_local(url: str) -> bool:
+    """URL의 호스트가 이 컴퓨터·사설망에 있는가(_host_is_local)."""
+    try:
+        host = urlsplit(url.strip()).hostname or ""
+    except ValueError:  # 형식 오류 URL — 요청 때 같은 오류로 실패한다
+        return False
+    return _host_is_local(host.lower().rstrip("."))
+
+
 def resolve_reasoning_style(style: str, base_url: str) -> str:
     """auto를 base URL 기준의 실제 전달 방식으로 확정한다(그 외 값은 그대로)."""
     if style != "auto":

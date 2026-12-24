@@ -167,10 +167,22 @@ def test_docs_name_the_numbers_that_do_not_stop_the_start(monkeypatch):
 
 def test_health_example_says_which_jobs_each_counter_holds():
     """손상된 작업은 quarantined_jobs로 세는데 '삭제 결과가 불확실한 작업'이라고만 적혀 있었다."""
-    health = _section(_read("docs/ARCHITECTURE.md"), "### GET /api/health")
+    architecture = _read("docs/ARCHITECTURE.md")
+    health = _section(architecture, "### GET /api/health")
     quarantined, skipped = health.split('"quarantined_jobs"')[1].split('"skipped_jobs"')
     assert ".recovery" in quarantined and "meta.json" in quarantined
     assert "권한·I/O" in skipped
+    # 접수를 마치지 못한 업로드는 옮기기만 하고 세지 않는다
+    assert ".incoming-" not in quarantined
+    restart = _section(architecture, "## 4. 처리 파이프라인").split("**재시작 시 잔여물 정리**")[1]
+    counted, uploads = restart.split("\n- **")[0].split("`.incoming-j_…`")
+    assert "`quarantined_jobs`" in counted and "세지 않는다" in uploads.split(". ")[0]
+
+
+def test_upgrade_notes_cover_a_dev_server_behind_a_local_proxy():
+    """uvicorn이 X-Forwarded-For를 읽지 않게 되어, 홉 수가 0이면 모든 사용자가 한 버킷을 쓴다."""
+    note = _read("docs/ARCHITECTURE.md").split("- **프록시 배포**")[1].split("\n- **")[0]
+    assert "`make dev`" in note and "`TRUSTED_PROXY_HOPS=1`" in note
 
 
 def test_readme_upgrade_section_restores_before_leaving_the_new_checkout():

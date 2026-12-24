@@ -22,7 +22,9 @@ import {
   ICON, QA_LS_EFFORT, QA_LS_PROVIDER, QA_LS_SUMMARY, QA_LS_THINKING, READER_SYNC_KEY,
   READER_ZOOM_KEY, READER_ZOOM_MAX, READER_ZOOM_MIN, READER_ZOOM_STEP, qaModelKey,
 } from './js/constants.js';
-import { clampQaPage, clampReaderPage, jobIdFromHash, parseViewerSearch } from './js/core.js';
+import {
+  clampQaPage, clampReaderPage, jobIdFromHash, parseViewerSearch, readableTranslation,
+} from './js/core.js';
 import { el, grabEls, state } from './js/state.js';
 import { localGet, localSet, setupTheme, showToast } from './js/ui.js';
 import { loadHealth, setupHealthPolling } from './js/health.js';
@@ -35,7 +37,10 @@ import {
 } from './js/jobs.js';
 import { downloadArtifact } from './js/downloads.js';
 import { teardownConnections } from './js/sse.js';
-import { cancelTranslate, setLang, startTranslate } from './js/translate.js';
+import {
+  cancelTranslate, closeRetranslateConfirm, confirmRetranslate, openRetranslateConfirm,
+  retryFailedTranslation, setLang, startTranslate,
+} from './js/translate.js';
 import { selectionQuestion, submitQaQuestion, updateQaProviderControls } from './js/qa.js';
 import {
   applyReaderZoom, cancelReaderJump, captureReaderSelection, copyReaderNotes,
@@ -101,6 +106,17 @@ function init() {
   el.translateCancel.innerHTML = ICON.x;
   el.translateBtn.addEventListener('click', startTranslate);
   el.translateCancel.addEventListener('click', cancelTranslate);
+  // 끝난 번역을 다시 — 원문으로 남은 문단만, 또는(비용 확인 뒤) 전체
+  el.translateRetryFailed.addEventListener('click', retryFailedTranslation);
+  el.viewerTranslateRetryFailed.addEventListener('click', retryFailedTranslation);
+  el.translateAgain.addEventListener('click', openRetranslateConfirm);
+  el.translateConfirmStart.addEventListener('click', confirmRetranslate);
+  el.translateConfirmCancel.addEventListener('click', closeRetranslateConfirm);
+  el.translateConfirm.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'Escape') return;
+    ev.preventDefault();
+    closeRetranslateConfirm();
+  });
   el.dlPdf.addEventListener('click', downloadPdfWithReport);
   for (const anchor of [el.dlDoc, el.dlDocKo, el.viewerDlHtml, el.dlMd, el.dlZip]) {
     anchor.addEventListener('click', downloadArtifact);
@@ -352,7 +368,7 @@ function init() {
     state.viewerIntent = next;
     if (next.open && state.displayedStatus === 'done') {
       state.readerPage = clampReaderPage(next.page, readerTotal());
-      if (next.lang === 'ko' && state.translateState === 'done') setLang('ko');
+      if (next.lang === 'ko' && readableTranslation(state) === 'done') setLang('ko');
       openViewer({ restore: true });
       renderReaderPage();
     } else if (!next.open && state.viewerOpen) {

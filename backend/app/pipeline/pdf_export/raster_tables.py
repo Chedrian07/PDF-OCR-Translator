@@ -99,14 +99,14 @@ _TILT_FIT_SLACK_PX = 0.25
 # 괘선으로 재지 못해 투영만 볼 때: 날카로움(제곱합)이 바른 투영보다 이만큼 높아야 한다.
 _TILT_MIN_GAIN = 1.05
 # 바로 세운 렌더의 흐린 괘선: 세 행의 농도 합이 검정 한 행의 이 비율 이상이면 선 후보다.
-# 0.2pt 회색(50%) 괘선이 0.2다.
-_FAINT_RULE_LEVEL = 0.15
+# 0.2pt 밝은 회색(70%) 괘선이 0.12다.
+_FAINT_RULE_LEVEL = 0.10
 # 후보는 이만큼(px) 떨어진 위아래 행에 잉크가 이 비율(평균 창에서 1px)까지만 있는 곳이다. 글자
 # 획은 넘고, 옅은 셀 음영과 가로지르는 가는 세로 괘선은 넘지 않는다.
 _FAINT_RULE_REACH_PX = 3
 _FAINT_RULE_BLANK = 0.06
 # 가장 짙은 행은 위아래보다 이만큼 짙어야 한다 — 셀 음영의 경계는 선이 아니다.
-_FAINT_RULE_PEAK = 0.05
+_FAINT_RULE_PEAK = 0.03
 # 후보는 선을 따라 앞뒤 이만큼(px) 평균한 농도로 본다 — 잡음과 JPEG 얼룩을 누른다.
 _FAINT_RULE_HALF_PX = 8
 # 괘선은 끊기지 않는다: 3px 평균이 어디서도 그 선 농도의 이 비율 아래로 꺼지지 않는다. 실측한
@@ -571,9 +571,12 @@ def _tilted_rules(dark, gray, background: int, length: int):
     seed &= blank[:-2 * reach] & blank[2 * reach:]
     seed |= rule
 
-    # 종이(또는 셀 음영)의 농도는 위아래 중 옅은 쪽이다 — 한쪽에 글자가 있어도 맞는다.
-    paper = 3 * np.minimum(above, below)
+    # 종이(또는 셀 음영)의 농도는 위아래 중 옅은 쪽이다 — 한쪽에 글자가 있어도 맞는다. 길게
+    # 평균한 값만 보면 음영이 끝나는 곳에서 옆의 음영이 섞여 선이 끊긴 것처럼 보인다.
     fine = mean(shade, 1) / np.float32(background)
+    paper = 3 * np.minimum(
+        np.minimum(above, below), np.minimum(fine[:-2 * reach], fine[2 * reach:]),
+    )
     for y in np.flatnonzero(seed.sum(axis=1) >= length).tolist():
         line = fine[y + reach - 1:y + reach + 2].sum(axis=0) - paper[y]
         for x0, x1 in _runs(line >= _RULE_SOLID * _FAINT_RULE_LEVEL):

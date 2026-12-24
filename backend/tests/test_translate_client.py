@@ -1977,7 +1977,8 @@ def test_normal_long_translation_and_long_unsplit_thinking_are_not_cut():
     assert _client(session).complete("s", _PROMPT, max_tokens=8192) == "짧은 정답 번역이다."
 
 
-def test_canceled_before_headers_retains_slot_until_transport_exits():
+def test_canceled_request_retains_slot_until_transport_exits():
+    """아직 연결 중이라 끊을 소켓이 없는 전송은 취소 뒤에도 끝날 때까지 슬롯을 센다."""
     import concurrent.futures as cf
 
     from app.translate.client import _RequestCancelled
@@ -1988,20 +1989,21 @@ def test_canceled_before_headers_retains_slot_until_transport_exits():
     canceled = threading.Event()
     slots = threading.BoundedSemaphore(1)
 
-    class HoldHeaders(_Quiet):
-        def do_POST(self):
-            name = self._body()["input"]
-            if name == "first":
+    class Connecting:
+        @staticmethod
+        def post(url, **kwargs):
+            if kwargs["json"]["input"] == "first":
                 entered.set()
                 release.wait(5)
             else:
                 second.set()
-            self._json(200, {"output_text": "정상"})
+            return _FakeResponse()
 
-    with _serve(HoldHeaders) as base, cf.ThreadPoolExecutor(max_workers=2) as pool:
-        cfg = _cfg(base_url=f"{base}/v1", api_mode="responses")
+    with cf.ThreadPoolExecutor(max_workers=2) as pool:
+        cfg = _cfg(api_mode="responses")
         first = OpenAICompatClient(cfg, request_semaphore=slots, cancel_check=canceled.is_set)
         other = OpenAICompatClient(cfg, request_semaphore=slots)
+        first.session = other.session = Connecting()
         pending = pool.submit(first._post, "responses", {"input": "first"})
         assert entered.wait(2)
         canceled.set()

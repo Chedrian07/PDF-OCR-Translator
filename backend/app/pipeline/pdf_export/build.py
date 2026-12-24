@@ -1045,8 +1045,10 @@ def _reads_on(paint: _TextPaint, under) -> bool:
 
 # 렌더한 글자 픽셀이 글자색과 채널마다 이만큼 다를 수 있다.
 _INK_TOLERANCE = 0.1
-# 바탕과 구별되는 픽셀이 이보다 많으면 무언가 그려져 있다(본문 한 줄은 10% 이상).
+# 바탕과 구별되는 픽셀이 이보다 많으면 무언가 그려져 있다(본문 한 줄은 10% 이상). 단 너비
+# 상자 속의 짧은 글자는 비율이 0.1–2%라 픽셀 수로도 본다(8pt 'il'이 10픽셀).
 _INK_SHARE = 0.02
+_INK_PIXELS = 4
 
 
 class _Backdrop:
@@ -1086,12 +1088,13 @@ class _Backdrop:
 
     def has_ink(self, region) -> bool:
         """`region`에 바탕(가장 흔한 색)과 뚜렷이 구별되는 것이 그려져 있는가. 렌더하지 못했으면 거짓."""
-        colors = self._colors(region)
+        edge = 72.0 / _RASTER_SAMPLE_DPI        # _sample_clip이 더하는 1px — 밖의 이웃 글자·괘선
+        colors = self._colors(region + (edge, edge, -edge, -edge))
         if not colors:
             return False
         ground = max(colors, key=lambda item: item[1])[0]
         ink = sum(count for color, count in colors if _contrast(color, ground) >= _MIN_CONTRAST)
-        return ink > sum(count for _color, count in colors) * _INK_SHARE
+        return ink > min(_INK_PIXELS, sum(count for _color, count in colors) * _INK_SHARE)
 
     def _colors(self, region) -> list[tuple[list[float], int]]:
         """`region`의 (색, 픽셀 수) 목록 — 렌더하지 못했거나 페이지 밖이면 비어 있다."""

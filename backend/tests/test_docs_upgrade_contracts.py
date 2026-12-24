@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+from app.config import Settings
+
 REPO = Path(__file__).resolve().parents[2]
 
 _REMOVED_SERVICES = ("ocr-ovis", "ovisocr2", "ocr-paddle", "paddleocr-vl")
@@ -91,7 +93,7 @@ def test_changelog_says_which_retired_settings_stop_a_docker_start():
 def test_changelog_does_not_announce_removed_engines_as_current_work():
     unreleased = _section(_read("CHANGELOG.md"), "## Unreleased")
     rest = unreleased.replace(_breaking(), "")
-    stale = re.findall(r"textlayer|ovis|paddle|\bsidecar|OCR_REMOTE_PAGE_CONCURRENCY", rest, re.I)
+    stale = re.findall(r"textlayer|\bovis|\bpaddle|\bsidecar|OCR_REMOTE_PAGE_CONCURRENCY", rest, re.I)
     assert not stale, stale
 
 
@@ -106,6 +108,19 @@ def test_readme_upgrade_section_is_linked_and_stops_every_old_service():
     assert down, "옛 체크아웃에서 모두 멈추는 명령이 없다(-v를 붙이지 않는다)"
     assert set(down.group(1).split()[1::2]) == profiles | {"ovis", "paddle"}
     assert not re.search(r"down [^\n`]*(-v\b|--volumes)", section), "볼륨을 지우면 작업이 사라진다"
+
+
+def test_readme_upgrade_section_names_values_that_now_stop_the_start(monkeypatch):
+    """0.1.0이 받아 주던 범위 밖 숫자도 기동을 막는다 — 예로 든 값이 실제로 거부되는지 본다."""
+    section = _section(_read("README.md"), _UPGRADE_HEADING)
+    sentence = next((p for p in section.split("\n\n") if "범위 밖" in p), "")
+    examples = re.findall(r"`([A-Z_]+)=(-?\d+)`", sentence)
+    assert examples, "업그레이드 절에 범위 밖 숫자 안내가 없다"
+    for key, value in examples:
+        with monkeypatch.context() as env:
+            env.setenv(key, value)
+            with pytest.raises(ValueError, match=key):
+                Settings.from_env()
 
 
 def test_readme_upgrade_section_restores_before_leaving_the_new_checkout():

@@ -225,8 +225,7 @@ def test_a_request_that_read_the_old_files_starts_again(client, reader, monkeypa
     monkeypatch.setattr(FakeEngine, "page_template", _ENGLISH)
     jid = _done_with_failures(client, reader, 3, total=4)
     gate = _Gate()
-    held = "_archive_stamp" if path == "/archive" else (
-        "_read_markdown" if path == "/document.html" else "_load_layout_pages")
+    held = "_archive_stamp" if path == "/archive" else "_load_layout_pages"
     import app.api as api
 
     original = getattr(api, held)

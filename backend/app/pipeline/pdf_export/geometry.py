@@ -32,6 +32,15 @@ def _rect_overlap_area(a, b) -> float:
     return _rect_horizontal_overlap(a, b) * max(0.0, min(a.y1, b.y1) - max(a.y0, b.y0))
 
 
+def _holds_center(rect, inner) -> bool:
+    """`inner`의 중심이 `rect` 안에 있는가 — 큰 표는 셀 × span만큼 묻으므로 먼 것은 숫자로 먼저 거른다."""
+    x, y = (inner.x0 + inner.x1) / 2, (inner.y0 + inner.y1) / 2
+    return (
+        rect.x0 - 1.0 <= x <= rect.x1 + 1.0 and rect.y0 - 1.0 <= y <= rect.y1 + 1.0
+        and rect.contains((inner.tl + inner.br) / 2)
+    )
+
+
 def _free_growth_rect(page, rect, obstacles: list[object]) -> object:
     """현재 블록 바로 아래의 빈 세로 영역까지만 확장 가능한 Rect를 반환한다.
 

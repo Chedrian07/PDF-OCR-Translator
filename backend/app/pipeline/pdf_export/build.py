@@ -612,6 +612,18 @@ class _Panel:
     visible: bool                 # 테두리나 종이와 구별되는 바탕이 있다(흰 바탕만이면 False)
     seqno: int
     obstacles: tuple[int, ...]    # 이 도형이 만든 장애물 — _PageVisuals.drawing_rects 인덱스
+    opacity: float = 1.0          # 채움의 불투명도
+    # 사각형이 아닌 도형(삼각형·타원)의 path — rect 안에 도형 밖 종이도 있다. 사각형이면 비어 있다.
+    outline: tuple = ()
+
+    def shows(self, color) -> bool:
+        """이 도형의 채움 위에서 글자색이 읽히는가. 반투명하면 흰·검은 바탕 중 하나에서라도."""
+        return self.fill is None or any(
+            _contrast(color, [
+                value * self.opacity + under * (1 - self.opacity) for value in self.fill
+            ]) >= _MIN_CONTRAST
+            for under in (1.0, 0.0)
+        )
 
 
 @dataclass(frozen=True)
@@ -620,8 +632,9 @@ class _BlockBackground:
 
     behind: frozenset             # 이 블록에게는 장애물이 아닌 drawing_rects 인덱스
     bounds: object | None = None  # 원문을 통째로 담은 상자의 안쪽 — 번역문은 이 밖으로 나가지 않는다
-    # 낱말을 따로 담고 나란히 떨어져 놓인 상자들. 제자리 조판에만 배경이다 — 문단으로 흘리면
-    # 번역문이 상자 사이를 가로지르거나 빈 상자를 남기고 옮겨 간다. 그럴 바엔 원문을 둔다.
+    # 제자리 조판(줄마다 제 색·제 자리)에만 배경인 도형. 낱말을 따로 담고 나란히 떨어져 놓인
+    # 상자들은 문단으로 흘리면 번역문이 상자 사이를 가로지르거나 빈 상자를 남기고 옮겨 간다.
+    # 블록이 걸쳐 있는 어두운 상자는 흘린 문단의 한 가지 색이 상자 안팎 어느 한쪽에서 사라진다.
     separate: frozenset = frozenset()
 
 
@@ -632,43 +645,186 @@ def _drawing_panels(fitz, drawing: dict, obstacles: tuple[int, ...]) -> list[_Pa
         return []
     fill = drawing.get("fill")
     items = drawing.get("items") or ()
-    if items and all(item[0] in ("re", "qu") for item in items):
-        rects = [fitz.Rect(item[1] if item[0] == "re" else item[1].rect) for item in items]
-    elif fill is not None or _follows_box_outline(items, bbox):
-        rects = [bbox]
-    else:
-        return []                 # 곡선·대각선·격자 선 — bbox 안이 비었다는 보장이 없다
+    shapes = _box_rects(fitz, items, bbox, closed=fill is not None or drawing.get("closePath"))
+    if not shapes:
+        if fill is None:
+            return []             # 곡선·대각선·격자 선 — bbox 안이 비었다는 보장이 없다
+        shapes = [(bbox, False)]
     stroke = float(drawing.get("width") or 0.0) if "s" in str(drawing.get("type") or "") else 0.0
     visible = stroke > 0 or (fill is not None and min(fill) < _INVISIBLE_FILL_LEVEL)
+    opacity = drawing.get("fill_opacity")
+    opacity = 1.0 if opacity is None else float(opacity)
     panels = []
-    for rect in rects:
+    for rect, boxy in shapes:
         side = min(rect.width, rect.height)
         if side >= _PANEL_MIN_SIDE_PT:
             inset = min(stroke / 2 + _PANEL_INSET_PT, side / 4)
             inner = rect + (inset, inset, -inset, -inset)
-            panels.append(_Panel(rect, inner, fill, visible, seqno, obstacles))
+            panels.append(_Panel(
+                rect, inner, fill, visible, seqno, obstacles, opacity,
+                () if boxy else tuple(items),
+            ))
     return panels
 
 
+# path의 점이 상자의 변 위에 있다고 볼 거리(pt).
+_OUTLINE_TOLERANCE_PT = 1.0
+
+
+def _box_rects(fitz, items, bbox, *, closed) -> list[tuple]:
+    """path를 이루는 상자들 — `(사각형, 네 변이 반듯한가)` 목록. 상자가 아닌 조각이 있으면 빈 목록.
+
+    변을 따로 그은 상자는 path 전체로 한 상자이고, 고리(바깥·안쪽 윤곽)나 여러 상자를 한
+    path로 그린 것은 이어진 조각마다 상자다.
+    """
+    if any(item[0] not in ("re", "qu") for item in items) and _follows_box_outline(items, bbox):
+        return [(bbox, True)]
+    out = []
+    for piece in _connected_pieces(items, closed):
+        kind = piece[0][0]
+        if kind == "re":
+            out.append((fitz.Rect(piece[0][1]), True))
+            continue
+        if kind == "qu":                       # 사다리꼴·마름모도 qu다
+            quad = piece[0][1]
+            corners = (quad.ul, quad.ur, quad.lr, quad.ll, quad.ul)
+            lines = [("l", start, end) for start, end in zip(corners, corners[1:])]
+            out.append((fitz.Rect(quad.rect), _follows_box_outline(lines, quad.rect)))
+            continue
+        points = [point for item in piece for point in (item[1], item[-1])]
+        rect = fitz.Rect(
+            min(p.x for p in points), min(p.y for p in points),
+            max(p.x for p in points), max(p.y for p in points),
+        )
+        if not _follows_box_outline(piece, rect):
+            return []
+        out.append((rect, True))
+    return out
+
+
+def _connected_pieces(items, closed):
+    """path 항목을 끊김 없이 이어지는 조각으로 나눈다 — 닫힌 path면 빠진 마지막 변을 채운다."""
+    def finish(piece):
+        if closed and abs(piece[-1][-1] - piece[0][1]) > 0.01:
+            piece.append(("l", piece[-1][-1], piece[0][1]))
+        return piece
+
+    piece: list = []
+    for item in items:
+        if item[0] in ("re", "qu"):
+            if piece:
+                yield finish(piece)
+                piece = []
+            yield [item]
+            continue
+        if piece and abs(item[1] - piece[-1][-1]) > 0.01:
+            yield finish(piece)
+            piece = []
+        piece.append(item)
+    if piece:
+        yield finish(piece)
+
+
 def _follows_box_outline(items, bbox) -> bool:
-    """선만 있는 path가 자기 bbox의 네 변을 따라가는가(직사각형·모서리가 둥근 상자)."""
+    """선·곡선 path가 자기 bbox의 변만 따라가 안쪽이 비었는가(직사각형·둥근 모서리·알약 모양).
+
+    마주 보는 두 변은 곧아야 한다. 곧은 선은 변 위에만, 곡선은 곧은 변이 끝난 곳과 모서리
+    사이에만 있어야 한다.
+    """
+    tol = _OUTLINE_TOLERANCE_PT
+    middle_x, middle_y = (bbox.x0 + bbox.x1) / 2, (bbox.y0 + bbox.y1) / 2
+
     def sides(point) -> set[str]:
         distances = {
             "left": point.x - bbox.x0, "right": bbox.x1 - point.x,
             "top": point.y - bbox.y0, "bottom": bbox.y1 - point.y,
         }
-        return {name for name, distance in distances.items() if abs(distance) <= 1.0}
+        return {name for name, distance in distances.items() if abs(distance) <= tol}
 
-    lines: set[str] = set()
+    straight: dict[str, list[float]] = {}
+    curves = []
     for item in items:
-        if item[0] == "l":
-            shared = sides(item[1]) & sides(item[2])
-            if not shared:
-                return False
-            lines |= shared
-        elif item[0] != "c" or not all(sides(point) for point in item[1:5]):
+        if item[0] == "c":
+            curves.append(item[1:5])
+            continue
+        shared = sides(item[1]) & sides(item[2]) if item[0] == "l" else None
+        if not shared:
             return False
-    return len(lines) == 4
+        for side in shared:
+            straight.setdefault(side, []).extend(
+                (point.x if side in ("top", "bottom") else point.y) for point in item[1:3]
+            )
+    if not ({"top", "bottom"} <= straight.keys() or {"left", "right"} <= straight.keys()):
+        return False
+
+    def in_corner(curve, left: bool, top: bool) -> bool:
+        # 모서리의 반지름 — 두 변의 곧은 부분이 시작하는 곳까지, 길어도 변의 절반.
+        xs = straight.get("top" if top else "bottom", ())
+        ys = straight.get("left" if left else "right", ())
+        x = min((*xs, middle_x)) if left else max((*xs, middle_x))
+        y = min((*ys, middle_y)) if top else max((*ys, middle_y))
+        return all(
+            (point.x <= x + tol if left else point.x >= x - tol)
+            and (point.y <= y + tol if top else point.y >= y - tol)
+            for point in curve
+        )
+
+    corners = [(left, top) for left in (True, False) for top in (True, False)]
+    return all(any(in_corner(curve, *corner) for corner in corners) for curve in curves)
+
+
+# path가 이보다 복잡하면(지도·그림을 한 path로 그린 것) 빈자리를 찾지 않고 원문 자리만 쓴다.
+_OUTLINE_MAX_ITEMS = 2000
+
+
+def _room_along_outline(panel: _Panel, spans, sideways: bool):
+    """원문 자리에서 줄이 쌓이는 방향으로, 도형의 윤곽을 넘지 않고 넓힌 사각형.
+
+    줄 폭은 원문 그대로다. `sideways`면(90·270° 회전 쪽) 비회전 좌표의 가로로 줄이 쌓인다.
+    """
+    room = +spans[0].rect
+    for span in spans[1:]:
+        room.include_rect(span.rect)
+    if len(panel.outline) > _OUTLINE_MAX_ITEMS:
+        return room
+    across, along = (1, 0) if sideways else (0, 1)
+    low, high = room[across], room[across + 2]
+    start, end = panel.inner[along], panel.inner[along + 2]
+    middle = (room[along] + room[along + 2]) / 2
+    for item in panel.outline:
+        points = _outline_points(item)
+        for first, second in zip(points, points[1:]):
+            first, second = sorted((first, second), key=lambda point: point[across])
+            if second[across] < low or first[across] > high:
+                continue
+            run = second[across] - first[across]
+            rise = second[along] - first[along]
+            crossings = [first[along], second[along]] if run <= 0 else [
+                first[along] + rise * (min(high, max(low, edge)) - first[across]) / run
+                for edge in (max(low, first[across]), min(high, second[across]))
+            ]
+            for crossing in crossings:
+                if crossing < middle:
+                    start = max(start, crossing + _PANEL_INSET_PT)
+                else:
+                    end = min(end, crossing - _PANEL_INSET_PT)
+    room[along] = min(room[along], start)
+    room[along + 2] = max(room[along + 2], end)
+    return room
+
+
+def _outline_points(item) -> list:
+    """path 항목을 잇는 점들 — 곡선은 짧은 직선으로 나눈다."""
+    if item[0] == "l":
+        return [item[1], item[2]]
+    if item[0] == "c":
+        a, b, c, d = item[1:5]
+        return [
+            a * (1 - t) ** 3 + b * (3 * t * (1 - t) ** 2) + c * (3 * t * t * (1 - t)) + d * t ** 3
+            for t in (step / 8 for step in range(9))
+        ]
+    shape = item[1].quad if item[0] == "re" else item[1]
+    return [shape.ul, shape.ur, shape.lr, shape.ll, shape.ul]
 
 
 def _span_in_panel(span: _SourceSpan, panel: _Panel) -> bool:
@@ -683,7 +839,8 @@ def _block_backgrounds(page, ownership: dict, raster_blocks, visuals: _PageVisua
     """블록마다 자기 원문보다 먼저 그려져 그 글자를 담은 도형 — {블록 인덱스: _BlockBackground}.
 
     블록의 글자를 (거의) 다 담은 도형은 그 블록의 상자다. 일부만 담은 도형(인라인 코드 바탕,
-    줄마다 칠한 문단 음영)도 비켜 갈 것이 아니지만, 번역문의 글자색이 그 위에서 읽혀야 한다.
+    줄마다 칠한 문단 음영)도 비켜 갈 것이 아니지만, 번역문의 글자색이 그 위에서도 그 밖에서도
+    읽혀야 한다.
     """
     if not visuals.panels:
         return {}
@@ -712,8 +869,10 @@ def _block_backgrounds(page, ownership: dict, raster_blocks, visuals: _PageVisua
             if painted is not None and painted > panel.seqno:
                 held.setdefault(index, {}).setdefault(number, []).append(span)
     sizes: dict[int, int] = {}
+    texts: dict[int, list[_SourceSpan]] = {}
     for _center, index, span in entries:
         sizes[index] = sizes.get(index, 0) + len(span.text.strip())
+        texts.setdefault(index, []).append(span)
     out = {}
     for index, by_panel in held.items():
         paint = None if index in raster_blocks else _dominant_paint(ownership[index])
@@ -721,23 +880,43 @@ def _block_backgrounds(page, ownership: dict, raster_blocks, visuals: _PageVisua
         behind: set[int] = set()
         separate: set[int] = set()
         boxes, partial = [], []
+        holders = []
         for number, spans in by_panel.items():
             panel = visuals.panels[number]
             if sum(len(s.text.strip()) for s in spans) >= sizes[index] * _PANEL_OWNER_FRACTION:
+                holders.append(panel)
                 boxes.append(panel.inner)
                 behind.update(panel.obstacles)
-            elif panel.fill is None or _contrast(color, panel.fill) >= _MIN_CONTRAST:
+            elif panel.shows(color):
                 partial.append((panel, spans))
+            else:
+                separate.update(panel.obstacles)  # 검은 본문 블록에 딸린 어두운 머리행
+        # 삼각형·타원의 bbox에는 도형 밖 종이도 있다. 글자색이 도형 위나 종이 위 어느 한쪽에서
+        # 안 읽히면 번역문은 윤곽을 넘지 않아야 한다. 도형 위에 덮인 카드의 글자는 예외다.
+        card = max(
+            (p.seqno for p in holders if not p.outline and p.fill is not None and p.shows(color)),
+            default=-1,
+        )
+        boxes.extend(
+            _room_along_outline(panel, texts[index], page.rotation in (90, 270))
+            for panel in holders
+            if panel.outline and panel.fill is not None and panel.seqno > card
+            and (not panel.shows(color) or _is_light(color))
+        )
         covered = {id(span): span for _panel, spans in partial for span in spans}
         obstacles = {number for panel, _spans in partial for number in panel.obstacles}
         if sum(len(s.text.strip()) for s in covered.values()) < (
             sizes[index] * _PANEL_OWNER_FRACTION
         ):
-            behind |= obstacles   # 문장 속 낱말의 바탕
+            outside = _dominant_paint(s for s in texts[index] if id(s) not in covered)
+            if _is_light(color) and outside is not None and not _is_light(outside.color):
+                separate |= obstacles  # 어두운 상자 안의 흰 줄과 상자 밖의 검은 줄이 한 블록이다
+            else:
+                behind |= obstacles   # 문장 속 낱말의 바탕
         else:
             visible = [panel for panel, _spans in partial if panel.visible]
             if _is_row_of_boxes([_shown_rect(panel.rect, display) for panel in visible]):
-                separate = obstacles
+                separate |= obstacles
             else:
                 behind |= obstacles   # 줄마다 따로 칠한 문단 음영
             if visible:
@@ -785,6 +964,14 @@ def _luminance(color) -> float:
 def _contrast(first, second) -> float:
     low, high = sorted((_luminance(first), _luminance(second)))
     return (high + 0.05) / (low + 0.05)
+
+
+# 이보다 흰 종이와 대비가 낮은 글자색은 어두운 바탕을 전제로 한 색이다.
+_LIGHT_TEXT_CONTRAST = 3.0
+
+
+def _is_light(color) -> bool:
+    return _contrast(color, (1.0, 1.0, 1.0)) < _LIGHT_TEXT_CONTRAST
 
 
 # ── 인라인 수식 선 ────────────────────────────────────────────────────────────
@@ -2526,8 +2713,6 @@ def _warn_unerased_raster_sources(ctx: _PageContext, targets, visuals, result) -
         )
 
 
-# 이보다 흰 종이와 대비가 낮은 글자색은 어두운 바탕을 전제로 한 색이다.
-_LIGHT_TEXT_CONTRAST = 3.0
 # 번역문이 놓이는 자리의 픽셀이 이만큼 넘게 글자와 구별되지 않으면 색을 바꾼다. 상자 테두리나
 # 사진의 밝은 점 몇 개는 넘어간다.
 _UNREADABLE_SHARE = 0.2
@@ -2544,9 +2729,7 @@ def _readable_targets(fitz, page, targets, raster_blocks) -> list[_Replacement]:
     def suspicious(target: _Replacement) -> bool:
         if target.plan.ink_rect is None or target.block_index in raster_blocks:
             return False
-        return target.paint is None or (
-            _contrast(target.paint.color, (1.0, 1.0, 1.0)) < _LIGHT_TEXT_CONTRAST
-        )
+        return target.paint is None or _is_light(target.paint.color)
 
     if not any(suspicious(target) for target in targets):
         return targets

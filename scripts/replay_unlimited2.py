@@ -88,8 +88,8 @@ def describe(error: Exception) -> str:
 
 
 def replay(root: Path, output: Path | None, data: Path, boxes: Path | None = None):
-    """Rows per document. With ``boxes`` (check mode) a document that fails is recorded and
-    the replayed Markdown is scored: returns (rows, quality, errors)."""
+    """Rows per document. With ``boxes`` (check mode) failures are recorded instead of raised
+    and the replayed Markdown is scored: returns (rows, quality, failure lines, skipped names)."""
     font = os.environ.get("PDF_EXPORT_FONT", "").strip()
     # Settings left in the shell must not change the output.
     for key in [k for k in os.environ
@@ -121,7 +121,7 @@ def replay(root: Path, output: Path | None, data: Path, boxes: Path | None = Non
     ))
     calls = 0
     base, candidate, count = "", samples, 0
-    results, quality, errors = {}, {}, {}
+    results, quality, errors, broken = {}, {}, {}, []
 
     def complete(_self, system, user, **kwargs):
         nonlocal calls
@@ -197,8 +197,12 @@ def replay(root: Path, output: Path | None, data: Path, boxes: Path | None = Non
             row["translated_md" if suffix else "source_md"] = hashlib.sha256(text.encode()).hexdigest()
             # Every title block is a Markdown heading, in the source and in the translation.
             titles = len(fetch("/outline" + suffix).json()["items"])
-            assert len(re.findall(r"^#{1,6} \S", text, re.MULTILINE)) == titles, name
-            row["headings"] = titles
+            row["headings"] = len(re.findall(r"^#{1,6} \S", text, re.MULTILINE))
+            if row["headings"] != titles:
+                # A check goes on, so that the other values of this document are compared too.
+                assert boxes is not None, name
+                broken.append(f"{name} · headings(목차와 다름{', 번역' if suffix else ''}): "
+                              f"기대 {titles}, 실제 {row['headings']}")
         for scope in ("all", "original"):
             with zipfile.ZipFile(io.BytesIO(fetch("/archive?scope=" + scope).content)) as z:
                 assert z.testzip() is None and "result.md" in z.namelist()
@@ -245,7 +249,8 @@ def replay(root: Path, output: Path | None, data: Path, boxes: Path | None = Non
             shown = results[name] if boxes is None else {
                 key: value for key, value in quality[name].items() if key != "table_shapes"}
             print(name, shown, flush=True)
-    return results, quality, errors
+    broken += [f"{name} · 재생 실패: {message}" for name, message in errors.items()]
+    return results, quality, broken, set(errors)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -269,11 +274,11 @@ def main(argv: list[str] | None = None) -> None:
             parser.error(f"기준 파일이 없습니다: {path}")
         baseline = json.loads(path.read_text(encoding="utf-8"))
         logging.disable(logging.INFO)  # keep the differences readable
-        rows, quality, errors = replay(root, args.out, Path(tmp) / "data", Path(tmp) / "boxes")
+        rows, quality, failed, stopped = replay(
+            root, args.out, Path(tmp) / "data", Path(tmp) / "boxes")
 
-    failed = [f"{name} · 재생 실패: {message}" for name, message in errors.items()]
     changed = differences(
-        {name: row for name, row in baseline["expected"].items() if name not in errors}, rows)
+        {name: row for name, row in baseline["expected"].items() if name not in stopped}, rows)
     low = shortfalls(baseline["minimums"], quality)
     if args.update is not None:
         if failed or low:

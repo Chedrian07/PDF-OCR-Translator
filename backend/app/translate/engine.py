@@ -375,9 +375,10 @@ class _TranslationRun:
     # 대표 메시지. 이전 run의 캐시가 있는 재개 run에서만 미룬다(_may_degrade 참조).
     unverified_rejects: int = 0     # gate_lock으로 보호 (worker 스레드에서 증가)
     unverified_msg: str = ""
-    # 마지막 API 성공 이후 최초 패스가 시간 초과로 끝난 유닛 수(gate_lock으로 보호) —
+    # 마지막 API 성공 이후 최초 패스가 시간 초과로 끝난 원문 서명들(gate_lock으로 보호) —
     # 성공 없이 임계에 닿으면 엔드포인트 고장으로 보고 잡을 실패시킨다(_note_timeout).
-    timeout_streak: int = 0
+    timeout_sources: set[str] = field(default_factory=set)
+    timed_out: set[str] = field(default_factory=set)  # 시간 초과로 원문을 유지한 유닛 id
     # 한국어 번역이 하나라도 나왔는가(이전 캐시 적중 포함), 그 전에 게이트가 거부한 원문 서명들
     # (gate_lock으로 보호) — _stop_if_all_rejected 참조
     korean_seen: threading.Event = field(default_factory=threading.Event)
@@ -532,32 +533,32 @@ class _TranslationRun:
         # 4xx를 유닛 단위로 강등해도 되는지 판단하는 신호(워커 안에서 즉시 세운다).
         self.progressed.set()
         with self.gate_lock:
-            self.timeout_streak = 0  # 엔드포인트가 살아 있다 — 연속 시간 초과 집계를 되돌린다
+            self.timeout_sources.clear()  # 엔드포인트가 살아 있다 — 연속 시간 초과 집계를 되돌린다
         clean, sc = sanitize_translation(raw, masked, mapping)
         restored, missing, dup = unmask(clean, mapping, masked)
         if kind in ("list", "blockquote") and not missing and not dup:
             restored = unmask(drop_joined_quote_marks(clean, mapping), mapping, masked)[0]
         return restored, missing, dup, sc, clean
 
-    def _note_timeout(self, exc: TranslateTimeout) -> None:
+    def _note_timeout(self, src: str, exc: TranslateTimeout) -> None:
         """최초 패스의 시간 초과 하나를 세고, 성공 없이 임계에 닿으면 잡을 실패시킨다.
 
         시간 초과가 유닛 단위 거부가 된 뒤로는(TranslateTimeout ⊂ TranslateUnitRejected)
         첫 성공 뒤 응답을 멈춘 엔드포인트에서도 유닛마다 최초 패스와 분할 반쪽의 시간
         초과를 모두 태운 뒤 영어 원문으로 done이 됐다 — 기본값이면 유닛당 ~12분, 그동안
-        전역 번역 슬롯도 붙잡는다(translate-2). 최초 패스는 유닛마다 한 번이므로 이 수는
-        '성공 없이 시간 초과로 끝난 서로 다른 유닛 수'다. 유닛 하나가 반쪽까지 멈추는 것은
-        그 유닛의 문제로 보고(래더가 원문 유지로 처리), 동시 실행 한 파도(concurrency개)가
+        전역 번역 슬롯도 붙잡는다(translate-2). 서로 다른 원문 수로 센다 — 같은 문단이
+        layout 블록과 Markdown 문단으로, 또는 여러 쪽에서 이어 나가도 멈춘 것은 그 문단
+        하나다(래더가 원문 유지로 처리). 동시 실행 한 파도(concurrency개)만큼의 문단이
         모두 멈춰야 엔드포인트 고장으로 본다. 어떤 API 왕복이든 성공하면 _run_pass가 0으로
         되돌린다.
         """
         limit = max(2, self.cfg.concurrency)
         with self.gate_lock:
-            self.timeout_streak += 1
-            streak = self.timeout_streak
+            self.timeout_sources.add(_source_signature(src))
+            streak = len(self.timeout_sources)
         if streak >= limit:
             raise TranslateAPIError(
-                f"번역 API가 응답하지 않습니다 — 성공 없이 유닛 {streak}개가 연속으로 시간"
+                f"번역 API가 응답하지 않습니다 — 성공 없이 문단 {streak}개가 연속으로 시간"
                 f" 초과됐습니다(TRANSLATE_TIMEOUT_S={self.cfg.timeout_s:g}초). 서버가 멈췄거나"
                 " 대기열이 막혔는지 확인하세요(느린 서버라면 TRANSLATE_TIMEOUT_S를 늘리거나"
                 " TRANSLATE_CONCURRENCY를 줄이세요)"
@@ -821,7 +822,7 @@ class _TranslationRun:
             if not self._may_degrade(e):
                 raise
             if isinstance(e, TranslateTimeout):
-                self._note_timeout(e)  # 성공 없이 임계면 잡 전체 실패(TranslateAPIError)
+                self._note_timeout(u.src, e)  # 성공 없이 임계면 잡 전체 실패(TranslateAPIError)
             rejection = _rejection_reason(e)
             logger.warning("번역 유닛 최초 패스 거부(%s) — 래더로 강등: %s", rejection, u.id)
             restored, missing, dup, sc, clean = "", [], [], 0, ""
@@ -1029,6 +1030,8 @@ class _TranslationRun:
                         self.kept_reasons[kr] = self.kept_reasons.get(kr, 0) + 1
                         if stats["name_echo"]:
                             self.name_echoes.add(u.id)
+                        if kr == "timeout":
+                            self.timed_out.add(u.id)
                         # 식별자만 기록 — 문서 원문·번역문 내용은 로그에 남기지 않는다
                         logger.warning(
                             "번역 유닛 원문 유지: %s (lang=%s, unit=%s, 사유=%s)",
@@ -1371,7 +1374,13 @@ class _TranslationRun:
         new_pages, mapping = self._layout_mapping()
         # 지연된 md 유닛 중 layout 번역으로 덮이지 않는 것(그 블록이 번역에 실패·축퇴)은
         # 지금 번역한다(2단 패스). SSE는 total 증가를 허용한다.
-        pending = [u for u in self.deferred if self._mapped(u, mapping) is None]
+        # 방금 응답이 없던 블록이 든 유닛은 보내지 않는다 — 같은 글을 또 기다리게 될 뿐이고, 덮이는
+        # 줄은 layout 번역을 쓴다. 다시 시도가 그 블록을 번역하면 이 유닛도 채워진다.
+        stuck = layout_line_map(self.layout_pages, self.layout_pages, self.timed_out)
+        pending = [
+            u for u in self.deferred
+            if self._mapped(u, mapping) is None and (not self._touches(u, stuck) or self._is_cached(u))
+        ]
         if pending:
             self.total += len(pending)
             self.write_state("running", self.done, self.total)
@@ -1409,6 +1418,15 @@ class _TranslationRun:
         kept = set(self.kept_original)
         final = {uid for uid in lay_trans if uid not in kept} | set(preserved)
         return new_pages, layout_line_map(self.layout_pages, new_pages, final)
+
+    @staticmethod
+    def _touches(u, mapping: LineMap) -> bool:
+        """md 유닛에 이 layout 줄이 하나라도 들어 있는가."""
+        lines, runs = mapping.on_page(u.page + 1)
+        return map_unit_lines(u.src, lines, partial=True, runs=runs) is not None
+
+    def _is_cached(self, u) -> bool:
+        return not self.force and self.flights.read(self._unit_key(u)[5])[0]
 
     @staticmethod
     def _mapped(u, mapping: LineMap) -> str | None:

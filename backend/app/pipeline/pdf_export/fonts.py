@@ -188,7 +188,10 @@ def _is_invisible(char: str) -> bool:
 
 def _missing_glyphs(text: str, fontname: str, fontfile: str | None) -> list[str]:
     """이 글꼴로 찍으면 빈칸이나 네모가 되는 글자(나온 순서, 중복 없이)."""
-    font = _metrics_font(fontfile, fontname)
+    try:
+        font = _metrics_font(fontfile, fontname)
+    except Exception:  # noqa: BLE001 — 경고용 확인이 내보내기를 막지 않는다
+        return []
     return [
         char for char in dict.fromkeys(text)
         if not (char.isspace() or _is_invisible(char) or font.has_glyph(ord(char)))

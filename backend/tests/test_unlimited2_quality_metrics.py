@@ -100,13 +100,21 @@ def test_cells_normalize_formatting_while_preserving_numeric_punctuation(metric)
     assert missing_comma["correct_cells"] == 3
 
 
-@pytest.mark.parametrize(("cell", "exact"), [
-    ("1,234", 1), (" 1,234 ", 1), (r"\(1,234\)", 1), ("1, 2 3 4", 0), ("1 ,234", 0), ("1,235", 0), ("", 0),
+@pytest.mark.parametrize(("expected", "cell", "exact"), [
+    ("1,234", "1,234", 1), ("1,234", " 1,234 ", 1), ("1,234", r"\(1,234\)", 1),
+    ("1,234", r"\text{1,234}", 1), ("1,234", r"\(\mathrm{\text{1,234}}\)", 1),
+    ("-3.6%", "−3.6%", 1), ("−3.6%", "-3.6%", 1),
+    ("1,234", "1, 2 3 4", 0), ("1,234", "1 ,234", 0), ("1,234", r"\(\text{1, 2 3 4}\)", 0),
+    ("-3.6%", "− 3.6%", 0), ("1,234", "1,235", 0), ("1,234", "", 0),
 ])
-def test_numeric_cells_must_keep_the_digits_together(metric, cell, exact):
-    result = metric.annotated_quality(_document(last_cell=cell), _annotations())
+def test_numeric_cells_must_keep_the_digits_together(metric, expected, cell, exact):
+    annotations = _annotations()
+    annotations["pages"][0]["tables"][0]["cells"][1][1] = expected
+    result = metric.annotated_quality(_document(last_cell=cell), annotations)
     assert result["expected_numeric_cells"] == 1  # "Value" and "base_size" are not numbers
     assert result["exact_numeric_cells"] == result["numeric_cell_accuracy"] == exact
+    # The two cell scores differ in whitespace only.
+    assert result["correct_cells"] == (3 if cell in ("1,235", "") else 4)
 
 
 def test_recorded_korean_results_differ_only_in_the_numeric_cell_score(metric):
@@ -271,3 +279,12 @@ def test_paper_pages_can_be_selected_and_scored_without_manual_truth(metric, tmp
 def test_page_selection_outside_the_document_is_rejected(maker, spec):
     with pytest.raises(ValueError, match="1-3"):
         maker.page_numbers(spec, 3)
+
+
+def test_page_selection_needs_an_output_folder(tmp_path):
+    result = subprocess.run([
+        sys.executable, str(ROOT / "scripts/make_unlimited2_eval.py"),
+        "--pdf", str(ROOT / "sample/2504.19874v1.pdf"), "--pages", "1",
+    ], cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode == 2 and "--out" in result.stderr
+    assert list(tmp_path.iterdir()) == []  # the default folder holds the frozen evaluation set

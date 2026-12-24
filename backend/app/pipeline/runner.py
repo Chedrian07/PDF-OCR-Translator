@@ -1501,8 +1501,8 @@ def execute_job(
 
                 모델이 페이지 표시를 늦게(이르게) 내면 한 쪽의 글 일부가 이웃 쪽에 붙는다. 그 쪽을
                 다시 읽어 온전히 채우면 같은 글이 두 쪽에 있게 된다. 다시 읽은 쪽의 같은 자리에
-                글자 그대로 있고, 이웃 쪽의 원본에는 없으며 그 자리에 이웃 쪽의 다른 글이 인쇄된
-                것만 지운다. 확실하지 않으면 경고만 남긴다."""
+                글자 그대로 있고, 다시 읽은 쪽의 원본에만 있으며, 그 자리에 이웃 쪽의 다른 글이
+                인쇄된 것만 지운다. 확실하지 않으면 경고만 남긴다."""
                 source_pdf = job.dir / "source.pdf"
                 blocks_of = {
                     int(entry["page"]): entry["blocks"] for entry in merger.layout_pages
@@ -1525,7 +1525,10 @@ def execute_job(
                             rest = blocks[:-count] if at_end else blocks[count:]
                             foreign = not owns_any(piece, rest, source)
                             if (
-                                foreign and is_misplaced(piece, rest, reread, source)
+                                foreign and is_misplaced(
+                                    piece, rest, source, reread,
+                                    "".join(merger._source_page_texts(page, 1)),
+                                )
                                 and _piece_is_foreign(
                                     source_pdf, near, [blocks_to_raw(rest)], blocks_to_raw(piece),
                                     cancel.is_set,

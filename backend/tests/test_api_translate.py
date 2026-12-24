@@ -40,7 +40,7 @@ def _make_fake(*, gate: threading.Event | None = None, wait_cancel: bool = False
     """
     md = "# 번역본\n\n안녕하세요. 번역된 문서입니다.\n"
     def fake(job_dir, lang, cfg, *, page_separator="\n\n---\n\n",
-             progress=None, cancel=None, force=False, client=None, run_id=None):
+             progress=None, cancel=None, force=False, retry_failed=False, client=None, run_id=None):
         job_dir = Path(job_dir)
         tdir = job_dir / "translations" / lang
         tdir.mkdir(parents=True, exist_ok=True)

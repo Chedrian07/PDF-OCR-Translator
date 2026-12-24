@@ -8,6 +8,7 @@ Legacy jobs without a run ID continue to use the original flat paths.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import hashlib
 import json
@@ -15,6 +16,7 @@ import logging
 import re
 import threading
 import weakref
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -111,6 +113,80 @@ def withdraw_translations(root: Path) -> None:
             atomic_json(path, {
                 **state, "status": "error", "error": SOURCE_CHANGED, "last_success": None,
             })
+
+
+class ResultReplacing(Exception):
+    """The files of the result are still being replaced."""
+
+
+class ResultSwitch:
+    """Tells readers that the files of a finished result are being replaced.
+
+    Pages that were read again change several files. A reader that opened some of them before
+    the change and some after it would mix two results, so it starts again.
+    """
+
+    def __init__(self) -> None:
+        self._changed = threading.Condition()
+        self._replacing = False
+        self._version = 0
+
+    @contextlib.contextmanager
+    def replacing(self) -> Iterator[None]:
+        with self._changed:
+            self._replacing = True
+        try:
+            yield
+        finally:
+            with self._changed:
+                self._replacing = False
+                self._version += 1
+                self._changed.notify_all()
+
+    @contextlib.contextmanager
+    def steady(self) -> Iterator[None]:
+        """No replacement starts inside this block. Only for a short write to the result."""
+        with self._changed:
+            self._changed.wait_for(lambda: not self._replacing)
+            yield
+
+    def read(self, load: Callable, timeout: float):
+        """What load() returns when no replacement touched the files it read.
+
+        ResultReplacing if a replacement goes on for longer than timeout seconds."""
+        while True:
+            with self._changed:
+                if not self._changed.wait_for(lambda: not self._replacing, timeout):
+                    raise ResultReplacing
+                version = self._version
+            try:
+                value = load()
+            except Exception:
+                if self._is_at(version):
+                    raise
+            else:
+                if self._is_at(version):
+                    return value
+
+    def _is_at(self, version: int) -> bool:
+        with self._changed:
+            return not self._replacing and self._version == version
+
+
+class Served:
+    """A job with a finished result, as the readers of that result see it.
+
+    It stays finished while the job waits or runs again to read its failed pages."""
+
+    status = "done"
+
+    def __init__(self, job) -> None:
+        self._job = job
+        progress = job.progress  # read before retry: a new attempt saves it there, then clears it
+        self.progress = (job.retry or {}).get("progress") or progress
+
+    def __getattr__(self, key):
+        return getattr(self._job, key)
 
 
 def published_image_dir(root: Path, lang: str, run_id: str) -> Path:

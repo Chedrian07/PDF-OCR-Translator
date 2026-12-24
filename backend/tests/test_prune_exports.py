@@ -193,3 +193,21 @@ def test_prune_problems_do_not_fail_the_translation(client, job, monkeypatch):
     _wait(_idle, "예열이 끝나지 않음")
     assert _pdfs(job) == _names(first, "") | _names(second, "")
     assert derived._WARM_QUEUE == {}
+
+
+def test_translation_published_during_the_cleanup_keeps_its_pdf(client, job, monkeypatch):
+    """정리가 현재 번역을 읽은 직후 더 새 번역이 공개되고 그 PDF까지 만들어진다."""
+    _translate(client, job)
+    _wait(_idle, "예열이 끝나지 않음")
+    read, newer = publication.state_for, []
+
+    def _then_publish(directory, lang):
+        state = read(directory, lang)
+        monkeypatch.setattr(publication, "state_for", read)
+        newer.append(_translate(client, job))
+        _wait(_idle, "예열이 끝나지 않음")
+        return state
+
+    monkeypatch.setattr(publication, "state_for", _then_publish)
+    publication.prune_exports(job.dir, "ko")
+    assert newer and _pdfs(job) == _names(newer[0], "")

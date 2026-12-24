@@ -223,3 +223,27 @@ def test_a_cached_markdown_translation_replaces_a_hanging_block(tmp_path, cfg): 
     [markdown], [blocks], _report = _read(tmp_path)
     assert client.asked.count(STUCK) == 1
     assert blocks[1] == STUCK and STUCK not in markdown
+
+
+class Refusing(Counting):
+    """layout 블록 하나만 원문을 되풀이한다 — 같은 글이 든 Markdown 유닛은 바르게 옮긴다."""
+
+    def complete(self, system, user, *, max_tokens):
+        reply = super().complete(system, user, max_tokens=max_tokens)
+        return STUCK if _marker(user) == STUCK else reply
+
+
+@pytest.mark.parametrize("hanging", [False, True])
+def test_a_block_kept_for_another_reason_still_gets_its_markdown_request(tmp_path, cfg, hanging):  # noqa: F811
+    """보내지 않는 것은 응답이 없던 블록의 유닛뿐이다 — 게이트가 거부한 블록은 2차로 번역한다."""
+    page = [*BODY, STUCK]
+    other = "The operator checks the schedule before every shift."
+    units = ["\n".join(page), *([other] if hanging else [])]
+    _write(tmp_path, ["\n\n".join(units)], [[("text", t) for t in (*page, *units[1:])]])
+    client = Refusing()
+    if hanging:
+        client = type("Both", (Refusing, Hanging), {})(other)
+    run_translation(tmp_path, "ko", replace(cfg, concurrency=1), client=client)
+    [markdown], _layout, report = _read(tmp_path)
+    assert client.sources.count("\n".join(page)) == 1
+    assert STUCK not in markdown and report["kept_reasons"].get("timeout", 0) == int(hanging)

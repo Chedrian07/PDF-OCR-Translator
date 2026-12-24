@@ -1193,20 +1193,18 @@ def execute_job(
                     )
                     raise
 
-            def _restore_page_order(
+            def _plan_page_order(
                 start_page: int, chunk_pages: list[Path], work_dir: Path,
                 layout: list[dict], scored: dict[int, _PageCheck],
-            ) -> list[int]:
-                """이웃 쪽의 본문이 들어앉은 페이지들을 제자리로 옮기고, 옮긴 쪽을 돌려준다.
+            ) -> list[tuple[_PageCheck, ChunkResult]]:
+                """밀린 페이지마다 제자리에 놓을 내용과 그 판정 — 옮길 것이 없으면 빈 목록.
 
-                모델이 한 쪽을 건너뛰고 다른 쪽을 둘로 나누면 마커 수는 맞지만 그 사이가 한
-                칸씩 밀린다. 한 청크에서 여러 쪽의 점수가 낮을 때만 원본과 대조하고, 옮긴 뒤의
-                점수가 실제로 더 높을 때만 바꾼다. scored는 옮긴 쪽의 새 판정으로 갱신한다."""
+                병합 결과는 읽기만 한다."""
                 if sum(
                     c.measured and c.value < settings.ocr_fidelity_threshold
                     for c in scored.values()
                 ) < 2:
-                    return []
+                    return []  # 정합은 원본 본문을 다시 읽는다 — 여러 쪽이 낮을 때만
                 raws = _raw_pages(work_dir)
                 at = {int(entry["page"]): entry.get("blocks") or [] for entry in layout}
                 count = len(chunk_pages)
@@ -1239,26 +1237,48 @@ def execute_job(
                     c.measured and scored[page].measured for page, c in after.items()
                 ) or gain < _FIDELITY_ACCEPT_MARGIN * len(after):
                     return []
-                # 옮길 내용을 모두 읽어 둔 뒤에 바꾼다 — 한 쪽씩 읽고 바꾸면 앞에서 바꾼 쪽을 읽는다
-                pages = [
-                    _page_from_slots(
+                return [
+                    (check, _page_from_slots(
                         merger, raws, start_page, sources[page - start_page], page,
                         work_dir / "order" / f"page_{page:04d}",
-                    )
-                    for page in after
+                    ))
+                    for page, check in after.items()
                 ]
-                for chunk_page in pages:
-                    merger.replace_page(chunk_page.start_page, chunk_page)
+
+            def _restore_page_order(
+                start_page: int, chunk_pages: list[Path], work_dir: Path,
+                layout: list[dict], scored: dict[int, _PageCheck],
+            ) -> list[int]:
+                """이웃 쪽의 본문이 들어앉은 페이지들을 제자리로 옮기고, 옮긴 쪽을 돌려준다.
+
+                모델이 한 쪽을 건너뛰고 다른 쪽을 둘로 나누면 마커 수는 맞지만 그 사이가 한
+                칸씩 밀린다. 옮긴 뒤의 점수가 실제로 더 높을 때만 바꾸고, scored를 옮긴 쪽의
+                새 판정으로 갱신한다."""
+                try:
+                    plan = _plan_page_order(start_page, chunk_pages, work_dir, layout, scored)
+                except JobCanceled:
+                    raise
+                except Exception as error:  # noqa: BLE001 — 못 옮기면 아래에서 다시 읽는다
+                    if storage_error(error) is not None:
+                        raise
+                    logger.warning("페이지 순서를 대조하지 못함 (%s)", _error_summary(error))
+                    return []
+                if not plan:
+                    return []
+                # 옮길 내용을 모두 읽어 둔 뒤에 바꾼다 — 한 쪽씩 읽고 바꾸면 앞에서 바꾼 쪽을 읽는다
+                for check, moved in plan:
+                    merger.replace_page(moved.start_page, moved)
                     # 밀린 자리의 이미지에 그려진 박스 그림은 쓰지 않는다
-                    (job.dir / "layout" / f"page_{chunk_page.start_page:04d}.jpg").unlink(
+                    (job.dir / "layout" / f"page_{moved.start_page:04d}.jpg").unlink(
                         missing_ok=True
                     )
-                scored.update(after)
+                    scored[moved.start_page] = check
+                pages = [moved.start_page for _check, moved in plan]
                 merger.notices.append(
-                    f"{_page_ranges(list(after))}페이지: 본문이 이웃 쪽의 자리에 들어가 있어 원본 "
+                    f"{_page_ranges(pages)}페이지: 본문이 이웃 쪽의 자리에 들어가 있어 원본 "
                     "본문과 대조해 제자리로 옮겼습니다"
                 )
-                return sorted(after)
+                return pages
 
             def _repair_low_fidelity_pages(
                 start_page: int, chunk_pages: list[Path], work_dir: Path,
@@ -1454,6 +1474,11 @@ def execute_job(
                                 )
                         except JobCanceled:
                             _cancel_retry(pno, page_dir)
+                        except Exception as error:  # noqa: BLE001 — 판정 못 한 결과는 쓰지 않는다
+                            logger.warning(
+                                "%d페이지 재처리 결과를 판정하지 못함 (%s)",
+                                pno, _error_summary(error),
+                            )
                         if after is not None and (after.measured or not before.measured):
                             tally.scored += 1
                         if before.improved_by(after):

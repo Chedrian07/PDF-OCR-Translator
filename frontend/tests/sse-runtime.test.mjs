@@ -387,7 +387,8 @@ test('종료 SSE가 cancel 응답보다 먼저 마감했으면 다시 그리지 
   assert.equal(state.displayedStatus, 'canceled');
   releaseCancel();
   await canceling;
-  assert.ok(!calls.includes('/api/jobs/job-a'), `중복 마감 조회 없음: ${calls}`);
+  assert.equal(calls.filter((url) => url === '/api/jobs/job-a').length, 1,
+    `상세는 다시 시도할 수 있는지 확인하는 한 번뿐이고 cancel 응답은 더 묻지 않는다: ${calls}`);
   assert.equal(el.errorTitle.textContent, '취소됨');
 });
 

@@ -1900,6 +1900,7 @@ def _plan_table_cells(
             cell_rect, tilted_plan = plan_tilted_cell(
                 ctx.page, raster_grid, cell_index, new_text, base_pt,
                 ctx.fonts.table_name, ctx.fonts.table_ff, align=cell_align, bold=cell_bold,
+                avoid_rects=table_avoid,
             )
         room, source_line = beside_boxes.get(cell_index, (cell_rect, ()))
         if cell_index in beside_boxes:
@@ -3236,13 +3237,15 @@ def _redact_in_chunks(page, rects, chunk: int = _REDACT_CHUNK, **apply_kwargs) -
 
 
 def _apply_page_redactions(
-    fitz, page, targets, raster_rects, raster_covers=(), rule_rects=(),
+    fitz, page, targets, raster_rects, raster_covers=(), rule_rects=(), raster_blocks=frozenset(),
 ) -> None:
     """원문 텍스트(그리고 이모지의 이미지 절반)만 지운다 — 그래픽은 보존.
 
     `raster_covers`는 `(영역, 바탕색)` 목록이다. 원문이 스캔 픽셀인 교체 블록의
     영역을 바탕색으로 덮는다 — 텍스트 리댁션으로는 지울 수 없는 원문이다.
     `rule_rects`는 교체한 블록이 소유한 인라인 수식 선(`_PageVisuals.inline_rules`)이다.
+    `raster_blocks`는 원문이 이미지 픽셀인 블록이다 — 그 안의 작은 이미지는 이모지가 아니라
+    스캔 조각이고, 원문은 어차피 덮으므로 지우지 않는다.
     """
     # 2) 원문 텍스트 리댁션 (이미지·그래픽 보존) — 삽입 전에 일괄 적용
     source_rects = []
@@ -3253,6 +3256,8 @@ def _apply_page_redactions(
         # 링크 되살리기(_snapshot_page_links)도 같은 사각형으로 지워질 링크를 고른다.
         target_redactions = _target_redaction_rects(target)
         text_rects.extend(target_redactions)
+        if target.block_index in raster_blocks:
+            continue
         source_rects.append((
             +(
                 target.source_rect
@@ -3959,6 +3964,7 @@ def _process_page(
     _apply_page_redactions(
         fitz, page, targets, visuals.raster_rects, list(zip(erase_regions, erase_fills)),
         rule_rects=[rect for index in replaced_blocks for rect in visuals.inline_rules[index]],
+        raster_blocks=raster_blocks,
     )
     result.raster_blocks_erased += len({
         target.block_index for target in targets

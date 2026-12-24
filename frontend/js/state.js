@@ -7,7 +7,9 @@ export const state = {
   // 사이드바 목록 창 — 최신 jobListLimit개를 5초마다 다시 받는다('더 보기'가 한 쪽씩 늘린다).
   jobListLimit: JOB_LIST_PAGE,
   jobsHasMore: false,       // 서버가 창 뒤에 잡이 더 있다고 했는가 (구버전 서버는 false)
-  jobsTotal: null,          // 전체 잡 수 (모르면 null)
+  jobsTotal: null,          // 전체 잡 수 (모르면 null) — 검색 중이면 검색 결과 수
+  jobQuery: '',             // 파일명 검색어 (빈 문자열 = 전체 목록)
+  jobsShownQuery: '',       // 지금 보이는 목록이 답한 검색어 — 다르면 아직 찾는 중
   jobsLoadingMore: false,   // '더 보기' 요청 중 — 연타·중복 요청 방지
   currentJobId: null,
   opening: null, // { id, controller } until a validated snapshot replaces the view
@@ -199,6 +201,10 @@ export const EL_IDS = {
   uploadProgress: 'upload-progress',
   uploadProgressFill: 'upload-progress-fill',
   dpiInput: 'dpi-input',
+  jobSearchBox: 'job-search-box',
+  jobSearch: 'job-search',
+  jobSearchClear: 'job-search-clear',
+  jobSearchStatus: 'job-search-status',
   jobList: 'job-list',
   jobListEmpty: 'job-list-empty',
   jobListMore: 'job-list-more',

@@ -422,13 +422,15 @@ def test_이전_실행이_남긴_줄_합친_인용문은_다시_번역한다(tmp
     assert client.unit_calls == 1 and report["cache_rejected"] == 1 and out == koreanize(SIGNED[1])
 
 
-def test_반만_번역된_인용문은_쓰지_않는다(tmp_path, cfg):
-    """둘째 줄이 통째로 코드 토큰이 된 인용문 — 합친 번역에는 영어 줄이 문장 뒤에 붙는다."""
+@pytest.mark.parametrize("sign", ["", " x -> y"])
+def test_반만_번역된_인용문은_쓰지_않는다(tmp_path, cfg, sign):
+    """둘째 줄이 통째로 코드 토큰이 된 인용문 — 합친 번역에는 영어 줄이 문장 뒤에 붙는다.
+    본문의 `>`가 하나 줄어 `>`의 수가 맞아도 마찬가지다."""
     quote = (
-        "> The quoted sentence explains the method and\n"
+        f"> The quoted sentence explains the method{sign} and\n"
         "> continues on a second line here as well.\n"
     )
-    client = FunctionClient(lambda src: koreanize(src).replace("\n", " "))
+    client = FunctionClient(lambda src: koreanize(src).replace("\n", " ").replace("->", "→"))
     result, _, out = _run_md(tmp_path, cfg, f"{quote}\n{PROSE}\n", client)
     assert result.kept_original == ["md:0:0"] and out.startswith(quote)
 

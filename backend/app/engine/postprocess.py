@@ -50,14 +50,15 @@ _BLOCK = re.compile(
 def normalize_blocks(text: str, *, keep_level: bool = False) -> str:
     """Map v2 block headers to the app's existing grounding representation.
 
-    keep_level writes a title's depth into its label (``title#2``) for `_page_markdown`.
+    keep_level writes a title's depth into its label (``title#2``) for `_page_markdown`
+    and `_dump_title_levels`.
     raw_pages.json and the live stream keep the bare label their readers match on.
     """
 
     def convert(m):
         label = "image" if m[1].lower() in ("figure", "image", "chart") else m[1]
-        if keep_level and m[2] and label.lower() == "title":
-            label += f"#{m[2]}"
+        if keep_level and label.lower() == "title":
+            label += f"#{m[2] or _DEFAULT_HEADING}"
         return f"<|ref|>{label}<|/ref|><|det|>{m[3]}<|/det|>"
 
     return _BLOCK.sub(convert, text)
@@ -344,6 +345,27 @@ _LIST_ITEM = re.compile(r"([-+*]|\d{1,9}(?=[.)]))([.)]?)[ \t]+\S")
 _CODE_LABELS = ("code", "algorithm")
 
 
+def _dump_title_levels(output_path, pages) -> None:
+    """페이지마다 제목의 깊이를 나온 순서대로 title_levels.json에 남긴다(깊이를 내지 않는 옛
+    출력 형식의 제목은 null, 그런 제목뿐이면 파일이 없다). raw_pages.json의 라벨은 읽는 쪽이
+    맞춰 보는 그대로 둔다."""
+    levels = [
+        [int(title[1]) if title[1] else None for title in (
+            _TITLE_LABEL.fullmatch((m[2] if m[1] else m[5]).strip())
+            for m in _ANY_TAG.finditer(page)
+        ) if title]
+        for page in pages
+    ]
+    path = Path(output_path) / "title_levels.json"
+    try:
+        if any(level for page in levels for level in page):
+            path.write_text(json.dumps(levels), encoding="utf-8")
+        else:
+            path.unlink(missing_ok=True)
+    except Exception as e:  # noqa: BLE001 — 개요의 단계만 짐작으로 돌아간다
+        logger.warning("title_levels.json 기록 실패: %s", e)
+
+
 def _heading(text: str, level: int) -> str:
     """제목 블록 본문 → ATX 제목. 줄바꿈된 제목은 한 줄로 잇고, 빈 줄 뒤는 본문으로 둔다."""
     if not text or _HEADING_MARK.match(text) or _NOT_HEADING.search(text):
@@ -441,6 +463,7 @@ def save_results_single(outputs: str, image, output_path) -> str:
     outputs = normalize_blocks(outputs)
     _ensure_dirs(output_path)
     _dump_raw_pages(output_path, [outputs])  # [torch vendor patch P14]
+    _dump_title_levels(output_path, [leveled])
     matches_ref, _, _ = re_match(recover_math_delimiters(outputs))
     result = process_image_with_refs(image, matches_ref, output_path)
     outputs = _page_markdown(recover_math_delimiters(leveled))
@@ -458,6 +481,7 @@ def save_results_multi(outputs: str, images, output_path) -> str:
     _ensure_dirs(output_path)
     pages = _split_multi_pages(outputs)  # [torch vendor patch P23]
     _dump_raw_pages(output_path, [p.strip() for p in pages])  # [torch vendor patch P14]
+    _dump_title_levels(output_path, _split_multi_pages(leveled))
     for page_idx, (image, page) in enumerate(
         zip(images, _split_multi_pages(recover_math_delimiters(outputs)))
     ):

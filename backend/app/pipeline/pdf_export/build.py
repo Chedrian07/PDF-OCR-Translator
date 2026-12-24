@@ -11,6 +11,7 @@ import logging
 import re
 import tempfile
 import uuid
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -51,18 +52,27 @@ from .fonts import (
     _unique_font_resource_name,
 )
 from .geometry import _ink_collides, _rect_overlap_area
-from .models import _FlowCandidate, _Replacement, _SourceSpan, _TableCell, _TextFitPlan
+from .models import (
+    _FlowCandidate,
+    _Replacement,
+    _SourceSpan,
+    _TableCell,
+    _TextFitPlan,
+    _TextPaint,
+)
 from .raster_tables import raster_table_grid
 from .report import PdfExportError, PdfExportResult
 from .spans import (
     _assign_source_spans,
     _block_rect,
+    _dominant_paint,
     _hide_occluded_spans,
     _leading_bold_prefix,
     _listing_segments,
     _ownership_text,
     _reflow_flattened_text,
     _source_span_matches_rect,
+    _span_paint_order,
     _source_span_records,
     _source_text_rects,
 )
@@ -238,7 +248,6 @@ class _PageContext:
     unowned_source: list[_SourceSpan]
     ambiguous_blocks: set[int]
     image_regions: list
-    fixed_visuals: list
     fonts: _ExportFonts
     # 이번 계획 패스에서 원문이 **지워질 것으로 가정**하는 블록 인덱스.
     # 계획 단계의 장애물 모델과 실제 리댁션이 어긋나면 두 방향으로 모두 깨진다:
@@ -247,8 +256,10 @@ class _PageContext:
     # 그 위에 번역이 찍힌다(실측 겹침 30건). _process_page가 수렴할 때까지
     # 이 집합을 줄여 가며 두 모델을 일치시킨다.
     cleared_indices: frozenset = frozenset()
-    # fixed_visuals 중 벡터 도형 장애물(flow의 전폭 장식 예외 대상).
+    # 벡터 도형 장애물(flow의 전폭 장식 예외 대상).
     drawing_visuals: list = field(default_factory=list)
+    # 블록 뒤에 깔린 도형 — {블록 인덱스: _BlockBackground}. 그 블록에게만 장애물이 아니다.
+    backgrounds: dict = field(default_factory=dict)
     # 원문이 텍스트가 아니라 래스터 픽셀인 블록(스캔 페이지·표 이미지). span이 없으니
     # 남는 동안에는 블록 영역 전체가 장애물이고, 교체되면 그 픽셀을 덮어 지운다.
     raster_blocks: frozenset = frozenset()
@@ -263,6 +274,31 @@ class _PageContext:
     # 블록이 소유한 인라인 수식 선(분수선·근호 윗선, `_PageVisuals.inline_rules`). 원문
     # 글리프와 같이 그 블록이 남을 때만 장애물이고, 교체되면 함께 지운다.
     owned_rules: dict = field(default_factory=dict)
+
+    def drawing_obstacles(self, blocks: "set[int]", *, in_place: bool = False) -> list:
+        """이 블록들이 피해야 할 벡터 도형 — 자기 글자 뒤에 깔린 도형은 뺀다.
+
+        `in_place`는 원문 줄 자리에 그대로 놓는 조판(리스팅)이다.
+        """
+        behind: set[int] = set()
+        for background in (self.backgrounds[b] for b in blocks if b in self.backgrounds):
+            behind |= background.behind
+            if in_place:
+                behind |= background.separate
+        if not behind:
+            return self.drawing_visuals
+        return [
+            rect for index, rect in enumerate(self.drawing_visuals) if index not in behind
+        ]
+
+    def box_of(self, block: int):
+        """블록의 원문이 들어 있던 상자의 안쪽 — 상자에 담기지 않았으면 None."""
+        background = self.backgrounds.get(block)
+        return None if background is None else background.bounds
+
+    def paint_of(self, block: int, spans) -> _TextPaint | None:
+        """원문 span들의 글자색. 원문이 래스터 픽셀이면 밝은 덮개 위라 정하지 않는다(검정)."""
+        return None if block in self.raster_blocks else _dominant_paint(spans)
 
     def obstacle_spans(self, exclude: "set[int] | frozenset[int]" = frozenset()):
         """이번 패스에서 **남을** 원문 span들 — 계획의 장애물 집합."""
@@ -332,9 +368,8 @@ class _PageVisuals:
 
     raster_rects: list
     image_regions: list
-    fixed_visuals: list
-    # fixed_visuals 중 벡터 도형에서 온 것 — flow가 '피할 수 없는 전폭 장식'으로
-    # 뺄 수 있는 것은 이것뿐이다(원문 span·그림은 절대 빼지 않는다).
+    # 벡터 도형 장애물 — flow가 '피할 수 없는 전폭 장식'으로 뺄 수 있는 것은 이것뿐이다
+    # (원문 span·그림은 절대 빼지 않는다).
     drawing_rects: list
     # 표 rule 보정이 쓰는 가로 선분 — 같은 get_drawings() 결과에서 뽑는다.
     # None이면 수집 실패(표 쪽이 직접 다시 읽는다).
@@ -347,6 +382,8 @@ class _PageVisuals:
     # 텍스트 블록 안의 인라인 수식 선 — {블록 인덱스: [선 사각형]}(`_inline_rule_owner`).
     # 장애물(drawing_rects)에서 빠지고, 그 블록이 교체되면 리댁션으로 함께 지운다.
     inline_rules: dict = field(default_factory=dict)
+    # 글자를 담을 수 있는 상자 모양 도형 — 블록마다 배경인지 정한다(_block_backgrounds).
+    panels: list = field(default_factory=list)
 
 
 def _page_image_infos(page) -> list:
@@ -457,6 +494,7 @@ def _page_visual_obstacles(
     # 안쪽이 비었거나(테두리만) 배경색으로 칠해진 것은 **테두리 띠만** 남긴다.
     page_area_all = page.rect.width * page.rect.height or 1.0
     drawing_rects = []
+    panels: list[_Panel] = []
     horizontal_segments: list | None = []
     # 인라인 수식 선 후보 — 소유 블록은 그림 영역을 안 뒤에 정한다(_inline_rule_owner).
     rule_candidates: list = []
@@ -485,16 +523,23 @@ def _page_visual_obstacles(
             if drawing_rect.is_empty:
                 continue
             area_fraction = (drawing_rect.width * drawing_rect.height) / page_area_all
-            if area_fraction >= _LARGE_DRAWING_FRACTION and _drawing_interior_is_open(
-                drawing,
-            ):
+            first = len(drawing_rects)
+            interior_open = (
+                area_fraction >= _LARGE_DRAWING_FRACTION and _drawing_interior_is_open(drawing)
+            )
+            if interior_open:
                 drawing_rects.extend(
                     _rect_edge_bands(fitz, drawing_rect, drawing.get("width") or 1.0)
                 )
-                continue
-            drawing_rects.append(drawing_rect)
+            else:
+                drawing_rects.append(drawing_rect)
+            if not (interior_open and area_fraction >= _PAGE_FILL_FRACTION):
+                panels.extend(_drawing_panels(
+                    fitz, drawing, tuple(range(first, len(drawing_rects))),
+                ))
     except Exception:  # noqa: BLE001 — 벡터 목록 실패가 텍스트 교체를 막지 않는다
         drawing_rects = []
+        panels = []
         horizontal_segments = None
         rule_candidates = []
     # 그림 위 텍스트 방어용 영역: layout image 블록 ∪ 래스터 인스턴스.
@@ -531,12 +576,215 @@ def _page_visual_obstacles(
             drawing_rects.append(rule_rect)  # 주인 없는 선은 예전처럼 고정 장애물
         else:
             inline_rules.setdefault(owner, []).append(rule_rect)
-    fixed_visuals = image_regions + drawing_rects
     scan_rasters = [bounds for bounds, _members in backgrounds]
     return _PageVisuals(
-        raster_rects, image_regions, fixed_visuals, drawing_rects, horizontal_segments,
-        scan_rasters, image_infos, inline_rules,
+        raster_rects, image_regions, drawing_rects, horizontal_segments,
+        scan_rasters, image_infos, inline_rules, panels,
     )
+
+
+# ── 글자 뒤에 깔린 도형 ───────────────────────────────────────────────────────
+# 페이지 배경·콜아웃·코드 상자·강조 바탕은 글자보다 먼저 그려져 그 글자를 받치는 도형이다.
+# 이것을 장애물로 두면 블록이 제 상자 밖으로 밀려나거나(빈 상자 아래에 번역문) 갈 곳이 없어
+# 원문으로 남는다. 글자보다 나중에 그린 도형(형광펜·가림막)과 순서를 모르는 도형은 장애물이다.
+
+# 이보다 작은 도형은 글자를 담지 못한다 — 점·눈금이 수만 개인 차트에서 후보를 줄인다.
+_PANEL_MIN_SIDE_PT = 4.0
+# 안쪽이 빈 도형이 페이지를 이만큼 덮으면 누구에게도 상자가 아니다(흰 페이지 바탕).
+_PAGE_FILL_FRACTION = 0.98
+# span 상자의 네 변에서 짧은 변의 이 비율만큼은 글꼴 여백이라 도형 밖이어도 된다.
+_PANEL_SPAN_SLACK = 0.2
+# 블록 글자의 이 비율이 담기면 그 블록의 상자다(상자 밖 글머리표 하나는 넘어간다).
+_PANEL_OWNER_FRACTION = 0.9
+# 이 거리 안에서 맞닿은 바탕은 이어진 하나로 본다.
+_PANEL_JOIN_GAP_PT = 1.0
+# 상자 테두리와 번역문 사이에 남길 간격.
+_PANEL_INSET_PT = 0.5
+
+
+@dataclass(frozen=True)
+class _Panel:
+    """글자를 담을 수 있는 상자 모양 도형 하나."""
+
+    rect: object
+    inner: object                 # 테두리 안쪽
+    fill: tuple | None
+    visible: bool                 # 테두리나 종이와 구별되는 바탕이 있다(흰 바탕만이면 False)
+    seqno: int
+    obstacles: tuple[int, ...]    # 이 도형이 만든 장애물 — _PageVisuals.drawing_rects 인덱스
+
+
+@dataclass(frozen=True)
+class _BlockBackground:
+    """블록 뒤에 깔린 도형들."""
+
+    behind: frozenset             # 이 블록에게는 장애물이 아닌 drawing_rects 인덱스
+    bounds: object | None = None  # 원문을 통째로 담은 상자의 안쪽 — 번역문은 이 밖으로 나가지 않는다
+    # 낱말을 따로 담고 나란히 떨어져 놓인 상자들. 제자리 조판에만 배경이다 — 문단으로 흘리면
+    # 번역문이 상자 사이를 가로지르거나 빈 상자를 남기고 옮겨 간다. 그럴 바엔 원문을 둔다.
+    separate: frozenset = frozenset()
+
+
+def _drawing_panels(fitz, drawing: dict, obstacles: tuple[int, ...]) -> list[_Panel]:
+    """도형에서 글자를 담을 수 있는 상자들 — 사각형 여러 개를 한 path로 그렸으면 각각."""
+    seqno, bbox = drawing.get("seqno"), fitz.Rect(drawing["rect"])
+    if seqno is None or min(bbox.width, bbox.height) < _PANEL_MIN_SIDE_PT:
+        return []
+    fill = drawing.get("fill")
+    items = drawing.get("items") or ()
+    if items and all(item[0] in ("re", "qu") for item in items):
+        rects = [fitz.Rect(item[1] if item[0] == "re" else item[1].rect) for item in items]
+    elif fill is not None or _follows_box_outline(items, bbox):
+        rects = [bbox]
+    else:
+        return []                 # 곡선·대각선·격자 선 — bbox 안이 비었다는 보장이 없다
+    stroke = float(drawing.get("width") or 0.0) if "s" in str(drawing.get("type") or "") else 0.0
+    visible = stroke > 0 or (fill is not None and min(fill) < _INVISIBLE_FILL_LEVEL)
+    panels = []
+    for rect in rects:
+        side = min(rect.width, rect.height)
+        if side >= _PANEL_MIN_SIDE_PT:
+            inset = min(stroke / 2 + _PANEL_INSET_PT, side / 4)
+            inner = rect + (inset, inset, -inset, -inset)
+            panels.append(_Panel(rect, inner, fill, visible, seqno, obstacles))
+    return panels
+
+
+def _follows_box_outline(items, bbox) -> bool:
+    """선만 있는 path가 자기 bbox의 네 변을 따라가는가(직사각형·모서리가 둥근 상자)."""
+    def sides(point) -> set[str]:
+        distances = {
+            "left": point.x - bbox.x0, "right": bbox.x1 - point.x,
+            "top": point.y - bbox.y0, "bottom": bbox.y1 - point.y,
+        }
+        return {name for name, distance in distances.items() if abs(distance) <= 1.0}
+
+    lines: set[str] = set()
+    for item in items:
+        if item[0] == "l":
+            shared = sides(item[1]) & sides(item[2])
+            if not shared:
+                return False
+            lines |= shared
+        elif item[0] != "c" or not all(sides(point) for point in item[1:5]):
+            return False
+    return len(lines) == 4
+
+
+def _span_in_panel(span: _SourceSpan, panel: _Panel) -> bool:
+    slack = _PANEL_SPAN_SLACK * min(span.rect.width, span.rect.height)
+    return (
+        panel.rect.x0 <= span.rect.x0 + slack and span.rect.x1 - slack <= panel.rect.x1
+        and panel.rect.y0 <= span.rect.y0 + slack and span.rect.y1 - slack <= panel.rect.y1
+    )
+
+
+def _block_backgrounds(page, ownership: dict, raster_blocks, visuals: _PageVisuals) -> dict:
+    """블록마다 자기 원문보다 먼저 그려져 그 글자를 담은 도형 — {블록 인덱스: _BlockBackground}.
+
+    블록의 글자를 (거의) 다 담은 도형은 그 블록의 상자다. 일부만 담은 도형(인라인 코드 바탕,
+    줄마다 칠한 문단 음영)도 비켜 갈 것이 아니지만, 번역문의 글자색이 그 위에서 읽혀야 한다.
+    """
+    if not visuals.panels:
+        return {}
+    entries = sorted(
+        (
+            ((span.rect.y0 + span.rect.y1) / 2, index, span)
+            for index, spans in ownership.items()
+            # 투명 OCR 레이어만 있는 블록은 그 레이어의 순서를 본다.
+            for span in ([s for s in spans if s.visible] or spans)
+            if not span.edge
+        ),
+        key=lambda entry: entry[0],
+    )
+    centers = [entry[0] for entry in entries]
+    display = page.rotation_matrix if page.rotation else None
+    order = None
+    held: dict[int, dict[int, list[_SourceSpan]]] = {}
+    for number, panel in enumerate(visuals.panels):
+        first = bisect_left(centers, panel.rect.y0)
+        for _center, index, span in entries[first:bisect_right(centers, panel.rect.y1)]:
+            if not _span_in_panel(span, panel):
+                continue
+            if order is None:
+                order = _span_paint_order(page)
+            painted = order(span)
+            if painted is not None and painted > panel.seqno:
+                held.setdefault(index, {}).setdefault(number, []).append(span)
+    sizes: dict[int, int] = {}
+    for _center, index, span in entries:
+        sizes[index] = sizes.get(index, 0) + len(span.text.strip())
+    out = {}
+    for index, by_panel in held.items():
+        paint = None if index in raster_blocks else _dominant_paint(ownership[index])
+        color = (paint or _TextPaint()).color
+        behind: set[int] = set()
+        separate: set[int] = set()
+        boxes, partial = [], []
+        for number, spans in by_panel.items():
+            panel = visuals.panels[number]
+            if sum(len(s.text.strip()) for s in spans) >= sizes[index] * _PANEL_OWNER_FRACTION:
+                boxes.append(panel.inner)
+                behind.update(panel.obstacles)
+            elif panel.fill is None or _contrast(color, panel.fill) >= _MIN_CONTRAST:
+                partial.append((panel, spans))
+        covered = {id(span): span for _panel, spans in partial for span in spans}
+        obstacles = {number for panel, _spans in partial for number in panel.obstacles}
+        if sum(len(s.text.strip()) for s in covered.values()) < (
+            sizes[index] * _PANEL_OWNER_FRACTION
+        ):
+            behind |= obstacles   # 문장 속 낱말의 바탕
+        else:
+            visible = [panel for panel, _spans in partial if panel.visible]
+            if _is_row_of_boxes([_shown_rect(panel.rect, display) for panel in visible]):
+                separate = obstacles
+            else:
+                behind |= obstacles   # 줄마다 따로 칠한 문단 음영
+            if visible:
+                union = +visible[0].inner
+                for panel in visible[1:]:
+                    union.include_rect(panel.inner)
+                boxes.append(union)
+        bounds = None
+        if boxes:
+            bounds = +boxes[0]
+            for box in boxes[1:]:
+                bounds &= box
+        if behind or separate:
+            out[index] = _BlockBackground(frozenset(behind), bounds, frozenset(separate))
+    return out
+
+
+def _is_row_of_boxes(rects) -> bool:
+    """화면에서 한 줄에 서로 떨어져 놓인 상자들인가 — 여러 줄에 걸친 문단 음영과 구별한다."""
+    if not rects or max(rect.y0 for rect in rects) >= min(rect.y1 for rect in rects):
+        return False
+    reach = None
+    for rect in sorted(rects, key=lambda item: item.x0):
+        if reach is not None and rect.x0 - reach > _PANEL_JOIN_GAP_PT:
+            return True
+        reach = rect.x1 if reach is None else max(reach, rect.x1)
+    return False
+
+
+# 글자와 바탕의 WCAG 대비가 이보다 낮으면 읽을 수 없는 것으로 본다(남색 위 검정 1.2, 노랑 위
+# 흰색 1.07). 원문의 연한 회색 글자(흰 종이 위 0.8 회색 1.6)는 디자인이라 그대로 둔다.
+_MIN_CONTRAST = 1.5
+
+
+def _luminance(color) -> float:
+    if len(color) == 1:
+        color = tuple(color) * 3
+    linear = [
+        c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+        for c in (min(1.0, max(0.0, float(value))) for value in color[:3])
+    ]
+    return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+
+def _contrast(first, second) -> float:
+    low, high = sorted((_luminance(first), _luminance(second)))
+    return (high + 0.05) / (low + 0.05)
 
 
 # ── 인라인 수식 선 ────────────────────────────────────────────────────────────
@@ -980,6 +1228,10 @@ def _plan_table_block(
             ctx.fonts.table_ff,
             cover,
             block_index,
+            paint=ctx.paint_of(block_index, [
+                span for span in ctx.source_records
+                if cell_rect.contains((span.rect.tl + span.rect.br) / 2)
+            ]),
         ))
     if failed_cell is not None:
         result.keep("table_cell_no_fit", changed_cells)
@@ -1176,7 +1428,8 @@ def _plan_text_block(
             if owner != block_index
             for span in spans
         )
-        listing_avoid.extend(ctx.fixed_visuals)
+        listing_avoid.extend(ctx.image_regions)
+        listing_avoid.extend(ctx.drawing_obstacles({block_index}, in_place=True))
         # 줄 단위 조판은 인라인 수식 선을 지우지 않는다 — 예전처럼 모두 피한다.
         listing_avoid.extend(_all_owned_rules(ctx))
         listing_avoid.extend(ctx.raster_obstacles(skip={block_index}))
@@ -1224,6 +1477,7 @@ def _plan_text_block(
         reflow_text,
         listing_segments,
         listing_dropped,
+        ctx.paint_of(block_index, owned_records),
     )
 
 
@@ -1427,29 +1681,43 @@ class _DisplaySpace:
         ))
 
 
-def _shown_flow_components(space: _DisplaySpace | None, candidates: list[_FlowCandidate]):
-    """`_flow_components`를 화면 기준으로 — 같은 단·위아래 이웃은 화면에서 정한다."""
-    if space is None:
-        return _flow_components(candidates)
-    shown = [space.candidate(candidate) for candidate in candidates]
+def _shown_flow_components(
+    space: _DisplaySpace | None, candidates: list[_FlowCandidate], box_of,
+):
+    """`_flow_components`를 화면 기준으로 — 같은 단·위아래 이웃은 화면에서 정한다.
+
+    한 흐름은 같은 상자(`box_of(블록 인덱스)`) 안의 블록끼리만 이룬다 — 흐름은 장애물과 자랄 수
+    있는 범위를 함께 쓴다.
+    """
+    shown = (
+        candidates if space is None else [space.candidate(candidate) for candidate in candidates]
+    )
     original = {id(item): candidate for item, candidate in zip(shown, candidates)}
-    return [[original[id(item)] for item in component] for component in _flow_components(shown)]
+    by_box: dict = {}
+    for item in shown:
+        box = box_of(item.block_index)
+        by_box.setdefault(None if box is None else tuple(box), []).append(item)
+    components = [component for items in by_box.values() for component in _flow_components(items)]
+    components.sort(key=lambda component: (component[0].rect.y0, component[0].rect.x0))
+    return [[original[id(item)] for item in component] for component in components]
 
 
 def _shown_flow_group(
     page, space: _DisplaySpace | None, candidates: list[_FlowCandidate],
-    fixed_rects: list, *, decorative_rects=None, **kwargs,
+    fixed_rects: list, *, decorative_rects=None, bounds=None, **kwargs,
 ) -> list[_Replacement] | None:
     """`_plan_flow_group`을 화면 기준으로 — 회전 페이지면 표시 공간 임시 페이지에서 계획한다."""
     if space is None:
         return _plan_flow_group(
-            page, candidates, fixed_rects, decorative_rects=decorative_rects, **kwargs,
+            page, candidates, fixed_rects, decorative_rects=decorative_rects, bounds=bounds,
+            **kwargs,
         )
     planned = _plan_flow_group(
         space.page,
         [space.candidate(candidate) for candidate in candidates],
         [space.shown(rect) for rect in fixed_rects if rect is not None],
         decorative_rects=[space.shown(rect) for rect in decorative_rects or () if rect is not None],
+        bounds=None if bounds is None else space.shown(bounds),
         **kwargs,
     )
     return None if planned is None else [space.replacement(target) for target in planned]
@@ -1477,7 +1745,7 @@ def _plan_flow_components(
 ) -> None:
     # 일반 텍스트는 페이지에서 모두 수집한 뒤 같은 단의 인접 블록을
     # 원자적으로 reflow한다. 이 단계 전에는 어떤 원문도 redaction하지 않는다.
-    for component in _shown_flow_components(space, flow_candidates):
+    for component in _shown_flow_components(space, flow_candidates, ctx.box_of):
         component_indices = {candidate.block_index for candidate in component}
         fixed_rects = [span.rect for span in ctx.unowned_source]
         # 이번 패스에서 지워질 블록의 원문은 장애물이 아니다 — 남을 블록만 센다.
@@ -1490,7 +1758,8 @@ def _plan_flow_components(
         )
         # 벡터 도형 장애물은 따로 넘긴다 — flow가 블록 안쪽 전폭 장식 띠를 뺄 때
         # 남는 원문 span까지 함께 빼면 번역이 보존 원문 위에 겹쳐 찍힌다.
-        decorative = ctx.drawing_visuals
+        decorative = ctx.drawing_obstacles(component_indices)
+        bounds = ctx.box_of(component[0].block_index)
         # 가로 평탄화 블록은 OCR 줄바꿈을 그대로 조판하면 구조적으로
         # 들어갈 수 없다. 원문의 시각적 줄 수로 되돌린 대안을 함께 시도한다.
         variants = [component]
@@ -1505,6 +1774,7 @@ def _plan_flow_components(
         for variant in variants:
             planned = _shown_flow_group(
                 ctx.page, space, variant, fixed_rects, decorative_rects=decorative,
+                bounds=bounds,
             )
             if planned is not None:
                 break
@@ -1524,6 +1794,7 @@ def _plan_flow_components(
             # 지워지지 않으므로, 뒤 형제가 그 위로 당겨지지 않게 계속 장애물로 둔다.
             residual: list = []
             for candidate in component:
+                decorative = ctx.drawing_obstacles({candidate.block_index})
                 obstacles = list(fixed_rects)
                 obstacles.extend(residual)
                 obstacles.extend(
@@ -1547,7 +1818,7 @@ def _plan_flow_components(
                         continue
                     single = _shown_flow_group(
                         ctx.page, space, [replace(candidate, text=text)], obstacles,
-                        decorative_rects=decorative,
+                        decorative_rects=decorative, bounds=bounds,
                     )
                     if single:
                         break
@@ -1562,7 +1833,9 @@ def _plan_flow_components(
                     candidate.listing_segments,
                     candidate.fontname,
                     candidate.fontfile,
-                    obstacles + list(decorative) + _all_owned_rules(ctx),
+                    obstacles
+                    + ctx.drawing_obstacles({candidate.block_index}, in_place=True)
+                    + _all_owned_rules(ctx),
                     candidate.block_index,
                     bold=candidate.bold,
                 )
@@ -1593,7 +1866,7 @@ def _plan_flow_components(
                         ctx.page, space, [replace(candidate, text=text)], obstacles,
                         scales=_LASTRESORT_SHRINK_STEPS,
                         min_pt=_LASTRESORT_MIN_FONT_PT,
-                        decorative_rects=decorative,
+                        decorative_rects=decorative, bounds=bounds,
                     )
                     if single:
                         break
@@ -2179,6 +2452,16 @@ def _raster_erase_regions(ctx: _PageContext, targets) -> tuple[list, set[int]]:
     return regions, uncovered
 
 
+def _sample_clip(fitz, page, region, zoom: float):
+    """비회전 영역이 `zoom`배로 렌더한 화면에서 차지하는 픽셀 상자(가장자리 1px 포함)."""
+    shown = region * page.rotation_matrix
+    shown.normalize()
+    return fitz.IRect(
+        int(shown.x0 * zoom) - 1, int(shown.y0 * zoom) - 1,
+        int(shown.x1 * zoom) + 2, int(shown.y1 * zoom) + 2,
+    )
+
+
 def _raster_background_fills(fitz, page, regions) -> list:
     """덮을 영역마다 스캔 바탕색(그 영역에서 가장 흔한 색). 알 수 없으면 흰색.
 
@@ -2198,12 +2481,7 @@ def _raster_background_fills(fitz, page, regions) -> list:
     bounds = fitz.IRect(0, 0, pixmap.width, pixmap.height)
     fills = []
     for region in regions:
-        shown = region * page.rotation_matrix
-        shown.normalize()
-        clip = fitz.IRect(
-            int(shown.x0 * zoom) - 1, int(shown.y0 * zoom) - 1,
-            int(shown.x1 * zoom) + 2, int(shown.y1 * zoom) + 2,
-        ) & bounds
+        clip = _sample_clip(fitz, page, region, zoom) & bounds
         if clip.is_empty:
             fills.append(white)
             continue
@@ -2248,11 +2526,80 @@ def _warn_unerased_raster_sources(ctx: _PageContext, targets, visuals, result) -
         )
 
 
+# 이보다 흰 종이와 대비가 낮은 글자색은 어두운 바탕을 전제로 한 색이다.
+_LIGHT_TEXT_CONTRAST = 3.0
+# 번역문이 놓이는 자리의 픽셀이 이만큼 넘게 글자와 구별되지 않으면 색을 바꾼다. 상자 테두리나
+# 사진의 밝은 점 몇 개는 넘어간다.
+_UNREADABLE_SHARE = 0.2
+
+
+def _readable_targets(fitz, page, targets, raster_blocks) -> list[_Replacement]:
+    """놓일 자리의 바탕에서 읽히지 않는 글자색을 검정·흰색 중 잘 읽히는 쪽으로 바꾼다.
+
+    원문 색은 원문 자리의 바탕에 맞춘 색이다. 벡터 상자는 번역문을 안에 가두지만, 그라데이션이나
+    사진 위의 흰 글자는 바탕을 벗어날 수 있고 흰 종이 위 흰 글자처럼 원문부터 안 보이던 색도
+    있다. 원문 글리프를 지운 뒤의 페이지를 렌더해 확인한다. 어두운 글자는 원문도 그 자리에서
+    읽히던 색이라 렌더하지 않는다. 래스터 원문은 밝은 덮개 위의 검은 글자다.
+    """
+    def suspicious(target: _Replacement) -> bool:
+        if target.plan.ink_rect is None or target.block_index in raster_blocks:
+            return False
+        return target.paint is None or (
+            _contrast(target.paint.color, (1.0, 1.0, 1.0)) < _LIGHT_TEXT_CONTRAST
+        )
+
+    if not any(suspicious(target) for target in targets):
+        return targets
+    zoom = _RASTER_SAMPLE_DPI / 72.0
+    try:
+        pixmap = page.get_pixmap(
+            matrix=fitz.Matrix(zoom, zoom), colorspace=fitz.csRGB, alpha=False,
+        )
+    except Exception:  # noqa: BLE001 — 확인하지 못하면 원문 색을 믿는다
+        return targets
+    bounds = fitz.IRect(0, 0, pixmap.width, pixmap.height)
+
+    def readable(target: _Replacement) -> _Replacement:
+        clip = _sample_clip(fitz, page, target.plan.ink_rect, zoom) & bounds
+        if not suspicious(target) or clip.is_empty:
+            return target
+        pixels = {
+            tuple(component / 255 for component in color[:3]): count
+            for color, count in pixmap.color_count(colors=True, clip=clip).items()
+        }
+        total = sum(pixels.values())
+
+        def unreadable(paint: _TextPaint) -> float:
+            return sum(
+                count for backdrop, count in pixels.items()
+                if _contrast(backdrop, [
+                    ink * paint.opacity + under * (1 - paint.opacity)
+                    for ink, under in zip(paint.color, backdrop)
+                ]) < _MIN_CONTRAST
+            ) / total
+
+        paint = target.paint or _TextPaint()
+        share = unreadable(paint)
+        if share <= _UNREADABLE_SHARE:
+            return target
+        best = min((_TextPaint(), _TextPaint((1.0, 1.0, 1.0))), key=unreadable)
+        return replace(target, paint=best) if unreadable(best) < share else target
+
+    return [readable(target) for target in targets]
+
+
 def _insert_fitted_text(
     page, plan: _TextFitPlan, text: str, fontname: str, fontfile: str | None,
-    bold_prefix: tuple[str, str] | None = None,
+    bold_prefix: tuple[str, str] | None = None, paint: _TextPaint | None = None,
 ) -> None:
-    """검증된 계획을 적용한다. dry-run과 달라지면 손상 PDF를 저장하지 않고 중단."""
+    """검증된 계획을 적용한다. dry-run과 달라지면 손상 PDF를 저장하지 않고 중단.
+
+    글자색은 조판(줄바꿈·폭)에 영향이 없어 dry-run은 검정으로 하고 여기서만 칠한다.
+    """
+    paint = paint or _TextPaint()
+    paint_kwargs = {"color": paint.color}
+    if paint.opacity < 1.0:
+        paint_kwargs.update(fill_opacity=paint.opacity, stroke_opacity=paint.opacity)
     if bold_prefix is not None:
         if not fontfile or not plan.rich_runs:
             raise PdfExportError("접두 강조용 한글 폰트가 없어 PDF 생성을 중단했습니다")
@@ -2262,12 +2609,12 @@ def _insert_fitted_text(
                 "fontname": fontname,
                 "fontfile": fontfile,
                 "rotate": page.rotation,
-                "color": (0, 0, 0),
+                **paint_kwargs,
             }
             if is_prefix:
                 run_kwargs.update({
                     "render_mode": 2,
-                    "fill": (0, 0, 0),
+                    "fill": paint.color,
                     "border_width": 0.02,
                 })
             page.insert_text(
@@ -2282,13 +2629,13 @@ def _insert_fitted_text(
         "fontfile": fontfile,
         "align": plan.align,
         "rotate": page.rotation,
-        "color": (0, 0, 0),
+        **paint_kwargs,
         "lineheight": plan.lineheight,
     }
     if plan.bold:
         kwargs.update({
             "render_mode": 2,
-            "fill": (0, 0, 0),
+            "fill": paint.color,
             "border_width": 0.02,
         })
     if plan.origin is not None:
@@ -2313,6 +2660,7 @@ def _insert_page_targets(page, targets, result: PdfExportResult) -> None:
             target.fontname,
             target.fontfile,
             target.bold_prefix,
+            target.paint,
         )
         result.replaced += 1
         if target.plan.expanded:
@@ -2515,12 +2863,14 @@ def _process_page(
         fitz, page, block_rects, oblocks,
         image_infos=image_infos, source_records=source_records,
     )
+    raster_blocks = _raster_backed_blocks(block_rects, oblocks, source_records, visuals)
     base_ctx = _PageContext(
         fitz, page, pno, aspect, oblocks, tblocks, block_rects,
         source_records, source_ownership, unowned_source, ambiguous_blocks,
-        visuals.image_regions, visuals.fixed_visuals, fonts,
+        visuals.image_regions, fonts,
         drawing_visuals=visuals.drawing_rects,
-        raster_blocks=_raster_backed_blocks(block_rects, oblocks, source_records, visuals),
+        backgrounds=_block_backgrounds(page, source_ownership, raster_blocks, visuals),
+        raster_blocks=raster_blocks,
         analysis={"horizontal_segments": visuals.horizontal_segments},
         owned_rules=visuals.inline_rules,
     )
@@ -2564,6 +2914,7 @@ def _process_page(
         if target.block_index in base_ctx.raster_blocks
         and target.block_index not in uncovered
     })
+    targets = _readable_targets(fitz, page, targets, raster_blocks)
     _insert_page_targets(page, targets, result)
     _restore_redacted_links(fitz, page, links, targets)
 

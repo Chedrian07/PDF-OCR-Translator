@@ -2225,8 +2225,11 @@ def job_outline(request: Request, job_id: str, lang: str | None = None) -> dict:
             text = str(block.get("content") or "").strip()
             if not text:
                 continue
-            fs = block.get("fs")
-            level = 1 if not items else (2 if isinstance(fs, (int, float)) and fs >= 2.2 else 3)
+            level = block.get("level")  # 본문의 `#` 수와 같다
+            if level is None:
+                # 깊이를 남기지 않은 옛 결과 — 글자 크기로 짐작한다
+                fs = block.get("fs")
+                level = 1 if not items else (2 if isinstance(fs, (int, float)) and fs >= 2.2 else 3)
             items.append({
                 "page": page_number,
                 "level": level,

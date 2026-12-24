@@ -1397,6 +1397,25 @@ def test_shifted_pages_go_back_to_their_place_without_rereading_them(tmp_path, p
         assert words[0] in live and words[-1] in live, number
 
 
+def test_shifted_titles_keep_their_level(tmp_path):
+    class Titles(ShiftingEngine):
+        def _emit(self, *args, **kwargs):
+            body, raw = super()._emit(*args, **kwargs)
+            return body, raw + "\n<|det|>title [60, 720, 930, 740]<|/det|>Same title"
+
+        def _write_raw_pages(self, out_dir, raw_pages):
+            super()._write_raw_pages(out_dir, raw_pages)
+            levels = [[k % 6 + 1] for k in range(len(raw_pages))]
+            (out_dir / "title_levels.json").write_text(json.dumps(levels), encoding="utf-8")
+
+    job, _events, _held = _shifted(tmp_path, Titles(), 8)
+
+    layout = json.loads((job.dir / "layout.json").read_text(encoding="utf-8"))
+    assert [
+        [b["level"] for b in entry["blocks"] if b["type"] == "title"] for entry in layout
+    ] == [[1], [1], [2], [3], [4], [5], [6, 1], [2]]
+
+
 @pytest.mark.parametrize("short", [{2}, {4}, {2, 4, 6}])
 def test_short_pages_inside_a_shift_move_along(tmp_path, short):
     """글자가 적어 점수가 없는 쪽도 함께 밀렸다 — 비게 된 짧은 쪽은 이미지로 보고 다시 읽는다."""

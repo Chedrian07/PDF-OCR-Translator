@@ -140,13 +140,45 @@ def _with_marker(source_line: str, line: str) -> str:
     return marker[0] + _ITEM_PREFIX.sub("", line) if marker else line
 
 
+_BARE_QUOTE_RE = re.compile(r"[ \t>]*>[ \t]*")
+_INLINE_QUOTE_RE = re.compile(r"(?<=\s)(?:>[ \t]+)+")
+
+
+def _drop_joined_quote_marks(source: str, translated: str) -> str | None:
+    """줄을 합친 인용문 번역의 문장 가운데 남은 `>`를 뺀다. 본문의 `>`와 섞이면 None.
+
+    줄마다 있는 `>`는 토큰으로 보호돼 번역에 모두 남으므로, 줄을 합치면 문장 안으로 들어온다.
+    """
+    originals = source.split("\n")
+    lines = translated.split("\n")
+    texts = [_ITEM_PREFIX.sub("", line) for line in lines]
+    joined = "\n".join(texts)
+    if any(_ITEM_PREFIX.sub("", line).strip() and line.strip() in joined for line in originals[1:]):
+        return None  # 통째로 보호된 원문 줄이 문장 뒤에 붙었다 — 반만 번역된 문장이다
+    kept = sum(len(_INLINE_QUOTE_RE.findall(_ITEM_PREFIX.sub("", line))) for line in originals)
+    if sum(len(_INLINE_QUOTE_RE.findall(text)) for text in texts) <= kept:
+        return translated
+    if kept:
+        return None
+    return "\n".join(
+        line[:len(line) - len(text)] + _INLINE_QUOTE_RE.sub("", text) for line, text in zip(lines, texts)
+    )
+
+
 def _restore_items(source: str, translated: str, kind: str) -> str | None:
     """목록·인용문에 원문의 표시(`-`·`3.`·`>`)를 되살린다. 항목 구조가 다르면 None.
 
     이어지는 줄을 합치거나 다른 자리에서 나눈 번역은 받아들인다 — 줄 수만 비교하면 두 줄짜리
     항목을 한 줄로 옮긴 바른 번역까지 버렸다.
     """
+    if kind == "blockquote":
+        cleaned = _drop_joined_quote_marks(source, translated)
+        if cleaned is None:
+            return None
+        translated = cleaned
     original, target = source.split("\n"), translated.split("\n")
+    line_for_line = [_with_marker(a, b) for a, b in zip(original, target)]
+    same_length = len(original) == len(target)
     if all(line.strip() for line in original):
         target = [line for line in target if line.strip()]
     candidates = []
@@ -164,28 +196,46 @@ def _restore_items(source: str, translated: str, kind: str) -> str | None:
         for a, b in zip(starts, found):
             lines[b] = _with_marker(original[a], lines[b])
         candidates.append(lines)
+    if same_length:
+        # 인용문의 문단을 `>` 없는 빈 줄로 나눈 번역 — 빈 줄을 빼면 두 문단이 하나로 합쳐진다
+        candidates.append(line_for_line)
     shape = _block_shape(source)
     return next((text for text in map("\n".join, candidates) if _block_shape(text) == shape), None)
 
 
 def split_list(source: str) -> tuple[str, str] | None:
-    """목록 하나를 최상위 항목 경계 중 가운데에 가까운 곳에서 둘로 나눈다."""
+    """목록은 항목 경계, 인용문은 문단 경계 중 가운데에 가까운 곳에서 둘로 나눈다.
+
+    목록은 가장 바깥 항목부터 쓰고, 항목이 하나뿐이면 그 안의 하위 항목에서 나눈다."""
     tokens = _md.parse(source)
     blocks = [t for t in tokens if t.level == 0 and t.nesting >= 0]
-    if len(blocks) != 1 or _OPENERS.get(blocks[0].type) != "list":
+    if len(blocks) != 1:
         return None
     lines = source.split("\n")
-    starts = [t.map[0] for t in tokens if t.type == "list_item_open" and t.level == 1 and t.map][1:]
+    if blocks[0].type == "blockquote_open":
+        bare = [_BARE_QUOTE_RE.fullmatch(line) is not None for line in lines]
+        first = bare.index(False) if False in bare else len(lines)
+        starts = [n for n in range(first + 1, len(lines)) if bare[n - 1] and not bare[n]]
+    elif _OPENERS.get(blocks[0].type) == "list":
+        items = [(t.level, t.map[0]) for t in tokens if t.type == "list_item_open" and t.map]
+        items = [item for item in items if item[1] > items[0][1]]
+        outer = min((level for level, _ in items), default=0)
+        starts = [n for level, n in items if level == outer]
+    else:
+        return None
     if not starts:
         return None
     cut = min(starts, key=lambda n: abs(2 * len("\n".join(lines[:n])) - len(source)))
     return "\n".join(lines[:cut]), "\n".join(lines[cut:])
 
 
+_SEPARATOR_LINES_RE = re.compile(r"(?:\n[ \t>]*)*\Z")
+
+
 def join_list(left_source: str, left: str, right: str) -> str:
-    """나눠 번역한 목록을 잇는다 — 항목 사이의 빈 줄은 원문대로 둔다."""
-    blanks = len(left_source) - len(left_source.rstrip("\n"))
-    return left.strip("\n") + "\n" * (1 + blanks) + right.strip("\n")
+    """나눠 번역한 목록·인용문을 잇는다 — 사이의 빈 줄(`>`만 있는 줄)은 원문대로 둔다."""
+    separator = _SEPARATOR_LINES_RE.search(left_source)[0]
+    return _SEPARATOR_LINES_RE.sub("", left, count=1).lstrip("\n") + separator + "\n" + right.strip("\n")
 
 
 def restore_structure(source: str, translated: str, kind: str) -> str | None:

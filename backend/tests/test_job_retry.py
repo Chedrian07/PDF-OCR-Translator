@@ -1004,6 +1004,42 @@ def test_a_page_retry_that_changes_nothing_keeps_the_translation(
     assert (state["status"], state["run_id"]) == ("done", run_id)
 
 
+@pytest.mark.parametrize("restarted", [False, True])
+def test_a_finished_replacement_is_never_repeated(
+    settings, reader, provider, monkeypatch, restarted,  # noqa: F811
+):
+    """다시 읽기를 끝낸 직후 죽으면 옮긴 기록이 남는다 — 다음 다시 읽기가 그것을 되풀이해 새 번역을
+    거두면 안 된다."""
+    monkeypatch.setattr(FakeEngine, "page_template", _ENGLISH)
+    settings.pages_per_chunk = 1
+
+    def _again(client, jid: str) -> None:
+        run_id = _translated(client, jid)["run_id"]
+        assert _retried(client, jid)["failed_pages"] == [2]
+        state = client.get(f"/api/jobs/{jid}/translate/state").json()
+        assert (state["status"], state["run_id"]) == ("done", run_id)
+        assert client.get(f"/api/jobs/{jid}/markdown?lang=ko").status_code == 200
+
+    with TestClient(create_app(settings)) as client:
+        jid = _done_with_failures(client, reader, 1, 2, total=3)
+        root = _dir(client, jid)
+        reader.failing = {2: EngineError("또 실패")}
+        with monkeypatch.context() as patch:
+            patch.setattr("app.jobs.rerun.discard", lambda _dir: None)
+            assert _retried(client, jid)["failed_pages"] == [2]
+            assert (root / ".retry" / "commit.json").is_file()
+        if not restarted:
+            _again(client, jid)
+    if restarted:
+        (root / "work" / "chunk_00").mkdir(parents=True)
+        activity = (root / "meta.json").stat().st_mtime_ns
+        with TestClient(create_app(settings)) as client:
+            assert _get(client, jid)["status"] == "done"
+            assert not (root / ".retry").exists() and not (root / "work").exists()
+            assert (root / "meta.json").stat().st_mtime_ns == activity  # 보존 기한을 늘리지 않는다
+            _again(client, jid)
+
+
 def test_a_job_is_not_retried_while_it_is_translated(
     client, reader, provider, monkeypatch,  # noqa: F811
 ):

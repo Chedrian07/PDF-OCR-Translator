@@ -208,7 +208,14 @@ function setViewerProgressHidden(hidden) {
 }
 
 /* ── 컨트롤 3종 교체 노출 ─────────────────────────────────────────────── */
+// 진행 표시가 사라질 때 취소 버튼에 있던 키보드 포커스는 대신 나타난 컨트롤로 넘긴다.
+function cancelHasFocus() {
+  return typeof document !== 'undefined' && !!document.activeElement
+    && document.activeElement === el.translateCancel;
+}
+
 export function showTranslateButton() {
+  const handOver = cancelHasFocus();
   el.translateBtn.hidden = false;
   el.translateProgress.hidden = true;
   setViewerProgressHidden(true);
@@ -220,6 +227,7 @@ export function showTranslateButton() {
   applyTranslateAvailability(); // 프로바이더 미설정이면 비활성 + 안내 title (CTA 노출도 갱신)
   // 직전 429 잠금이 아직 유효하면(잡 전환 포함) 다시 비활성 — 표시와 동작 일치
   applyRetryLock(retryLockRemaining('translateRetryAt'), [el.translateBtn, el.readerTranslateBtn]);
+  if (handOver) el.translateBtn.focus();
 }
 export function showTranslateProgress(current, total) {
   el.translateBtn.hidden = true;
@@ -230,14 +238,12 @@ export function showTranslateProgress(current, total) {
   el.langToggle.hidden = !readable;
   el.viewerLangToggle.hidden = !readable;
   applyRetranslateControls();
-  el.translateCancel.disabled = false;
+  el.translateCancel.removeAttribute('aria-disabled');
   updateTranslateProgress(current, total);
   applyReaderTranslateCta(); // 번역 중에는 리더 CTA 숨김
 }
 export function showLangToggle() {
-  // 취소 버튼에 있던 포커스가 진행 표시와 함께 사라지지 않게 언어 토글로 넘긴다.
-  if (typeof document !== 'undefined' && document.activeElement
-      && document.activeElement === el.translateCancel) {
+  if (cancelHasFocus()) {
     el.langToggle.hidden = false;
     (state.currentLang === 'ko' ? el.langKo : el.langOrig).focus();
   }
@@ -663,12 +669,13 @@ function showTranslateFailure(st, messageFromEvent) {
   showToast(`번역 실패 — ${translateErrorText(reason).text}`, 'error');
 }
 
-// 취소(✕) — 요청만 보내고, UI 확정은 error(canceled) 이벤트/폴링에 맡긴다.
+// 취소(✕) — 요청만 보내고, UI 확정은 error(canceled) 이벤트/폴링에 맡긴다. 기다리는 동안
+// disabled로 바꾸지 않는다 — 누른 버튼이 비활성이 되면 키보드 포커스가 body로 빠진다.
 export async function cancelTranslate() {
   const id = state.currentJobId;
-  if (!id) return;
+  if (!id || el.translateCancel.hasAttribute('aria-disabled')) return;
   const gen = state.translateGen;
-  el.translateCancel.disabled = true;
+  el.translateCancel.setAttribute('aria-disabled', 'true');
   let ok = false;
   try {
     const res = await fetch(`/api/jobs/${id}/translate/cancel?lang=ko`, { method: 'POST', signal: requestSignal(POLL_TIMEOUT_MS) });
@@ -676,7 +683,7 @@ export async function cancelTranslate() {
   } catch (_) { /* 네트워크 오류 */ }
   if (state.currentJobId !== id || state.translateGen !== gen) return;
   if (!ok) {
-    el.translateCancel.disabled = false;
+    el.translateCancel.removeAttribute('aria-disabled');
     showToast('번역 취소 요청에 실패했습니다.', 'error');
   }
   // 성공: error(canceled) 이벤트 또는 state 폴링이 버튼을 복원한다.

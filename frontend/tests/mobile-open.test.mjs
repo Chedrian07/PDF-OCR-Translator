@@ -48,6 +48,7 @@ function setup(t, { narrow = true, reduce = false, jobs = [job('a'), job('b')], 
   });
   globalThis.EventSource = class { addEventListener() {} close() {} };
   t.mock.method(globalThis, 'fetch', async (url) => {
+    if (String(url).endsWith('/markdown')) return new Response(''); // 남은 페이지 없음
     const id = String(url).match(/^\/api\/jobs\/([^/?]+)$/)?.[1];
     if (!id) return Response.json({ jobs: state.jobs, has_more: false, total: state.jobs.length });
     if (detail) return detail(id);

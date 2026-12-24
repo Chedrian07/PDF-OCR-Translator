@@ -1,8 +1,8 @@
 """MLX in-process 엔진(UnlimitedMLXEngine) 계약 — torch UnlimitedEngine과 같은 의미.
 
-- 스트리밍: sink로 나간 텍스트가 HF TextStreamer(skip_special_tokens=False)와 호출 단위까지
-  같고(EOS 문자열 → '\\n'), 이어 붙이면 생성 원문과 같다. 접두 메모 디코드는 바이트 수준
-  디코더에서만 켜진다.
+- 스트리밍: sink로 나간 조각이 HF TextStreamer(skip_special_tokens=False) 출력을 BlockStream에
+  통과시킨 것과 같고(EOS 문자열 → '\\n'), 이어 붙이면 생성 원문과 같다. 접두 메모 디코드는
+  바이트 수준 디코더에서만 켜진다.
 - 산출물: 반환 마크다운 = result.md, 파일 이름·배치가 torch 규약(engine/base.py)과 같다.
 - 취소는 토큰 1개 안에 멈추고 부분 출력을 돌려준다. 반복·페이지 예산은 RepetitiveOutputError,
   MAX_LENGTH 잘림은 OutputLimitError(runner의 페이지 단위 복구 대상) — multi는 잘린 출력을
@@ -13,7 +13,7 @@
 모델은 두 가지다: 토큰을 대본대로 내는 가짜 모델(내용·파일·취소 검사)과 작은 무작위 가중치
 MLX 모델(실제 비전·프리필·링 캐시 디코드 경로). 토크나이저는 이 파일에서 만드는 바이트 단위
 BPE다(id = 2 + 바이트, 실토크나이저와 같은 ByteLevel 디코더) — 다바이트 문자가 토큰 사이에서
-쪼개지는 경우가 매번 생긴다. mlx가 필요한 검사는 mlx가 없으면(Linux CI) 건너뛴다.
+쪼개지는 경우가 매번 생긴다. mlx가 필요한 검사는 mlx가 없으면 건너뛴다.
 """
 
 from __future__ import annotations
@@ -33,17 +33,31 @@ from PIL import Image
 from app.config import Settings
 from app.engine import unlimited_mlx as um
 from app.engine.base import EngineError, OutputLimitError, RepetitiveOutputError
+from app.engine.postprocess import BlockStream
 from app.engine.repetition import SemanticRepetitionDetector
 from app.engine.unlimited_mlx import UnlimitedMLXEngine
-from app.vendor.unlimited_ocr_mlx import IMAGE_TOKEN_ID, STOP_STR, mlx_status
+from app.vendor.unlimited_ocr_mlx import IMAGE_TOKEN_ID, STOP_STR
+from mlx_support import PAGE_TOKEN_ID, TINY_CONFIG, VOCAB, mlx_status
 
 _MLX_OK, _MLX_WHY = mlx_status()
-needs_mlx = pytest.mark.skipif(not _MLX_OK, reason=_MLX_WHY)
+
+
+@pytest.fixture
+def _engine_accepts_mlx(monkeypatch):
+    """엔진은 Apple Silicon이 아니면 load()를 거부한다 — mlx CPU 휠로 돌 때만 그 검사를 연다."""
+    if um.mlx_unavailable_reason() is not None:
+        monkeypatch.setattr(um, "mlx_unavailable_reason", lambda: None)
+
+
+def needs_mlx(test):
+    test = pytest.mark.usefixtures("_engine_accepts_mlx")(test)
+    return pytest.mark.skipif(not _MLX_OK, reason=_MLX_WHY)(test)
+
 
 BACKEND = Path(__file__).resolve().parents[1]
 BOS_TEXT = "<｜begin▁of▁sentence｜>"
+PAGE_TEXT = "<PAGE>"
 EOS = 1
-VOCAB = 129280  # 실제 어휘 크기 — 이미지 토큰(128815)·ngram 금지 슬롯이 로짓 범위 안에 있게
 TOKENS_PER_PAGE = 273  # 1024px 전역 뷰: (16 + 1) × 16 + 1
 
 
@@ -72,10 +86,13 @@ def _byte_tokenizer(*, clean_up: bool = False):
     from transformers import PreTrainedTokenizerFast
 
     b2u = _bytes_to_unicode()
-    vocab = {BOS_TEXT: 0, STOP_STR: EOS}
+    vocab = {BOS_TEXT: 0, STOP_STR: EOS, PAGE_TEXT: PAGE_TOKEN_ID}
     for b in range(256):
         vocab[b2u[b]] = 2 + b
+    # 마커 id까지 빈 번호가 있으면 tokenizers가 그 목록을 통째로 경고로 찍는다
+    vocab.update({f"<unused{i}>": i for i in range(2 + 256, PAGE_TOKEN_ID)})
     tk = Tokenizer(models.BPE(vocab=vocab, merges=[]))
+    tk.add_special_tokens([PAGE_TEXT])  # 쪼개지 않는 토큰 하나 — 실토크나이저와 같다
     tk.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)
     tk.decoder = decoders.ByteLevel()
     return PreTrainedTokenizerFast(
@@ -92,8 +109,12 @@ def tok():
 
 
 def _enc(text: str) -> list[int]:
-    """테스트 토크나이저의 encode와 같다 (id = 2 + UTF-8 바이트)."""
-    return [2 + b for b in text.encode("utf-8")]
+    """테스트 토크나이저의 encode와 같다 (id = 2 + UTF-8 바이트, <PAGE>는 실제 마커 id 하나)."""
+    head, *pages = text.split(PAGE_TEXT)
+    ids = [2 + b for b in head.encode("utf-8")]
+    for page in pages:
+        ids += [PAGE_TOKEN_ID, *(2 + b for b in page.encode("utf-8"))]
+    return ids
 
 
 class RecSink:
@@ -349,8 +370,9 @@ def page_text(i: int) -> str:
     )
 
 
+# single 프롬프트에도 <PAGE>가 하나 있고, 생성은 그 수만큼 마커를 내야 EOS를 허용한다
 SINGLE_TEXT = (
-    "<|det|>image [150, 150, 550, 450]<|/det|>\n"
+    "<PAGE><|det|>image [150, 150, 550, 450]<|/det|>\n"
     "<|det|>text [100, 480, 900, 620]<|/det|>Single page body recovered alone.\n"
 )
 
@@ -468,11 +490,17 @@ def test_run_multi_streams_what_it_generates_and_writes_torch_named_artifacts(
     md = eng.run_multi(_page_images(tmp_path), out, sink, threading.Event())
 
     raw = page_text(0) + page_text(1)
-    # 스트림 = 생성 원문 + EOS 자리의 '\n', 그리고 TextStreamer와 같은 단위
+    # 스트림 = 생성 원문 + EOS 자리의 '\n'. 조각은 torch 엔진과 같다: TextStreamer의 호출을
+    # BlockStream(v2 블록 머리·수식 구분자 정리 — 줄 단위로 내보낸다)에 통과시킨 결과
     assert sink.text == raw + "\n"
     ids = _enc(raw) + [EOS]
-    ref = [t.replace(STOP_STR, "\n") for t, _ in _reference_calls(tok, ids) if t]
-    assert sink.parts == ref
+    ref = RecSink()
+    blocks = BlockStream(ref)
+    for text, _ in _reference_calls(tok, ids):
+        if text:
+            blocks.on_text(text.replace(STOP_STR, "\n"))
+    blocks.end()
+    assert sink.parts == ref.parts and len(ref.parts) > 2
     assert model.prompts == [("multi", 2)]
     gen = eng.last_generation
     assert gen.token_ids == ids and gen.finish_reason == "eos"
@@ -704,35 +732,6 @@ def test_load_is_idempotent_under_concurrent_callers(monkeypatch, tok):
 
 # ── 작은 무작위 가중치 MLX 모델 (실제 비전·디코더 경로) ─────────────────
 
-TINY_CONFIG = {
-    "model_type": "unlimited-ocr",
-    "vocab_size": VOCAB,
-    "hidden_size": 64,
-    "intermediate_size": 128,
-    "moe_intermediate_size": 64,
-    "num_hidden_layers": 2,
-    "num_attention_heads": 2,
-    "num_key_value_heads": 2,
-    "n_shared_experts": 1,
-    "n_routed_experts": 4,
-    "num_experts_per_tok": 2,
-    "first_k_dense_replace": 1,
-    "topk_method": "greedy",
-    "use_mla": False,
-    "sliding_window_size": 8,
-    "projector_config": {"projector_type": "linear", "input_dim": 256, "n_embed": 64},
-    "vision_config": {
-        "width": {
-            "sam_vit_b": {
-                "width": 32, "layers": 2, "heads": 2, "global_attn_indexes": [1],
-                "downsample_channels": [64, 128],
-            },
-            "clip-l-14-224": {"width": 128, "layers": 1, "heads": 2, "image_size": 224, "patch_size": 14},
-        }
-    },
-}
-
-
 @pytest.fixture(scope="module")
 def tiny_model():
     if not _MLX_OK:
@@ -769,18 +768,18 @@ def _tiny_run(eng, image: Path, out: Path):
 
 @needs_mlx
 def test_tiny_model_streams_its_generated_tokens(monkeypatch, tmp_path, tiny_model, tok):
-    eng = _tiny_engine(monkeypatch, tiny_model, tok, max_length=1600)
+    eng = _tiny_engine(monkeypatch, tiny_model, tok, max_length=640)
     image = _page_images(tmp_path, 1, size=(1280, 640))[0]  # 2x1 타일 gundam 경로 포함
     ids, streamed = _tiny_run(eng, image, tmp_path / "a")
     assert ids and all(2 <= i < 258 for i in ids)
     assert streamed == tok.decode(ids)  # EOS가 없으니 스트림 = 생성 원문 디코드
-    assert eng.last_generation.prompt_length + len(ids) == 1600
+    assert eng.last_generation.prompt_length + len(ids) == 640
 
 
 @needs_mlx
 def test_tiny_model_runs_identically_off_the_loading_thread(monkeypatch, tmp_path, tiny_model, tok):
     """프리로드 스레드에서 load()하고 워커 스레드에서 실행해도(동시 실행 포함) 같은 결과."""
-    eng = _tiny_engine(monkeypatch, tiny_model, tok, max_length=1560)
+    eng = _tiny_engine(monkeypatch, tiny_model, tok, max_length=600)
     image = _page_images(tmp_path, 1, size=(1280, 640))[0]
     loader = threading.Thread(target=eng.load)
     loader.start()
@@ -942,9 +941,9 @@ def test_pipeline_keeps_the_completed_pages_of_a_truncated_chunk(mlx_app):
 
 
 @needs_mlx
-@pytest.mark.parametrize("pages", [2, 1], ids=["leading-marker-omitted", "no-marker-at-all"])
+@pytest.mark.parametrize("pages", [2, 1], ids=["leading-marker-omitted", "no-marker-before-text"])
 def test_pipeline_keeps_page_one_when_the_model_omits_the_leading_marker(mlx_app, pages):
-    """[P23] 모델이 첫 <PAGE>를 생략해도(1쪽 청크면 마커 0개) 1쪽 내용·그림이 제자리에 남는다.
+    """[P23] 모델이 첫 <PAGE>를 생략해도(1쪽 청크면 본문 앞 마커 0개) 1쪽 내용·그림이 제자리에 남는다.
 
     예전 MLX 후처리는 첫 마커 앞을 버려 1쪽이 사라지고 뒤 페이지가 한 칸씩 당겨진 채
     (2쪽 청크는 '빈 페이지로 보정' 경고, 1쪽 청크는 경고 없이 빈 쪽) done으로 끝났다 —
@@ -953,13 +952,15 @@ def test_pipeline_keeps_page_one_when_the_model_omits_the_leading_marker(mlx_app
 
     # 충실도 게이트는 끈다 — 대본 본문이 원본 PDF 텍스트와 달라 재처리로 결과를 덮는다
     client, model, settings = mlx_app(ocr_fidelity_threshold=0.0)
-    model._multi = lambda n: "".join(page_text(i) for i in range(n)).removeprefix("<PAGE>")
+    # 마커가 쪽수만큼 나오기 전에는 EOS가 막힌다 — 빠뜨린 마커는 끝에서야 나온다
+    model._multi = lambda n: "".join(page_text(i) for i in range(n)).removeprefix("<PAGE>") + "<PAGE>"
     with client:
         job = _upload_and_wait(client, make_pdf_bytes(pages=pages))
         md = client.get(f"/api/jobs/{job['job_id']}/markdown").text
     assert job["status"] == "done", job
     assert model.prompts == [("multi", pages)]  # 재처리 없이 multi 출력 그대로
-    assert job["warnings"] == []
+    # 끝에 몰린 마커가 만든 빈 조각은 마지막 쪽에 합치고 알린다
+    assert len(job["warnings"]) == 1 and f"페이지 마커 {pages + 1}개" in job["warnings"][0], job
     parts = md.split("\n\n---\n\n")
     assert len(parts) == pages
     boxes = json.loads(

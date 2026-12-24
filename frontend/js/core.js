@@ -1518,17 +1518,52 @@ export function progressPhaseText(p, status, queuePosLabel) {
   return (p && PHASE_LABELS[p.phase]) || '처리 중';
 }
 
+// 끝난 작업의 읽지 못한 쪽만 다시 읽는 동안 서버는 status를 queued·running으로 알리면서 이전
+// 결과를 그대로 내준다(rereading). 화면에서는 끝난 작업이다 — 다시 읽기의 상태는 reread로 옮긴다.
+// 이 표시가 없는 서버의 작업은 그대로 둔다.
+export function splitReread(job) {
+  if (!job || job.rereading !== true || !job.result || typeof job.result !== 'object'
+      || !['queued', 'running'].includes(job.status)) return job;
+  const { status, queue_position, progress } = job;
+  return { ...job, status: 'done', reread: { status, queue_position, progress: progress || {} } };
+}
+
+// 다시 읽기 진행 줄에 적을 것. 서버는 다시 읽을 쪽을 하나씩 청크로 센다.
+export function rereadProgress(reread) {
+  const p = reread.progress || {};
+  const queued = reread.status === 'queued';
+  const total = queued ? 0 : Number(p.total_chunks) || 0;
+  const at = Math.min(total, Number(p.chunk) || 0);
+  const text = typeof p.note === 'string' && p.note ? p.note
+    : queued ? `읽지 못한 쪽을 다시 읽으려고 기다리는 중${queuePlace(reread.queue_position)}`
+      : '읽지 못한 쪽을 다시 읽는 중';
+  return {
+    text,
+    count: at ? `${at} / ${total}쪽` : '',
+    percent: at ? ((at - 1) / total) * 100 : null, // at번째 쪽을 읽고 있다. null = 아직 모른다
+  };
+}
+
+// 끝난 작업의 결과가 화면에 그린 것과 달라졌는가. 끝난 결과는 읽지 못한 쪽을 새로 읽었을 때만
+// 바뀌고, 그때 failed_pages가 줄어든다. 필드가 없는 서버는 알 수 없으니 그대로 둔다.
+export function resultChanged(rendered, job) {
+  if (!Array.isArray(rendered?.failed_pages) || !Array.isArray(job?.failed_pages)) return false;
+  return failedPages(rendered).join() !== failedPages(job).join();
+}
+
+const queuePlace = (pos) => (Number.isInteger(pos) && pos >= 1 ? ` · ${pos}번째` : '');
+
 // 잡 상태 라벨 (순수 — frontend/tests/에서 직접 검증). queued 잡에 선택 필드
 // queue_position(1-base, 큐 앞의 queued 잡 수 + 1)이 있으면 '대기중 · N번째'.
 // 필드 부재(구버전 서버·SSE 스냅샷)·비정상 값은 기존 라벨 그대로 — 안전 폴백.
 export function statusLabel(job) {
   const status = (job && job.status) || 'queued';
-  const base = STATUS_LABELS[status] || status;
-  if (status === 'queued') {
-    const pos = job && job.queue_position;
-    if (Number.isInteger(pos) && pos >= 1) return `${base} · ${pos}번째`;
+  const reread = job && job.reread;
+  if (reread) {
+    return reread.status === 'queued' ? `다시 읽기 대기${queuePlace(reread.queue_position)}` : '다시 읽는 중';
   }
-  return base;
+  const base = STATUS_LABELS[status] || status;
+  return status === 'queued' ? base + queuePlace(job && job.queue_position) : base;
 }
 
 /* ── 잡 품질 경고/참고 (순수 — tests/에서 검증) ─────────────────────────────
@@ -1646,6 +1681,7 @@ export function normalizeJobPage(data) {
   const d = data && typeof data === 'object' ? data : {};
   const jobs = Array.isArray(d.jobs)
     ? d.jobs.filter((j) => j && typeof j === 'object' && typeof j.job_id === 'string' && j.job_id)
+      .map(splitReread)
     : [];
   const total = Math.floor(Number(d.total));
   return {

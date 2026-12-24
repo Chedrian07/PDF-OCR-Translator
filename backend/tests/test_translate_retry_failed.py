@@ -17,7 +17,7 @@ from test_translate_engine import koreanize
 _SOURCE = "[번역할 원문]\n"
 _PAGE = (
     "The alpha experiment number {page} describes every step in detail.\n\n"
-    "The beta experiment number {page} reports the measured accuracy values.\n"
+    "The beta experiment number {page} reports the re-measured accuracy values.\n"
 )
 
 
@@ -28,6 +28,8 @@ class _Provider:
         self.sources: list[str] = []
         self.broken: tuple[str, ...] = ()
         self.status = 200
+        self.glossary: str | None = "[]"  # None이면 용어집 판정에 실패한다
+        self.glossary_calls = 0
         self.gate: threading.Event | None = None
         provider = self
 
@@ -52,8 +54,12 @@ class _Provider:
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}/v1"
 
     def answer(self, prompt: str) -> tuple[int, dict]:
-        text = "[]"  # 용어집 판정
-        if _SOURCE in prompt:
+        if _SOURCE not in prompt:
+            self.glossary_calls += 1
+            if self.glossary is None:
+                return 500, {"error": {"message": "injected"}}
+            text = self.glossary
+        else:
             source = prompt.split(_SOURCE, 1)[1]
             self.sources.append(source.strip())
             if self.gate is not None:
@@ -93,7 +99,7 @@ def _alpha(page: int) -> str:
 
 
 def _beta(page: int) -> str:
-    return f"The beta experiment number {page} reports the measured accuracy values."
+    return f"The beta experiment number {page} reports the re-measured accuracy values."
 
 
 @pytest.fixture
@@ -250,6 +256,55 @@ def test_retry_shares_the_rate_limit(client, provider, job_url):
     refused = _translate(client, job_url, retry_failed=True)
     assert refused.status_code == 429 and int(refused.headers["Retry-After"]) >= 1
     assert provider.take() == []
+
+
+_NEW_TERMS = json.dumps([
+    {"src": "alpha experiment", "ko": "알파 실험", "policy": "B"},
+    {"src": "beta experiment", "ko": "베타 실험", "policy": "D"},
+], ensure_ascii=False)
+
+
+def test_retry_after_a_canceled_full_run_still_sends_only_the_failed_unit(client, provider, job_url):
+    """전체 다시 번역은 용어집부터 새로 만든다. 취소되면 읽을 수 있는 번역은 이전 용어집의 것이다."""
+    _first_run(client, job_url, provider, _beta(2))
+    provider.glossary, provider.gate = _NEW_TERMS, threading.Event()
+    assert _translate(client, job_url, force=True).status_code == 202
+    deadline = time.monotonic() + 20
+    while not provider.sources:
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    assert client.post(f"{job_url}/translate/cancel").status_code == 202
+    provider.gate.set()
+    assert _finish(client, job_url)["status"] == "canceled"
+    provider.take()
+    provider.gate = None
+    assert _translate(client, job_url, retry_failed=True).status_code == 202
+    assert _finish(client, job_url)["counts"]["kept_original"] == 0
+    assert provider.take() == [_beta(2)]
+
+
+def test_retry_uses_the_stored_glossary_although_its_judgement_had_failed(client, provider, job_url):
+    """판정을 다시 하면 새 용어가 든 문단의 캐시 키가 모두 바뀌어 번역한 문단까지 다시 보냈다."""
+    folder = client.app.state.store.get(job_url.rsplit("/", 1)[1]).dir / "translations/ko"
+    provider.glossary = None
+    first = _first_run(client, job_url, provider, _beta(2))
+    assert first["counts"]["kept_original"] == 1 and provider.glossary_calls == 1
+    assert any("용어집" in warning for warning in first["warnings"])
+    stored = (folder / "glossary.json").read_bytes()
+
+    provider.glossary = _NEW_TERMS
+    assert _translate(client, job_url, retry_failed=True).status_code == 202
+    second = _finish(client, job_url)
+    assert second["counts"]["kept_original"] == 0 and second["counts"]["translated"] == 1
+    assert provider.take() == [_beta(2)] and provider.glossary_calls == 1
+    assert (folder / "glossary.json").read_bytes() == stored
+    # 용어집이 아직 임시라는 사실은 남아, 전체를 다시 번역할 때 판정한다
+    assert any("용어집" in warning for warning in second["warnings"])
+    assert _translate(client, job_url, force=True).status_code == 202
+    third = _finish(client, job_url)
+    assert provider.glossary_calls == 2 and len(provider.take()) == 6
+    assert "베타 실험" in (folder / "glossary.json").read_text(encoding="utf-8")
+    assert not any("용어집" in warning for warning in third.get("warnings", []))
 
 
 @pytest.mark.parametrize("value", ["yes", 1, None])

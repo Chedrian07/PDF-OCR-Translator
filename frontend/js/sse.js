@@ -10,7 +10,7 @@ import {
   applyProgress, closeDeletedJob, hasLiveContent, refreshJobs, renderJob,
   setStopButton, updateHeaderChip,
 } from './jobs.js';
-import { renderError, renderPartialResult } from './results.js';
+import { renderError, renderPartialResult, renderRetry } from './results.js';
 import { teardownTranslate } from './translate.js';
 import { teardownQa } from './qa.js';
 import { teardownReader } from './reader.js';
@@ -278,6 +278,22 @@ export async function onJobDone(id, data) {
   refreshJobs();
 }
 
+// 종료 이벤트에는 다시 시도할 수 있는지가 없다 — 상세로 확인해 버튼을 붙인다. 읽지 못한 쪽만
+// 다시 읽던 작업은 취소·실패해도 이전 완료 상태로 돌아가므로 그때는 완료 화면을 그린다.
+async function syncEndedJob(id) {
+  const gen = state.openGen;
+  const shown = state.displayedStatus;
+  let job;
+  try {
+    job = await fetchJob(id);
+  } catch (_) {
+    return; // 확인하지 못했다 — 다음 목록 폴링이 버튼을 붙인다
+  }
+  if (state.currentJobId !== id || state.openGen !== gen || state.opening || state.displayedStatus !== shown) return;
+  if (job.status === shown) renderRetry(job);
+  else if (job.status === 'done') renderJob(job);
+}
+
 export function onJobError(id, d) {
   if (state.currentJobId !== id) return;
   if (d && d.deleted) {
@@ -299,6 +315,7 @@ export function onJobError(id, d) {
   el.liveDetails.hidden = !hasLiveContent();
   setStopButton(state.displayedStatus);
   renderError(d && d.message, canceled);
+  renderRetry(null);
   if (canceled) {
     // partial markdown stays available → offer the Markdown/미리보기 tabs
     el.resultSection.hidden = false;
@@ -306,5 +323,6 @@ export function onJobError(id, d) {
   } else {
     el.resultSection.hidden = true;
   }
+  syncEndedJob(id);
   refreshJobs();
 }

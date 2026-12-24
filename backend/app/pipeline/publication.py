@@ -88,6 +88,31 @@ def remember_publication(root: Path, lang: str, previous: dict | None) -> None:
         atomic_json(folder / "published.json", previous)
 
 
+SOURCE_CHANGED = (
+    "원문의 일부 페이지를 다시 읽어 내용이 바뀌었습니다 — 다시 번역하세요 "
+    "(바뀌지 않은 문단은 저장된 번역을 그대로 씁니다)"
+)
+
+
+def withdraw_translations(root: Path) -> None:
+    """The source text changed: no published translation is a translation of it any more.
+
+    Every reader and export follows last_success, so clearing the pointer retires all of them
+    at once. The unit cache stays: a new run sends only the changed paragraphs. Safe to repeat.
+    """
+    for path in sorted((root / "translations").glob("*/state.json")):
+        lang = path.parent.name
+        with commit_lock:
+            state = state_for(root, lang)
+            if not state.get("last_success"):
+                continue
+            # Open tabs may still load the page images of the retired run by its ID.
+            remember_publication(root, lang, last_success(root, lang, state))
+            atomic_json(path, {
+                **state, "status": "error", "error": SOURCE_CHANGED, "last_success": None,
+            })
+
+
 def published_image_dir(root: Path, lang: str, run_id: str) -> Path:
     """A run directory, even one that passed validation, is not proof of publication."""
     folder = run_dir(root, lang, run_id)

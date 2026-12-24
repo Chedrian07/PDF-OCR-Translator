@@ -120,6 +120,22 @@ def test_a_lost_heading_is_reported_with_both_counts(run, tmp_path):
     assert path.read_text(encoding="utf-8") == before
 
 
+def test_update_refuses_markdown_that_lost_its_figures(run, tmp_path):
+    # 그림 파일은 그대로 잘려 나오고 본문의 링크만 사라진다 — 파일 수로는 알 수 없다
+    path, data = _baseline(tmp_path, "en-mixed")
+    before = _rewrite(path, data)
+    damaged = (
+        "import app.engine.postprocess as postprocess;"
+        "page = postprocess._page_markdown;"
+        "postprocess._page_markdown = lambda output, prefix='':"
+        " __import__('re').sub(r'!\\[\\]\\([^)]*\\)\\n*', '', page(output, prefix));"
+    )
+    result = run("en-mixed", "--update", str(path), prelude=damaged)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "en-mixed · figure_links: 하한 2, 실제 0" in result.stdout
+    assert path.read_text(encoding="utf-8") == before
+
+
 def test_update_rewrites_expected_values_and_keeps_the_minimums(run, tmp_path):
     path, data = _baseline(tmp_path, "columns")
     original = json.loads(json.dumps(data))

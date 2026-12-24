@@ -102,6 +102,7 @@ function init() {
   el.livePreview.addEventListener('scroll', onPreviewScroll, { passive: true });
   el.jobBack.addEventListener('click', () => returnToJobList());
   el.jobStop.addEventListener('click', requestCancel);
+  el.jobRereadStop.addEventListener('click', requestCancel);
   el.jobRetry.addEventListener('click', retryJob);
   el.jobRetryPages.addEventListener('click', retryJob);
   el.jobWarningsChip.addEventListener('click', toggleJobWarnings); // 품질 경고 목록 펼침/접기

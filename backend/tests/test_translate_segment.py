@@ -1,11 +1,19 @@
 """세그먼트 — identity 골든·references 스킵·hr 새니타이즈·layout 불변."""
 
+import re
+
+import pytest
+
 from app.translate.segment import (
     apply_layout,
     assemble_markdown,
+    assemble_pages,
+    join_list,
     layout_line_map,
+    layout_line_sources,
     layout_units,
     map_unit_lines,
+    split_list,
     split_markdown,
 )
 
@@ -486,3 +494,84 @@ def test_nested_quote_prefixes_and_reference_links_are_preserved():
         units[0].id: "## 제목", units[1].id: "> 결론.", units[2].id: "안내서[docs] 읽기.",
     })
     assert output == "제목\n---\n\n> > 결론.\n\nRead [the guide][docs].\n"
+
+
+# ── 목록 구조 — 줄 수가 아니라 항목으로 비교한다 ─────────────────────────────
+
+def _assemble_one(source: str, translated: str) -> tuple[str, set[str]]:
+    rejected: set[str] = set()
+    [page] = assemble_pages([source], {"md:0:0": translated}, rejected=rejected)
+    return page, rejected
+
+
+@pytest.mark.parametrize(("source", "translated", "expected"), [
+    # 이어지는 줄을 합친 번역
+    ("- The first item wraps\n  onto a second line.\n- The second item.\n",
+     "- 첫 항목은 두 줄이다.\n- 둘째 항목.", "- 첫 항목은 두 줄이다.\n- 둘째 항목.\n"),
+    # 줄 수는 같지만 다른 자리에서 나뉜 번역 — 표시가 엉뚱한 줄에 붙지 않는다
+    ("- The first item wraps\n  onto a second line.\n- The second item.\n",
+     "- 첫 항목.\n- 둘째 항목은\n  두 줄이다.", "- 첫 항목.\n- 둘째 항목은\n  두 줄이다.\n"),
+    # 중첩과 번호는 원문 표시를 따른다
+    ("3. Outer item\n   - Inner item that\n     wraps\n4. Next item\n",
+     "1. 바깥 항목\n  * 안쪽 항목\n2. 다음 항목", "3. 바깥 항목\n   - 안쪽 항목\n4. 다음 항목\n"),
+    # 항목 사이에 모델이 넣은 빈 줄
+    ("- One item\n- Two items\n", "- 항목 하나\n\n- 항목 둘", "- 항목 하나\n- 항목 둘\n"),
+    # 여러 줄 인용문을 한 줄로
+    ("> A quoted sentence that\n> wraps twice\n> in the source.\n", "> 인용문 한 줄.", "> 인용문 한 줄.\n"),
+    ("> A quoted sentence that\n> wraps.\n", "인용문 한 줄.", "> 인용문 한 줄.\n"),
+    # 표시 없이 줄 수만 맞는 번역은 전처럼 표시를 되살린다
+    ("- One item\n- Two items\n", "항목 하나\n항목 둘", "- 항목 하나\n- 항목 둘\n"),
+])
+def test_이어지는_줄을_합쳐도_항목이_맞으면_번역을_쓴다(source, translated, expected):
+    assert _assemble_one(source, translated) == (expected, set())
+
+
+@pytest.mark.parametrize(("source", "translated"), [
+    ("- One\n- Two\n- Three\n", "- 하나\n- 둘과 셋"),
+    ("- One\n- Two\n", "- 하나\n- 둘\n- 셋"),
+    ("1. One\n\n   More text.\n2. Two\n", "1. 하나 더 많은 글.\n2. 둘"),
+    ("> First paragraph.\n>\n> Second paragraph.\n", "> 한 문단."),
+])
+def test_항목이나_문단이_달라진_번역은_원문을_둔다(source, translated):
+    assert _assemble_one(source, translated) == (source, {"md:0:0"})
+
+
+def test_목록은_최상위_항목_경계에서_나눈다():
+    source = "- One\n  - Inner\n- Two\n  wraps\n\n- Three"
+    left, right = split_list(source)
+    assert (left, right) == ("- One\n  - Inner", "- Two\n  wraps\n\n- Three")
+    assert split_list("- One\n  - Inner") is None
+    assert split_list("A paragraph.\n\n- One\n- Two") is None
+    assert join_list("- One\n", "- 하나\n", "- 둘") == "- 하나\n\n- 둘"
+
+
+# ── 홀로 있는 CR ─────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("source", [
+    "First paragraph.\n\nx\ry\n\nLast paragraph.",
+    "x\ry\n\nline one\nline two",
+    "Alpha.\n\na\rb\rc\rd\n\n- item one\n- item two\n- item three\n",
+])
+def test_홀로_있는_CR이_있어도_모든_블록이_제자리에_번역된다(source):
+    units = split_markdown(source, SEP)
+    assert [u.src.rstrip("\n") for u in units] == [
+        block.rstrip("\n") for block in source.replace("\r", "\n").split("\n\n")
+    ]
+    [page] = assemble_pages([source], {
+        u.id: "\n".join(("- 번역" if ln.startswith("- ") else "번역") for ln in u.src.rstrip("\n").split("\n"))
+        for u in units
+    })
+    assert not re.search(r"[A-Za-z]", page)
+    assert page.count("\n") == source.replace("\r", "\n").count("\n")
+
+
+def test_CRLF_문서는_바이트까지_그대로다():
+    source = "First paragraph.\r\n\r\nSecond one.\r\n"
+    units = split_markdown(source, SEP)
+    assert assemble_markdown(source, SEP, {u.id: u.src for u in units}) == source
+
+
+def test_layout_블록의_CR도_md_줄과_같은_기준으로_읽는다():
+    pages = [{"page": 1, "blocks": [{"type": "text", "content": "x line\ry line"}]}]
+    assert [u.src for u in layout_units(pages)] == ["x line\ny line"]
+    assert layout_line_sources(pages, multiline=True) == {"x line\ny line"}

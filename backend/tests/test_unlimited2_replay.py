@@ -39,8 +39,8 @@ def run(tmp_path, korean_font):
     def run(documents, *args, prelude=""):
         env = {**os.environ, "PYTHONPATH": str(SCRIPTS), "TMPDIR": str(tmp_path),
                "PDF_EXPORT_FONT": korean_font,
-               # 셸에 남은 번역 설정이 결과를 바꾸지 않아야 한다
-               "TRANSLATE_CONTEXT": "2", "OPENAI_MODEL": "something-else"}
+               # 셸에 남은 설정이 결과를 바꾸지 않아야 한다 — 이 상한이 남으면 업로드부터 실패한다
+               "PDF_PAGE_TIMEOUT_S": "0.001"}
         return subprocess.run(
             [sys.executable, "-c", _PATHS + prelude + _RUN, documents, *args],
             env=env, cwd=tmp_path, capture_output=True, text=True, timeout=300,
@@ -93,6 +93,27 @@ def test_check_names_document_field_expected_and_got(run, tmp_path):
     assert path.read_text(encoding="utf-8") == before  # 확인은 기준을 고치지 않는다
 
 
+def test_a_changed_value_alone_fails_the_check(run, tmp_path):
+    path, data = _baseline(tmp_path, "columns")
+    data["expected"]["columns"]["source_md"] = "0" * 64
+    _rewrite(path, data)
+    result = run("columns", "--check", str(path))
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "columns · source_md: 기대 " in result.stdout
+    assert "품질 하한에 못 미칩니다" not in result.stdout
+
+
+def test_a_score_below_its_minimum_alone_fails_the_check(run, tmp_path):
+    # 회귀 뒤에 해시만 손으로 고쳐 넣은 기준 — 값은 모두 같고 하한만 어긋난다
+    path, data = _baseline(tmp_path, "columns")
+    data["minimums"]["columns"]["min_reading_order_landmarks_found"] = 17
+    _rewrite(path, data)
+    result = run("columns", "--check", str(path))
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "columns · reading_order_landmarks_found: 하한 17, 실제 16" in result.stdout
+    assert "재생 결과가 기준과 다릅니다" not in result.stdout
+
+
 def test_a_document_that_cannot_be_replayed_is_reported_not_raised(run, tmp_path):
     path, _ = _baseline(tmp_path, "columns")
     result = run("columns,no-such-document", "--check", str(path))
@@ -139,7 +160,52 @@ def test_a_lost_pdf_page_is_reported_with_both_counts(run, tmp_path):
         assert f"en-mixed · {view}(원본 쪽수와 다름): 기대 2, 실제 1" in result.stdout
     assert path.read_text(encoding="utf-8") == before
     result = run("en-mixed", "--check", str(path), prelude=damaged)
-    assert "en-mixed · single: 기대 2, 실제 1" in result.stdout, result.stdout + result.stderr
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "en-mixed · single: 기대 2, 실제 1" in result.stdout
+
+
+def test_a_lost_page_image_is_reported_with_both_counts(run, tmp_path):
+    path, data = _baseline(tmp_path, "en-mixed")
+    before = _rewrite(path, data)
+    damaged = "from app.pipeline import artifacts; artifacts.display_failures = lambda pages: {1};"
+    result = run("en-mixed", "--update", str(path), prelude=damaged)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "en-mixed · pages(원본 쪽수와 다름): 기대 2, 실제 1" in result.stdout
+    assert path.read_text(encoding="utf-8") == before
+
+
+_SWAP_FIGURES = """
+from app.pipeline.merge import IncrementalMerger
+move = IncrementalMerger._move_chunk_files
+def swapped(self, *args, **kwargs):
+    move(self, *args, **kwargs)
+    first, second = (self.images_dir / f"p000{n}_0.jpg" for n in (1, 2))
+    kept = first.read_bytes()
+    first.write_bytes(second.read_bytes())
+    second.write_bytes(kept)
+    if SWAP_BOXES:
+        boxes = self.figure_boxes
+        boxes[first.name], boxes[second.name] = boxes[second.name], boxes[first.name]
+        self._write_boxes()
+IncrementalMerger._move_chunk_files = swapped
+"""
+
+
+@pytest.mark.parametrize(("swap_boxes", "message"), [
+    (True, "en-mixed · figure_mean_iou: 하한 0.98, 실제 0."),
+    (False, "en-mixed · figures(원본 쪽의 상자 위치와 다른 그림): 기대 2, 실제 0"),
+])
+def test_figures_published_under_another_page_are_reported(run, tmp_path, swap_boxes, message):
+    # 파일 수·링크 이름·Markdown은 그대로다 — 병합이 내놓은 상자와 픽셀을 봐야 안다
+    path, data = _baseline(tmp_path, "en-mixed")
+    before = _rewrite(path, data)
+    for mode in ("--check", "--update"):
+        result = run("en-mixed", mode, str(path),
+                     prelude=f"\nSWAP_BOXES = {swap_boxes}{_SWAP_FIGURES}")
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert message in result.stdout
+        assert "en-mixed · source_md" not in result.stdout
+        assert path.read_text(encoding="utf-8") == before
 
 
 def test_update_refuses_markdown_that_lost_its_figures(run, tmp_path):
@@ -205,10 +271,14 @@ def test_minimums_fail_on_any_loss(replay):
     assert replay.shortfalls({}, {"doc": good}) == ["doc · 품질 하한이 기준 파일에 없습니다"]
 
 
-def test_missing_korean_font_is_named(replay, monkeypatch):
-    from app.pipeline.pdf_export import fonts
-
-    monkeypatch.setattr(fonts, "_resolve_font", lambda *args, **kwargs: (None, "korea"))
-    with pytest.raises(SystemExit) as stop:
-        replay.require_korean_font("")
-    assert "fonts-noto-cjk" in str(stop.value) and "PDF_EXPORT_FONT" in str(stop.value)
+def test_missing_korean_font_is_named(run, tmp_path):
+    path, _ = _baseline(tmp_path, "columns")
+    # 기계에 깔린 글꼴과 무관하게 — 후보를 모두 못 찾은 상태
+    missing = (
+        "from app.pipeline.pdf_export import fonts;"
+        "fonts._resolve_font = lambda *args, **kwargs: (None, 'korea');"
+    )
+    result = run("columns", "--check", str(path), prelude=missing)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "fonts-noto-cjk" in result.stderr and "PDF_EXPORT_FONT" in result.stderr
+    assert "Traceback" not in result.stderr

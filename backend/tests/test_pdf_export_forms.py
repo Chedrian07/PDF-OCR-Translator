@@ -961,3 +961,38 @@ def test_scanned_label_on_a_rotated_page_stays_before_its_rule(tmp_path, rotatio
     shown = (fitz.Rect(label["bbox"]) * exported[0].rotation_matrix).normalize()
     assert label["text"].strip() == "도시:"
     assert 59 <= shown.x0 and shown.x1 <= 89 and 180 < shown.y0 and shown.y1 < 210
+
+
+@pytest.mark.parametrize("words, rules, fields, text, translated", [
+    # 상자보다 큰 'I'는 칸의 테두리가 아니다
+    ([(72, "I"), (107, "II")], [], [(60, 193, 66, 199), (95, 193, 101, 199)],
+     "☐ I ☐ II", "☐ 일 ☐ 이"),
+    ([(60, "SSN:"), (125, "-"), (160, "-")], [(90, 120), (133, 155), (168, 205)],
+     [(90, 187, 120, 203), (133, 187, 155, 203), (168, 187, 205, 203)],
+     "SSN: ___-__-____", "번호: ___-__-____"),
+    ([(60, "Date:"), (125, ".")], [(95, 120), (133, 155)],
+     [(95, 187, 120, 203), (133, 187, 155, 203)], "Date: __ . __", "날짜: __ . __"),
+])
+def test_scanned_marks_that_look_like_rules_between_fields_are_text(
+    tmp_path, words, rules, fields, text, translated,
+):
+    drawn = fitz.open()
+    page = drawn.new_page()
+    for x, word in words:
+        page.insert_text((x, 200), word, fontsize=11)
+    for x0, x1 in rules:
+        page.draw_line((x0, 202), (x1, 202), width=1)
+    for field in () if rules else fields:
+        page.draw_rect(field, width=0.7)
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_image(page.rect, pixmap=drawn[0].get_pixmap(dpi=150, colorspace=fitz.csGRAY))
+    kind = fitz.PDF_WIDGET_TYPE_TEXT if rules else fitz.PDF_WIDGET_TYPE_CHECKBOX
+    for index, field in enumerate(fields):
+        _field(page, f"f{index}", field, kind)
+    result, exported = _build(tmp_path, _reopened(doc), [
+        ("text", (59, 189, fields[-1][2] + 60, 204), text, translated),
+    ])
+
+    assert (result.replaced, result.kept_reasons) == (0, {"form_field": 1}), result.report()
+    assert not _korean_spans(exported[0])

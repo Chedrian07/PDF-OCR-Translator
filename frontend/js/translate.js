@@ -64,20 +64,18 @@ export function resetTranslateUI() {
 // health 갱신·429 해제가 요청 중 잠금을 풀지 않도록 모든 비활성 사유를 함께 적용한다.
 export function applyTranslateAvailability() {
   const btn = el.translateBtn;
-  if (state.translateAvailable === false) {
-    btn.title = '번역 프로바이더가 설정되지 않았습니다 (.env 설정 후 재시작)';
-    btn.dataset.unavailable = '1';
-  } else {
-    btn.title = '영어 문장을 한국어로 번역합니다. 코드와 수식은 원문을 유지합니다.';
-    delete btn.dataset.unavailable;
-  }
-  btn.disabled = state.translateAvailable === false || state.translateRequestPending
+  const blocked = state.translateAvailable === false ? '번역 프로바이더가 설정되지 않았습니다 (.env 설정 후 재시작)'
+    : state.reread ? '읽지 못한 쪽을 다시 읽는 중입니다. 끝난 뒤에 번역할 수 있습니다.' : '';
+  btn.title = blocked || '영어 문장을 한국어로 번역합니다. 코드와 수식은 원문을 유지합니다.';
+  if (state.translateAvailable === false) btn.dataset.unavailable = '1';
+  else delete btn.dataset.unavailable;
+  btn.disabled = !!blocked || state.translateRequestPending
     || state.translateState === 'running' || retryLockRemaining('translateRetryAt') > 0;
   el.readerTranslateBtn.disabled = btn.disabled;
   for (const node of retranslateButtons()) {
     node.disabled = btn.disabled;
     if (node.dataset.idleTitle === undefined) node.dataset.idleTitle = node.title || '';
-    node.title = state.translateAvailable === false ? btn.title : node.dataset.idleTitle;
+    node.title = blocked || node.dataset.idleTitle;
   }
   applyReaderTranslateCta(); // health 갱신도 리더 CTA 노출에 반영
 }
@@ -419,7 +417,7 @@ function showStartedProgress(trigger) {
 async function requestTranslation(mode) {
   const id = state.currentJobId;
   if (state.opening || state.currentWorkflow === 'markdown_zip' || !id || state.displayedStatus !== 'done' || state.translateRequestPending
-      || state.translateState === 'running' || state.translateAvailable === false) return;
+      || state.translateState === 'running' || state.translateAvailable === false || state.reread) return;
   const gen = state.translateGen;
   const waiting = retryLockRemaining('translateRetryAt');
   if (waiting) { // 직전 429의 대기 시간이 남아 있다 — 요청을 보내지 않는다
@@ -621,11 +619,16 @@ function finishRetranslation(id, payload, previous) {
   refreshTranslateSummary(id);
   const kept = state.translateSummary ? state.translateSummary.kept : 0;
   showToast(kept ? `다시 번역했습니다. 원문으로 남은 문단이 ${kept}곳 있습니다.` : '다시 번역했습니다.', kept ? 'warn' : '');
-  clearReaderAlignmentRetryLanguage(id, 'ko');
-  state.readerPages.ko = null;
-  state.readerOutline.ko = null;
-  state.readerAlignments.ko = new Map();
+  forgetReaderText('ko');
   if (state.currentLang === 'ko') reloadLanguageView();
+}
+
+// 리더가 받아 둔 한 언어의 본문·목차·좌표를 버린다 — 다음에 그릴 때 새로 받는다.
+export function forgetReaderText(key) {
+  clearReaderAlignmentRetryLanguage(state.currentJobId, key);
+  state.readerPages[key] = null;
+  state.readerOutline[key] = null;
+  state.readerAlignments[key] = new Map();
 }
 
 export async function onTranslateError(id, d) {
@@ -704,8 +707,8 @@ export function setLang(lang) {
   reloadLanguageView();
 }
 
-// 지금 언어의 결과 화면을 비우고 활성 탭부터 다시 받는다 (언어 전환·새 번역본 공개).
-function reloadLanguageView() {
+// 지금 언어의 결과 화면을 비우고 활성 탭부터 다시 받는다 (언어 전환·새 번역본·다시 읽은 쪽 공개).
+export function reloadLanguageView() {
   resetViewRequests();
   state.readerActiveBlock = '';
   state.readerOutlineSignature = '';

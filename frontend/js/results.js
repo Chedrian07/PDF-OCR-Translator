@@ -1,5 +1,6 @@
 import {
-  clampReaderPage, docLayoutIsFigureOnly, failedPages, failedPagesText, jobRetryLabel,
+  clampReaderPage, docLayoutIsFigureOnly, failedPages, failedPagesText, hasConvertedPage,
+  jobRetryLabel, langFetchVerdict,
 } from './core.js';
 import { captureView, currentView } from './document.js';
 import { el, state } from './state.js';
@@ -123,10 +124,10 @@ async function loadKeptResult(job) {
   });
   if (!isCurrent()) return;
   if (text == null) {
-    kept.status = status >= 400 && status < 500 ? 'none' : 'failed';
+    kept.status = langFetchVerdict(status) === 'missing' ? 'none' : 'failed';
     return;
   }
-  if (!text.trim()) {
+  if (!hasConvertedPage(text)) {
     kept.status = 'none';
     return;
   }

@@ -1,8 +1,10 @@
 import {
   clampReaderPage, docLayoutIsFigureOnly, failedPages, failedPagesText, jobRetryLabel,
 } from './core.js';
+import { captureView, currentView } from './document.js';
 import { el, state } from './state.js';
 import { h, setDownload } from './ui.js';
+import { POLL_TIMEOUT_MS, fetchTextWithBusyRetry } from './api.js';
 import { applyDownloadLangs, initTranslateForJob, resetTranslateUI } from './translate.js';
 import { initQaForJob, showQaPlaceholder } from './qa.js';
 import { applyPdfExport, restoreReaderPosition } from './reader.js';
@@ -94,8 +96,49 @@ export function renderResult(job) {
   }
 }
 
-// Canceled job: no result object, but partial markdown endpoints still work.
-export function renderPartialResult(job) {
+// 실패로 끝난 작업에 남은 페이지가 있으면 취소한 작업처럼 부분 결과를 보인다. 작업 정보에는
+// 남은 페이지가 있는지가 없어 본문을 받아 보고 정한다 — 실패 화면에 들어올 때 한 번만 부른다.
+export function showKeptResult(job) {
+  state.keptResult = { status: 'loading', tries: 0 };
+  return loadKeptResult(job);
+}
+
+const KEPT_RESULT_TRIES = 3;
+
+// 목록 폴링마다 불린다 — 본문을 받지 못했을 때만 다시 묻는다.
+export function retryKeptResult(job) {
+  const kept = state.keptResult;
+  if (kept && kept.status === 'failed' && kept.tries < KEPT_RESULT_TRIES) loadKeptResult(job);
+}
+
+async function loadKeptResult(job) {
+  const kept = state.keptResult;
+  const view = captureView();
+  kept.status = 'loading';
+  kept.tries += 1;
+  const isCurrent = () => currentView(view) && state.keptResult === kept
+    && state.displayedStatus === 'error';
+  const { status, text } = await fetchTextWithBusyRetry(`/api/jobs/${job.job_id}/markdown`, {
+    accept: 'text/markdown', timeoutMs: POLL_TIMEOUT_MS, isCurrent, signal: view.signal,
+  });
+  if (!isCurrent()) return;
+  if (text == null) {
+    kept.status = status >= 400 && status < 500 ? 'none' : 'failed';
+    return;
+  }
+  if (!text.trim()) {
+    kept.status = 'none';
+    return;
+  }
+  kept.status = 'shown';
+  renderPartialResult({ ...job, status: 'error' }, text);
+  el.resultSection.hidden = false;
+  renderErrorHint(false, !el.jobRetry.hidden);
+}
+
+// 취소·실패한 작업: result 객체는 없지만 부분 결과 엔드포인트는 그대로 쓸 수 있다.
+// markdown을 주면(이미 받은 본문) Markdown 탭이 다시 받지 않는다.
+export function renderPartialResult(job, markdown = null) {
   const id = job.job_id;
   const base = baseName(job.filename);
   applyWorkflowResult(job);
@@ -108,15 +151,16 @@ export function renderPartialResult(job) {
   setDownload(el.dlZip, null); // archive returns 409 for unfinished jobs
   setDownload(el.dlDoc, `/api/jobs/${id}/document.html`, `${base}.partial.html`); // 부분 문서도 유효
 
-  renderThumbGrid(el.layoutsGrid, [], '취소된 작업에는 레이아웃 이미지가 제공되지 않습니다.');
-  renderThumbGrid(el.pagesGrid, [], '취소된 작업에는 원본 페이지 목록이 제공되지 않습니다.');
+  const which = job.status === 'error' ? '실패한' : '취소된';
+  renderThumbGrid(el.layoutsGrid, [], `${which} 작업에는 레이아웃 이미지가 제공되지 않습니다.`);
+  renderThumbGrid(el.pagesGrid, [], `${which} 작업에는 원본 페이지 목록이 제공되지 않습니다.`);
 
   state.previewLoaded = false;
-  state.markdownLoaded = false;
+  state.markdownLoaded = markdown != null;
   state.docLayoutLoaded = false;
   el.previewBody.innerHTML = '';
   el.doclayoutBody.innerHTML = '';
-  el.mdCode.textContent = '';
+  el.mdCode.textContent = markdown ?? '';
 
   activateTab('markdown');
 }
@@ -163,8 +207,10 @@ export function renderRetry(job) {
 
 // 목록 폴링마다 불린다 — 오류 상자는 role=alert라 같은 글을 다시 넣으면 또 읽힌다.
 function renderErrorHint(canceled, retryable) {
+  const kept = !canceled && state.keptResult?.status === 'shown';
   const text = [
     canceled && '중단 시점까지의 부분 결과를 아래 Markdown 탭에서 확인할 수 있습니다.',
+    kept && '실패하기 전까지 변환한 부분 결과를 아래 Markdown 탭에서 확인할 수 있습니다.',
     retryable && '이미 읽은 페이지가 남아 있으면 그다음부터 이어서 처리합니다.',
     !canceled && !retryable && '다시 시도하려면 왼쪽에서 PDF를 다시 업로드해 주세요.',
   ].filter(Boolean).join(' ');

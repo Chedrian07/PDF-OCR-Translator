@@ -199,9 +199,13 @@ def test_block_with_several_check_boxes_is_kept_when_labels_cannot_be_told_apart
 def test_labels_of_several_check_boxes_stay_at_their_boxes(
     tmp_path, rows, bbox, source, translated, expected,
 ):
-    result, exported = _build(
-        tmp_path, _options(rows), [("text", bbox, source, translated)],
-    )
+    doc = _options(rows)
+    boxes = [
+        (box, y - 10, box + 12, y + 2) for y, items in rows
+        for box, _x, _text in items if box is not None
+    ]
+    before = [_pixels(doc[0], box) for box in boxes]
+    result, exported = _build(tmp_path, doc, [("text", bbox, source, translated)])
 
     # 줄 단위 조판은 놓은 라벨마다 센다
     assert (result.replaced, result.kept, result.warnings) == (len(expected), 0, [])
@@ -211,6 +215,7 @@ def test_labels_of_several_check_boxes_stay_at_their_boxes(
     assert spans.keys() == expected.keys()
     for label, origin in expected.items():
         assert spans[label] == pytest.approx(origin, abs=1), label
+    assert [_pixels(exported[0], box) for box in boxes] == before
 
 
 def test_label_too_long_for_the_space_before_its_box_is_not_printed_over_the_box(tmp_path):

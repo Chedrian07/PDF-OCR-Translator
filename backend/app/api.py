@@ -564,6 +564,7 @@ def _record_translate_interruption(st, job, lang: str, run_id: str) -> bool:
 def _run_translate_thread(
     st, job, lang: str, cfg: TranslateConfig,
     cancel: threading.Event, force: bool, page_separator: str, run_id: str,
+    retry_failed: bool = False,
 ) -> None:
     """번역 워커 스레드 본문. 진행/완료/오류를 브로커 채널로 중계하고 레지스트리를 정리한다.
     state.json은 run_translation(엔진)이 직접 기록한다 — 엔진 밖에서 난 실패로 'running'이
@@ -586,7 +587,7 @@ def _run_translate_thread(
             page_separator=page_separator,
             progress=_progress,
             cancel=cancel,
-            force=force,
+            force=force, retry_failed=retry_failed,
             client=client, run_id=run_id,
         )
         if getattr(result, "status", None) == "canceled":
@@ -2695,7 +2696,7 @@ def _start_translation(request: Request, job, body: TranslateRequest) -> JSONRes
         cancel = threading.Event()
         thread = threading.Thread(
             target=_run_translate_thread,
-            args=(st, job, lang, cfg, cancel, force, separator, run_id),
+            args=(st, job, lang, cfg, cancel, force, separator, run_id, body.retry_failed and not force),
             name=f"translate-{job_id}-{lang}", daemon=True,
         )
         st.translate_tasks[(job_id, lang)] = {"thread": thread, "cancel": cancel, "run_id": run_id}

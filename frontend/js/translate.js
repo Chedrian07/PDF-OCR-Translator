@@ -1,7 +1,7 @@
 import { resetViewRequests } from './document.js';
-import { syncDownloads } from './downloads.js';
+import { renderPdfReport, syncDownloads } from './downloads.js';
 import {
-  rateLimitNotice, ssePromoteDelay, translateErrorText, translateKeptSummary, translateUiStateFor, translateWarnings,
+  rateLimitNotice, readableTranslation, ssePromoteDelay, translateErrorText, translateKeptSummary, translateUiStateFor, translateWarnings,
   withLangUrl,
 } from './core.js';
 import { el, state } from './state.js';
@@ -21,7 +21,8 @@ import { loadDocLayout, loadMarkdown, loadPreview } from './tabs.js';
  *   none/error/canceled → [한국어 번역] 버튼 (error/canceled는 재시도 의미).
  *                         error면 실패 사유 칩을 버튼 옆(결과 툴바·전체 화면 뷰어)에 남긴다
  *   running             → 진행바 + 취소(✕), EventSource 재접속 (뷰어 툴바에도 진행바)
- *   done                → [원문 | 한국어] 세그먼트 토글
+ *   done                → [원문 | 한국어] 세그먼트 토글 + 다시 번역(미번역 문단만 / 전체)
+ *   running(재번역)     → 진행바와 함께 이전 번역의 토글·내려받기를 그대로 둔다(lastSuccess)
  * 라이브 변환 뷰(result-section이 hidden)에는 렌더되지 않는다 — done일 때만 init.
  * ================================================================================ */
 
@@ -49,6 +50,7 @@ export function resetTranslateUI() {
   setViewerProgressHidden(true);
   el.langToggle.hidden = true;
   el.viewerLangToggle.hidden = true;
+  hideRetranslateConfirm();
   renderTranslateError(null); // 이전 잡의 실패 사유가 새 잡에 새지 않게
   setLangSegActive('orig');
   setResultLangAttr();
@@ -72,7 +74,62 @@ export function applyTranslateAvailability() {
   btn.disabled = state.translateAvailable === false || state.translateRequestPending
     || state.translateState === 'running' || retryLockRemaining('translateRetryAt') > 0;
   el.readerTranslateBtn.disabled = btn.disabled;
+  for (const node of retranslateButtons()) {
+    node.disabled = btn.disabled;
+    if (node.dataset.idleTitle === undefined) node.dataset.idleTitle = node.title || '';
+    node.title = state.translateAvailable === false ? btn.title : node.dataset.idleTitle;
+  }
   applyReaderTranslateCta(); // health 갱신도 리더 CTA 노출에 반영
+}
+
+// 끝난 번역을 다시 돌리는 버튼들 — 시작 버튼과 같은 잠금(요청 중·429·공급자 없음)을 받는다.
+function retranslateButtons() {
+  return [
+    el.translateRetryFailed, el.viewerTranslateRetryFailed, el.translateAgain, el.translateConfirmStart,
+  ].filter(Boolean);
+}
+
+// 번역이 끝난 문서에서만 보인다. 원문으로 남은 곳이 없으면 [전체 다시 번역]만 남는다.
+function applyRetranslateControls() {
+  const done = state.translateState === 'done';
+  const kept = done && state.translateSummary ? state.translateSummary.kept : 0;
+  for (const node of [el.translateRetryFailed, el.viewerTranslateRetryFailed]) {
+    if (!node) continue;
+    node.hidden = !kept;
+    node.textContent = kept ? `미번역 ${kept}곳 다시 번역` : '';
+  }
+  if (el.translateAgain) el.translateAgain.hidden = !done;
+  if (!done) hideRetranslateConfirm();
+}
+
+function hideRetranslateConfirm() {
+  if (el.translateConfirm) el.translateConfirm.hidden = true;
+  if (el.translateAgain) el.translateAgain.setAttribute('aria-expanded', 'false');
+}
+
+// [전체 다시 번역] — 유료 API면 비용이 다시 드는 동작이라 무엇을 보내는지 먼저 알린다.
+export function openRetranslateConfirm() {
+  if (!el.translateConfirm.hidden) { closeRetranslateConfirm(); return; }
+  const total = state.translateSummary ? state.translateSummary.total : 0;
+  el.translateConfirmText.textContent = `이미 번역된 문단까지 ${total ? `${total}개를 ` : ''}모두 번역 API로 다시 보냅니다. `
+    + '유료 API라면 비용이 다시 발생할 수 있습니다. 끝날 때까지 지금 번역을 계속 볼 수 있습니다.';
+  el.translateConfirm.hidden = false;
+  el.translateAgain.setAttribute('aria-expanded', 'true');
+  el.translateConfirmCancel.focus();
+}
+
+export function closeRetranslateConfirm() {
+  hideRetranslateConfirm();
+  el.translateAgain.focus();
+}
+
+export function confirmRetranslate() {
+  return requestTranslation({ force: true });
+}
+
+// [미번역 N곳 다시 번역] — 번역된 문단은 서버 캐시를 그대로 쓰고 원문으로 남은 문단만 보낸다.
+export function retryFailedTranslation() {
+  return requestTranslation({ force: false, retry_failed: true });
 }
 
 // 번역 결과 요약 칩 — 원문 그대로 남은 문단 수와 사유를 결과 툴바·뷰어 양쪽에 노출.
@@ -90,6 +147,7 @@ export function renderTranslateSummary(data) {
     node.classList.toggle('is-warn', summary.tone === 'warn');
   }
   renderTranslateWarnings(translateWarnings(data));
+  applyRetranslateControls();
 }
 
 // 번역 참고 사항 목록 — 없으면(필드 부재 포함) 숨긴다. 펼침 상태는 사용자가 정한다.
@@ -115,6 +173,18 @@ export async function refreshTranslateSummary(id) {
   if (state.currentJobId !== id || state.translateGen !== gen || state.translateState !== 'done') return;
   if (st?.needs_repair) { showTranslateFailure(st); return; }
   renderTranslateSummary(st);
+}
+
+// 마지막 시도가 실패·취소됐거나 아직 도는 중이면 state에는 이전 성공본의 집계가 없다.
+// 화면에 남아 있는 번역본의 리포트에서 읽는다 — 새로고침 뒤에도 미번역 수가 보이게.
+async function refreshPublishedSummary(id) {
+  const shown = state.lastSuccess;
+  let report;
+  try { report = await apiGet(`/api/jobs/${id}/translate/report?lang=ko`, { timeoutMs: POLL_TIMEOUT_MS }); }
+  catch (_) { return; } // 부가 정보 — 없으면 요약 없이 둔다
+  if (state.currentJobId !== id || !shown || state.lastSuccess !== shown
+      || (shown.run_id && report.run_id !== shown.run_id)) return;
+  renderTranslateSummary(report);
 }
 
 // 직전 번역 실패 사유 칩 — 결과 툴바와 전체 화면 뷰어 양쪽. 종전에는 3.6초 토스트 뒤 버튼만
@@ -144,6 +214,7 @@ export function showTranslateButton() {
   setViewerProgressHidden(true);
   el.langToggle.hidden = true;
   el.viewerLangToggle.hidden = true;
+  applyRetranslateControls();
   el.translateBtn.disabled = false;
   el.readerTranslateBtn.disabled = false; // 리더 CTA도 같은 시작 경로 — 함께 복원
   applyTranslateAvailability(); // 프로바이더 미설정이면 비활성 + 안내 title (CTA 노출도 갱신)
@@ -155,20 +226,29 @@ export function showTranslateProgress(current, total) {
   el.translateProgress.hidden = false;
   setViewerProgressHidden(false);
   renderTranslateError(null); // 다시 시도 중 — 직전 실패 사유는 내린다
-  el.langToggle.hidden = true;
-  el.viewerLangToggle.hidden = true;
+  const readable = readableTranslation(state) === 'done'; // 다시 번역하는 중 — 이전 번역을 계속 보인다
+  el.langToggle.hidden = !readable;
+  el.viewerLangToggle.hidden = !readable;
+  applyRetranslateControls();
   el.translateCancel.disabled = false;
   updateTranslateProgress(current, total);
   applyReaderTranslateCta(); // 번역 중에는 리더 CTA 숨김
 }
 export function showLangToggle() {
+  // 취소 버튼에 있던 포커스가 진행 표시와 함께 사라지지 않게 언어 토글로 넘긴다.
+  if (typeof document !== 'undefined' && document.activeElement
+      && document.activeElement === el.translateCancel) {
+    el.langToggle.hidden = false;
+    (state.currentLang === 'ko' ? el.langKo : el.langOrig).focus();
+  }
   el.translateBtn.hidden = true;
   el.translateProgress.hidden = true;
   setViewerProgressHidden(true);
   renderTranslateError(null);
   el.langToggle.hidden = false;
   el.viewerLangToggle.hidden = false;
-  applyReaderTranslateCta(); // 번역 완료 — 리더 CTA 숨김
+  applyRetranslateControls();
+  applyTranslateAvailability(); // 다시 번역 버튼의 잠금·안내 (리더 CTA 숨김 포함)
 }
 
 export function updateTranslateProgress(current, total) {
@@ -245,16 +325,35 @@ function showNoTargets(data) {
   applyPdfExport();
 }
 
-function restoreLastSuccess(data) {
+// 서버가 아직 내줄 수 있는 이전 성공본. 손상됐거나(needs_repair) 번역 대상이 없던 판이면 null.
+function usableSuccess(data) {
   const previous = data?.last_success;
   if (data?.needs_repair || !previous || previous.no_targets
-      || !(previous.legacy === true || (typeof previous.run_id === 'string' && previous.run_id))) return false;
+      || !(previous.legacy === true || (typeof previous.run_id === 'string' && previous.run_id))) return null;
+  return previous;
+}
+
+// 방금 끝난(또는 이미 끝나 있던) 번역본. 실행 번호가 없는 옛 잡은 legacy로 적는다.
+function finishedSuccess(data) {
+  return usableSuccess(data) || (data?.run_id ? { run_id: data.run_id } : { legacy: true, run_id: null });
+}
+
+// 실패·취소한 시도 뒤에 이전 성공본을 다시 보인다. 상태를 조회하지 못했으면(last_success 필드
+// 자체가 없음) 지금까지 읽고 있던 번역본을 그대로 믿는다.
+function restoreLastSuccess(data, messageFromEvent) {
+  const previous = usableSuccess(data)
+    || (data?.last_success === undefined && !data?.needs_repair ? state.lastSuccess : null);
+  if (!previous) return false;
   state.lastSuccess = previous;
   state.translateState = 'done';
-  state.translationRunId = previous.run_id;
+  state.translationRunId = previous.run_id || null;
   showLangToggle();
   applyPdfExport();
-  if (data?.error || data?.message) renderTranslateError(data.error || data.message);
+  if (data?.status !== 'canceled') {
+    const message = data?.error || data?.message || messageFromEvent;
+    if (message) renderTranslateError(message);
+  }
+  if (!state.translateSummary) refreshPublishedSummary(state.currentJobId);
   return true;
 }
 
@@ -270,7 +369,7 @@ export async function initTranslateForJob() {
   if (state.currentJobId !== id || state.translateGen !== gen) return;
   const status = st?.status === 'done' && st.needs_repair ? 'error' : st?.status || 'none';
   state.translationRunId = st?.run_id || null;
-  state.lastSuccess = st?.needs_repair ? null : st?.last_success || null;
+  state.lastSuccess = status === 'done' && !st.no_targets ? finishedSuccess(st) : usableSuccess(st);
   if (status === 'done' && st.no_targets) { showNoTargets(st); return; }
   if (['error', 'canceled'].includes(status) && restoreLastSuccess(st)) return;
   state.translateState = status;
@@ -278,6 +377,7 @@ export async function initTranslateForJob() {
   if (ui === 'progress') {
     showTranslateProgress(st && st.current, st && st.total);
     connectTranslateEvents(id); // 진행 중이던 번역에 재접속
+    if (state.lastSuccess) refreshPublishedSummary(id);
   } else if (ui === 'toggle') {
     showLangToggle(); // 이미 번역 완료 → 토글만 노출(원문 기본, 사용자가 선택)
     renderTranslateSummary(st); // state에 병합된 사유별 집계를 그대로 요약
@@ -287,11 +387,30 @@ export async function initTranslateForJob() {
     if (status === 'error') renderTranslateError((st && st.error) || '');
   }
   applyPdfExport(); // 이미 번역된 잡을 열면 이 시점에 대조 PDF 버튼이 나타난다
-  if (state.viewerOpen && state.viewerIntent.lang === 'ko' && status === 'done') setLang('ko');
+  if (state.viewerOpen && state.viewerIntent.lang === 'ko' && readableTranslation(state) === 'done') setLang('ko');
 }
 
 // [한국어 번역] / 리더 [한국어로 읽기] 클릭 → 번역 시작 (공용 경로).
-export async function startTranslate() {
+export function startTranslate() {
+  return requestTranslation({ force: false });
+}
+
+// 번역을 시작한 버튼(키보드 포커스). 요청 중 비활성·숨김이 되면 브라우저가 포커스를 body로
+// 보내므로, 보내기 전에 기억해 두고 이어받을 곳을 정한다.
+function focusedTrigger() {
+  const active = typeof document !== 'undefined' ? document.activeElement : null;
+  return active && [el.translateBtn, el.translateConfirmCancel, ...retranslateButtons()].includes(active)
+    ? active : null;
+}
+
+function showStartedProgress(trigger) {
+  showTranslateProgress(0, 0);
+  if (!trigger) return;
+  const target = trigger === el.viewerTranslateRetryFailed ? el.readerPagePane : el.translateCancel;
+  if (target) target.focus({ preventScroll: true });
+}
+
+async function requestTranslation(mode) {
   const id = state.currentJobId;
   if (state.opening || state.currentWorkflow === 'markdown_zip' || !id || state.displayedStatus !== 'done' || state.translateRequestPending
       || state.translateState === 'running' || state.translateAvailable === false) return;
@@ -301,7 +420,10 @@ export async function startTranslate() {
     showToast(`요청이 많습니다 — ${waiting}초 후 다시 시도해 주세요.`, 'warn');
     return;
   }
+  const trigger = focusedTrigger();
   state.translateRequestPending = true;
+  // 지금 읽을 수 있는 번역본만 이어서 보인다 — 손상돼 다시 만드는 판을 되살리지 않는다.
+  const previous = state.translateState === 'done' ? state.lastSuccess : null;
   applyTranslateAvailability();
   let res = null;
   let data = null;
@@ -309,7 +431,7 @@ export async function startTranslate() {
     res = await fetch(`/api/jobs/${id}/translate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify({ lang: 'ko', force: false }), signal: requestSignal(POLL_TIMEOUT_MS),
+      body: JSON.stringify({ lang: 'ko', ...mode }), signal: requestSignal(POLL_TIMEOUT_MS),
     });
     const text = await res.text();
     data = text ? safeParse(text) : null;
@@ -318,8 +440,9 @@ export async function startTranslate() {
     state.translateRequestPending = false;
     applyTranslateAvailability();
     showToast('번역 요청 접수 여부를 확인하고 있습니다.', 'warn');
+    state.lastSuccess = previous;
     state.translateState = 'running';
-    showTranslateProgress(0, 0);
+    showStartedProgress(trigger);
     startTranslatePolling(id);
     return;
   }
@@ -328,13 +451,14 @@ export async function startTranslate() {
 
   if (!res.ok) {
     applyTranslateAvailability();
+    if (trigger && !trigger.disabled) trigger.focus({ preventScroll: true });
     const detail = (data && typeof data.detail === 'string') ? data.detail : null;
     if (res.status === 429) {
       // 레이트리밋/동시 번역 상한 — Retry-After만큼 안내하고 버튼을 잠근다
       const notice = rateLimitNotice(res.headers.get('Retry-After'), detail);
       showToast(notice.message, 'warn');
       lockRetry('translateRetryAt', 'translateRetryTimer', notice.seconds,
-        [el.translateBtn, el.readerTranslateBtn], applyTranslateAvailability);
+        [el.translateBtn, el.readerTranslateBtn, ...retranslateButtons()], applyTranslateAvailability);
     } else if (res.status === 503) showToast(detail || '번역 프로바이더가 설정되지 않았습니다.', 'error');
     else if (res.status === 409) showToast(detail || '아직 완료되지 않은 작업은 번역할 수 없습니다.', 'warn');
     else if (res.status === 400) showToast(detail || '지원하지 않는 번역 언어입니다.', 'error');
@@ -343,17 +467,17 @@ export async function startTranslate() {
   }
 
   // 202/200 — 이미 번역돼 있으면(done) 바로 토글, 아니면 진행 UI + 구독.
+  state.lastSuccess = previous;
   state.translateState = 'running';
   if (!data || !['done', 'running'].includes(data.status) || (data.job_id && data.job_id !== id)) {
     // POST may already have been accepted. Recheck status without resubmission.
-    showTranslateProgress(0, 0);
+    showStartedProgress(trigger);
     startTranslatePolling(id);
     return;
   }
   state.translationRunId = data.run_id || null;
-  state.lastSuccess = data.last_success || null;
   if (data.status === 'done') { onTranslateDone(id, data); return; }
-  showTranslateProgress(0, 0);
+  showStartedProgress(trigger);
   connectTranslateEvents(id);
 }
 
@@ -426,6 +550,7 @@ export function startTranslatePolling(id) {
       if (state.currentJobId === id && state.translateGen === gen && error.status === 404) {
         teardownTranslate();
         state.translateState = 'none';
+        state.lastSuccess = null;
         showTranslateButton();
       }
       return;
@@ -461,13 +586,40 @@ export function onTranslateDone(id, payload) {
   }
   teardownTranslate();
   if (payload?.no_targets) { showNoTargets(payload); return; }
+  const previous = state.lastSuccess; // 다시 번역한 경우에만 있다
   state.translateState = 'done';
+  state.lastSuccess = finishedSuccess(payload);
   showLangToggle();
+  if (previous) {
+    finishRetranslation(id, payload, previous);
+    return;
+  }
   applyPdfExport(); // 번역이 끝나는 즉시 원문·한국어 대조 PDF 내보내기 노출
   // done 이벤트의 counts(원문 유지 개수)를 즉시 보여 주고, 사유별 집계는 이어서 채운다.
   renderTranslateSummary(payload);
   refreshTranslateSummary(id);
   setLang('ko'); // 완료 직후 자동으로 한국어 뷰로 전환
+}
+
+// 다시 번역이 끝났다. 보던 언어는 바꾸지 않고, 새 판이면 브라우저에 남은 옛 한국어만 버린다.
+function finishRetranslation(id, payload, previous) {
+  applyPdfExport();
+  if ((payload?.run_id || null) === (previous.run_id || null)) {
+    // 보낼 문단이 없었거나 요청이 접수되지 않았다 — 서버의 번역본은 그대로다.
+    refreshTranslateSummary(id);
+    showToast('새로 번역한 문단이 없어 기존 번역을 유지합니다.', 'warn');
+    return;
+  }
+  renderPdfReport(null); // 옛 번역으로 만든 PDF의 리포트
+  renderTranslateSummary(payload);
+  refreshTranslateSummary(id);
+  const kept = state.translateSummary ? state.translateSummary.kept : 0;
+  showToast(kept ? `다시 번역했습니다. 원문으로 남은 문단이 ${kept}곳 있습니다.` : '다시 번역했습니다.', kept ? 'warn' : '');
+  clearReaderAlignmentRetryLanguage(id, 'ko');
+  state.readerPages.ko = null;
+  state.readerOutline.ko = null;
+  state.readerAlignments.ko = new Map();
+  if (state.currentLang === 'ko') reloadLanguageView();
 }
 
 export async function onTranslateError(id, d) {
@@ -492,8 +644,10 @@ export async function onTranslateError(id, d) {
 function showTranslateFailure(st, messageFromEvent) {
   teardownTranslate();
   const canceled = st.status === 'canceled';
-  if (restoreLastSuccess(st)) {
-    showToast('이전 번역 결과를 유지합니다.', 'warn');
+  const reason = st.error || messageFromEvent || '';
+  if (restoreLastSuccess(st, messageFromEvent)) {
+    if (canceled) showToast('번역이 취소되었습니다. 이전 번역을 유지합니다.', 'warn');
+    else showToast(`번역에 실패해 이전 번역을 유지합니다 — ${translateErrorText(reason).text}`, 'error');
     return;
   }
   state.lastSuccess = null;
@@ -505,9 +659,8 @@ function showTranslateFailure(st, messageFromEvent) {
     showToast('번역이 취소되었습니다.', 'warn');
     return;
   }
-  const message = st.error || messageFromEvent || '';
-  renderTranslateError(message); // 토스트가 사라져도 버튼 옆에 남는다
-  showToast(`번역 실패 — ${translateErrorText(message).text}`, 'error');
+  renderTranslateError(reason); // 토스트가 사라져도 버튼 옆에 남는다
+  showToast(`번역 실패 — ${translateErrorText(reason).text}`, 'error');
 }
 
 // 취소(✕) — 요청만 보내고, UI 확정은 error(canceled) 이벤트/폴링에 맡긴다.
@@ -539,10 +692,16 @@ export function setLang(lang) {
     return;
   }
   clearReaderAlignmentRetryLanguage(state.currentJobId, state.currentLang);
-  resetViewRequests();
   state.currentLang = next;
-  state.readerActiveBlock = '';
   setResultLangAttr();
+  reloadLanguageView();
+}
+
+// 지금 언어의 결과 화면을 비우고 활성 탭부터 다시 받는다 (언어 전환·새 번역본 공개).
+function reloadLanguageView() {
+  resetViewRequests();
+  state.readerActiveBlock = '';
+  state.readerOutlineSignature = '';
   state.previewLoaded = false;
   state.markdownLoaded = false;
   state.docLayoutLoaded = false;

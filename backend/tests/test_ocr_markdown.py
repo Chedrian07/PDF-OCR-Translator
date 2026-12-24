@@ -156,6 +156,16 @@ def test_rule_line_block_cannot_become_a_page_break(tmp_path):
     assert "above\n\n***\n\nbelow" in merged
 
 
+def test_extra_model_page_is_markdown_too(tmp_path):
+    """모델이 페이지를 하나 더 쪼개 내도 라벨·좌표가 본문에 남지 않는다."""
+    raw = "<PAGE>" + block("text", "one") + "<PAGE>" + block("title<LEVEL2>", "Two") + block("text", "x")
+    out = tmp_path / "chunk"
+    markdown = save_results_multi(raw, [Image.new("RGB", (300, 400), "white")], str(out))
+    merger = IncrementalMerger(tmp_path / "job", SEP)
+    merger.add_chunk(ChunkResult(out, 1, 1, markdown))
+    assert merger.finalize() == "one\n\n## Two\n\nx\n"
+
+
 def recorded_chunks() -> list[Path]:
     return sorted(RECORDED.glob("*/candidate/**/raw_pages.json"))
 

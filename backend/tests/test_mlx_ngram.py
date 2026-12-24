@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 
 from app.native_ops import banned_ngram_tokens_py as reference
-from app.vendor.unlimited_ocr_mlx import mlx_status
+from mlx_support import mlx_status
 
 _OK, _WHY = mlx_status()
 if not _OK:

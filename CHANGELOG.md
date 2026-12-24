@@ -2,136 +2,144 @@
 
 ## Unreleased
 
-Performance figures below were measured on an Apple M4 Max on a quiet machine on 2026-10-02, with nothing else running but the desktop (see `docs/OCR_BENCHMARK.md`).
+Upgrading from 0.1.0? Follow [0.1.0에서 업그레이드](README.md#010에서-업그레이드) in the README (written in Korean): stop every old service, back up the job volume, check `.env`, then start the new one.
+
+### Breaking changes
+
+- The only OCR model is `baidu/Unlimited-OCR-2` at a pinned revision, on CPU, Metal, MLX and CUDA. The first start downloads it into the new volume `hf-cache-v2`. The old volumes `hf-cache`, `ovis-hf-cache`, `paddle-hf-cache` and `paddle-x-cache` are no longer used and stay on disk until you remove them by hand.
+- The textlayer, OvisOCR2 and PaddleOCR-VL engines are gone, with the Compose services `ocr-ovis`, `ovisocr2`, `ocr-paddle` and `paddleocr-vl`, their profiles and the ports 8002 and 8003. Starting the new services does not stop the old containers, so stop everything from the old checkout first, without `-v`.
+- CUDA runs through SGLang: `ocr-cuda` is now only the web backend and the model runs in the service `unlimited-ocr2`, which has its own image. The first build and start take much longer than before.
+- Under Docker, Compose passes only `OCR_ENGINE`, `MODEL_ID` and `MODEL_REVISION` of the old model settings to the containers, and these three stop the start unless they are empty or name `unlimited2`, `baidu/Unlimited-OCR-2` and the pinned revision. `OCR_ENGINE=unlimited`, `textlayer`, `ovisocr2` and `paddleocr_vl` are all rejected.
+- Native runs (`make dev`) also stop on `OCR_FAST_DECODE`, `OCR_DECODE_BLOCK`, `OCR_CUDA_GRAPHS`, `OCR_MOE_FUSED`, `OCR_MOE_FAST`, `OCR_SDPA`, `OCR_NGRAM_HOST`, `OCR_LANGUAGES`, `NATIVE_TEXT_THRESHOLD`, `OCR_REMOTE_PAGE_CONCURRENCY`, `OCR_SIDECAR_RETRIES` and any `OVIS_*` or `PADDLEOCR_*` key. Containers never receive these keys.
+- A second backend on the same data directory refuses to start. A 0.1.0 backend does not know this lock: one that is still running is not refused, and the new server records its running job as interrupted.
+- Requests that change something (upload, translate, retry, cancel, delete, Q&A) are refused with 403 when another website sends them through the user's browser. Behind a plain-HTTP reverse proxy that changes `Host` or drops its port, pass the original value (`proxy_set_header Host $http_host;`) or set `TRUSTED_ORIGINS`.
+- Upload limits are on by default: 60 uploads per minute per client (429), 100 waiting jobs (503) and at least 1024 MB of free disk space (507). Change them with `UPLOAD_RATE_LIMIT_PER_MIN`, `MAX_QUEUED_JOBS` and `MIN_FREE_DISK_MB`; 0 switches a limit off.
+- Uploads with pages over the complexity limits are rejected with 400, and more than 4 uploads being checked at once get 503 with `Retry-After`.
+- Local runs default to `OCR_DEVICE=auto`: MLX on Apple Silicon, otherwise CUDA if torch sees a GPU, torch MPS or CPU. Set `OCR_DEVICE=cpu` for the old behaviour. Compose services keep their pinned devices.
+- Local runs read `.env` only from the working directory or the repository root; a `.env` in the directory above the repository is no longer read. Values are parsed like Compose (an unquoted value ends at ` #`, which starts a comment).
+- Out-of-range numeric settings fail at startup instead of being clamped.
+- Rename `REASONING_EFFORT` in `.env` to `TRANSLATE_REASONING` (translation) or `LLM_REASONING_EFFORT` (Q&A); the old key was never read.
+- Translation streams by default in chat mode; set `TRANSLATE_STREAM=0` for gateways that cannot stream.
+- With `TRANSLATE_API_MODE=auto`, local servers are asked for streaming chat completions first; remote servers keep the previous order. Cached translations stay valid.
+- A translation job fails when a whole wave of units times out with no success; for slow non-streaming endpoints raise `TRANSLATE_TIMEOUT_S` or lower `TRANSLATE_CONCURRENCY`.
+- Jobs translated with `TRANSLATE_EXTRA_BODY`, or with `TRANSLATE_REASONING` behind `*.api.openai.com` or `*.localhost`, `*.lan`, `*.home.arpa` and `*.internal` hosts, re-translate once. An internal gateway that forwards to OpenAI must set `TRANSLATE_REASONING_STYLE` explicitly.
+- Export failures return 409 instead of 500.
+- Layouts with only image blocks (jobs of older engines) count as no layout: coordinate routes return 404 and `/pdf` returns 409.
+- After upgrading, every cached export PDF and `archive.zip` is rebuilt once, and layout fonts are re-measured once.
+- `PDF_EXPORT_MAX_CONCURRENT=1` disables export prewarming. Behind a proxy that is not on loopback, set `TRUSTED_PROXY_IPS`.
+- `POST /render-preview` accepts at most 96 KiB per request (before: 256 KiB).
+- The automatic API pages `/docs` and `/redoc` are turned off: they load scripts from a CDN that the Content Security Policy blocks, so they only showed a blank page. The schema stays at `/openapi.json`.
+- The per-job `MAX_LENGTH` budget warning is replaced by a single INFO note at startup.
 
 ### Apple Silicon / MLX
 
-- New in-process MLX OCR engine for Apple Silicon (`OCR_DEVICE=mlx`), the default on Macs through `OCR_DEVICE=auto`. It ports the Unlimited-OCR model code from mlx-vlm 0.7.4 without depending on mlx-vlm or torch, and reads the same pinned weights. About 3.8 s per page on 8-page chunks (a whole 25-page job takes 96 s, 3.85 s per page), versus 34 s per page on the previous torch MPS default, with the same text-layer recall.
-- Optional 8-bit decoder quantization with `OCR_MLX_QUANT_BITS=8` (about 2.6 s per page, same recall).
+- New in-process MLX OCR engine for Apple Silicon (`OCR_DEVICE=mlx`), the default on Macs through `OCR_DEVICE=auto`. It reads the same Unlimited-OCR-2 weights as the torch engine and does not depend on mlx-vlm or torch. Optional 8-bit decoder quantization with `OCR_MLX_QUANT_BITS=8`. MLX does not yet re-read a looping page in regions.
 - `make setup-mlx` installs the MLX engine, the torch MPS fallback and the C++ module together; `make setup-metal` now does the same, and `make dev-metal` runs the torch MPS fallback.
-- Faster, leaner torch MPS fallback: fused MoE decode, host-side ring slots and a fixed-size n-gram window take an 8-page chunk from 34 to 9.1 s per page, and Objective-C autorelease pools stop memory from growing over long sessions.
+- The torch MPS fallback no longer grows in memory over long sessions.
 - The device badge shows MLX with the chip name.
 
 ### OCR pipeline
 
-- `OCR_DEVICE=auto` picks MLX, then CUDA, then torch MPS, then CPU, and logs the choice; Compose services keep their pinned devices.
-- Loading the pinned model no longer contacts huggingface.co when the snapshot is already in the cache (the torch path used to probe missing optional files and the MLX path the revision API on every load), so offline and air-gapped hosts start without network timeouts. Branch or tag revisions still check the Hub.
-- A chunk that hits `MAX_LENGTH` keeps its completed leading pages and reprocesses only from the truncated page. With a text layer, the kept pages are first checked against the source, so a page the model split or skipped before the cut is not lost; scans still trust the model's page markers. Failed multi-page chunks are recovered page by page (single page, then PDF text layer, then placeholder) instead of becoming placeholders, after the failed attempt's memory is released.
-- Cancelling during page-by-page recovery or a fidelity retry stops cleanly; a partially generated page is merged with a warning instead of looking complete.
+- Markdown output, the HTML view and the ZIP now have real headings (at the level the model reports) and a blank line between paragraphs. This applies to new conversions; older jobs keep their old `result.md`.
+- Document text that looks like a special token, such as `<|im_start|>` or `<|endoftext|>`, no longer disappears from the Markdown, the layout and the reader. Block names and coordinates no longer leak into the text when the model splits a page further.
+- Loading the pinned model no longer contacts huggingface.co when the snapshot is already in the cache, so offline and air-gapped hosts start without network timeouts.
+- A chunk that stops at `MAX_LENGTH` or in a repetition loop keeps the pages finished before the stop, checked against the PDF text layer where there is one, and reads only the rest again.
+- A failed chunk is read again page by page. A page that loops is also read in regions on CPU, Metal and CUDA (up to 4 minutes per page on CUDA, 15 minutes on CPU and Metal); lines that stay unreadable are inserted as the original image, with a warning or a note. A page that still fails stays marked as failed and is no longer filled from the PDF text layer.
+- A region that comes back empty is read once more and otherwise inserted as the original image with a warning, instead of being dropped silently. Text without a block header is kept, and a printed `<BLOCK>` or an endless block header is no longer reported as a lost model server.
+- A restart of the CUDA model service during a job no longer turns the remaining pages into placeholders. The job waits and resends the interrupted request. It ends with an error, keeping the finished pages, if the service does not return within `OCR_SIDECAR_MODEL_WAIT_S` or goes down on three pages in a row.
+- Jobs uploaded during the first model start stay queued until the model is ready, and jobs queued behind an unavailable service share one wait limit. Errors from the model service (out of memory, rejected request) now appear in the log and in the job.
+- A full or unwritable disk ends the conversion with a clear message and keeps the finished pages instead of turning the remaining pages into failures.
+- Pages whose text was shifted to a neighbouring page are moved back after a check against the source, and only the skipped page is read again.
+- Scanned pages that came back empty or with many text lines missing are read once more, and a warning names the pages that stay incomplete. An invisible OCR layer of poor quality no longer causes needless rereads or false warnings, and one notice names the image-only pages that could not be compared.
+- The fidelity check compares letters and digits only and retries lost pages first; after three rereads that brought nothing it reads only completely lost pages again. Pages it skipped are listed with their numbers and scores.
+- Merging realigns skipped or split model pages to the right physical page and isolates a page whose layout cannot be parsed.
+- Figures after a malformed image box or a padded image label point at the right crop file.
+- A debugging overlay image that cannot be written no longer discards the recognised text.
+- Cancelling during page-by-page recovery or a fidelity retry stops cleanly.
 - Job messages are split into `warnings` (real quality loss) and `notices` (informational). The viewer reports a degraded result only for warnings. Jobs record `started_at` and `finished_at`.
-- The fidelity gate compares letters and digits only, skips untrustworthy text layers and the deterministic textlayer engine, retries lost pages first and stops after three unaccepted retries.
-- The textlayer engine reads in content-stream order with column detection and merges fragments, so two-column papers no longer interleave. Text-layer recovery pages render as paragraphs and get translated.
-- Merging realigns skipped or split model pages to the right physical page and isolates a page whose layout cannot be parsed. Chunks whose page markers already match are no longer realigned or flagged.
-- Figures after a malformed image box (a string, empty list, `None` or malformed flat list) or a padded image label point at the right crop file in both the torch and MLX engines, and the layout view numbers crops the same way.
-- On Macs without MLX, `OCR_DEVICE=auto` (torch MPS) keeps the `PYTORCH_ENABLE_MPS_FALLBACK` safety net: the default is set before torch is first imported, and the metal engine warns when that is too late.
-- The textlayer engine keeps wrapped-cell tables and figure grids in row order.
-- Queued jobs survive a restart in their original queue order (even when uploaded in the same second), and each job keeps the page separator it was built with.
-- Sidecars escape literal `[[FIGURE:` text, recover pages truncated at OvisOCR2's output limit from the text layer (or keep them with a warning), retry transient model-load failures with backoff, and restart their container when the inference engine dies. Health and job wait notes show load retries and restarts. A page that keeps killing the inference engine is re-sent at most once after the restart (no extra runner retry), restarts that recover are recorded as notices instead of warnings, OvisOCR2 jobs with `OCR_REMOTE_PAGE_CONCURRENCY` > 1 no longer get false page-marker warnings, rejected OvisOCR2 figure tags can no longer forge figure placeholders, and truncated pages that could not be checked name the real reason.
-- When a multi-page sidecar chunk fails, page-by-page recovery reuses the pages that already finished and does not resend a page that timed out.
+- Queued jobs survive a restart in their original queue order, and each job keeps the page separator it was built with.
 
 ### Translation
 
-- Chat requests stream by default (`TRANSLATE_STREAM`). Cancelling stops generation on the server, and `TRANSLATE_TIMEOUT_S` now bounds the gap between tokens.
-- `TRANSLATE_REASONING=off` works on local servers: `TRANSLATE_REASONING_STYLE=auto` sends `chat_template_kwargs` to loopback and private hosts. New `TRANSLATE_EXTRA_BODY` and `TRANSLATE_MAX_RESPONSE_MB` settings.
-- Truncated, empty and timed-out responses are never used or cached; the unit stays in the original language with a recorded reason. Stricter output checks catch repetition loops, labels turned into sentences, dropped numbers, canned outputs repeated across units and the source copied verbatim inside Korean filler text (`echo`), and old cache entries are re-checked.
-- Markdown and layout translations are matched per unit, so partially covered paragraphs no longer keep English lines, with far fewer LLM calls.
-- A paragraph that follows a list on the same page stays a separate paragraph in the translated Markdown (`result.ko.md`, the Korean preview and the reader's flow view); it used to be pulled into the last list item. Translations made before this release keep the old structure until they are translated again.
-- Responses API requests send `store: false`.
-- The response size cap is enforced while reading, including length-less HTTP/1.0 streams (mlx_lm.server), declared `Content-Length` on streams and compressed bodies; long stream lines parse in linear time.
-- A translation endpoint that stops responding fails the job after a wave of timed-out units instead of finishing hours later with English text.
-- Dollar signs a model wraps around a formula (`$〈y, x〉$`), or puts on one side of it, are dropped before the formula is restored, so they no longer show up in the translation and the translated PDF. Translations cached before this fix are cleaned the same way when they are reused.
-- More leftovers of small local models are cleaned before a translation is used: dollar signs around variables or numbers when the source text has none (`$x$` and `$0.5$` become `x` and `0.5`; TeX such as `$x_{i}$` becomes inline math), a formula typed again in TeX next to the original one (`b ≥ 0 b ≥ 0`), stray `>` or `"` after a restored formula (`x(i:j) >`), and a Markdown heading mark the source title did not have (`## 2 예비 연구` in the reader outline and the HTML export). Cached translations get the same cleanup when they are reused.
-- When a Markdown paragraph fails to translate, the translated Markdown (`result.ko.md`, the Korean preview and the archive) now uses the layout translation for the lines it covers instead of keeping the whole paragraph in English (on a 25-page paper, pages 1, 6, 12 and 20 were entirely English there while the PDF and the reader showed Korean). Paragraphs that combine single-line blocks with multi-line blocks (title, author blocks and abstract on page 1) are now matched to the layout translation as well, which saves their separate translation.
-- Streamed translations stop a runaway output early: once the answer is twice as long as the prompt, a repetition loop or an answer over four times the prompt ends the request and closes the connection, instead of generating to `max_tokens` (small local models spent most of their time on such loops). The length limit only applies once the answer is separated from the model's thinking (after `</think>`, or with reasoning sent in its own field), so thinking models served without reasoning separation are not cut off mid-thought.
-- Transient mid-stream provider errors (OpenRouter-style error events) are retried like HTTP 5xx, and streamed requests reuse keep-alive connections.
-- A truncation retry that exceeds the response cap is treated as a truncated unit, not a failed job.
-- `TRANSLATE_REASONING_STYLE=auto` recognises regional OpenAI hosts (`eu.api.openai.com`) and Podman, LAN and `.internal` host names.
-- Connection errors no longer show the base URL or its query string, including in server log tracebacks, and `TRANSLATE_EXTRA_BODY` values are no longer written to `state.json`. When an upstream error body echoes the configured API key or a base URL query value, that value is replaced with `<redacted>` in the error shown by `/translate/state`.
-- The last translation's warnings appear under the result as "번역 참고 사항".
-- The "참고문헌 규칙 불일치" warning only appears when the translated Markdown and the PDF really treat a reference line differently; Unlimited-OCR papers no longer get it on every translation.
+- A finished translation can be run again: only the paragraphs that kept the source text (`retry_failed`), or the whole document after a cost confirmation (`force`). The earlier translation stays readable while it runs and after a failure or cancel. `retry_failed` answers 409 when the translation settings have changed since that translation.
+- A provider rate limit (429) no longer fails a translation: the requests of the job pause together and resume, `Retry-After` is followed up to 3 minutes, and the job gives up only after about 3 minutes without an accepted request. An exhausted quota or a longer wait ends it at once with a message. A single text that alone keeps getting 429 keeps its source text.
+- Every temporary 5xx answer is retried, including 520 to 529, and so are provider error events in the middle of a stream.
+- Chat requests stream by default (`TRANSLATE_STREAM`). Cancelling closes the connection, also while the server has not answered yet, and `TRANSLATE_TIMEOUT_S` bounds the gap between tokens. Runaway output is cut off early.
+- `TRANSLATE_REASONING=off` works on local servers (`TRANSLATE_REASONING_STYLE=auto` sends `chat_template_kwargs` to loopback and private hosts). New settings `TRANSLATE_EXTRA_BODY` and `TRANSLATE_MAX_RESPONSE_MB`.
+- Truncated, empty and timed-out answers are never used or cached; the unit stays in the original language with a recorded reason. Stricter output checks catch repetition loops, dropped numbers, canned answers repeated across units and the source copied into Korean filler text, and old cache entries are checked again.
+- Changed numbers are detected: a table with changed numbers is retried and finally kept in the source language, and prose gets a warning with the pages.
+- A model that cannot write Korean stops the run early with an error that names it, and an earlier translation stays available.
+- A translation endpoint that stops responding fails the job instead of finishing hours later with English text.
+- Markdown and layout translations are matched per unit, so partly covered paragraphs no longer keep English lines, with far fewer model calls. When a Markdown paragraph fails, the layout translation fills the lines it covers.
+- Lists and quotes whose wrapped lines were joined keep their translation; long ones are retried in parts. A paragraph after a list stays a separate paragraph.
+- Dates or numbers that open a list item or quote, comparison signs (`p>0.05`), punctuation after a URL, DOI or e-mail address, and documents with lone carriage returns are no longer damaged.
+- Leftovers of small local models (dollar signs around formulas or numbers, a formula typed twice, stray `>` or `"`, invented heading marks) are cleaned, also from cached translations.
+- Retrying a translation no longer stops with a model error when usable translations are already cached, and documents with only references or addresses no longer end with that error.
+- Responses API requests send `store: false`, and the response size cap is enforced while reading.
+- Connection errors no longer show the base URL or its query string, `TRANSLATE_EXTRA_BODY` values are no longer written to `state.json`, and a key echoed by the provider is replaced with `<redacted>`.
+- The warnings of the last translation appear under the result, `report.json` records requests, retries and tokens, and the "참고문헌 규칙 불일치" warning only appears when there is a real difference.
 - README guide for local MLX translation servers (oMLX, LM Studio, mlx_lm.server) with a sample `.env`.
 
 ### Page Q&A
 
 - New `local-openai` provider for loopback OpenAI-compatible servers (`LLM_LOCAL_OPENAI_BASE_URL`, `LLM_LOCAL_OPENAI_MODEL`, `LLM_LOCAL_OPENAI_MODELS`, `LLM_LOCAL_OPENAI_API_KEY`).
-- `local-openai` answers cut off at the token limit are reported as an error instead of being shown as complete.
-- Answers are shown with their Markdown and math rendered (bold text, lists, formulas) instead of raw `**` and TeX source. The API adds `answer_html`, made by the same safe renderer as the document view; `answer` is unchanged.
-- The question tab starts on a provider that is actually available (for example `local-openai` when no OpenAI key is set) instead of the unconfigured server default, and Thinking starts off for local providers (Ollama, `local-openai`), whose thinking models otherwise spent the whole answer budget thinking. A choice you made yourself is kept: a provider picked automatically is not saved, and a local provider (yours or the server default) that is briefly unreachable is never swapped for a remote one, so page text does not leave the machine unasked.
+- Answers are shown with their Markdown and math rendered (the API adds `answer_html`), and `local-openai` answers cut off at the token limit are reported as errors.
+- The question tab starts on a provider that is actually available, Thinking starts off for local providers, and a local provider that is briefly unreachable is never swapped for a remote one.
+- Questions and answers stay with their document for the browser session (nothing is stored on the server), and each answer can be copied or saved as a note.
 
 ### PDF export
 
-- On scanned and image pages, translations are drawn over a cover in the page's background colour instead of over the original pixels.
-- Redaction removes a band per text line, so neighbouring lines survive. Rotated pages, list bullets, emphasis, LaTeX fractions, roots and accents, and HTML-like text such as `p < 0.05` are flattened correctly, and copied spaces are no longer non-breaking.
-- `GET /api/jobs/{id}/pdf/report` returns the build report; after a download the UI lists preserved-block reasons and per-page warnings. The report also counts preserved blocks per page (`kept_pages`) and lists every page with a warning (`warning_pages`), beyond the 50-warning sample, and `verify_e2e` uses them to tell explained from silent translation loss.
-- Builds run in separate worker processes, truly in parallel, without slowing OCR (a 25-page paper with Korean-length test translations builds in about 8 s; MLX decoding stays at about 290 tok/s meanwhile). Export failures return 409 with a reason instead of 500, and caches are validated by a build stamp.
-- Scanned tables are translated from a pixel grid: only the changed cells' text is covered, rules and untouched cells stay intact, and a table whose columns cannot be located is kept with a warning.
-- Rotated pages lay out multi-line translations in screen orientation.
-- Translated PDF builds are about a third faster (the 25-page paper with length-preserving test translations: 40 s → 26 s; build times by condition are in `docs/OCR_BENCHMARK.md`): layout trials run on a blank page with the same geometry instead of rescanning the source page's fonts on every attempt. The output is unchanged.
-- List items left untranslated (the unit kept its original text) keep their original typesetting instead of being redrawn as plain text with stray fraction bars.
-- Inline math rules (fraction bars, root overlines) inside a translated paragraph are removed with its text and no longer block its space, so translations are not shrunk below readable size and no stray bars remain (a 25-page paper went from seven shrink/no-fit warnings to one).
-- Inner-product brackets (`\langle`, `\rangle`) are drawn as ⟨ ⟩ (〈 〉 on fonts without them) instead of the words `langle`/`rangle`, and a symbol command right before `\boldsymbol{…}` or `\frac{…}{…}` no longer fuses with it (`langley`, `cdotx`).
-- Every piece of a large TeX delimiter (stacked `|`/`‖` bars) is removed with its paragraph, so no stray bars overlap the translation.
-- A short symbol that sticks out of its line and only grazes the OCR box (a radical `√`, a tall bracket, an accent) is removed with the paragraph it touches when that paragraph is translated, instead of staying on top of the translation.
-- The translated PDF no longer carries the upload's active content: open-actions and other automatic actions, document JavaScript, XFA forms, attachments, and links that run scripts, launch programs, submit forms or open other files are removed. Internal links, URI links and the outline stay.
-- Links over translated text (citations, section and figure references, URLs, e-mail addresses) are kept. Redaction used to remove them, so a translated 25-page paper kept only 17 of its 167 links. The original link is put back after the text is replaced and moved onto the same citation number or URL in the translation when that text appears there unambiguously (135 of the 147 removed links in that paper); otherwise it stays where it was.
-- Text blocks on scanned pages are sized from the original text instead of the translation, so paragraphs set in one size in the scan come out in one size (a scanned page used to mix 8.8 to 13.3 pt body text).
-- Scan covers leave overlapping figures and kept blocks intact; tiled and margined scans and searchable scans with the text layer under the image are recognised; narrow multi-line scan columns are no longer kept as vertical text; lines set in fonts with degenerate metrics are removed.
+- Text on coloured page backgrounds, in callouts, in bordered boxes and in dark table headers is translated in place and keeps the colour and transparency of the source text; black or white is used where that colour would be unreadable.
+- On scanned and image pages, translations are drawn over a cover in the page's background colour instead of over the original pixels. Text blocks are sized from the original, and scans stored as hundreds of image strips are handled like other scans.
+- Ruled tables are translated cell by cell, also in scans tilted up to about 3 degrees; rules and unchanged cells stay intact. A table whose layout cannot be trusted or whose pixels cannot be covered is kept, with a warning.
+- Translations no longer overlap filled form fields: field values stay as they are, the labels next to them are translated, and the fields remain usable. Lines that cannot be split between their fields or check boxes keep the source text.
+- Text drawn as outlines and pages with a `UserUnit` scale are kept in the source language and reported, and the report names characters that the font cannot draw.
+- Redaction removes a band per text line, so neighbouring lines survive; rotated pages, bullets, emphasis, formulas, large brackets and symbols such as ⟨ ⟩ come out correctly, and no stray formula bars remain.
+- Links over translated text are kept, and list items left untranslated keep their original typesetting.
+- The translated PDF no longer carries the upload's active content: automatic actions, document JavaScript, XFA forms, attachments, and links that run scripts, launch programs, submit forms or open other files are removed. Internal links, URI links and the outline stay.
+- `GET /api/jobs/{id}/pdf/report` returns the build report, and the UI lists the reasons for preserved blocks and per-page warnings.
+- Builds run in separate worker processes without slowing OCR, and are faster. Export failures return a reason instead of 500, prebuilds that find no free slot wait their turn, and the PDFs of replaced translations are deleted.
 - `PDF_EXPORT_FORMAT_VERSION` is now 19 (cached translated PDFs are rebuilt once) and `ENRICH_VERSION` 6.
 
 ### API and UI
 
-- Job list paging (`limit`, `before`, `has_more`, `total`) with a "더 보기" button.
-- Cancelling a queued job takes effect immediately; deleting a job sends `deleted: true` and closes it in open tabs.
-- `/api/health` adds `config_warnings`, OCR worker progress (`worker_job_id`, `worker_last_progress_at`, `worker_progress_age_s`) and PDF worker pool counters.
-- A 503 with `Retry-After` consistently means "retry later" for exports, event streams, uploads and translation starts; the Korean view and PDF downloads wait and retry instead of falling back.
-- Live preview backs off on 429, and event streams fall back to polling as soon as the first connection fails.
-- Reader highlights and citations are saved per job in the browser, with Markdown export. Notes merge with what other tabs saved instead of overwriting it, stay in sync across tabs, free space from the oldest other documents when browser storage is full (the save message says so), and keep keyboard focus after a delete. A language switch clears a stale selection, so citations keep the right language.
-- Re-measuring layout fonts after an upgrade runs in the background, once per layout; reader routes wait at most 2 seconds for it instead of stalling behind PDF builds.
-- Health badges update only what changed, so screen readers no longer re-read them on every poll.
-- The full-screen viewer makes everything outside it inert, including the translation and PDF report lists.
-- Table blocks in the reader rail (the default reading view and the full-screen viewer) are drawn as tables instead of raw `<table><tr><td>…` text; only table structure tags are read, so other markup in a cell stays plain text.
-- Negative KaTeX sizes are clamped and oversized formulas fall back to their TeX source, in the app and in downloaded HTML. Formulas longer than 10,000 characters are shown as TeX source without typesetting, so a hostile PDF cannot freeze the preview, the reader or a downloaded HTML file. The front end no longer uses regex lookbehind, which left Safari 16.0–16.3 with a blank page.
-- A "주의 N건" chip (or "참고 N건") lists job warnings and notices with page links; the job list shows a warning badge; health badges show model load failures and a stopped worker.
-- `/viewer/pages` answers 304, and `archive.zip` is cached by a content signature.
-- `HEAD` works on the API's download and page routes (same status and headers as `GET`, no body) instead of falling through to the front end and returning 404; event streams still take `GET` only. Any other unsupported method on an existing API path (for example `HEAD` on an event stream) gets 405 with `Allow`, and unknown API paths get a JSON 404.
-- `verify_e2e` gains port options and a paired-tag fault; the OCR benchmark gains warm-up runs and process-time columns. The mock browser E2E fails on uncaught page errors in every browser context.
+- Failed or canceled conversions can be retried and continue after the last finished part; finished conversions with unreadable pages can read just those pages again (`POST /api/jobs/{id}/retry`; job JSON adds `failed_pages` and `retryable`). Existing translations are withdrawn when re-read pages change the source text. Jobs stopped before this release start again from page 1, and jobs finished before it have no record of failed pages.
+- Failed and canceled jobs show the pages converted so far in the Markdown tab and offer them as partial downloads.
+- The history shows dates, loads older jobs with "더 보기" and can be searched by file name (`GET /api/jobs` adds `limit`, `before`, `q`, `has_more` and `total`).
+- Uploading several files waits and retries when the server is busy, and stops with the server's explanation when storage is low. Uploads and downloads time out only when they stall, and a slow first PDF build is waited for.
+- The header warns about low storage, unreadable jobs, model load failures and a stopped worker. `/api/health` adds `storage`, `quarantined_jobs`, `skipped_jobs`, `config_warnings`, worker progress and PDF worker counters.
+- A reader search ("본문에서 찾기") finds text in the whole document in the current language, except formulas.
+- Highlights, citations and answers are saved per job in the browser, with Markdown export (titled "— 메모"). Up to 200 notes per document and no limit on the number of documents; every removal is announced, and tabs stay in sync.
+- On screens 900 px wide or narrower, an opened job scrolls into view and "목록으로" returns to the list. Text selected with touch handles or the keyboard can be highlighted and cited.
+- A "주의 N건" chip (or "참고 N건") lists job warnings and notices with page links, and the job list shows a warning badge.
+- Cancelling a queued job takes effect immediately, deleting a job closes it in open tabs, and a failed delete shows the server's reason. Holding Enter no longer starts and cancels a translation repeatedly.
+- The live preview keeps document text such as `<|im_start|>` and draws large or broken tables quickly; table blocks in the reader are drawn as tables.
+- A 503 with `Retry-After` consistently means "retry later", the live preview backs off on 429, and event streams fall back to polling when the first connection fails.
+- Layout fonts are re-measured in the background, and reader routes no longer stall behind PDF builds.
+- Oversized KaTeX formulas are shown as TeX source so that a hostile PDF cannot freeze the page, and Safari 16.0 to 16.3 no longer shows a blank page.
+- `HEAD` works on download and page routes, unsupported methods get 405 with `Allow`, and unknown API paths get a JSON 404.
+- The full-screen viewer makes everything outside it inert, and health badges are no longer re-read by screen readers on every poll.
 
 ### Security and operations
 
-- PyMuPDF work (rendering, analysis and export) runs in isolated worker processes with per-page and per-build time limits (`PDF_PAGE_TIMEOUT_S`, `PDF_EXPORT_BUILD_TIMEOUT_S`, optional `PDF_WORKER_MEM_LIMIT_MB`). Workers drop credential-like environment variables, and URL, proxy and `TRANSLATE_EXTRA_BODY` variables whose values can carry keys, from their own environment (rotate keys if a worker is ever compromised), use private scratch directories, and on Linux are recycled by their own peak memory rather than the server's.
-- An upload complexity gate rejects compression and nested-XObject bombs before queuing (`PDF_MAX_PAGE_CONTENT_MB`, `PDF_MAX_PAGE_XOBJECT_CALLS`). It decodes names the way MuPDF does and charges uncertain form calls at the most expensive form, so escaped or non-ASCII names cannot hide a bomb, and it rejects tangled form cycles. At most 4 uploads are validated at once; extra uploads get 503 with `Retry-After` instead of holding server threads.
-- `X-Content-Type-Options: nosniff` on every response. Content Security Policy on all HTML responses, including `frame-ancestors 'none'`; the SPA meta policy matches the header, and downloaded HTML carries its own offline-only policy. External images are never loaded automatically. The text-based `document.html` inlines at most 64 MB of figure crops, so a document that points at the same crop thousands of times can no longer exhaust server memory; references beyond the cap become blank images.
-- KaTeX 0.18.10 with size and macro-expansion limits.
-- `TRUSTED_PROXY_IPS` limits which peers may set `X-Forwarded-For`; proxy hops are counted correctly when uvicorn has already applied `X-Forwarded-For` from a loopback proxy, every `X-Forwarded-For` line is read, and 429 `Retry-After` is rounded up. Rate limits are checked atomically; live-preview renders and event-stream subscribers are capped.
-- Unknown keys in a `.env` the app reads itself (local runs) are reported by name in the log and `/api/health` (MLX, Metal, Objective-C and Tesseract runtime keys and `OLLAMA_MEM_LIMIT` are recognised). Containers have no `.env`, so `config_warnings` stays empty under Docker; the README shows how to check a Compose `.env` from the host.
-- Only one backend may own a job store; `.env` is parsed with python-dotenv; numeric settings are validated at startup.
-- When a PDF worker cannot run even an empty self-check (for example `PDF_WORKER_MEM_LIMIT_MB` on an x86_64 image under emulation), uploads fail with a 500 that names the server configuration instead of calling every PDF corrupt (400). `.env.example` warns against that limit under emulation.
-- Dependency upgrades: PyMuPDF 1.28.2 (MuPDF CVE-2026-3308), Pillow 12.3.0, urllib3 2.8.0, anyio 4.14.2; the PaddleOCR-VL sidecar takes multidict 6.9.1 (CVE-2026-104874). Sidecars install from hash-checked locks, and sidecar CI installs its web layer from each service's `requirements.lock`.
-- The Docker build context excludes `backend/data` and `.env`, key and log files at any depth, and the front end's test-only files (`frontend/tests/`, `package.json`, `package-lock.json`) are no longer served from the image's static root.
-- CI audits dependencies and builds and smoke-tests the CPU image on amd64 and arm64. Releases wait for CI, gate images on `trivy`, and attach offline image tarballs with `SHA256SUMS`. Actions are pinned to commit SHAs and Dependabot proposes updates.
-- Services in `docker-compose.yml` drop all capabilities, the backends have a process limit, and the CPU-image backends run with a read-only root filesystem and a `/tmp` tmpfs. The optional Ollama overlay keeps the upstream image's root user and default capabilities. Application code in the image is root-owned, and uvicorn shuts down within 5 seconds.
-- Stopping the server while OCR is running (for example `docker stop`) exits with code 0 instead of aborting (exit 133 in containers): after cleanup, the native runtime teardown under the still-running inference thread is skipped. The interrupted job is still marked as interrupted on the next start, and jobs still waiting in the queue are no longer started during shutdown, so they run after the restart.
-- New `make test-mps`, `make test-mlx-real` and `make audit` targets. `make test-mlx-real` reads the Hugging Face cache location from `.env` like `make dev` and stops with exit code 2 before pytest when the pinned snapshot is missing.
-
-### Breaking and behaviour changes
-
-- Local runs default to `OCR_DEVICE=auto` (MLX on Apple Silicon, CUDA on Linux with the cu129 extra). Set `OCR_DEVICE=cpu` for the old behaviour.
-- Images started without Compose also pick the device automatically: a cu129 image run with `docker run --gpus all` now uses CUDA. Set `OCR_DEVICE=cpu` to keep the CPU.
-- Local runs read `.env` only from the working directory or the repository root; a `.env` in the directory above the repository is no longer read. Values are parsed like Compose (an unquoted value ends at ` #`, which starts a comment).
-- Rename `REASONING_EFFORT` in `.env` to `TRANSLATE_REASONING` (translation) or `LLM_REASONING_EFFORT` (Q&A); the old key was never read.
-- Translation streams by default in chat mode; set `TRANSLATE_STREAM=0` for gateways that cannot stream.
-- Layouts with only image blocks (old OvisOCR2 jobs) count as no layout: coordinate routes return 404 and `/pdf` returns 409.
-- Export failures return 409 instead of 500.
-- After upgrading, every cached export PDF and `archive.zip` is rebuilt once, and layout fonts are re-measured once.
-- `PDF_EXPORT_MAX_CONCURRENT=1` disables export prewarming. Behind a proxy that is not on loopback, set `TRUSTED_PROXY_IPS`.
-- Uploads with pages over the complexity limits are rejected with 400, and more than 4 concurrent uploads get 503 with `Retry-After`.
-- A translation job fails when a whole wave of units times out with no success; for slow non-streaming endpoints raise `TRANSLATE_TIMEOUT_S` or lower `TRANSLATE_CONCURRENCY`.
-- Jobs translated with `TRANSLATE_EXTRA_BODY`, or with `TRANSLATE_REASONING` behind `*.api.openai.com` or `*.localhost`, `*.lan`, `*.home.arpa` and `*.internal` hosts, re-translate once. An internal gateway that forwards to OpenAI must set `TRANSLATE_REASONING_STYLE` explicitly.
-- Out-of-range numeric settings fail at startup instead of being clamped.
-- The per-job `MAX_LENGTH` budget warning is replaced by a single INFO note at startup.
-- A second backend on the same data directory refuses to start.
-- The PaddleOCR-VL sidecar image is built for linux/amd64 only.
-- The automatic API pages `/docs` and `/redoc` are turned off: they load scripts from a CDN that the Content Security Policy blocks, so they only showed a blank page. The schema stays at `/openapi.json`.
+- PyMuPDF work runs in isolated worker processes with time limits per page and per build (`PDF_PAGE_TIMEOUT_S`, `PDF_EXPORT_BUILD_TIMEOUT_S`, optional `PDF_WORKER_MEM_LIMIT_MB`). Workers drop credential-like environment variables and use private scratch directories.
+- An upload complexity check rejects compression and nested-XObject bombs before queuing (`PDF_MAX_PAGE_CONTENT_MB`, `PDF_MAX_PAGE_XOBJECT_CALLS`).
+- `X-Content-Type-Options: nosniff` on every response and a Content Security Policy on all HTML responses, including `frame-ancestors 'none'`; downloaded HTML carries its own offline-only policy, and external images are never loaded automatically. KaTeX 0.18.10 with size and expansion limits.
+- HTML downloads keep the page images of long scans by shrinking large pages to JPEG; anything that still has to be left out is named at the top of the file and marked with `X-Html-Fallback: 1`. Many simultaneous export requests no longer stop the site from answering.
+- Translation requests to local servers no longer go through `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`, so document text and the API key do not reach a proxy. `REQUESTS_CA_BUNDLE` still applies.
+- `TRUSTED_PROXY_IPS` limits which peers may set `X-Forwarded-For`, proxy hops are counted correctly, rate limits are checked atomically, and live-preview renders and event-stream subscribers are capped.
+- Stopping or reloading the server no longer cancels jobs in the user's name: waiting jobs stay queued and run after the restart, and running jobs and translations are recorded as interrupted by the restart. `docker stop` during OCR exits with code 0, and canceling a translation or shutting down no longer waits for a model server that has not answered.
+- Deleting a job and the automatic cleanup (`JOB_TTL_DAYS`) work on a completely full disk.
+- A temporary read or permission error at startup no longer moves healthy documents to `jobs/.recovery`; they are skipped for that start. Only jobs with missing or invalid metadata are moved there.
+- New `make backup` and `make restore` for the job volume: they work with any Compose project name, verify the archive and never overwrite existing jobs without confirmation.
+- `ocr-cuda` now runs with a read-only root file system and a `/tmp` tmpfs like `ocr-cpu`; all services drop all capabilities and the web backends have a process limit. The optional Ollama overlay keeps the upstream image's root user and default capabilities.
+- `unlimited-ocr2` has a health check, so `docker compose ps` shows when the model is ready. New settings: `OCR_WEB_IMAGE`, `OCR_CUDA_WEB_IMAGE`, `OCR_SGLANG_IMAGE`, `OCR_SGLANG_MEM_LIMIT` and `OCR_SGLANG_PIDS_LIMIT` (default: no limit). `HF_HUB_OFFLINE` from `.env` now reaches the web and model containers.
+- Unknown keys in a `.env` the app reads itself are reported by name in the log and in `config_warnings`; `.env.example` labels the keys Docker ignores and states that Docker listens on all interfaces by default.
+- When a PDF worker cannot start at all (for example `PDF_WORKER_MEM_LIMIT_MB` under emulation), uploads fail with a 500 that names the server configuration instead of calling every PDF corrupt.
+- Dependency upgrades: PyMuPDF 1.28.2 (MuPDF CVE-2026-3308), Pillow 13.0.0, urllib3 2.8.0, anyio 4.14.2. The SGLang service installs from a hash-checked lock.
+- The Docker build context excludes `backend/data` and `.env`, key and log files at any depth, and test-only front-end files are no longer served.
+- CI audits dependencies, runs the backend tests in parallel, tests the MLX engine on Linux, replays recorded model output through the whole pipeline against a committed baseline (`make replay`), and builds and smoke-tests the CPU image on amd64 and arm64. A weekly workflow builds and scans the SGLang image. Releases wait for CI, gate images on `trivy` and attach offline image tarballs with `SHA256SUMS`.
+- New `make test-mps`, `make test-mlx-real` and `make audit` targets.
 
 ## 0.1.0 - 2026-09-30
 

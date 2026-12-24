@@ -66,6 +66,9 @@ class SingleFlight:
         # 재사용도 cached를 올리므로, 캐시가 전량 무효인 실 논문에서도 >0이 된다(실측 2).
         self.prior_keys: frozenset[str] = frozenset(self.cache)
         self.prior_hits: set[str] = set()
+        # 이번 run의 출력 중 아직 저장하면 안 되는 것 — 같은 run의 중복 유닛은 쓰지만 snapshot에는
+        # 넣지 않는다(cache의 이전 값도 그대로다). confirm()이 cache로 옮긴다.
+        self._unconfirmed: dict[str, str] = {}
         self._cache_lock = threading.Lock()
         self._inflight: dict[str, Flight] = {}
         self._inflight_lock = threading.Lock()
@@ -78,15 +81,28 @@ class SingleFlight:
     def read(self, key: str) -> tuple[bool, str]:
         """공유 캐시의 단일 키를 원자적으로 읽는다 (빈 문자열도 값으로 구분)."""
         with self._cache_lock:
+            if key in self._unconfirmed:
+                return True, self._unconfirmed[key]
             if key in self.cache:
                 if key in self.prior_keys:
                     self.prior_hits.add(key)  # 기존 units.json 재사용 계측(락 안에서)
                 return True, self.cache[key]
         return False, ""
 
-    def publish(self, key: str, value: str) -> None:
+    def publish(self, key: str, value: str, *, confirmed: bool = True) -> None:
         with self._cache_lock:
-            self.cache[key] = value
+            if confirmed:
+                self.cache[key] = value
+            else:
+                self._unconfirmed[key] = value
+
+    def confirm(self) -> bool:
+        """보류한 출력을 캐시로 옮긴다. 옮긴 것이 있으면 True."""
+        with self._cache_lock:
+            moved = bool(self._unconfirmed)
+            self.cache.update(self._unconfirmed)
+            self._unconfirmed.clear()
+        return moved
 
     def snapshot(self) -> dict[str, str]:
         """직렬화용 메모리 스냅샷.
@@ -102,11 +118,13 @@ class SingleFlight:
         """키 하나를 캐시에서 지우고 이전 캐시 재사용 계측에서도 뺀다(재검증 탈락용)."""
         with self._cache_lock:
             self.cache.pop(key, None)
+            self._unconfirmed.pop(key, None)
             self.prior_hits.discard(key)
 
     def purge(self, matches: Callable[[str], bool]) -> None:
         """값이 조건에 맞는 캐시 항목을 제거한다 (축퇴 출력 무효화용)."""
         with self._cache_lock:
+            self._unconfirmed = {k: v for k, v in self._unconfirmed.items() if not matches(v)}
             for ckey in [k for k, v in self.cache.items() if matches(v)]:
                 self.cache.pop(ckey, None)
                 self.prior_hits.discard(ckey)

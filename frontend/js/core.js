@@ -17,6 +17,10 @@ const CONTROL_TAG = /<\|(?:\/?ref|\/?det|grounding)\|>/g;
 export const IMAGE_BLOCK = '> 🖼 그림 감지됨';
 // noise labels dropped from the reading-view preview
 export const DROP_LABELS = new Set(['page_number', 'header', 'footer', 'footnote']);
+// 제목 블록이라도 한 줄 제목으로 만들지 않는 내용 — 이미 `#`이 붙었거나 디스플레이 수식·표·코드.
+// 저장되는 결과의 규칙(backend/app/engine/postprocess.py _heading)과 같다.
+const HEADING_MARK = /^#{1,6}(?:\s|$)/;
+const NOT_HEADING = /\$\$|\\\[|<table\b|^(?:```|~~~)/im;
 
 export function normalizeLabel(label) {
   return String(label || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
@@ -208,8 +212,11 @@ export function structurePreview(raw, final) {
     if (key === 'image') { parts.push(IMAGE_BLOCK); return; }
     const body = String(text).replace(CONTROL_TAG, '').trim(); // strip stray control tags
     if (!body) return;
-    if (key === 'title') parts.push('## ' + body.replace(/\s*\n+\s*/g, ' '));
-    else parts.push(body); // text / table(raw html) / equation(LaTeX literal) / unknown
+    if (key === 'title' && !HEADING_MARK.test(body) && !NOT_HEADING.test(body)) {
+      const [title, ...rest] = body.split(/\n[ \t]*\n/); // 빈 줄 뒤는 제목에 딸려 온 본문이다
+      parts.push('## ' + title.replace(/\s*\n+\s*/g, ' '));
+      if (rest.length) parts.push(rest.join('\n\n').trim());
+    } else parts.push(body); // text / table(raw html) / equation(LaTeX literal) / unknown
   };
 
   let pos = 0;
@@ -224,7 +231,8 @@ export function structurePreview(raw, final) {
       pushBlock('image', '');
       currentLabel = null;
     } else if (t.ref) {
-      currentLabel = null; // non-image ref: grounding only, no reading content
+      // 실제 엔진의 블록 — 제목만 제목으로 보이고 나머지는 결과처럼 글자 그대로 둔다
+      currentLabel = normalizeLabel(t.label) === 'title' ? 'title' : null;
     } else {
       currentLabel = t.label;
     }

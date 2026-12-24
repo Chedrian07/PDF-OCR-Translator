@@ -309,6 +309,24 @@
               </div>
               <!-- 번역 결과 요약 — 원문 그대로 남은 문단 수/사유 (JS가 표시/숨김) -->
               <button id="translate-summary" class="translate-summary" type="button" hidden></button>
+              <!-- 끝난 번역을 다시 — 원문으로 남은 문단만, 또는 전체(아래 확인을 거친다) (JS가 표시/숨김) -->
+              <button id="translate-retry-failed" class="btn btn-small" type="button" hidden
+                      title="번역에 실패해 원문으로 남은 문단만 다시 보냅니다"></button>
+              <button id="translate-again" class="btn btn-ghost btn-small" type="button" hidden
+                      aria-expanded="false" aria-controls="translate-confirm"
+                      title="이미 번역된 문단까지 모두 다시 번역합니다">전체 다시 번역</button>
+            </div>
+          </div>
+          <!-- 전체 다시 번역 확인 — 모든 문단을 다시 보내므로 유료 API면 비용이 든다 -->
+          <div id="translate-confirm" class="translate-confirm" role="group"
+               aria-labelledby="translate-confirm-title" aria-describedby="translate-confirm-text" hidden>
+            <div class="translate-confirm-body">
+              <strong id="translate-confirm-title">문서 전체를 다시 번역할까요?</strong>
+              <p id="translate-confirm-text"></p>
+            </div>
+            <div class="translate-confirm-actions">
+              <button id="translate-confirm-cancel" class="btn btn-small" type="button">취소</button>
+              <button id="translate-confirm-start" class="btn btn-small btn-confirm" type="button">전체 다시 번역</button>
             </div>
           </div>
           <!-- 번역 참고 사항 — translate/state의 warnings(캐시 전량 무효화·용어집 판정 실패·참고문헌
@@ -365,6 +383,8 @@
                 </div>
                 <!-- 뷰어에서도 같은 요약을 본다 — 읽는 도중 영어 문단을 만났을 때의 설명 -->
                 <button id="viewer-translate-summary" class="translate-summary viewer-only" type="button" hidden></button>
+                <button id="viewer-translate-retry-failed" class="btn btn-small viewer-only" type="button" hidden
+                        title="번역에 실패해 원문으로 남은 문단만 다시 보냅니다"></button>
                 <a id="viewer-dl-html" class="btn btn-small viewer-only" download>HTML</a>
                 <a id="viewer-dl-pdf" class="btn btn-small viewer-only" download hidden>대조 PDF</a>
                 <button type="button" class="btn btn-ghost btn-small viewer-only" id="viewer-pdf-cancel" hidden>PDF 취소</button>

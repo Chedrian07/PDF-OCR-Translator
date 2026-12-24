@@ -45,6 +45,7 @@ from .merge import (
     load_title_levels,
     overlapping_blocks,
     owns_any,
+    same_places,
     seems_overlapping,
     split_pages,
 )
@@ -1499,8 +1500,8 @@ def execute_job(
                 """따로 다시 읽어 바꾼 쪽의 글이 이웃 쪽에 남아 있으면 지운다.
 
                 모델이 페이지 표시를 늦게(이르게) 내면 한 쪽의 글 일부가 이웃 쪽에 붙는다. 그 쪽을
-                다시 읽어 온전히 채우면 같은 글이 두 쪽에 있게 된다. 다시 읽은 쪽에 글자 그대로
-                있고 이웃 쪽의 원본에는 없는 것만 지우고, 확실하지 않으면 경고만 남긴다."""
+                다시 읽어 온전히 채우면 같은 글이 두 쪽에 있게 된다. 다시 읽은 쪽의 같은 자리에
+                글자 그대로 있고 이웃 쪽의 원본에는 없는 것만 지우고, 확실하지 않으면 경고만 남긴다."""
                 source_pdf = job.dir / "source.pdf"
                 blocks_of = {
                     int(entry["page"]): entry["blocks"] for entry in merger.layout_pages
@@ -1522,9 +1523,12 @@ def execute_job(
                             piece = blocks[-count:] if at_end else blocks[:count]
                             rest = blocks[:-count] if at_end else blocks[count:]
                             foreign = not owns_any(piece, rest, source)
-                            if foreign and source and rest and _piece_is_foreign(
-                                source_pdf, near, [blocks_to_raw(rest)], blocks_to_raw(piece),
-                                cancel.is_set,
+                            if (
+                                foreign and source and rest and same_places(piece, reread)
+                                and _piece_is_foreign(
+                                    source_pdf, near, [blocks_to_raw(rest)], blocks_to_raw(piece),
+                                    cancel.is_set,
+                                )
                             ):
                                 found.append((near, page, at_end, count))
                                 continue

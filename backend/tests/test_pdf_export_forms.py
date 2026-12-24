@@ -153,7 +153,7 @@ def test_check_mark_read_as_text_is_not_printed_beside_the_live_box(tmp_path):
 BOX = {"border_width": 1, "border_color": (0, 0, 0)}
 
 
-def _options(rows):
+def _options(rows, **style):
     """체크 상자 뒤에 낱말이 오는 페이지 — rows: 줄마다 (기준선 y, [(상자 x|None, 글자 x, 글)])."""
     doc = fitz.open()
     page = doc.new_page()
@@ -162,7 +162,7 @@ def _options(rows):
             page.insert_text((x, y), text, fontsize=11)
             if box is not None:
                 _field(page, f"box{y}-{box}", (box, y - 10, box + 12, y + 2),
-                       fitz.PDF_WIDGET_TYPE_CHECKBOX, **BOX)
+                       fitz.PDF_WIDGET_TYPE_CHECKBOX, **(style or BOX))
     return _reopened(doc)
 
 
@@ -211,6 +211,74 @@ def test_labels_of_several_check_boxes_stay_at_their_boxes(
     assert spans.keys() == expected.keys()
     for label, origin in expected.items():
         assert spans[label] == pytest.approx(origin, abs=1), label
+
+
+def test_label_too_long_for_the_space_before_its_box_is_not_printed_over_the_box(tmp_path):
+    """라벨은 상자 앞(60pt)에 들어가야 한다 — 다음 라벨 앞(75pt)까지가 아니다."""
+    doc = _options([MARRIED], border_width=0)
+    before = _pixels(doc[0], None)
+    result, exported = _build(tmp_path, doc, [(
+        "text", (59, 139, 212, 153), "Married: ☐ Yes ☐ No",
+        "현재 혼인 여부는: ☐ 예 ☐ 아니오",
+    )])
+
+    assert (result.replaced, result.kept_reasons) == (0, {"form_field": 1}), result.report()
+    assert _pixels(exported[0], None) == before
+
+
+@pytest.mark.parametrize("rotation", [90, 180])
+def test_several_check_boxes_on_a_rotated_page_are_kept(tmp_path, rotation):
+    doc = fitz.open()
+    page = doc.new_page(width=600, height=600)
+    page.set_rotation(rotation)
+    matrix = page.derotation_matrix
+    for y, text in ((150, "Yes"), (180, "No")):
+        page.insert_text(fitz.Point(78, y) * matrix, text, fontsize=11, rotate=rotation)
+        box = fitz.Rect(60, y - 10, 72, y + 2) * matrix
+        box.normalize()
+        _field(page, text, box, fitz.PDF_WIDGET_TYPE_CHECKBOX, **BOX)
+    doc = _reopened(doc)
+    before = _pixels(doc[0], None)
+    result, exported = _build(tmp_path, doc, [
+        ("text", (59, 139, 150, 183), "☐ Yes\n☐ No", "☐ 예\n☐ 아니오"),
+    ])
+
+    assert (result.replaced, result.kept_reasons) == (0, {"form_field": 1}), result.report()
+    assert _pixels(exported[0], None) == before
+
+
+def test_last_label_of_a_row_stays_inside_its_panel(tmp_path):
+    panel = fitz.Rect(50, 130, 216, 160)
+    doc = fitz.open()
+    page = doc.new_page()
+    page.draw_rect(panel, color=(0, 0, 0), fill=(0.9, 0.95, 1))
+    for x, text in ((60, "Married:"), (135, "Yes"), (195, "No")):
+        page.insert_text((x, 150), text, fontsize=11)
+    for x in (120, 180):
+        _field(page, f"box{x}", (x, 140, x + 12, 152), fitz.PDF_WIDGET_TYPE_CHECKBOX, **BOX)
+    result, exported = _build(tmp_path, _reopened(doc), [
+        ("text", (59, 139, 212, 153), "Married: ☐ Yes ☐ No", "기혼: ☐ 예 ☐ 아니오"),
+    ])
+
+    assert (result.replaced, result.kept_reasons) == (0, {"form_field": 1}), result.report()
+    assert not _korean_spans(exported[0])
+
+
+def test_box_centred_beside_a_label_of_three_lines_does_not_split_it(tmp_path):
+    lines = ("I have read the terms of", "service and I agree that my", "data may be processed.")
+    box = fitz.Rect(60, 154, 72, 166)
+    doc = fitz.open()
+    page = doc.new_page()
+    for y, text in zip((150, 164, 178), lines):
+        page.insert_text((78, y), text, fontsize=11)
+    _field(page, "agree", box, fitz.PDF_WIDGET_TYPE_CHECKBOX, **BOX)
+    result, exported = _build(tmp_path, _reopened(doc), [
+        ("text", (59, 139, 232, 182), " ".join(lines),
+         "서비스 약관을 읽었으며 내 데이터가 처리되는 데 동의합니다."),
+    ])
+
+    assert (result.replaced, result.kept, result.warnings) == (1, 0, []), result.report()
+    assert all(span["bbox"][0] >= box.x1 for span in _korean_spans(exported[0]))
 
 
 def test_field_inside_a_sentence_keeps_the_sentence(tmp_path):
@@ -313,6 +381,19 @@ def test_number_under_a_radio_button_is_not_taken_for_a_printed_box(tmp_path):
     assert "1" in exported[0].get_text() and not _korean_spans(exported[0])
 
 
+def test_check_mark_after_the_label_is_not_printed_beside_the_live_box(tmp_path):
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((60, 150), "I agree to the terms", fontsize=11)
+    _field(page, "agree", (170, 140, 182, 152), fitz.PDF_WIDGET_TYPE_CHECKBOX, **BOX)
+    result, exported = _build(tmp_path, _reopened(doc), [
+        ("text", (59, 139, 183, 153), "I agree to the terms ☐", "약관에 동의합니다 ☐"),
+    ])
+
+    assert (result.replaced, result.kept, result.warnings) == (1, 0, []), result.report()
+    assert "☐" not in exported[0].get_text() and _korean_spans(exported[0])
+
+
 def test_bullet_beside_a_text_field_is_not_taken_for_a_check_mark(tmp_path):
     doc = fitz.open()
     page = doc.new_page()
@@ -383,6 +464,25 @@ def test_boxes_and_lines_printed_on_a_scan_survive_under_their_fields(tmp_path):
     assert (result.replaced, result.raster_blocks_erased) == (2, 2), result.report()
     assert [_pixels(exported[0], rect) for rect in printed] == before
     assert "도시:" in exported[0].get_text() and "_" not in exported[0].get_text()
+
+
+def test_scanned_answer_under_a_field_is_kept(tmp_path):
+    """스캔에 이미 적힌 답 위에 필드를 얹은 양식 — 필드 밑의 픽셀은 덮지 않으므로 번역하지 않는다."""
+    drawn = fitz.open()
+    drawn.new_page().insert_text((66, 120), "Software engineer", fontsize=11)
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_image(page.rect, pixmap=drawn[0].get_pixmap(dpi=150))
+    _field(page, "occupation", (60, 107, 300, 125))
+    doc = _reopened(doc)
+    before = _pixels(doc[0], None)
+    result, exported = _build(tmp_path, doc, [
+        ("text", (65, 109, 152, 123), "Software engineer", "소프트웨어 엔지니어"),
+    ])
+
+    assert (result.replaced, result.kept_reasons) == (0, {"form_field": 1}), result.report()
+    assert len(_warnings(result)) == 1
+    assert _pixels(exported[0], None) == before
 
 
 def test_translation_does_not_grow_over_an_empty_field(tmp_path):
@@ -514,6 +614,19 @@ def test_check_box_label_in_a_table_cell_is_translated_beside_the_box(tmp_path, 
     assert _pixels(out, CELL_BOX) == before
 
 
+def test_check_box_label_that_fills_its_cell_starts_at_the_box(tmp_path):
+    """라벨이 셀 폭을 거의 채우면 가운데 정렬처럼 보이지만, 번역도 상자 바로 옆에서 시작한다."""
+    doc, page = _form_table([(84, "I agree to the terms of service")])
+    _field(page, "agree", CELL_BOX, fitz.PDF_WIDGET_TYPE_CHECKBOX, **BOX)
+    result, exported = _build(tmp_path, _reopened(doc), [
+        _table_block("I agree to the terms of service", "동의함"),
+    ])
+
+    assert (result.table_cells_replaced, result.kept) == (4, 0), result.report()
+    [label] = [span for span in _korean_spans(exported[0]) if "동의함" in span["text"]]
+    assert label["bbox"][0] == pytest.approx(84, abs=1)
+
+
 def test_table_cell_with_several_check_boxes_keeps_only_that_cell(tmp_path):
     doc, page = _form_table([(84, "Yes"), (134, "No")])
     for box in (CELL_BOX, (116, 106, 128, 118)):
@@ -525,6 +638,25 @@ def test_table_cell_with_several_check_boxes_keeps_only_that_cell(tmp_path):
     assert (result.table_cells_replaced, result.kept_reasons) == (3, {"form_field": 1})
     text = exported[0].get_text()
     assert "Yes" in text and "No" in text and "아니오" not in text and "직업" in text
+
+
+def test_scanned_table_cell_with_several_check_boxes_keeps_only_that_cell(tmp_path):
+    boxes = [CELL_BOX, (116, 106, 128, 118)]
+    drawn, page = _form_table([(84, "Yes"), (134, "No")])
+    for box in boxes:
+        page.draw_rect(box)
+    pixmap = page.get_pixmap(dpi=200)
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_image(page.rect, pixmap=pixmap)
+    for box in boxes:
+        _field(page, f"box{box[0]}", box, fitz.PDF_WIDGET_TYPE_CHECKBOX)
+    doc = _reopened(doc)
+    before = _pixels(doc[0], (62, 102, 160, 122))
+    result, exported = _build(tmp_path, doc, [_table_block("☐ Yes ☐ No", "☐ 예 ☐ 아니오")])
+
+    assert (result.table_cells_replaced, result.kept_reasons) == (3, {"form_field": 1})
+    assert _pixels(exported[0], (62, 102, 160, 122)) == before
 
 
 @pytest.mark.parametrize("line_font", ["helv", "cour"])

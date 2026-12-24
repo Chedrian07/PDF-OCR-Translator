@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 import traceback
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
@@ -24,8 +25,14 @@ from ..engine.base import (
 )
 from ..engine.objc_pool import autorelease_pool
 from ..engine.region_rescue import RescueFailed
-from .fidelity import PageFidelity, evaluate_layout_pages, evaluate_raw_page
-from .layout import blocks_to_raw
+from .fidelity import (
+    InkCoverage,
+    PageFidelity,
+    evaluate_layout_pages,
+    evaluate_raw_page,
+    ink_coverage,
+)
+from .layout import blocks_to_raw, parse_page_blocks
 from .merge import (
     ChunkResult,
     CompletedPrefix,
@@ -133,16 +140,9 @@ def _stop_on_storage_error(
     )
 
 
-def _retry_fidelity(
-    source_pdf: Path, page_dir: Path, page: int,
-    should_cancel: Callable[[], bool] | None = None,
-) -> "PageFidelity | None":
-    """단독 재처리 산출물(raw_pages.json)을 원본 대비로 판정한다.
-
-    벤더는 `{"pages": ["<|det|>…"]}` 형식으로 원출력을 남긴다(패치 P14).
-    파일이 없거나 깨졌으면 None — 채택하지 않는다(원래 결과를 지킨다).
-    should_cancel이 참이 되면 JobCanceled(판정 워커를 끝낸다).
-    """
+def _retry_raw(page_dir: Path) -> str | None:
+    """단독 재처리의 원출력(raw_pages.json — 벤더 패치 P14의 `{"pages": ["<|det|>…"]}`).
+    파일이 없거나 깨졌거나 비었으면 None."""
     import json
 
     raw_file = page_dir / "raw_pages.json"
@@ -152,9 +152,168 @@ def _retry_fidelity(
         raw = str(pages[0]) if pages else ""
     except Exception:  # noqa: BLE001 — 판정 불가는 '미채택'으로 흡수된다
         return None
-    if not raw.strip():
-        return None
-    return evaluate_raw_page(source_pdf, raw, page, should_cancel)
+    return raw if raw.strip() else None
+
+
+def _retry_fidelity(
+    source_pdf: Path, page_dir: Path, page: int,
+    should_cancel: Callable[[], bool] | None = None,
+) -> "PageFidelity | None":
+    """단독 재처리 산출물을 원본 대비로 판정한다. 원출력이 없으면 None — 채택하지 않는다
+    (원래 결과를 지킨다). should_cancel이 참이 되면 JobCanceled(판정 워커를 끝낸다)."""
+    raw = _retry_raw(page_dir)
+    return None if raw is None else evaluate_raw_page(source_pdf, raw, page, should_cancel)
+
+
+@dataclass(frozen=True)
+class _PageCheck:
+    """게이트가 본 페이지 하나의 상태 — 원본 글자와 대조한 점수, 대조할 글자가 없으면 원본
+    이미지의 글자 줄이 결과에 들어간 비율."""
+
+    fidelity: PageFidelity
+    ink: InkCoverage | None = None
+    blank: bool = False  # 원본에 내용이 분명히 있는데 결과가 비었다
+
+    @property
+    def measured(self) -> bool:
+        return self.fidelity.measurable
+
+    @property
+    def lost(self) -> bool:
+        """페이지를 통째로 놓쳤는가. 숨은 OCR 레이어는 품질을 몰라도 분량은 말해 준다."""
+        r = self.fidelity
+        return self.blank or (
+            (r.measurable or r.hidden_layer) and r.ocr_chars < r.truth_chars * _LOST_PAGE_SHARE
+        )
+
+    @property
+    def missing_lines(self) -> bool:
+        return not self.measured and self.ink is not None and self.ink.poor
+
+    @property
+    def value(self) -> float:
+        if self.measured:
+            return self.fidelity.score
+        if self.lost:
+            return 0.0
+        return self.ink.covered if self.ink is not None else 1.0
+
+    def degraded(self, threshold: float) -> bool:
+        return self.value < threshold if self.measured else self.lost or self.missing_lines
+
+    @property
+    def label(self) -> str:
+        if self.measured:
+            return f"{self.value:.2f}"
+        if self.blank:
+            return "빈 결과"
+        if self.missing_lines:
+            return f"글자 줄의 {self.ink.covered:.0%}만 있음"
+        return "본문 거의 없음"
+
+    def improved_by(self, after: "_PageCheck | None") -> bool:
+        """단독으로 다시 읽은 결과가 실제로 더 나은가."""
+        if after is None:
+            return False
+        if self.measured:
+            return after.measured and after.value >= self.value + _FIDELITY_ACCEPT_MARGIN
+        if self.blank:
+            return not after.blank
+        return after.fidelity.ocr_chars > self.fidelity.ocr_chars and (
+            (self.lost and not after.lost)
+            or (
+                self.ink is not None and after.ink is not None
+                and after.ink.covered >= self.ink.covered + _FIDELITY_ACCEPT_MARGIN
+            )
+        )
+
+
+def _page_ranges(pages: list[int]) -> str:
+    """[1, 2, 3, 7] → '1–3, 7'."""
+    parts: list[list[int]] = []
+    for page in sorted(pages):
+        if parts and page == parts[-1][-1] + 1:
+            parts[-1] = [parts[-1][0], page]
+        else:
+            parts.append([page])
+    return ", ".join("–".join(map(str, part)) for part in parts)
+
+
+@dataclass
+class _GateTally:
+    """한 가지 잣대(원본 글자·이미지의 글자 줄)로 다시 읽은 결과의 문서 단위 집계."""
+
+    scored: int = 0      # 결과를 실제로 비교한 재처리 — 회로 차단은 이것만 센다
+    accepted: int = 0
+    same: int = 0        # 같은 점수를 다시 냈다
+    failed: int = 0      # 예외로 끝나 비교하지 못했다
+    tripped: bool = False
+
+    @property
+    def metric_limit(self) -> bool:
+        """지금까지의 재처리가 모두 같은 점수를 다시 냈다 — 페이지가 아니라 지표의 한계다."""
+        return self.scored > 0 and self.same == self.scored and not self.failed
+
+
+@dataclass
+class _GateState:
+    """충실도 게이트의 문서 단위 상태. 건너뛴 페이지는 모았다가 잡이 끝날 때 한 번 알린다."""
+
+    text: _GateTally = field(default_factory=_GateTally)
+    ink: _GateTally = field(default_factory=_GateTally)
+    over_budget: dict[int, _PageCheck] = field(default_factory=dict)
+    after_breaker: dict[int, _PageCheck] = field(default_factory=dict)
+    scanned: list[int] = field(default_factory=list)
+
+    def tally(self, check: _PageCheck) -> _GateTally:
+        return self.text if check.measured else self.ink
+
+    def skips(self, check: _PageCheck) -> bool:
+        """회로 차단 뒤에는 통째로 유실된 페이지만 다시 읽는다."""
+        return self.tally(check).tripped and not check.lost
+
+    def report(self, merger: IncrementalMerger) -> None:
+        """건너뛴 페이지와 원본 글자와 대조하지 못한 스캔 페이지를 알린다. 두 번 부르면 no-op."""
+        limited = {p: c for p, c in self.after_breaker.items() if c.measured}
+        missing = {p: c for p, c in self.after_breaker.items() if not c.measured}
+        over = {}
+        hinted = {}
+        for page, check in self.over_budget.items():
+            if check.measured and not check.lost and self.text.metric_limit:
+                limited[page] = check
+            elif check.measured or check.blank or check.missing_lines:
+                over[page] = check
+            else:
+                hinted[page] = check  # 품질을 모르는 숨은 레이어의 분량만 근거다
+
+        def listed(checks: dict[int, _PageCheck]) -> str:
+            return ", ".join(f"{page} ({checks[page].label})" for page in sorted(checks))
+
+        if over:
+            merger.warnings.append(
+                f"충실도 미달이지만 재처리 예산이 모자라 건너뛴 페이지: {listed(over)} "
+                "(OCR_FIDELITY_MAX_RETRY_RATIO로 상한 조정)"
+            )
+        if missing:
+            merger.warnings.append(
+                "원본 이미지의 글자 줄 일부가 결과에 없지만 앞선 재처리가 모두 개선되지 않아 다시 "
+                f"읽지 않은 페이지: {listed(missing)}"
+            )
+        if limited:
+            merger.notices.append(
+                f"충실도 미달이지만 측정 한계로 판단해 다시 읽지 않은 페이지: {listed(limited)}"
+            )
+        if hinted:
+            merger.notices.append(
+                "숨은 글자 레이어에 비해 본문이 거의 없지만 재처리 예산이 모자라 건너뛴 페이지: "
+                f"{_page_ranges(list(hinted))}"
+            )
+        if self.scanned:
+            merger.notices.append(
+                f"{_page_ranges(self.scanned)}페이지: 스캔한 페이지라 원본 글자와 대조하지 "
+                "못했습니다 — 빠진 글자 줄이 있는지만 이미지로 확인했습니다"
+            )
+        self.over_budget, self.after_breaker, self.scanned = {}, {}, []
 
 
 def _partial_marker_suffix(text: str) -> int:
@@ -562,6 +721,7 @@ def execute_job(
 ) -> None:
     sink = BrokerSink(job, store, broker)
     merger: IncrementalMerger | None = None
+    gate = _GateState()
     try:
         # 엔진/모델 메타 확정 — 업로드 시점에는 sidecar health(revision 등)를 모를 수
         # 있으므로, 엔진이 로드된 실행 시작 시점에 실제 사용값으로 갱신한다.
@@ -619,8 +779,6 @@ def execute_job(
         retry_budget = [
             max(2, int(total * max(0.0, settings.ocr_fidelity_max_retry_ratio)))
         ]
-        # 문서 단위 게이트 통계 — 회로 차단(_GATE_BREAKER_ATTEMPTS) 판단용
-        gate_state = {"tried": 0, "accepted": 0, "tripped": False}
         engine.drain_warnings()  # 이전 잡의 잔여 경고 폐기 (엔진은 잡 간 공유된다)
         engine.drain_notices()
         if job.mode != "per_page" and not caps.supports_multi_page:
@@ -991,8 +1149,9 @@ def execute_job(
                 해상도 문제가 아니다(타일 모드는 +0.01~0.02) — 청크에서 빼내는 것이 번다.
 
                 born-digital PDF에서는 PyMuPDF 텍스트 레이어가 공짜 정답이므로,
-                열화를 정확히 탐지할 수 있다. 재시도 결과가 **실제로 더 나을 때만**
-                채택하므로 오탐의 대가는 정확성이 아니라 시간이다.
+                열화를 정확히 탐지할 수 있다. 정답이 없는 페이지(스캔)는 결과가 비었거나 원본
+                이미지의 글자 줄이 많이 빠졌을 때만 다시 읽는다. 재시도 결과가 **실제로 더
+                나을 때만** 채택하므로 오탐의 대가는 정확성이 아니라 시간이다.
                 """
                 threshold = settings.ocr_fidelity_threshold
                 if threshold <= 0 or job.mode == "per_page":
@@ -1023,13 +1182,26 @@ def execute_job(
                 ]
                 if not layout:
                     return
+                blocks_of = {int(lp["page"]): lp.get("blocks") or [] for lp in layout}
+
+                def _check(r: PageFidelity, blocks: list, markdown: str) -> _PageCheck:
+                    if r.measurable or r.timed_out:
+                        return _PageCheck(r)
+                    if cancel.is_set():
+                        raise JobCanceled()
+                    ink = ink_coverage(chunk_pages[r.page - start_page], blocks)
+                    return _PageCheck(
+                        r, ink, blank=ink is not None and ink.has_ink and not markdown.strip(),
+                    )
+
                 scored = {
-                    r.page: r
+                    r.page: _check(r, blocks_of[r.page], merger.pages_md[r.page - 1])
                     for r in evaluate_layout_pages(
                         source_pdf, layout, should_cancel=cancel.is_set
                     )
                 }
-                skipped_checks = sorted(pno for pno, r in scored.items() if r.timed_out)
+                gate.scanned.extend(pno for pno, c in scored.items() if c.fidelity.scanned)
+                skipped_checks = sorted(pno for pno, c in scored.items() if c.fidelity.timed_out)
                 if skipped_checks:
                     # 분석이 PDF 워커의 시간 상한을 넘은 페이지 — 판정하지 않았을 뿐 결과는
                     # 그대로다. 그 페이지가 열화돼도 게이트가 못 잡았다는 사실은 남긴다.
@@ -1037,42 +1209,28 @@ def execute_job(
                         f"{', '.join(map(str, skipped_checks))}페이지: 충실도 분석이 시간 상한을 "
                         "넘어 이 페이지의 충실도 검사를 건너뛰었습니다 (PDF_PAGE_TIMEOUT_S)"
                     )
-                def _lost(pno: int) -> bool:
-                    r = scored[pno]
-                    return r.ocr_chars < r.truth_chars * _LOST_PAGE_SHARE
-
-                degraded = sorted(
-                    pno for pno, r in scored.items()
-                    if r.measurable and r.score < threshold
-                )
-                if gate_state["tripped"]:
-                    # 회로 차단 뒤에도 통째로 유실된 페이지는 다시 처리한다
-                    degraded = [pno for pno in degraded if _lost(pno)]
-                if not degraded:
-                    return
-                if retry_budget[0] <= 0:
-                    merger.warnings.append(
-                        f"{_page_span(start_page, len(chunk_pages))}: 충실도 미달 "
-                        f"{len(degraded)}쪽을 발견했지만 재처리 예산을 모두 썼습니다 "
-                        "(OCR_FIDELITY_MAX_RETRY_RATIO)"
-                    )
-                    return
+                degraded = []
+                for pno, check in sorted(scored.items()):
+                    if not check.degraded(threshold):
+                        continue
+                    if gate.skips(check):
+                        gate.after_breaker[pno] = check
+                    else:
+                        degraded.append(pno)
                 if len(degraded) > retry_budget[0]:
                     # 예산은 통째로 유실된 페이지 → 점수가 낮은 페이지 순으로 쓴다(앞쪽
                     # 페이지의 경미한 오탐이 뒤쪽의 진짜 유실을 밀어내지 않게).
                     # 상한에 걸려 버리는 페이지를 조용히 넘기지 않는다 — 그러면
                     # "전부 검사했다"로 읽히지만 실제로는 손대지 못한 페이지가 남는다.
                     ranked = sorted(
-                        degraded, key=lambda pno: (not _lost(pno), scored[pno].score, pno)
+                        degraded, key=lambda pno: (not scored[pno].lost, scored[pno].value, pno)
                     )
-                    chosen = set(ranked[: retry_budget[0]])
-                    skipped = [pno for pno in degraded if pno not in chosen]
-                    merger.warnings.append(
-                        f"충실도 미달이지만 재처리 예산이 모자라 건너뛴 페이지: "
-                        f"{', '.join(str(pno) for pno in skipped)} "
-                        "(OCR_FIDELITY_MAX_RETRY_RATIO로 상한 조정)"
+                    gate.over_budget.update(
+                        (pno, scored[pno]) for pno in ranked[max(0, retry_budget[0]):]
                     )
-                    degraded = sorted(chosen)
+                    degraded = sorted(ranked[: max(0, retry_budget[0])])
+                if not degraded:
+                    return
                 first = degraded[0]
 
                 # 라이브 뷰는 페이지 단위로만 되감을 수 있다. 첫 열화 페이지까지
@@ -1102,12 +1260,15 @@ def execute_job(
                         # 되감아 놓고 그냥 끝내면 라이브 뷰에서 그 뒤 페이지가 사라진다.
                         _refill(pno)
                         raise JobCanceled()
-                    if pno not in degraded or (gate_state["tripped"] and not _lost(pno)):
+                    if pno in degraded and gate.skips(scored[pno]):
+                        gate.after_breaker[pno] = scored[pno]
+                        degraded.remove(pno)
+                    if pno not in degraded:
                         sink.emit_page(pno, _relive_text(pno))
                         continue
                     retry_budget[0] -= 1
-                    gate_state["tried"] += 1
                     before = scored[pno]
+                    tally = gate.tally(before)
                     page_dir = work_dir / "fidelity" / f"page_{pno:04d}"
                     shutil.rmtree(page_dir, ignore_errors=True)
                     accepted = False
@@ -1148,6 +1309,7 @@ def execute_job(
                     except Exception as retry_error:  # noqa: BLE001 — 페이지 격리
                         if cancel.is_set():
                             _cancel_retry(pno, page_dir)
+                        tally.failed += 1
                         note = (
                             f"재처리 실패({retry_error.__class__.__name__}) — 원래 결과 유지"
                         )
@@ -1155,70 +1317,108 @@ def execute_job(
                             "%d페이지 충실도 재처리 실패: %s", pno, retry_error
                         )
                     else:
+                        after = None
                         try:
-                            after = _retry_fidelity(source_pdf, page_dir, pno, cancel.is_set)
+                            result = _retry_fidelity(source_pdf, page_dir, pno, cancel.is_set)
+                            if result is not None:
+                                after = _PageCheck(result) if before.measured else _check(
+                                    # 처음과 같은 잣대(이미지의 글자 줄)로 비교한다
+                                    replace(result, score=None, timed_out=False),
+                                    parse_page_blocks(_retry_raw(page_dir) or ""), page_md,
+                                )
                         except JobCanceled:
                             _cancel_retry(pno, page_dir)
-                        if (
-                            after is not None
-                            and after.measurable
-                            and after.score >= before.score + _FIDELITY_ACCEPT_MARGIN
-                        ):
+                        if after is not None and (after.measured or not before.measured):
+                            tally.scored += 1
+                        if before.improved_by(after):
                             sink.finish_chunk()
                             merger.replace_page(
                                 pno,
                                 ChunkResult(page_dir, pno, 1, page_md, single=True),
                             )
                             accepted = True
-                            informational = True  # 열화를 고쳤다 — 남은 품질 문제가 없다
-                            gate_state["accepted"] += 1
-                            note = (
-                                f"충실도 {before.score:.2f} → {after.score:.2f}로 "
-                                "개선되어 단독 재처리 결과를 채택"
-                            )
+                            tally.accepted += 1
+                            # 열화를 고쳤으면 남은 품질 문제가 없다
+                            informational = before.measured or not after.missing_lines
+                            if before.measured:
+                                note = (
+                                    f"충실도 {before.value:.2f} → {after.value:.2f}로 "
+                                    "개선되어 단독 재처리 결과를 채택"
+                                )
+                            elif not informational:
+                                note = (
+                                    "단독 재처리 결과로 바꿨지만 원본 이미지의 글자 줄 약 "
+                                    f"{1 - after.ink.covered:.0%}가 여전히 결과에 없습니다 — 원본을 확인하세요"
+                                )
+                            elif before.lost:
+                                was = "비어 있던" if before.blank else "본문이 거의 없던"
+                                note = f"{was} 결과가 개선되어 단독 재처리 결과를 채택"
+                            else:
+                                note = (
+                                    "원본 이미지의 글자 줄이 결과에 들어간 비율이 "
+                                    f"{before.ink.covered:.0%} → {after.ink.covered:.0%}로 "
+                                    "개선되어 단독 재처리 결과를 채택"
+                                )
+                        elif not before.measured:
+                            if before.blank:
+                                note = ""  # 빈 페이지는 병합기가 잡 끝에서 경고한다
+                            elif before.missing_lines:
+                                note = (
+                                    f"원본 이미지의 글자 줄 약 {1 - before.ink.covered:.0%}가 결과에 "
+                                    "없습니다 — 다시 읽어도 개선되지 않아 원래 결과 유지. 원본을 확인하세요"
+                                )
+                            else:
+                                informational = True
+                                note = (
+                                    "숨은 글자 레이어에 비해 본문이 거의 없어 다시 읽었지만 달라지지 "
+                                    "않아 원래 결과 유지"
+                                )
                         elif (
                             after is not None
-                            and after.measurable
-                            and abs(after.score - before.score) <= _FIDELITY_SAME_SCORE
-                            and not _lost(pno)
+                            and after.measured
+                            and abs(after.value - before.value) <= _FIDELITY_SAME_SCORE
+                            and not before.lost
                         ):
                             # 단독 추론이 같은 전사를 다시 냈다 — 페이지가 아니라 지표의
                             # 한계다(수식·목차 표기 차이 등). 품질 문제로 읽히지 않게 참고로.
                             # (통째로 유실된 페이지가 또 비면 그건 진짜 실패다)
                             informational = True
+                            tally.same += 1
                             note = (
-                                f"충실도 {before.score:.2f} → {after.score:.2f} — 측정 "
+                                f"충실도 {before.value:.2f} → {after.value:.2f} — 측정 "
                                 "한계로 판단해 원래 결과 유지"
                             )
                         else:
                             got = (
-                                f"{after.score:.2f}"
-                                if after is not None and after.measurable
+                                f"{after.value:.2f}"
+                                if after is not None and after.measured
                                 else "판정 불가"
                             )
                             note = (
-                                f"충실도 {before.score:.2f} → {got} — 개선되지 않아 "
+                                f"충실도 {before.value:.2f} → {got} — 개선되지 않아 "
                                 "원래 결과 유지"
                             )
                     if not accepted:
                         shutil.rmtree(page_dir, ignore_errors=True)
                         sink.rewind_to(pno, "재처리 결과 미채택")
                         sink.emit_page(pno, _relive_text(pno))
-                    target = merger.notices if informational else merger.warnings
-                    target.append(f"{pno}페이지: {note}")
-                    logger.info("%d페이지 충실도 게이트: %s", pno, note)
+                    if note:
+                        target = merger.notices if informational else merger.warnings
+                        target.append(f"{pno}페이지: {note}")
+                    logger.info("%d페이지 충실도 게이트: %s", pno, note or "여전히 빈 결과")
                     if (
-                        not gate_state["tripped"]
-                        and gate_state["accepted"] == 0
-                        and gate_state["tried"] >= _GATE_BREAKER_ATTEMPTS
+                        not tally.tripped
+                        and tally.accepted == 0
+                        and tally.scored >= _GATE_BREAKER_ATTEMPTS
                     ):
-                        gate_state["tripped"] = True
+                        tally.tripped = True
                         # 지표가 이 문서를 재지 못한다는 판단 — 페이지 품질 문제가 아니다.
                         # (재처리 뒤에도 개선되지 않은 페이지는 위에서 각각 경고로 남았다)
+                        limit = "측정 한계로 판단 — " if before.measured else ""
                         merger.notices.append(
-                            f"충실도 게이트: 단독 재처리 {gate_state['tried']}회가 모두 "
+                            f"충실도 게이트: 단독 재처리 {tally.scored}회가 모두 "
                             "개선되지 않아 이 문서에서는 부분 열화 페이지 재처리를 멈춥니다 "
-                            "(측정 한계로 판단 — 통째로 유실된 페이지만 계속 재처리)"
+                            f"({limit}통째로 유실된 페이지만 계속 재처리)"
                         )
 
             def _gate(gate_start: int, gate_pages: list[Path]) -> None:
@@ -1515,6 +1715,7 @@ def execute_job(
 
         job.progress["phase"] = "merge"
         broker.publish_progress(job)
+        gate.report(merger)
         merger.finalize()
         job.warnings = merger.warnings
         job.notices = merger.notices
@@ -1538,6 +1739,7 @@ def execute_job(
         # 복구 등)는 남긴다 — 부분 결과는 보존되는데 왜 그런지가 사라지면
         # 사용자는 정상 변환된 부분과 구분할 수 없다.
         if merger is not None:
+            gate.report(merger)
             job.warnings = merger.warnings
             job.notices = merger.notices
         try:
@@ -1555,6 +1757,7 @@ def execute_job(
         if broken is not None:
             message = _stop_on_storage_error(job.dir, merger, broken, settings.page_separator)
         if merger is not None:
+            gate.report(merger)
             job.warnings = merger.warnings
             job.notices = merger.notices
         store.finish(job, "error", message[:2000])

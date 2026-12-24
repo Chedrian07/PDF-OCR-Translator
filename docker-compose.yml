@@ -95,6 +95,9 @@ services:
       QA_MAX_CONCURRENT: ${QA_MAX_CONCURRENT:-4}
       TRANSLATE_RATE_LIMIT_PER_MIN: ${TRANSLATE_RATE_LIMIT_PER_MIN:-12}
       TRANSLATE_MAX_ACTIVE: ${TRANSLATE_MAX_ACTIVE:-4}
+      UPLOAD_RATE_LIMIT_PER_MIN: ${UPLOAD_RATE_LIMIT_PER_MIN:-60}
+      MAX_QUEUED_JOBS: ${MAX_QUEUED_JOBS:-100}
+      MIN_FREE_DISK_MB: ${MIN_FREE_DISK_MB:-1024}
       # 앞단 신뢰 프록시 홉 수 — 기본 0은 X-Forwarded-For를 완전히 무시한다(안전한 쪽).
       # 리버스 프록시 뒤에 둘 때만 홉 수를 넣는다: 0이면 레이트리밋 키가 프록시 IP
       # 하나로 붕괴해 사용자 한 명이 전체 상한을 소진한다(api.py::_client_key).
@@ -102,6 +105,8 @@ services:
       # 그 헤더를 믿을 직접 연결 피어(프록시) IP·CIDR — 비우면 루프백만. 목록 밖 피어가
       # 보낸 X-Forwarded-For는 위조로 보고 무시한다(호스트 프록시는 브리지 주소로 보인다).
       TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-}
+      # Host를 바꾸는 프록시 뒤의 접속 주소(출처) — 비우면 Origin이 Host와 같아야 한다.
+      TRUSTED_ORIGINS: ${TRUSTED_ORIGINS:-}
       # ── 페이지 Q&A ──
       # 컨테이너의 기본 Ollama 주소는 host.docker.internal(allowlist 등재) = 호스트 Ollama.
       # 완전 격리(컨테이너 Ollama)는 compose.ollama.yaml overlay가 이 값을 덮어쓴다.
@@ -235,8 +240,12 @@ services:
       QA_MAX_CONCURRENT: ${QA_MAX_CONCURRENT:-4}
       TRANSLATE_RATE_LIMIT_PER_MIN: ${TRANSLATE_RATE_LIMIT_PER_MIN:-12}
       TRANSLATE_MAX_ACTIVE: ${TRANSLATE_MAX_ACTIVE:-4}
+      UPLOAD_RATE_LIMIT_PER_MIN: ${UPLOAD_RATE_LIMIT_PER_MIN:-60}
+      MAX_QUEUED_JOBS: ${MAX_QUEUED_JOBS:-100}
+      MIN_FREE_DISK_MB: ${MIN_FREE_DISK_MB:-1024}
       TRUSTED_PROXY_HOPS: ${TRUSTED_PROXY_HOPS:-0}
       TRUSTED_PROXY_IPS: ${TRUSTED_PROXY_IPS:-}   # 신뢰 프록시 주소 — 설명은 ocr-cpu 참조
+      TRUSTED_ORIGINS: ${TRUSTED_ORIGINS:-}
       # ── 페이지 Q&A — 설명은 ocr-cpu 참조 ──
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
       OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3:8b}

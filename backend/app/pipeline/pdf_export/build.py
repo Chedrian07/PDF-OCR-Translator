@@ -1402,7 +1402,10 @@ def _fields_over_blocks(oblocks, ownership: dict, fields) -> dict[int, set[int]]
     """블록의 글자를 통째로(표는 어느 글자라도) 덮은 양식 필드 — {블록 인덱스: {필드 인덱스}}."""
     out: dict[int, set[int]] = {}
     for index, spans in ownership.items() if fields else ():
-        rects = [span.rect for span in spans if not span.field]
+        # 필드 밑의 밑줄('______')은 덮여도 필드를 비켜야 할 글자다.
+        rects = [
+            span.rect for span in spans if not span.field and not _FILL_IN_RE.fullmatch(span.text)
+        ]
         covers = any if oblocks[index].get("type") == "table" else all
         if rects:
             out[index] = {
@@ -1581,14 +1584,25 @@ def _plan_table_block(
             result.keep("outlined_text", len(changed))
             result.specialist_kept["table"] = result.specialist_kept.get("table", 0) + 1
             return []
+    tilted = raster_grid is not None and raster_grid.tilt is not None
     in_field = set()
+    beside_boxes: dict[int, tuple] = {}     # 체크 상자가 있는 셀 — (상자를 뺀 자리, 원문 span들)
     for index in changed if ctx.fields else ():
+        cell_rect = cell_rects[index]
         in_cell = [
             span for span in ctx.source_records
-            if cell_rects[index].contains((span.rect.tl + span.rect.br) / 2)
+            if cell_rect.contains((span.rect.tl + span.rect.br) / 2)
         ]
-        if any(span.field for span in in_cell) or _fields_on_text(ctx, block_index, in_cell):
+        boxes = [
+            box for box in ctx.check_boxes if cell_rect.contains((box.tl + box.br) / 2)
+        ]
+        if any(span.field for span in in_cell) or _fields_on_text(ctx, block_index, in_cell) or (
+            _fields_split_text(ctx, cell_rect, in_cell, ctx.field_obstacles(block_index))
+            if in_cell else len(boxes) > 1
+        ):
             in_field.add(index)
+        elif boxes and not tilted:
+            beside_boxes[index] = _beside_fields(ctx, cell_rect, in_cell, boxes), in_cell
     if in_field:
         result.keep("form_field", len(in_field))
         changed = [index for index in changed if index not in in_field]
@@ -1612,7 +1626,6 @@ def _plan_table_block(
             for rect in cell_zone
         )
     ]
-    tilted = raster_grid is not None and raster_grid.tilt is not None
     if tilted:
         # 기운 표의 셀 사각형은 기운 괘선과 이웃 셀을 이미 피해 잡는다(plan_tilted_cell).
         # 그 똑바른 상자끼리는 겹치므로 장애물로 세면 자리가 있는 셀도 충돌로 떨어진다.
@@ -1647,14 +1660,18 @@ def _plan_table_block(
                 ctx.page, raster_grid, cell_index, new_text, base_pt,
                 ctx.fonts.table_name, ctx.fonts.table_ff, align=cell_align, bold=cell_bold,
             )
+        room, box_label = beside_boxes.get(cell_index, (cell_rect, ()))
+        if cell_index in beside_boxes:
+            new_text = new_text.strip(_CHECK_MARKS) or new_text
+            cell_align = 0
         plan = tilted_plan or _plan_single_line(
             ctx.page,
-            cell_rect,
+            room,
             new_text,
             base_pt,
             ctx.fonts.table_name,
             ctx.fonts.table_ff,
-            max_rect=cell_rect,
+            max_rect=room,
             align=cell_align,
             bold=cell_bold,
             avoid_rects=table_avoid,
@@ -1662,12 +1679,12 @@ def _plan_table_block(
         if plan is None and not (tilted and cell_rect.is_empty):
             plan = _plan_shrink_to_fit(
                 ctx.page,
-                cell_rect,
+                room,
                 new_text,
                 base_pt,
                 ctx.fonts.table_name,
                 ctx.fonts.table_ff,
-                max_rect=cell_rect,
+                max_rect=room,
                 align=cell_align,
                 bold=cell_bold,
                 lineheights=_CAPTION_LINEHEIGHTS,
@@ -1685,6 +1702,9 @@ def _plan_table_block(
             plan = _align_to_baseline(
                 ctx.page, plan, raster_grid.baselines[cell_index], cell_rect, table_avoid,
             )
+        elif box_label:
+            shown = ctx.fitz.Point(box_label[0].origin) * ctx.page.rotation_matrix
+            plan = _align_to_baseline(ctx.page, plan, shown.y, cell_rect, table_avoid)
         table_targets.append(_Replacement(
             plan,
             new_text,
@@ -1835,9 +1855,10 @@ def _plan_text_block(
             result.keep("form_field")
             return None
         ctx.fields_over.setdefault(block_index, set()).update(covering)
-    room = _beside_fields(ctx, block_index, rect)
+    beside = (ctx.source_ownership.get(block_index, []), ctx.field_obstacles(block_index))
+    room = _beside_fields(ctx, rect, *beside)
     old_lines, new_lines = old, new
-    split = _fields_split_text(ctx, block_index, rect)
+    split = _fields_split_text(ctx, rect, *beside)
     right_limit = rect.x1
     if split and not ctx.page.rotation:
         # 상자마다 제 라벨이 있다 — 글자로 읽은 상자에서도 줄을 나눠 라벨을 원문 자리에 하나씩 놓는다.
@@ -2006,20 +2027,20 @@ def _is_printed_box(span: _SourceSpan, check_boxes) -> bool:
     )
 
 
-def _fields_split_text(ctx: _PageContext, block_index: int, rect) -> bool:
-    """블록의 글이 양식 필드에서 앞뒤로 나뉘는가 — 'Married: [ ] Yes [ ] No', 문장 속 빈칸.
+def _fields_split_text(ctx: _PageContext, rect, spans, fields) -> bool:
+    """`rect`에 놓인 글(`spans`, 비었으면 픽셀)이 양식 필드에서 앞뒤로 나뉘는가 — 'Married: [ ] Yes [ ] No', 문장 속 빈칸.
 
     라벨 하나의 옆이나 끝에 놓인 필드는 글을 나누지 않는다.
     """
     fields = [
-        field_rect for field_rect in ctx.field_obstacles(block_index)
+        field_rect for field_rect in fields
         if rect.contains((field_rect.tl + field_rect.br) / 2)
     ]
     if not fields:
         return False
     matrix = ctx.page.rotation_matrix if ctx.page.rotation else None
     block = _shown_rect(rect, matrix)
-    words = [_shown_rect(span.rect, matrix) for span in ctx.source_ownership.get(block_index, [])]
+    words = [_shown_rect(span.rect, matrix) for span in spans]
     alone = len(fields) == 1
     if words and alone:
         middle = _shown_rect(fields[0], matrix)
@@ -2052,9 +2073,8 @@ def _fields_split_text(ctx: _PageContext, block_index: int, rect) -> bool:
     return False
 
 
-def _beside_fields(ctx: _PageContext, block_index: int, rect):
-    """블록 사각형에서 원문 글자의 옆·위아래에 걸친 양식 필드(라벨 앞의 체크 상자)를 뺀 자리."""
-    spans = ctx.source_ownership.get(block_index, [])
+def _beside_fields(ctx: _PageContext, rect, spans, fields):
+    """블록·표 칸에서 원문 글자의 옆·위아래에 걸친 양식 필드(라벨 앞의 체크 상자)를 뺀 자리."""
     if spans:
         ink = _union_rect(span.rect for span in spans)
         gap = _FIELD_GAP_PT
@@ -2062,7 +2082,7 @@ def _beside_fields(ctx: _PageContext, block_index: int, rect):
         middle = (rect.tl + rect.br) / 2
         ink, gap = ctx.fitz.Rect(middle, middle), _FIELD_RASTER_GAP_PT
     room = +rect
-    for field_rect in ctx.field_obstacles(block_index):
+    for field_rect in fields:
         if not field_rect.intersects(room):
             continue
         center = (field_rect.tl + field_rect.br) / 2

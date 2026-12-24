@@ -1307,6 +1307,9 @@ export const PDF_KEPT_LABELS = {
   table_cell_no_fit: '표 칸 공간 부족',
   vertical: '세로쓰기',
   page_source_mismatch: '다른 쪽 내용과 겹쳐 건너뛴 페이지',
+  form_field: '양식 필드의 값이거나 필드와 겹침',
+  outlined_text: '글자가 윤곽선·그림이라 지울 수 없음',
+  page_user_unit: '페이지 배율(UserUnit) 미지원으로 건너뜀',
 };
 const PDF_PRESERVE_TYPE_LABELS = { ref_text: '참고문헌', header: '머리글', footer: '바닥글' };
 export const PDF_REPORT_MAX_WARNINGS = 50;

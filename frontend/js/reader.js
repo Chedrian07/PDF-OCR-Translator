@@ -4,4 +4,5 @@ export * from './reader-alignment.js';
 export * from './reader-scroll.js';
 export * from './reader-notes.js';
 export * from './reader-render.js';
+export * from './reader-find.js';
 export * from './downloads.js';

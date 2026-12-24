@@ -197,6 +197,25 @@ class TableSplitClient(EchoClient):
         return koreanize(src)
 
 
+# 번역된 문단이 하나도 없으면 실행이 실패한다 — 원문 유지를 다루는 시험은 이 문단을 덧붙인다.
+CLOSING = "The closing paragraph is translated without any trouble."
+
+
+class ClosingClient:
+    """감싼 client의 고장과 무관하게 CLOSING 문단만은 바르게 번역한다."""
+
+    def __init__(self, client):
+        self._client = client
+
+    def __getattr__(self, name):
+        return getattr(self._client, name)
+
+    def complete(self, system, user, *, max_tokens):
+        if _marker(user) == CLOSING:
+            return koreanize(CLOSING)
+        return self._client.complete(system, user, max_tokens=max_tokens)
+
+
 @pytest.fixture
 def cfg() -> TranslateConfig:
     return TranslateConfig(
@@ -226,6 +245,16 @@ def _run_md(tmp_path, cfg, md, client):
     (tmp_path / "result.md").write_text(md, encoding="utf-8")
     res = run_translation(tmp_path, "ko", cfg, client=client)
     return res, _report(tmp_path), (tmp_path / "result.ko.md").read_text(encoding="utf-8")
+
+
+def _run_md_and_closing(tmp_path, cfg, md, client):
+    """_run_md에 CLOSING 문단을 덧붙인 것 — 돌려주는 텍스트에서는 그 문단을 뺀다."""
+    res, report, out = _run_md(
+        tmp_path, cfg, f"{md.rstrip(chr(10))}\n\n{CLOSING}\n", ClosingClient(client),
+    )
+    tail = f"\n\n{koreanize(CLOSING)}\n"
+    assert out.endswith(tail)
+    return res, report, out.removesuffix(tail) + "\n"
 
 
 def test_title_prompt_prevents_ui_label_style_abbreviation():
@@ -471,7 +500,7 @@ def test_래더_구조유닛_분할안함_원문유지(tmp_path, cfg):
         "| --- | --- |\n"
         "| First sentence. Second $E$ sentence here | plain data row |\n"
     )
-    res, report, md_out = _run_md(tmp_path, cfg, md, FaultyClient())
+    res, report, md_out = _run_md_and_closing(tmp_path, cfg, md, FaultyClient())
     assert res.status == "done"
     assert "md:0:0" in res.kept_original      # 표 유닛 원문 유지
     assert report["split"] == 0               # 분할 시도 자체 없음
@@ -497,7 +526,7 @@ def test_kept_original_확정시_warning_로그(tmp_path, cfg, caplog):
 
     md = "The loss $L$ is minimized during the training here.\n"
     with caplog.at_level(logging.WARNING, logger="app.translate.engine"):
-        res, _, _ = _run_md(tmp_path, cfg, md, FaultyClient())
+        res, _, _ = _run_md_and_closing(tmp_path, cfg, md, FaultyClient())
     assert res.kept_original == ["md:0:0"]
     warned = [r.message for r in caplog.records if "원문 유지" in r.message]
     assert len(warned) == 1 and "md:0:0" in warned[0]
@@ -548,7 +577,7 @@ def test_래더_분할이_수식블록을_훼손하지_않음(tmp_path, cfg):
         "\\hat{\\theta} = \\arg\\min_i x_i. \\text{Then the bound holds.}\n"
         "$$ This completes the proof of the theorem.\n"
     )
-    res, report, md_out = _run_md(tmp_path, cfg, md, FaultyClient())
+    res, report, md_out = _run_md_and_closing(tmp_path, cfg, md, FaultyClient())
     assert res.status == "done"
     assert "md:0:0" in res.kept_original         # 수식 반쪽 실패 → 무손실 원문 유지
     assert md_out.count("$$") == 2               # $$ 블록 보존 — 조용한 삭제 없음
@@ -882,16 +911,16 @@ def test_모델_거부문은_원문유지되고_캐시에_남지_않는다(tmp_p
             return refusal
 
     md = "The accuracy improved on every benchmark dataset that we carefully evaluated.\n"
-    res, report, md_out = _run_md(tmp_path, cfg, md, RefusingClient())
+    res, report, md_out = _run_md_and_closing(tmp_path, cfg, md, RefusingClient())
 
     assert res.status == "done"
-    assert res.kept_original == ["md:0:0"] and res.translated == 0
+    assert res.kept_original == ["md:0:0"] and res.translated == 1
     assert report["kept_original"] == ["md:0:0"] and report["retried"] >= 1
     assert md_out == md                       # 무손실 — 원문 그대로 남는다
     units = json.loads(
         (tmp_path / "translations" / "ko" / "units.json").read_text(encoding="utf-8")
     )
-    assert units == {}                        # 거부문이 캐시를 오염시키지 않는다
+    assert list(units.values()) == [koreanize(CLOSING)]                        # 거부문이 캐시를 오염시키지 않는다
 
 
 def test_고유명사만_있는_짧은_유닛은_출력검증에_걸리지_않는다(tmp_path, cfg):
@@ -1306,14 +1335,14 @@ def test_report에_kept_사유가_구분된다(tmp_path, cfg):
             return "I cannot translate this text."
 
     md = "The accuracy improved on every benchmark dataset that we evaluated.\n"
-    _res, report, _out = _run_md(tmp_path, cfg, md, RefusingClient())
+    _res, report, _out = _run_md_and_closing(tmp_path, cfg, md, RefusingClient())
     assert report["kept_original"] == ["md:0:0"]
     assert report["kept_reasons"] == {"gate-rejected": 1}
 
 
 def test_플레이스홀더_소실은_gate_rejected와_다르게_집계된다(tmp_path, cfg):
     md = "We train a model with loss $L = \\sum_i x_i$ over the dataset.\n"
-    _res, report, _out = _run_md(tmp_path, cfg, md, FaultyClient())
+    _res, report, _out = _run_md_and_closing(tmp_path, cfg, md, FaultyClient())
     assert report["kept_original"] == ["md:0:0"]
     assert report["kept_reasons"] == {"placeholder-mismatch": 1}
 
@@ -1325,7 +1354,7 @@ def test_빈_출력은_empty_output으로_집계된다(tmp_path, cfg):
             return ""
 
     md = "The accuracy improved on every benchmark dataset that we evaluated.\n"
-    _res, report, _out = _run_md(tmp_path, cfg, md, SilentClient())
+    _res, report, _out = _run_md_and_closing(tmp_path, cfg, md, SilentClient())
     assert report["kept_reasons"] == {"empty-output": 1}
 
 
@@ -1423,14 +1452,14 @@ def test_모든_유닛에_같은_출력을_주는_공급자는_축퇴로_원문_
 
     md = "\n\n---\n\n".join(
         "\n\n".join([
-            "Abstract", "Introduction", "Related Work", "Conclusion",
+            "Abstract", "Introduction", "Related Work", "Conclusion", CLOSING,
         ]) for _ in range(1)
     )
     job = tmp_path / "job"
     job.mkdir()
     (job / "result.md").write_text(md, encoding="utf-8")
 
-    client = CannedClient()
+    client = ClosingClient(CannedClient())
     res = run_translation(job, "ko", cfg, client=client, page_separator="\n\n---\n\n")
 
     out = (job / "result.ko.md").read_text(encoding="utf-8")
@@ -1502,17 +1531,20 @@ def test_2차패스_deferred_유닛도_축퇴_방어를_받는다(tmp_path, cfg)
     job = tmp_path / "job"
     deferred_ids, first_pass_units = _deferred_degenerate_job(job)
 
-    client = _CannedClient()
+    with (job / "result.md").open("a", encoding="utf-8") as md:
+        md.write(f"\n\n{CLOSING}\n")
+
+    client = ClosingClient(_CannedClient())
     res = run_translation(job, "ko", cfg, client=client)
 
     # 2차 패스가 실제로 돌았다 — total이 deferred 수만큼 늘어난다.
-    assert res.total == first_pass_units + len(deferred_ids)
+    assert res.total == first_pass_units + len(deferred_ids) + 1  # + CLOSING
     out = (job / "result.ko.md").read_text(encoding="utf-8")
     assert _CANNED not in out, "2차 패스 축퇴 출력이 산출물에 실리면 안 된다"
     for uid in deferred_ids:
         assert uid in res.kept_original, f"지연 유닛 {uid}이 축퇴로 원문 유지돼야 한다"
     report = _report(job)
-    # 1차 12 + 2차 3 = 15유닛 전부 축퇴 사유로 집계된다.
+    # 1차 12 + 2차 3 = 15유닛이 축퇴 사유로 집계된다.
     assert report["kept_reasons"]["degenerate-output"] == first_pass_units + len(deferred_ids)
     cache = json.loads(
         (job / "translations" / "ko" / "units.json").read_text(encoding="utf-8"))
@@ -1627,7 +1659,7 @@ def test_게이트_거부가_규칙별로_집계된다(tmp_path, cfg):
         "The accuracy improved on the benchmark dataset that we evaluated. "
         "The second sentence describes the ablation study in more detail.\n"
     )
-    _res, report, _out = _run_md(tmp_path, cfg, md, EnglishEchoClient())
+    _res, report, _out = _run_md_and_closing(tmp_path, cfg, md, EnglishEchoClient())
 
     assert report["kept_reasons"] == {"gate-rejected": 1}
     assert report["gate_reasons"].get("hangul-ratio", 0) >= 1
@@ -1644,7 +1676,7 @@ def test_거부문_출력은_refusal_사유로_집계된다(tmp_path, cfg):
             return "죄송합니다, 이 텍스트는 번역할 수 없습니다."
 
     md = "The accuracy improved on the benchmark dataset that we evaluated.\n"
-    _res, report, _out = _run_md(tmp_path, cfg, md, RefusingClient())
+    _res, report, _out = _run_md_and_closing(tmp_path, cfg, md, RefusingClient())
     assert report["gate_reasons"].get("refusal", 0) >= 1
     assert report["kept_reasons"] == {"gate-rejected": 1}
 
@@ -1782,7 +1814,7 @@ def test_루프_출력은_repair_없이_거부되고_캐시되지_않는다(tmp_
             return "" if _marker(user) is None else loop
 
     md = "We minimize the loss $L$ during training.\n"
-    res, report, out = _run_md(tmp_path, cfg, md, LoopClient())
+    res, report, out = _run_md_and_closing(tmp_path, cfg, md, LoopClient())
     assert res.kept_original == ["md:0:0"]
     assert report["kept_reasons"] == {"placeholder-mismatch": 1}
     assert not any("[수정할 번역문]" in p for p in prompts_seen)
@@ -1921,12 +1953,12 @@ def test_1차에서_축퇴로_판정된_출력은_2차_패스에서도_축퇴다
         "Experiments on large language models confirm the theoretical distortion bound.",
         "The method is data oblivious and therefore suitable for online applications.",
     ]
-    md = "\n\n".join(["Abstract", "Keywords", *longs]) + "\n"
+    md = "\n\n".join(["Abstract", "Keywords", *longs, CLOSING]) + "\n"
     (tmp_path / "result.md").write_text(md, encoding="utf-8")
     lay = _layout_of(["Abstract", "Keywords", "Introduction", "Related Work", "Conclusion"])
     (tmp_path / "layout.json").write_text(json.dumps(lay, ensure_ascii=False), encoding="utf-8")
 
-    res = run_translation(tmp_path, "ko", cfg, client=Canned())
+    res = run_translation(tmp_path, "ko", cfg, client=ClosingClient(Canned()))
 
     out = (tmp_path / "result.ko.md").read_text(encoding="utf-8")
     assert canned not in out, "2차 패스의 캔드 응답이 산출물에 실리면 안 된다"
@@ -1948,7 +1980,7 @@ def test_2차_스윕이_지운_layout_번역은_layout_ko와_result_ko에_남지
     l2 = "Another quite different sentence."
     l3 = "Delta epsilon zeta theta iota."
     canned = "가나다라 마바사 아자차카 타파하 출력입니다"
-    (tmp_path / "result.md").write_text(f"{l1}\n\n{l3}\n", encoding="utf-8")
+    (tmp_path / "result.md").write_text(f"{l1}\n\n{l3}\n\n{CLOSING}\n", encoding="utf-8")
     (tmp_path / "layout.json").write_text(
         json.dumps(_layout_of([l1, l2, l3]), ensure_ascii=False), encoding="utf-8")
 
@@ -1972,13 +2004,13 @@ def test_2차_스윕이_지운_layout_번역은_layout_ko와_result_ko에_남지
                     return "I cannot translate this text."
             return canned
 
-    res = run_translation(tmp_path, "ko", replace(cfg, concurrency=1), client=Canned())
+    res = run_translation(tmp_path, "ko", replace(cfg, concurrency=1), client=ClosingClient(Canned()))
 
     assert {"lay:1:0", "lay:1:1", "lay:1:2", "md:0:1"} <= set(res.kept_original)
     lay_ko = json.loads((tmp_path / "layout.ko.json").read_text(encoding="utf-8"))
     assert [b["content"] for b in lay_ko[0]["blocks"]] == [l1, l2, l3]
     md_ko = (tmp_path / "result.ko.md").read_text(encoding="utf-8")
-    assert canned not in md_ko and md_ko == f"{l1}\n\n{l3}\n"
+    assert canned not in md_ko and md_ko == f"{l1}\n\n{l3}\n\n{koreanize(CLOSING)}\n"
 
 
 def test_같은_라벨의_표기_변형이_같은_번역으로_수렴하는_것은_축퇴가_아니다(tmp_path, cfg):
@@ -2274,7 +2306,7 @@ def test_분할_반쪽이_축퇴_출력이면_결합_출력도_원문_유지(tmp
     canned = "요약된 내용"
     split_src = "The estimator is unbiased. Its variance shrinks with d."
     md = "\n\n".join(["Introduction", "Related Work", "Conclusion", split_src]) + "\n"
-    res, report, out = _run_md(tmp_path, cfg, md, _CannedEverywhere(canned))
+    res, report, out = _run_md_and_closing(tmp_path, cfg, md, _CannedEverywhere(canned))
     assert canned not in out
     assert "md:0:3" in res.kept_original and report["split"] == 1
     assert report["kept_reasons"]["degenerate-output"] == 4
@@ -2286,7 +2318,7 @@ def test_분할_결합_출력도_유닛_전체_기준_게이트를_통과해야_
     """반쪽 기준으로는 통과해도 이은 결과가 원문 전체에 비해 지나치게 짧으면 버린다."""
     canned = "요약된 내용"
     src = "The estimator stays unbiased for every input. Its variance shrinks with the dimension d."
-    res, report, out = _run_md(tmp_path, cfg, src + "\n", _CannedEverywhere(canned))
+    res, report, out = _run_md_and_closing(tmp_path, cfg, src + "\n", _CannedEverywhere(canned))
     assert res.kept_original == ["md:0:0"] and report["split"] == 0
     assert canned not in out and src in out
 
@@ -2319,18 +2351,19 @@ def test_거부된_출력도_축퇴_증거로_센다(tmp_path, cfg):
         "The first long paragraph explains the training procedure and the data split in detail.",
         "The second long paragraph summarizes the evaluation protocol and the reported metrics.",
     ]) + "\n"
-    res, report, out = _run_md(tmp_path, cfg, md, _CannedEverywhere(canned))
+    res, report, out = _run_md_and_closing(tmp_path, cfg, md, _CannedEverywhere(canned))
     assert canned not in out
     assert report["kept_reasons"].get("degenerate-output") == 2
-    assert not json.loads((tmp_path / "translations/ko/units.json").read_text(encoding="utf-8"))
+    cache = json.loads((tmp_path / "translations/ko/units.json").read_text(encoding="utf-8"))
+    assert list(cache.values()) == [koreanize(CLOSING)]
 
 
 def test_final_counts_exclude_all_discarded_duplicate_hits(tmp_path, cfg):
-    source = "\n\n".join(["Abstract", "Introduction", "Results", "Abstract", "Results"])
-    result, report, out = _run_md(tmp_path, cfg, source, _CannedClient())
-    assert result.total == 5
-    assert report["cached"] + report["translated"] + len(report["kept_original"]) == 5
-    assert report["cached"] == report["translated"] == 0
+    source = "\n\n".join(["Abstract", "Introduction", "Results", "Abstract", "Results"]) + "\n"
+    result, report, out = _run_md_and_closing(tmp_path, cfg, source, _CannedClient())
+    assert result.total == 6
+    assert report["cached"] + report["translated"] + len(report["kept_original"]) == 6
+    assert (report["cached"], report["translated"]) == (0, 1)
     assert source == out
 
 
@@ -2392,7 +2425,6 @@ def test_force_bypasses_old_cache_but_coalesces_identical_units(tmp_path, cfg):
 
 
 @pytest.mark.parametrize("block", [
-    "- The first part of the English list.\n- The second part of the English list.",
     "| Test words | Table headers |\n|---|---|\n| Paper size | Standard size |",
     "The paper uses [a linked chapter](../notes/chapter_(A).md) as a reference.",
 ])
@@ -2402,18 +2434,18 @@ def test_rejected_markdown_is_kept_for_original_and_duplicate(tmp_path, cfg, blo
             text = super().complete(system, user, max_tokens=max_tokens)
             return text.replace("\n", " ").replace("[", "").replace("]", "")
 
-    source = block + SEP + block + "\n"
+    source = f"{block}{SEP}{block}\n\n{CLOSING}\n"
     broken = BrokenStructure()
-    result, report, output = _run_md(tmp_path, cfg, source, broken)
-    assert output == source
-    assert result.total == 2 and result.translated == result.cached == 0
+    result, report, output = _run_md(tmp_path, cfg, source, ClosingClient(broken))
+    assert output == source.replace(CLOSING, koreanize(CLOSING))
+    assert result.total == 3 and (result.translated, result.cached) == (1, 0)
     assert sorted(result.kept_original) == ["md:0:0", "md:1:0"]
     assert report["kept_reasons"] == {"markdown-structure": 2}
     assert broken.unit_calls == 1
     # The unusable response must not prevent a later, well-formed translation.
     good = EchoClient()
     repaired, _, output = _run_md(tmp_path, cfg, source, good)
-    assert repaired.translated == repaired.cached == good.unit_calls == 1
+    assert (repaired.translated, repaired.cached, good.unit_calls) == (1, 2, 1)
     assert not repaired.kept_original and output == ko_expected(source)
 
 

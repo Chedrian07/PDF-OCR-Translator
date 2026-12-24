@@ -405,6 +405,28 @@ test('structurer: block semantics', () => {
   assert.ok(!md.includes('<|'), 'all specials stripped');
 });
 
+// 실제 엔진의 스트림(BlockStream)은 라벨을 ref 태그로 보낸다. 저장되는 결과처럼 제목은 제목으로
+// 보이고, 쪽 번호·머리글·각주도 빠지지 않는다.
+test('structurer: ref-form blocks show headings and lose no text', () => {
+  const block = (label, text) => `<|ref|>${label}<|/ref|><|det|>[1,1,9,9]<|/det|>${text}\n`;
+  const raw = '<PAGE>' + block('title', 'Attention Is\nAll You Need') + block('text', 'Body paragraph.')
+    + block('footnote', '* Equal contribution.') + block('image', '')
+    + block('text', 'Figure 1: caption') + '<PAGE>' + block('title', '1 Introduction');
+  assert.deepEqual(structurePreview(raw, true).split('\n\n'), [
+    '## Attention Is All You Need', 'Body paragraph.', '* Equal contribution.',
+    '> 🖼 그림 감지됨', 'Figure 1: caption', '---',
+    '## 1 Introduction',
+  ]);
+});
+
+test('structurer: title blocks become one heading line only where the result does the same', () => {
+  const title = (text) => structurePreview(`<PAGE><|ref|>title<|/ref|><|det|>[1,1,9,9]<|/det|>${text}`, true);
+  assert.equal(title('# Already a heading'), '# Already a heading');
+  assert.equal(title('$$\nx = 1\n$$'), '$$\nx = 1\n$$', '디스플레이 수식을 한 줄로 잇지 않는다');
+  assert.equal(title('<table><tr><td>a</td></tr></table>'), '<table><tr><td>a</td></tr></table>');
+  assert.equal(title('Abstract\n\nWe propose a model.'), '## Abstract\n\nWe propose a model.');
+});
+
 test('structurer: fake-engine plain markdown passes through with page separators', () => {
   const { raw } = replay(fakeEvents);
   const md = structurePreview(raw, true);

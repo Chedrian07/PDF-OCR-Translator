@@ -260,7 +260,7 @@ def _source_signature(src: str) -> str:
     )
 
 
-# 용어집 LLM 판정이 실패했다는 표식 — 있으면 다음 실행에서 glossary.json을 재사용하지
+# 용어집 LLM 판정이 실패했다는 표식 — 있으면 다음 전체 실행에서 glossary.json을 재사용하지
 # 않고 다시 판정한다(성공하면 지운다). 내용은 실패 사유(문서 원문은 담지 않는다).
 GLOSSARY_RETRY_MARK = "glossary.incomplete"
 
@@ -1301,7 +1301,8 @@ class _TranslationRun:
 
         # 용어집 — 있으면 로드(캐시 안정), 없거나 force면 빌드 후 저장.
         # LLM 판정이 실패한 용어집은 '다시 판정할 것' 표식(glossary.incomplete)과 함께
-        # 저장해 다음 실행에서 다시 판정한다(실패한 문단만 다시 보내는 실행은 그대로 쓴다). 종전에는 서버를 켜기 전에 번역을 눌러
+        # 저장해 다음 전체 실행에서 다시 판정한다(실패한 문단만 다시 보내는 실행은 저장된 것을
+        # 그대로 쓰고 표식도 둔다). 종전에는 서버를 켜기 전에 번역을 눌러
         # 실패하면 시드 전용 용어집이 영구 저장돼, 서버를 켜고 다시 돌려도 용어 일관성과
         # 첫 등장 병기가 force(전량 재과금) 없이는 돌아오지 않았다(translate-llm-6).
         gpath = self.tdir / "glossary.json"

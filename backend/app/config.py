@@ -201,7 +201,7 @@ def load_dotenv_file(path: Path | None = None) -> list[str]:
     (compose v5로 대조 확인). 따옴표 없는 값은 '공백+#'부터 인라인 주석, 따옴표
     값은 짝이 맞는 따옴표까지(안쪽 '#' 보존, 큰따옴표 안은 \\n 등 이스케이프 해석),
     `export ` 접두사, CRLF, BOM을 처리한다. 예전 자체 파서는 주석까지 값에 넣어
-    .env.example 줄의 '#'만 지우면 OCR_FAST_DECODE=1이 False로 뒤집히고
+    .env.example 줄의 '#'만 지우면 PRELOAD_MODEL=1이 False로 뒤집히고
     OCR_DEVICE=metal이 기동에 실패했다. 이름만 있고 '='가 없는 줄은 건너뛴다.
     ⚠ `KEY=   # 설명`처럼 값 없이 주석만 두면 compose와 똑같이 주석이 값이 된다 —
     그래서 .env.example은 설명을 별도 줄에 둔다.
@@ -559,7 +559,7 @@ class Settings:
             raise ValueError("Retired OCR settings: " + ", ".join(configured) +
                              ". Use Unlimited-OCR-2 settings in .env.example and docs/UNLIMITED_OCR_2.md")
         frontend = os.environ.get("FRONTEND_DIR")
-        # 미설정(빈 값 포함) = auto: unlimited 엔진이 mlx → cuda → metal → cpu 중 쓸 수 있는
+        # 미설정(빈 값 포함) = auto: unlimited2 엔진이 mlx → cuda → metal → cpu 중 쓸 수 있는
         # 첫 디바이스를 고른다(registry.resolve_auto_device). compose는 backend 서비스마다
         # OCR_DEVICE를 명시하고 Dockerfile에는 기본값이 없다 — CPU 이미지는 auto여도 cpu다.
         # 바뀌는 것은 로컬 실행뿐: Apple Silicon의 `make dev`가 조용히 CPU fp32로 돌던 함정
@@ -576,7 +576,7 @@ class Settings:
             engine=os.environ.get("OCR_ENGINE", "unlimited2").strip().lower(),
             model_id=os.environ.get("MODEL_ID", "baidu/Unlimited-OCR-2"),
             # `or` 폴백: compose가 ${MODEL_REVISION:-}로 **빈 문자열**을 넘겨도
-            # 기본 고정 SHA가 무력화되지 않게 (sidecar들의 _env_str 패턴과 동일)
+            # 기본 고정 SHA가 무력화되지 않게 한다
             model_revision=os.environ.get("MODEL_REVISION") or _DEFAULT_REVISION,
             preload_model=_env_bool("PRELOAD_MODEL", True),
             data_dir=Path(os.environ.get("DATA_DIR", "data")),

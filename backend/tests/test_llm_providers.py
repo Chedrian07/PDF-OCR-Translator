@@ -551,7 +551,8 @@ def _failure(provider: str, handler, api_key: str = _SECRET) -> str:
     lambda auth: httpx.Response(502, text=f"upstream refused\nAuthorization: {auth}"),
     # 600자에서 자른 뒤에 가리면 경계에 걸친 키의 앞부분이 남는다
     lambda auth: httpx.Response(400, json={"error": {"message": "x" * 580 + auth}}),
-], ids=["message", "bare-token", "text", "cut"])
+    lambda auth: httpx.Response(502, text="x" * 580 + auth),
+], ids=["message", "bare-token", "text", "cut", "cut-text"])
 def test_error_text_never_repeats_the_configured_key(provider, answer) -> None:
     """오류 문구는 인증 없는 /qa 응답으로 나간다 — 키를 되울리는 서버의 본문을 그대로 싣지 않는다."""
     message = _failure(provider, lambda request: answer(request.headers["authorization"]))

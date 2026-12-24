@@ -35,6 +35,11 @@ _REMOTE_PROVIDERS = frozenset({"openai-responses", "openai-chat"})
 # 로컬 서버 기본 생성 상한 — mlx_lm.server 기본(--max-tokens 512)은 답변을 자른다.
 LOCAL_MAX_TOKENS = 8192
 _THINK_OPEN_RE = re.compile(r"^\s*<think>")
+# 생성 종료 사유의 서버별 표기(소문자 비교) — 번역 클라이언트(translate/client.py)와 같은 목록이다.
+_FINISH_STOP = frozenset({
+    "stop", "eos", "eos_token", "end_turn", "stop_sequence", "complete", "completed",
+})
+_FINISH_LENGTH = frozenset({"length", "max_tokens", "max_output_tokens"})
 ReasoningEffort = Literal[
     "default", "none", "minimal", "low", "medium", "high", "xhigh", "max"
 ]
@@ -101,16 +106,24 @@ def _text(value) -> str:
     return value
 
 
+def _finish_value(reason) -> str:
+    """비교용 종료 사유. 값이 없으면 정상 종료로 본다."""
+    return "stop" if reason in (None, "") else str(reason).strip().lower()
+
+
 def _chat_text(data: dict, provider: str) -> str:
     choices = _objects(data.get("choices"))
     if not choices:
         raise LlmError(f"{provider} returned an empty response")
     choice = choices[0]
     reason = choice.get("finish_reason")
-    if reason == "length":
+    finish = _finish_value(reason)
+    if finish in _FINISH_LENGTH:
         raise LlmError(f"{provider} answer was cut off at max_tokens. Ask a narrower question.")
-    if reason not in (None, "stop"):
-        raise LlmError(f"{provider} did not complete the answer")
+    if finish not in _FINISH_STOP:
+        raise LlmError(
+            f"{provider} did not complete the answer (finish_reason: {str(reason)[:60]})"
+        )
     message = choice.get("message")
     if not isinstance(message, dict):
         raise LlmError(f"{provider} returned an invalid message")
@@ -373,8 +386,11 @@ class OllamaClient:
             raise LlmError(f"Local Ollama request failed: {exc}") from exc
 
         data = _response_object(response)
-        if data.get("done") is False or data.get("done_reason") not in (None, "stop"):
-            raise LlmError("Ollama returned an incomplete response")
+        reason = data.get("done_reason")
+        if data.get("done") is False or _finish_value(reason) not in _FINISH_STOP:
+            raise LlmError(
+                f"Ollama returned an incomplete response (done_reason: {str(reason)[:60]})"
+            )
         if not isinstance(data.get("message"), dict):
             raise LlmError("Ollama returned an invalid message")
         content = _text(data["message"].get("content")).strip()

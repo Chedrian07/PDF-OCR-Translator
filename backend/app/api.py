@@ -72,11 +72,11 @@ router = APIRouter(prefix="/api")
 _ALLOWED_FILE_DIRS = ("pages", "images", "layout", "rendered")
 _UPLOAD_CHUNK = 1024 * 1024
 # /render-preview 본문 상한. 라이브 미리보기는 확정 페이지 하나·미확정 꼬리 하나씩
-# 보낸다(페이지당 decoded 상한 16,384자 — 한글이어도 48KiB 안). 예전 2MB 상한은
-# 인증 없는 요청 한 건에 렌더 수십 초(수식 정규식 2차 비용 — render.py 쪽 수정과
-# 별개로)를 허용했다. 256KiB면 실사용에 넉넉하고 한 건의 렌더 비용 상한이 1/8이 된다
-# (실측: 일반 마크다운 256KiB ≈ 0.28s). main.py의 미들웨어 상한과 같은 값이어야 한다.
-_PREVIEW_MAX_BYTES = 256 * 1024
+# 보낸다(페이지당 decoded 상한 16,384자 — 한글이어도 48KiB). 그 두 배로 잡아 표 태그가
+# 붙은 페이지와 PDF 텍스트 레이어에서 복구한 조밀한 페이지까지 들어간다. 더 크게 열면
+# 인증 없는 요청 한 건이 렌더 스레드를 오래 쥔다 — 일반 마크다운은 96KiB에 0.1초지만
+# `![`만 반복한 본문은 96KiB 1.4초, 256KiB 4.4초다. main.py의 미들웨어 상한과 같은 값이어야 한다.
+_PREVIEW_MAX_BYTES = 96 * 1024
 # 미리보기 남용 방어 — 요청 수가 아니라 **크기에 비례**해 매긴다. 라이브 미리보기는
 # 600ms마다 작은 꼬리를, 재연결 때는 확정 페이지 전부를 연달아 보내 정상 사용도 요청
 # 수가 많다. 16KiB(페이지 하나 분량)마다 1단위, 잡·IP 키마다 분당 600단위(≈9.4MiB):
@@ -2803,7 +2803,7 @@ async def render_preview(request: Request, job_id: str) -> HTMLResponse:
     """클라이언트가 보낸 (정리된) 마크다운을 안전 렌더 — 라이브 미리보기용.
     /html과 동일한 렌더러라 XSS 이스케이프·표 복원·이미지 URL 재작성이 적용된다.
 
-    404 잡 없음 / 413 본문 256KiB 초과 / 429 레이트리밋·동시 렌더 상한(Retry-After)."""
+    404 잡 없음 / 413 본문 96KiB 초과 / 429 레이트리밋·동시 렌더 상한(Retry-After)."""
     st = _state(request)
     job = _get_job(request, job_id)
     # 스트리밍 수신하며 상한을 먼저 검사 — 전체를 메모리에 적재한 뒤 검사하면
@@ -2813,7 +2813,7 @@ async def render_preview(request: Request, job_id: str) -> HTMLResponse:
     async for chunk in request.stream():
         size += len(chunk)
         if size > _PREVIEW_MAX_BYTES:
-            raise HTTPException(413, "미리보기 본문이 너무 큽니다 (256KiB 초과)")
+            raise HTTPException(413, f"미리보기 본문이 너무 큽니다 ({_PREVIEW_MAX_BYTES // 1024}KiB 초과)")
         chunks.append(chunk)
     # 인증 없는 렌더 엔드포인트의 비용 상한 — 잡·IP 키를 원자적으로, 크기에 비례해 매긴다.
     guard = _abuse_guard(st, "preview")
@@ -2823,7 +2823,7 @@ async def render_preview(request: Request, job_id: str) -> HTMLResponse:
     )
     text = b"".join(chunks).decode("utf-8", "replace")
 
-    # 렌더(256KiB에 ~0.3초)는 async 핸들러의 이벤트 루프를 막지 않게 오프로드.
+    # 렌더(상한 크기에서 0.1초 이상)는 async 핸들러의 이벤트 루프를 막지 않게 오프로드.
     # 공유 _md(markdown-it) 인스턴스는 렌더 시 상태 변이가 없어(파스 상태는
     # 호출별 StateCore) 스레드 안전 — sync 핸들러(/html 등)가 이미 스레드풀에서
     # 동시 사용 중인 기존 불변식이다.

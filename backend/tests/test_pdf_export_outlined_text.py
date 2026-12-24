@@ -108,3 +108,33 @@ def test_outlined_table_is_kept(tmp_path):
     assert (result.replaced, result.kept_reasons) == (0, {"outlined_text": 4}), result.report()
     assert len(result.warnings) == 1
     assert _pixels(exported[0]) == before
+
+
+@pytest.mark.parametrize("text, translated, size, color", [
+    ("Results", "결과", 11, 0), ("Fig. 1", "그림 1", 8, 0), ("il", "일", 8, 0),
+    ("Results", "결과", 10, 0.6),
+])
+def test_short_outlined_text_in_a_wide_block_is_kept(tmp_path, text, translated, size, color):
+    """짧은 제목의 레이아웃 상자는 흔히 단 너비 전체다 — 글자가 상자의 1%도 채우지 않는다."""
+    doc = fitz.open()
+    doc.new_page().insert_text((60, 100), text, fontsize=size, color=(color,) * 3)
+    doc = _outlined(doc)
+    before = _pixels(doc[0])
+    result, exported = _build(tmp_path, doc, [("text", (60, 86, 535, 106), text, translated)])
+
+    assert (result.replaced, result.kept_reasons) == (0, {"outlined_text": 1}), result.report()
+    assert len(result.warnings) == 1
+    assert _pixels(exported[0]) == before
+
+
+def test_blank_block_between_text_and_a_rule_is_not_taken_for_outlined_text(tmp_path):
+    """빈 자리의 블록 바로 밖에 있는 글자와 괘선은 그 블록의 원문이 아니다."""
+    block = fitz.Rect(60, 100, 535, 120)
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((60, 95), "Typography gauge jumpy", fontsize=11)
+    page.draw_line((60, block.y1 + 2), (535, block.y1 + 2))
+    result, exported = _build(tmp_path, doc, [("text", block, "Results", "결과")])
+
+    assert (result.replaced, result.kept) == (1, 0), result.report()
+    assert _korean_spans(exported[0])

@@ -304,7 +304,7 @@ def unmask(
 
 
 _TAG_WITH_GAP_RE = re.compile(
-    _ANY_PLACEHOLDER_RE.pattern + r"(?:\s*<\s*/\s*\1\s*>)?(?P<gap>[ \t]*)"
+    _ANY_PLACEHOLDER_RE.pattern + r"(?:\s*<\s*/\s*\1\s*>)?[ \t]*"
 )
 _LINE_HEAD_RE = re.compile(r"[ \t]*(?:(?:>|[-+*]|\d{1,9}[.)])[ \t]+)*")
 
@@ -321,7 +321,7 @@ def drop_joined_quote_marks(out: str, mapping: dict[str, str]) -> str:
         head = out[out.rfind("\n", 0, m.start()) + 1:m.start()]
         if _LINE_HEAD_RE.fullmatch(head):
             return m[0]
-        return "" if head[-1] in " \t" else m["gap"]
+        return "" if head[-1] in " \t" else " "
 
     return _TAG_WITH_GAP_RE.sub(_drop, out)
 

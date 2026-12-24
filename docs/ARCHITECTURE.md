@@ -493,9 +493,10 @@ born-digital PDF에서는 PyMuPDF가 뽑는 텍스트가 **공짜 정답**이다
   호출자에게 알린다. 접수를 기록하지 못하면 507, 마감을 기록하지 못하면 완료를 알리지 않는다.
   진행률만 `save_progress()`로 적고 실패하면 로그에 남긴다([서비스 구조](SERVICE_ARCHITECTURE.md)).
 - **재시작 시 잔여물 정리**: `load_existing`이 중단된 잡을 복원해 상태를 바꿀 때
-  `work/`를 함께 지운다. 업로드 도중 죽은 `.incoming-j_…`, `meta.json`이 없거나 읽을 수 없는 내용인
-  디렉터리, 삭제 결과가 불확실한 작업은 **지우지 않고** `jobs/.recovery/`로 옮긴다(health의
-  `quarantined_jobs`). 권한·I/O 오류로 읽지 못한 작업은 제자리에 두고 목록에서만 뺀다(`skipped_jobs`).
+  `work/`를 함께 지운다. `meta.json`이 없거나 읽을 수 없는 내용인 디렉터리와 삭제 결과가 불확실한
+  작업은 **지우지 않고** `jobs/.recovery/`로 옮긴다(health의 `quarantined_jobs`). 업로드 도중 죽은
+  `.incoming-j_…`도 그리로 옮기지만 접수된 작업이 아니므로 세지 않는다. 권한·I/O 오류로 읽지 못한
+  작업은 제자리에 두고 목록에서만 뺀다(`skipped_jobs`).
 - **대기 잡은 재시작을 넘긴다**: 제출된(`submitted`) 대기 잡 중 `source.pdf`가 `%PDF-`로
   시작하는 것은 재시작 뒤 원래 큐 순서대로 다시 제출한다 — 제출 때 `meta.json`에 남긴
   `submit_order`(ns 단위, 스토어 안에서 단조 증가)로 정렬하고, 그 값이 없는 구버전 meta는
@@ -2608,7 +2609,9 @@ translations/{lang}/runs/{run_id}/ 실행 하나의 산출물 — 게시된 뒤�
   §빠른 시작 (Docker)의 점검 명령을 쓴다. `REASONING_EFFORT`는 번역 `TRANSLATE_REASONING` 또는
   Q&A `LLM_REASONING_EFFORT`로 바꾼다.
 - **프록시 배포**: `TRUSTED_PROXY_HOPS>0`인데 프록시가 루프백이 아니면 `TRUSTED_PROXY_IPS`가
-  필요하다(없으면 레이트리밋이 프록시 IP 하나로 붕괴하고 한 번 경고).
+  필요하다(없으면 레이트리밋이 프록시 IP 하나로 붕괴하고 한 번 경고). `make dev`로 띄운 서버를 같은
+  호스트의 프록시 뒤에 두었다면 `TRUSTED_PROXY_HOPS=1`을 넣는다. 예전에는 uvicorn이 헤더를 대신 읽어
+  0이어도 사용자별로 나뉘었지만, 이제는 모든 사용자가 한 버킷을 쓴다(§5).
 - **`PDF_EXPORT_MAX_CONCURRENT=1`이면 예열하지 않는다.** 업로드 복잡도 게이트가 아주 조밀한
   도면·지도 페이지를 400으로 거부하면 사유에 적힌 설정을 올리거나 0으로 끈다(§18).
 - **시작 직후 첫 잡 목록 폴**은 잡마다 layout.json을 한 번 파싱한다(그 뒤로는 파일 버전별

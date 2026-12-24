@@ -2751,7 +2751,9 @@ def delete_job(request: Request, job_id: str) -> Response:
         # 일반 저장 실패와 달리 작업은 이미 격리됐다. 실행 중인 쓰기도 중단한다.
         pass
     except OSError as exc:
-        raise HTTPException(507, "삭제 요청을 기록하지 못했습니다") from exc
+        raise HTTPException(
+            507, "삭제 요청을 기록하지 못했습니다. 저장소에 쓰기가 가능한지 확인한 뒤 다시 시도하세요.",
+        ) from exc
     except KeyError as exc:
         raise HTTPException(404, "잡을 찾을 수 없습니다") from exc
     ev = st.cancel_events.get(job_id)

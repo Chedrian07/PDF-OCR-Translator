@@ -1135,6 +1135,12 @@ def job_html(request: Request, job_id: str, lang: str | None = None) -> HTMLResp
 # 있으면 지금 layout(폴백 휴리스틱)으로 답한다. 유예가 지난 백필에 붙는 요청은 기다리지
 # 않는다. 백필이 끝나 파일이 바뀌면 다음 요청(ETag 재검증 포함)이 새 값을 읽는다.
 _FONT_BACKFILL_GRACE_S = 2.0
+# 유예를 기다리는 요청 수. 동기 라우트는 기다리는 동안 공용 스레드풀(기본 40)의 스레드를 쥐므로,
+# 옛 잡 하나에 요청이 몰리면 유예 내내 /api/health까지 멈췄다. 넘친 요청은 유예 없이 지금
+# layout으로 답한다. 내보내기 자리(derived.hold_request_place)와 나눠 쓰지 않는다 — 리더를 연
+# 것만으로 내보내기가 503을 받지 않게.
+_FONT_GRACE_WAITERS = 8
+_FONT_GRACE_SLOTS = threading.BoundedSemaphore(_FONT_GRACE_WAITERS)
 
 
 class _FontBackfill:
@@ -1179,8 +1185,8 @@ def _backfill_layout_fonts(
     고정된다(원문/번역 화면이 서로 다른 조판을 보게 된다).
 
     백필은 백그라운드에서 돈다(위 설명). 유예 안에 끝나면 pages를 저장된 내용으로 제자리
-    교체하고, 아니면 그대로 둔다. wait=False면 백필만 시작하고 기다리지 않는다(폰트 메타가
-    필요 없는 호출부 — /page/{n}의 페이지 번호)."""
+    교체하고, 아니거나 이미 여러 요청이 기다리는 중이면 그대로 둔다. wait=False면 백필만
+    시작하고 기다리지 않는다(폰트 메타가 필요 없는 호출부 — /page/{n}의 페이지 번호)."""
     if not artifacts.source_pdf(job.dir).exists():
         return
     try:
@@ -1196,8 +1202,13 @@ def _backfill_layout_fonts(
     if task is None or not wait:
         return
     remaining = task.started + _FONT_BACKFILL_GRACE_S - time.monotonic()
-    if remaining <= 0 or not task.done.wait(remaining):
+    if remaining <= 0 or not _FONT_GRACE_SLOTS.acquire(blocking=False):
         return  # 백필은 뒤에서 계속된다 — 이번 응답은 지금 layout(폴백 휴리스틱)
+    try:
+        if not task.done.wait(remaining):
+            return
+    finally:
+        _FONT_GRACE_SLOTS.release()
     try:
         fresh = json.loads(target.read_text(encoding="utf-8"))
     except (OSError, ValueError):

@@ -1,6 +1,6 @@
 """no-repeat-ngram 로짓 프로세서 — 디바이스별 최적 구현 + 순수 파이썬 폴백.
 
-`make_ngram_logits_processor()`가 디바이스에 맞는 티어를 고른다:
+디바이스별 티어:
 - cuda/mps: torch 텐서 연산만으로 밴 마스크 계산(`TorchSlidingWindowNoRepeatNgram`)
   — 기존에는 토큰마다 시퀀스 전체를 GPU→CPU로 복사·동기화했고 시퀀스가 길수록
   비용이 커졌다(측정: 디코드 병목의 주 요인). GPU 상주 구현은 동기화가 없다.
@@ -246,26 +246,3 @@ class HostSlidingWindowNoRepeatNgram:
                 idx = torch.as_tensor(banned, dtype=torch.long, device=scores.device)
                 scores[b, idx] = float("-inf")
         return scores
-
-
-def make_ngram_logits_processor(ngram_size: int, window: int, device_type: str = "cpu") -> list:
-    """generate()에 넘길 logits_processor 리스트를 디바이스에 맞게 생성.
-    device_type: torch 디바이스 문자열 (cpu | cuda | mps)
-
-    OCR_NGRAM_HOST=1이면 GPU/MPS에서도 호스트(C++/파이썬) 티어를 강제한다 —
-    MPS scatter류 이슈(P11 전례) 절연용 디버그 레버. 강제된 프로세서에는
-    graph_capable=False를 달아 CUDA 그래프 경로의 GraphNgram 대체도 막는다."""
-    import os
-
-    force_host = os.environ.get("OCR_NGRAM_HOST", "").strip().lower() in ("1", "true", "yes", "on")
-    if device_type in ("cuda", "mps") and not force_host:
-        # MPS는 shape별 그래프 컴파일·캐시라 창 길이를 고정한다(위 클래스 독스트링).
-        # CUDA 커널은 shape 무관이라 기존 동적 슬라이스 그대로.
-        return [TorchSlidingWindowNoRepeatNgram(
-            ngram_size, window, static_shape=(device_type == "mps"))]
-    proc = HostSlidingWindowNoRepeatNgram(ngram_size, window)
-    if force_host:
-        # 절연 레버로 강제된 프로세서는 CUDA 그래프 대체 금지 마커 — 그래프 경로가
-        # GPU 상주 GraphNgram으로 바꿔치기하면 절연이 조용히 무효가 된다.
-        proc.graph_capable = False
-    return [proc]

@@ -362,9 +362,13 @@ test('POST /cancel 202 {status:canceling}(실행 중)은 러너의 종료 이벤
   await requestCancel();
   assert.equal(state.displayedStatus, 'running');
   assert.equal(state.cancelRequestedFor, 'job-a');
-  assert.equal(el.jobStop.disabled, true);
+  assert.equal(el.jobStop.getAttribute('aria-busy'), 'true');
+  assert.ok(!el.jobStop.disabled, '누른 버튼을 비활성으로 바꾸면 키보드 포커스가 사라진다');
   assert.equal(el.jobStopLabel.textContent, '취소 중…');
   assert.ok(!calls.includes('/api/jobs/job-a'));
+  const sent = calls.length;
+  await requestCancel();
+  assert.equal(calls.length, sent, '두 번 눌러도 한 번만 보낸다');
 });
 
 test('종료 SSE가 cancel 응답보다 먼저 마감했으면 다시 그리지 않는다', async (t) => {

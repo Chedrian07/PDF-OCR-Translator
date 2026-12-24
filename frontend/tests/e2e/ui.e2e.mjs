@@ -10,6 +10,7 @@
 //   5) Markdown 탭 본문 존재, 다크 테마 렌더
 // 실패 시 exit 1. 스크린샷은 shots/(git 무시)에 남는다.
 import { chromium } from 'playwright';
+import { spawnSync } from 'node:child_process';
 import { mkdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -22,6 +23,10 @@ const PDF = process.env.E2E_PDF || path.resolve(HERE, '../../../sample/sample.pd
 const OUT = path.join(HERE, 'shots');
 const TIMEOUT_S = Number(process.env.E2E_TIMEOUT_S || 300); // 콜드 모델 로딩 감안
 const VERIFY_MOCK_LLM = process.env.E2E_VERIFY_MOCK_LLM === '1';
+// mock-full-flow의 mock 번역기가 샘플 1쪽 본문에 돌려주는 문장. "한글이 있다"는 검사는 원문이
+// 한국어여도 통과하므로, 번역이 화면·파일에 닿았는지는 이 문장으로 판정한다.
+const SAMPLE_SOURCE = 'This document validates PDF to Markdown conversion';
+const MOCK_TRANSLATION = '이 문서는 그림 추출과 표 구조를 포함한 PDF의 마크다운 변환을 검증합니다.';
 mkdirSync(OUT, { recursive: true });
 
 const failures = [];
@@ -29,6 +34,17 @@ function check(name, ok, detail = '') {
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? ` — ${detail}` : ''}`);
   if (!ok) failures.push(name);
 }
+
+// PDF 한 쪽의 텍스트. 줄바꿈 위치는 글꼴·조판 폭에 따라 달라 공백을 뺀다.
+function pdfPageText(file, number) {
+  const python = path.resolve(HERE, '../../../backend/.venv/bin/python');
+  const result = spawnSync(python, ['-c',
+    'import sys, pymupdf\nsys.stdout.buffer.write(pymupdf.open(sys.argv[1], filetype="pdf")[int(sys.argv[2]) - 1].get_text().encode())',
+    file, String(number)], { encoding: 'utf8' });
+  if (result.status !== 0) throw new Error(result.stderr || result.error?.message);
+  return withoutSpaces(result.stdout);
+}
+const withoutSpaces = (text) => text.replace(/\s+/g, '');
 
 async function readerSemanticFocus() {
   return page.evaluate(() => {
@@ -1274,7 +1290,7 @@ if (VERIFY_MOCK_LLM) {
     await langPage.waitForFunction((sel) => {
       const target = document.querySelector(sel);
       return !!target && !/[가-힣]/.test(target.textContent);
-    }, firstTarget, { timeout: 20_000 }).catch(() => {});
+    }, firstTarget, { timeout: 20_000 });
     const afterSwitch = await langPage.evaluate((id) => {
       const tools = document.querySelector('.reader-tools-wrap');
       if (tools) tools.open = true;
@@ -1308,11 +1324,21 @@ if (VERIFY_MOCK_LLM) {
   });
   check('mock 번역 뷰어: 결과 아래 details가 보여도 뷰어 밖에 Tab 이동 가능한 요소가 없다',
     outsideTabbables.notesVisible && outsideTabbables.items.length === 0, JSON.stringify(outsideTabbables));
-  check('mock 번역 뷰어: 오른쪽 한국어 rail + 왼쪽 원문 고정', await page.evaluate(() => {
-    const text = document.getElementById('reader-content')?.innerText || '';
-    const image = document.getElementById('reader-image')?.getAttribute('src') || '';
-    return /[가-힣]/.test(text) && !image.includes('lang=ko');
-  }));
+  const rail = await page.evaluate(() => {
+    // 카드에는 [원문 보기]용 원문도 들어 있다 — 본문 자리(.reader-map-target)만 본다.
+    const text = (n) => [...document.querySelectorAll(
+      `#reader-content .reader-rail-page[data-page="${n}"] .reader-map-target`)].map((node) => node.innerText).join('\n');
+    return { first: text(1), second: text(2),
+      image: document.getElementById('reader-image')?.getAttribute('src') || '' };
+  });
+  check('mock 번역 뷰어: 오른쪽 rail에 번역문 + 왼쪽 원문 고정',
+    rail.first.includes(MOCK_TRANSLATION) && !rail.first.includes(SAMPLE_SOURCE) && !rail.image.includes('lang=ko'),
+    JSON.stringify(rail));
+  // FakeEngine의 2쪽은 이미 한국어라 번역할 문장이 없다 — 원문 그대로 남아야 한다.
+  if (health.engine === 'fake') {
+    check('mock 번역 뷰어: 이미 한국어인 페이지는 원문 그대로',
+      rail.second.includes('본문 텍스트 예시입니다') && !rail.second.includes('모의 번역'), rail.second);
+  }
   check('mock 번역 뷰어: source/translation 블록 ID 1:1 (현재 페이지)', await page.evaluate(() => {
     const n = document.getElementById('reader-page')?.value || '1';
     const ids = (selector) => [...document.querySelectorAll(selector)]
@@ -1339,8 +1365,9 @@ if (VERIFY_MOCK_LLM) {
   const htmlText = htmlPath ? readFileSync(htmlPath, 'utf8') : '';
   check('mock 한국어 HTML: 브라우저 다운로드 완료',
     htmlDownload.suggestedFilename().endsWith('.ko.html'));
-  check('mock 한국어 HTML: lang·한글 번역 본문 포함',
-    htmlText.includes('<html lang="ko">') && /[가-힣]/.test(htmlText));
+  check('mock 한국어 HTML: lang·번역문 포함, 번역된 원문은 없음',
+    htmlText.includes('<html lang="ko">') && htmlText.includes(MOCK_TRANSLATION)
+      && !htmlText.includes(SAMPLE_SOURCE));
   // 내려받은 standalone HTML은 서버 CSP 헤더 없이 디스크에서 열린다 — 파일 안의 meta CSP가
   // 바깥 출처를 막고도 수식(KaTeX·data: 폰트)과 페이지 이미지(data:)는 그대로 그려야 한다.
   if (htmlPath) {
@@ -1412,6 +1439,14 @@ if (VERIFY_MOCK_LLM) {
   const first = downloadedPath ? readFileSync(downloadedPath).subarray(0, 5).toString('ascii') : '';
   check('mock PDF: 브라우저 다운로드 완료', download.suggestedFilename().endsWith('.ko.pdf'));
   check('mock PDF: 실제 PDF 바이트', first === '%PDF-');
+  // 화면의 리포트는 위에서 고정값으로 바꿨다 — 실제 빌드의 리포트는 서버에 직접 묻는다.
+  // 대조 PDF는 한 쪽에 원문과 번역을 나란히 싣는다.
+  const pdfText = downloadedPath ? pdfPageText(downloadedPath, 1) : '';
+  const realReport = await (await fetch(`${BASE}/api/jobs/${jobId}/pdf/report?lang=ko`)).json();
+  check('mock PDF: 번역문이 PDF 본문에 들어간다',
+    pdfText.includes(withoutSpaces(MOCK_TRANSLATION)) && pdfText.includes(withoutSpaces(SAMPLE_SOURCE))
+      && realReport.replaced > 0,
+    `replaced=${realReport.replaced}, kept=${realReport.kept}, text=${pdfText.slice(0, 200)}`);
   check('mock PDF: 생성 리포트 토스트', await page.evaluate(() =>
     (document.getElementById('toast')?.textContent || '').includes('PDF 생성 완료')));
   await page.waitForFunction(() => !document.getElementById('pdf-report')?.hidden,

@@ -9,6 +9,8 @@ from pathlib import Path
 _WARNING_PAGE_RE = re.compile(r"p(\d+):")
 # report()에 싣는 경고 표본 상한 — 페이지 단위 집계(kept_pages·warning_pages)는 자르지 않는다
 _WARNINGS_SAMPLE = 50
+# 글꼴에 없는 글자를 경고에 보여 주는 수
+_MISSING_GLYPHS_SHOWN = 5
 
 # 캐시된 export PDF가 이전 조판 규칙으로 생성됐는지 판별하는 공개 포맷 버전.
 # 조판 결과가 달라지는 변경에서는 반드시 올려 기존 잡도 다음 요청 때 재생성한다.
@@ -44,7 +46,8 @@ _WARNINGS_SAMPLE = 50
 #     글자 크기 없는 스캔 블록의 크기를 번역문이 아니라 원문 글자로 추정(쪽 본문 중앙값 상한).
 #     캐시된 PDF에 링크가 빠져 있으므로 올린다. 조판 결과가 달라진다.
 # 19: 글자 뒤에 깔린 도형(페이지 배경·콜아웃·상자)을 그 안의 블록에는 장애물로 보지 않고 번역문을
-#     제 상자 안에 놓음, 원문 글자색·투명도를 번역문에 옮김. 조판 결과가 달라진다.
+#     제 상자 안에 놓음, 원문 글자색·투명도를 번역문에 옮김. 양식 필드의 값·윤곽선으로 바뀐
+#     글자·UserUnit 배율 페이지는 원문을 남기고 필드 위에는 아무것도 놓지 않음. 조판 결과가 달라진다.
 PDF_EXPORT_FORMAT_VERSION = 19
 
 
@@ -70,6 +73,23 @@ class PdfExportResult:
     # 표본만 리포트에 실리므로, '이 페이지의 번역이 왜 PDF에 없나'는 이 집계로 답한다.
     kept_pages: dict[int, int] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+    # 번역 글꼴에 없어 빈칸이나 네모로 찍힌 글자 → 그 글자가 나온 페이지(1-base).
+    missing_glyphs: dict[str, set[int]] = field(default_factory=dict)
+
+    def warn_missing_glyphs(self) -> None:
+        """글꼴에 없던 글자를 문서 전체에 한 줄로 알린다 — 경고 표본에서 잘리지 않게 맨 앞에."""
+        if not self.missing_glyphs:
+            return
+        shown = " ".join(
+            char if char.isprintable() else f"U+{ord(char):04X}"
+            for char in list(self.missing_glyphs)[:_MISSING_GLYPHS_SHOWN]
+        )
+        more = " 등" if len(self.missing_glyphs) > _MISSING_GLYPHS_SHOWN else ""
+        pages = set().union(*self.missing_glyphs.values())
+        self.warnings.insert(0, (
+            f"번역 글꼴에 없는 글자 {len(self.missing_glyphs)}종({shown}{more})이 {len(pages)}쪽에서 "
+            "빈칸이나 네모로 찍혔습니다 — 그 글자가 있는 글꼴을 PDF_EXPORT_FONT로 지정하세요"
+        ))
 
     def keep(self, reason: str, count: int = 1, page: int | None = None) -> None:
         """보존 블록 수와 사유를 함께 기록한다(page를 알면 페이지별로도).
@@ -103,6 +123,8 @@ class PdfExportResult:
         for key, count in other.kept_reasons.items():
             self.kept_reasons[key] = self.kept_reasons.get(key, 0) + count
         self.warnings.extend(other.warnings)
+        for char, pages in other.missing_glyphs.items():
+            self.missing_glyphs.setdefault(char, set()).update(pages)
 
     def report(self) -> dict:
         """경로·본문 없이 UI에 안전하게 노출할 ASCII/숫자 중심 생성 리포트."""

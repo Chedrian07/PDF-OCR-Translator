@@ -303,6 +303,29 @@ def unmask(
     return out, missing, dup
 
 
+_TAG_WITH_GAP_RE = re.compile(
+    _ANY_PLACEHOLDER_RE.pattern + r"(?:\s*<\s*/\s*\1\s*>)?(?P<gap>[ \t]*)"
+)
+_LINE_HEAD_RE = re.compile(r"[ \t]*(?:(?:>|[-+*]|\d{1,9}[.)])[ \t]+)*")
+
+
+def drop_joined_quote_marks(out: str, mapping: dict[str, str]) -> str:
+    """인용문의 줄을 합친 번역에서 문장 가운데로 들어온 인용 기호 토큰을 뺀다(unmask 이전 출력).
+
+    줄마다 있는 `>`는 저마다 토큰이라 줄을 합쳐도 모두 남는다. 복원한 뒤에는 본문의
+    부등호(`p > 0.05`)와 구별할 수 없으므로 토큰일 때 뺀다.
+    """
+    def _drop(m: re.Match) -> str:
+        if mapping.get(m[1], "").strip() != ">":
+            return m[0]
+        head = out[out.rfind("\n", 0, m.start()) + 1:m.start()]
+        if _LINE_HEAD_RE.fullmatch(head):
+            return m[0]
+        return "" if head[-1] in " \t" else m["gap"]
+
+    return _TAG_WITH_GAP_RE.sub(_drop, out)
+
+
 # ── 모델 발명 딜리미터·페이지 마커 새니타이즈 (unmask 이전 원출력에 적용) ─────
 # 마스킹된 원문에는 수식 딜리미터가 전혀 없다(전부 플레이스홀더). 따라서 모델
 # 출력에 나타나는 `\(` `\[` `$$` 등은 전부 모델이 만들어낸 것이며, 남겨두면

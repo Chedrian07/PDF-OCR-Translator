@@ -258,10 +258,17 @@ def box_iou(a, b):
     return intersection / max(area(a) + area(b) - intersection, 1e-12)
 
 
+def relative_box(box):
+    """A boxes.json entry in fractions of its page, like the truth files."""
+    return [
+        box["x1"] / box["image_width"],
+        box["y1"] / box["image_height"],
+        box["x2"] / box["image_width"],
+        box["y2"] / box["image_height"],
+    ]
+
+
 def figure_iou(folder, truth, chunk_size):
-    expected = truth.get("figure_boxes")
-    if expected is None:
-        return None
     predicted = {}
     run = folder / "run-1"
     if not run.is_dir():
@@ -275,14 +282,15 @@ def figure_iou(folder, truth, chunk_size):
         for name, box in json.loads(path.read_text()).items():
             match = re.match(r"page_(\d+)_", name)
             page = offset + (int(match[1]) if match else 0)
-            predicted.setdefault(page, []).append(
-                [
-                    box["x1"] / box["image_width"],
-                    box["y1"] / box["image_height"],
-                    box["x2"] / box["image_width"],
-                    box["y2"] / box["image_height"],
-                ]
-            )
+            predicted.setdefault(page, []).append(relative_box(box))
+    return figure_overlap(predicted, truth)
+
+
+def figure_overlap(predicted, truth):
+    """Mean IoU of the expected figures; ``predicted`` maps a 0-based page to relative boxes."""
+    expected = truth.get("figure_boxes")
+    if expected is None:
+        return None
     scores = []
     for page, boxes in enumerate(expected):
         available = list(predicted.get(page, []))

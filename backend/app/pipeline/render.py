@@ -16,6 +16,7 @@ LaTeX 델리미터를 그대로 유지한다 (포터빌리티 계약, ARCHITECTU
 from __future__ import annotations
 
 import re
+from collections import Counter
 
 from markdown_it import MarkdownIt
 from markdown_it.common.utils import escapeHtml
@@ -106,6 +107,9 @@ _TABLE_STRUCT = re.compile(
 
 def _balance_table_tags(html: str) -> str:
     stack: list[str] = []
+    # 스택에 있는 태그별 개수 — 닫는 태그마다 스택을 훑으면 짝 없는 태그가 쌓인 입력에서
+    # 비용이 크기의 제곱으로 는다
+    opened: Counter[str] = Counter()
     out: list[str] = []
     pos = 0
     for m in _TABLE_STRUCT.finditer(html):
@@ -115,22 +119,27 @@ def _balance_table_tags(html: str) -> str:
             out.append(html[pos:m.start()])
             out.extend(f"</{t}>" for t in reversed(stack))
             stack.clear()
+            opened.clear()
             pos = m.start()
             continue
         closing, tag = m.group(1), m.group(2)
         if not closing:
             stack.append(tag)
+            opened[tag] += 1
             continue
-        if tag not in stack:
+        if not opened[tag]:
             # 짝 없는 닫는 태그 — 파서가 무시하지만 원문에 남기지 않는다
             out.append(html[pos:m.start()])
             pos = m.end()
             continue
         out.append(html[pos:m.start()])
         pos = m.start()
-        while stack and stack[-1] != tag:
-            out.append(f"</{stack.pop()}>")
+        while stack[-1] != tag:
+            inner = stack.pop()
+            opened[inner] -= 1
+            out.append(f"</{inner}>")
         stack.pop()
+        opened[tag] -= 1
     out.append(html[pos:])
     out.extend(f"</{t}>" for t in reversed(stack))
     return "".join(out)
@@ -144,7 +153,7 @@ def _balance_table_tags(html: str) -> str:
 # 내용이 LaTeX스러울 때(\^_{} 포함)만 수식으로, 그 외 bare `$`는 통화로 이스케이프한다.
 # 결과 md(result.md)는 원본 표기를 그대로 보존하고, 변환은 렌더에서만 한다.
 #
-# **비용 상한(보안)**: 이 정규화는 인증 없는 POST /render-preview(본문 최대 2MB)가
+# **비용 상한(보안)**: 이 정규화는 인증 없는 POST /render-preview(본문 최대 96KiB)가
 # 그대로 호출하고, 정규식은 GIL을 놓지 않는다. 그래서 모든 패턴이 입력 길이에
 # **선형**이어야 한다 — 짝 없는 여는 델리미터마다 문단 끝까지 다시 훑는 패턴은
 # 개행 없는 `\[ a ` 반복 200KiB에 61초(크기 2배→시간 4배) 동안 프로세스 전체를

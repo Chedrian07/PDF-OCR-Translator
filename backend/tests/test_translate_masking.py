@@ -7,7 +7,7 @@ import pathlib
 import pytest
 
 from app.translate.masking import (
-    _url_end, mask, reads_like_prose, sanitize_translation, should_skip, unmask,
+    _url_end, drop_joined_quote_marks, mask, reads_like_prose, sanitize_translation, should_skip, unmask,
 )
 
 
@@ -974,3 +974,20 @@ def test_URL_뒤에_괄호가_끝없이_반복돼도_한_번만_센다():
 ])
 def test_서지_항목과_주소는_문장으로_보지_않는다(text, prose):
     assert reads_like_prose(text) is prose
+
+
+# ── 인용 기호 토큰 ───────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize(("translated", "expected"), [
+    ("<k1/> 첫 줄 n > 9\n<k2/> 둘째 줄", "> 첫 줄 n > 9\n> 둘째 줄"),   # 줄마다 있으면 그대로다
+    ("<k1/> 첫 줄 n > 9 <k2/> 둘째 줄", "> 첫 줄 n > 9 둘째 줄"),
+    ("<k1/> 첫 줄.<k2/>둘째 줄", "> 첫 줄. 둘째 줄"),
+    ("<k1/> <k2/> 첫 줄 둘째 줄", "> 첫 줄 둘째 줄"),
+    ('<k1/> 첫 줄 <k2 v=""></k2> 둘째 줄', "> 첫 줄 둘째 줄"),
+    ("- <k1/> 첫 줄\n  <k2/> 둘째 줄", "- > 첫 줄\n  > 둘째 줄"),
+])
+def test_문장_가운데로_들어온_인용_기호_토큰만_뺀다(translated, expected):
+    source = "> The first line has n > 9 for all of the runs\n> and the second line has the rest of it."
+    masked, mapping = mask(source)
+    assert unmask(translated, mapping, masked)[1:] == ([], [])
+    assert unmask(drop_joined_quote_marks(translated, mapping), mapping, masked)[0] == expected

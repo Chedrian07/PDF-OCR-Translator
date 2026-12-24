@@ -41,6 +41,9 @@ from email.utils import parsedate_to_datetime
 from urllib.parse import unquote_plus, urlsplit, urlunsplit
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.connection import HTTPConnection, HTTPSConnection
+from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 from urllib3.exceptions import HTTPError as Urllib3HTTPError
 from urllib3.exceptions import ReadTimeoutError
 
@@ -55,6 +58,7 @@ from .types import (
     TranslateOutputTruncated,
     TranslateTimeout,
     TranslateUnitRejected,
+    url_is_local,
 )
 
 logger = logging.getLogger(__name__)
@@ -374,6 +378,115 @@ class _ModeFlight:
         self.error: tuple[type[BaseException], tuple] | None = None
 
 
+class _HeaderWait:
+    """응답 헤더를 기다리는 연결을 다른 스레드가 끊을 수 있게 붙잡는다.
+
+    헤더가 오면 바로 놓는다 — 그 뒤의 연결은 풀로 돌아가 다른 요청이 쓸 수 있다. 붙잡기·놓기와
+    끊기를 같은 잠금 안에서 해, 늦은 취소가 남의 연결을 끊지 않는다.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._sock = None
+        self._aborted = False
+
+    def hold(self, sock) -> None:
+        with self._lock:
+            self._sock = sock
+            if self._aborted:
+                _shutdown_connection(sock)
+
+    def release(self) -> None:
+        with self._lock:
+            self._sock = None
+
+    def abort(self) -> None:
+        with self._lock:
+            self._aborted = True
+            _shutdown_connection(self._sock)
+
+
+# requests에는 요청별 정보를 연결까지 넘길 통로가 없다 — 전송 스레드마다 하나씩 둔다.
+_transfer_local = threading.local()
+
+
+class _HeldConnection:
+    """요청을 보내고 헤더를 기다리는 동안 이 스레드의 _HeaderWait에 소켓을 맡기는 연결."""
+
+    def _hold(self) -> None:
+        wait = getattr(_transfer_local, "wait", None)
+        if wait is not None and self.sock is not None:
+            wait.hold(self.sock)
+
+    def connect(self) -> None:
+        super().connect()
+        self._hold()
+
+    def request(self, *args, **kwargs) -> None:
+        self._hold()  # 풀에서 꺼낸 연결은 connect를 거치지 않는다
+        super().request(*args, **kwargs)
+
+    def getresponse(self):
+        try:
+            return super().getresponse()
+        finally:
+            wait = getattr(_transfer_local, "wait", None)
+            if wait is not None:
+                wait.release()
+
+
+class _HeldHTTPConnection(_HeldConnection, HTTPConnection):
+    pass
+
+
+class _HeldHTTPSConnection(_HeldConnection, HTTPSConnection):
+    pass
+
+
+class _HeldHTTPPool(HTTPConnectionPool):
+    ConnectionCls = _HeldHTTPConnection
+
+
+class _HeldHTTPSPool(HTTPSConnectionPool):
+    ConnectionCls = _HeldHTTPSConnection
+
+
+_HELD_POOLS = {"http": _HeldHTTPPool, "https": _HeldHTTPSPool}
+
+
+class _TransportAdapter(HTTPAdapter):
+    """헤더 대기를 끊을 수 있고, 로컬 서버에는 환경의 프록시를 쓰지 않는 전송 계층.
+
+    프록시 환경 변수는 루프백·사설 주소도 예외로 두지 않아, 모델 다운로드용 프록시로 원문과
+    API 키가 나갔다. session.trust_env를 끄면 REQUESTS_CA_BUNDLE까지 무시되므로 프록시만 뺀다.
+    리디렉션도 여기를 지나므로 요청마다 실제 주소로 판정한다.
+    """
+
+    def init_poolmanager(self, *args, **kwargs) -> None:
+        super().init_poolmanager(*args, **kwargs)
+        self.poolmanager.pool_classes_by_scheme = _HELD_POOLS
+
+    def proxy_manager_for(self, proxy, **kwargs):
+        manager = super().proxy_manager_for(proxy, **kwargs)
+        if not proxy.lower().startswith("socks"):  # SOCKS는 전용 연결 클래스를 쓴다
+            manager.pool_classes_by_scheme = _HELD_POOLS
+        return manager
+
+    def send(self, request, *args, **kwargs):
+        if url_is_local(request.url):
+            kwargs["proxies"] = {}
+            request.headers.pop("Proxy-Authorization", None)
+        return super().send(request, *args, **kwargs)
+
+
+def _new_session() -> requests.Session:
+    session = requests.Session()
+    adapter = _TransportAdapter()
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+    return session
+
+
 def _normalize_base_url(raw: str) -> str:
     url = raw.strip().rstrip("/")
     # 빈 포트 교정: "https://host:/v1" → "https://host/v1" (사용자 .env 실측)
@@ -406,7 +519,7 @@ class OpenAICompatClient:
         self.cfg = cfg
         self.base_url = _normalize_base_url(cfg.base_url)
         self._credentials = _credential_literals(cfg)
-        self.session = requests.Session()
+        self.session = _new_session()
         self._request_semaphore = request_semaphore
         self._transport_group = transport_group
         self._cancel_check = cancel_check
@@ -514,13 +627,15 @@ class OpenAICompatClient:
     def _exchange(self, url: str, payload: dict, headers: dict) -> tuple[int, dict | str, dict]:
         """Only the transport can release a slot once it has taken ownership.
 
-        Cancellation before response headers cannot yet close a requests socket.
-        The caller can return immediately while that transfer remains counted.
+        On cancellation the caller returns at once and shuts the connection down,
+        which also ends the transfer. Only a transfer that is still connecting
+        (at most _CONNECT_TIMEOUT_S) stays counted after its caller left.
         """
         check = self._cancel_check
         abort = threading.Event()
         done = threading.Event()
-        box: dict = {}
+        header_wait = _HeaderWait()
+        box: dict = {"header_wait": header_wait}
         semaphore = self._request_semaphore
 
         def transfer():
@@ -549,7 +664,7 @@ class OpenAICompatClient:
             if self._transport_group is None:
                 thread.start()
             else:
-                self._transport_group.start(thread)
+                self._transport_group.start_transfer(thread)
         except BaseException:
             if semaphore is not None:
                 semaphore.release()
@@ -561,6 +676,7 @@ class OpenAICompatClient:
             # token streams must not inherit the first-header deadline.
             if canceled or ("resp" not in box and time.monotonic() >= deadline):
                 abort.set()
+                header_wait.abort()
                 _shutdown_socket(box.get("resp"))
                 if canceled:
                     raise _RequestCancelled("번역 요청이 취소되었습니다")
@@ -573,15 +689,19 @@ class OpenAICompatClient:
         self, url: str, payload: dict, headers: dict, abort: threading.Event, box: dict,
     ) -> tuple[int, dict | str, dict]:
         """실제 POST + 본문 수신(스트리밍이면 SSE 조립). 응답 크기 상한을 강제한다."""
-        resp = self.session.post(
-            url, json=payload, headers=headers, stream=True,
-            # (connect, read) — min은 timeout_s를 10초 미만으로 줄인 설정을 존중한다.
-            # stream=True라 read는 '바이트 사이 정지 시간' 상한이다.
-            timeout=(min(_CONNECT_TIMEOUT_S, self.cfg.timeout_s), self.cfg.timeout_s),
-        )
+        _transfer_local.wait = box.get("header_wait")
+        try:
+            resp = self.session.post(
+                url, json=payload, headers=headers, stream=True,
+                # (connect, read) — min은 timeout_s를 10초 미만으로 줄인 설정을 존중한다.
+                # stream=True라 read는 '바이트 사이 정지 시간' 상한이다.
+                timeout=(min(_CONNECT_TIMEOUT_S, self.cfg.timeout_s), self.cfg.timeout_s),
+            )
+        finally:
+            _transfer_local.wait = None
         box["resp"] = resp
         try:
-            if abort.is_set():  # 헤더가 오기 전에 취소됐다 — 서버에 끊김을 알린다
+            if abort.is_set():  # 헤더가 막 도착한 순간 취소됐다 — 서버에 끊김을 알린다
                 raise _RequestCancelled("번역 요청이 취소되었습니다")
             status = resp.status_code
             hdrs = dict(resp.headers)
@@ -1528,11 +1648,17 @@ def _shutdown_socket(resp) -> None:
     여기서 반납하면 다른 워커가 아직 읽히는 중인 연결을 재사용할 수 있다.
     urllib3 내부 속성에 기대므로 찾지 못하면 조용히 넘어간다(헬퍼가 다음 청크에서 끊는다).
     """
-    sock = _response_socket(resp)
-    if sock is None:
+    _shutdown_connection(_response_socket(resp))
+
+
+def _shutdown_connection(sock) -> None:
+    # HTTPS 프록시 안의 TLS(SSLTransport)는 소켓을 감싼 객체다.
+    raw = getattr(sock, "socket", sock)
+    if not isinstance(raw, socket.socket):
         return
     try:
-        sock.shutdown(socket.SHUT_RDWR)
+        # SSLSocket.shutdown은 TLS 상태를 먼저 지워, 보내는 중인 스레드가 평문을 쓸 수 있다.
+        socket.socket.shutdown(raw, socket.SHUT_RDWR)
     except OSError:
         pass
 

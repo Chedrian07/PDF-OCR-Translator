@@ -1,11 +1,13 @@
 """같은 글을 두 번 보내지 않기 — layout 블록과 Markdown 문단이 짝이면 요청은 하나다."""
 
 import json
+import time
 from dataclasses import replace
 
 import pytest
 
 from app.translate.engine import run_translation
+from app.translate.types import TranslateAPIError, TranslateTimeout
 from test_translate_engine import EchoClient, SEP, _marker, cfg, koreanize  # noqa: F401 — cfg는 픽스처
 
 BODY = [
@@ -137,3 +139,87 @@ def test_a_subtitle_the_model_merged_is_translated_separately(tmp_path, cfg):  #
     run_translation(tmp_path, "ko", cfg, client=Merged())
     [markdown], _layout, _report = _read(tmp_path)
     assert markdown.split("\n\n")[:2] == [f"# {koreanize('Energy and Mass')}", koreanize("An Overview")]
+
+
+# ── 응답이 없는 문단 하나 ────────────────────────────────────────────────────
+
+STUCK = "This document describes every movement of the crane in detail."
+
+
+class Hanging(Counting):
+    """stuck이 든 요청은 모두 시간 초과로 끝난다. asked는 받은 모든 요청의 원문이다."""
+
+    def __init__(self, *stuck):
+        super().__init__()
+        self.stuck, self.asked = stuck, []
+
+    def complete(self, system, user, *, max_tokens):
+        src = _marker(user)
+        if src is not None:
+            with self._count_lock:
+                self.asked.append(src)
+            if any(part in src for part in self.stuck):
+                time.sleep(0.05)  # 기다린 끝의 시간 초과 — 메인 스레드가 멈출 틈
+                raise TranslateTimeout("번역 API 응답 시간 초과 — 5초 동안 응답이 없었습니다")
+        return super().complete(system, user, max_tokens=max_tokens)
+
+
+@pytest.mark.parametrize("concurrency", [1, 2])
+@pytest.mark.parametrize("separator", ["\n\n", "\n"], ids=["paragraphs", "one-paragraph-per-page"])
+def test_one_hanging_paragraph_only_keeps_its_source(tmp_path, cfg, concurrency, separator):  # noqa: F811
+    """같은 문단이 layout 블록과 Markdown 문단으로 이어서 나가 '연속 2개'로 세이고 작업이 실패했다."""
+    page = [*BODY, STUCK]
+    _write(tmp_path, [separator.join(page)], [[("text", t) for t in page]])
+    client = Hanging(STUCK)
+    res = run_translation(tmp_path, "ko", replace(cfg, concurrency=concurrency), client=client)
+    [markdown], [layout], report = _read(tmp_path)
+    assert res.status == "done" and report["kept_reasons"] == {"timeout": 1}
+    assert res.kept_original == ["lay:1:3"] and res.total == 4
+    # 응답이 없던 글을 Markdown 쪽으로 다시 보내지 않는다
+    assert [src for src in client.asked if STUCK in src] == [STUCK]
+    assert layout[3] == STUCK and markdown == separator.join(layout)
+
+    # 다시 시도하면 그 문단만 보내고 두 산출물이 함께 채워진다
+    healthy = Counting()
+    again = run_translation(
+        tmp_path, "ko", replace(cfg, concurrency=concurrency), client=healthy, retry_failed=True,
+    )
+    [markdown], [layout], _report = _read(tmp_path)
+    assert healthy.sources == [STUCK] and again.kept_original == []
+    assert markdown == separator.join(layout) and STUCK not in markdown
+
+
+def test_a_hanging_paragraph_without_layout_counts_once(tmp_path, cfg):  # noqa: F811
+    """문맥만 다른 같은 문단은 요청이 따로 나가도 한 문단이다."""
+    (tmp_path / "result.md").write_text("\n\n".join([BODY[0], STUCK, "7", STUCK]) + "\n", encoding="utf-8")
+    client = Hanging(STUCK)
+    res = run_translation(tmp_path, "ko", replace(cfg, concurrency=1, context=True), client=client)
+    assert res.status == "done" and len(res.kept_original) == 2
+    assert client.asked.count(STUCK) == 2
+
+
+@pytest.mark.parametrize("concurrency", [1, 2, 4])
+def test_a_dead_provider_still_stops_the_run_early(tmp_path, cfg, concurrency):  # noqa: F811
+    page = [BODY[0], *(f"Paragraph {word} explains one more part of the harbor." for word in (
+        "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"))]
+    _write(tmp_path, ["\n\n".join(page)], [[("text", t) for t in page]])
+    client = Hanging("Paragraph")
+    with pytest.raises(TranslateAPIError, match="응답하지 않습니다"):
+        run_translation(tmp_path, "ko", replace(cfg, concurrency=concurrency), client=client)
+    assert len(client.asked) < len(page)
+    assert not (tmp_path / "result.ko.md").exists()
+
+
+def test_a_cached_markdown_translation_replaces_a_hanging_block(tmp_path, cfg):  # noqa: F811
+    """layout 없이 번역했던 문단은 짝 블록이 응답이 없어도 캐시된 번역을 쓴다 — 요청은 없다."""
+    page = [BODY[0], STUCK]
+    _write(tmp_path, ["\n\n".join(page)], [[("text", t) for t in page]])
+    layout = (tmp_path / "layout.json").read_bytes()
+    (tmp_path / "layout.json").unlink()
+    run_translation(tmp_path, "ko", replace(cfg, concurrency=1), client=Counting())
+    (tmp_path / "layout.json").write_bytes(layout)
+    client = Hanging(STUCK)
+    run_translation(tmp_path, "ko", replace(cfg, concurrency=1), client=client)
+    [markdown], [blocks], _report = _read(tmp_path)
+    assert client.asked.count(STUCK) == 1
+    assert blocks[1] == STUCK and STUCK not in markdown

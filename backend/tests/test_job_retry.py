@@ -239,11 +239,12 @@ def test_canceling_a_queued_retry_keeps_the_finished_pages(client, reader):
     body = _get(client, jid)
     assert body["progress"]["total_pages"] == 10 and body["retryable"] is True
     assert _outputs(client, jid) == before
-    # 앞선 접수의 큐 항목이 남아 있어도 한 번만 돈다
-    assert _retry(client, jid).status_code == 202
+    # 앞선 접수의 큐 항목이 남아 있어도 새로 접수한 차례에 한 번만 돈다
+    _upload(client, 2)
+    assert _retry(client, jid).json()["queue_position"] == 2
     reader.release.set()
     assert wait_done(client, jid, _TIMEOUT_S)["status"] == "done"
-    assert reader.take() == [*range(1, 7), 1, *range(6, 11)]
+    assert reader.take() == [*range(1, 7), 1, 1, 2, *range(6, 11)]
     assert client.app.state.worker._queue.empty()
 
 
@@ -271,6 +272,20 @@ def test_a_job_starts_over_when_the_kept_pages_cannot_be_trusted(client, reader,
     reader.take()
     assert _retried(client, jid)["status"] == "done"
     assert reader.take() == list(range(1, 11))
+    straight = _upload(client)
+    wait_done(client, straight, _TIMEOUT_S)
+    _assert_same_result(client, jid, straight)
+
+
+def test_images_left_behind_the_finished_pages_are_removed(client, reader):
+    """끊긴 페이지를 다시 읽으면 그림이 달라질 수 있다 — 옛 그림이 결과와 ZIP에 남지 않아야 한다."""
+    jid = _cancel_at(client, reader, 6)
+    root = _dir(client, jid)
+    for name in ("images/p0006_9.jpg", "layout/page_0007.jpg"):
+        (root / name).write_bytes(b"left over")
+    reader.take()
+    assert _retried(client, jid)["status"] == "done"
+    assert reader.take() == [6, 7, 8, 9, 10]
     straight = _upload(client)
     wait_done(client, straight, _TIMEOUT_S)
     _assert_same_result(client, jid, straight)
@@ -363,6 +378,58 @@ def test_the_page_checks_continue_with_their_budget_and_notes(client, bad):
     engine.cut_at = 0
     assert _retried(client, jid)["status"] == "done"
     assert engine.single_calls == alone
+    _assert_same_result(client, jid, straight)
+
+
+class _LostEngine(PageDroppingEngine):
+    """lost_at쪽을 단독으로 다시 읽는 순간 내려가 돌아오지 않는 엔진."""
+
+    lost_at = 0
+    down = False
+
+    def _answer(self) -> None:
+        if self.down:
+            raise EngineUnavailable("모의 연결 끊김", during_request=True)
+
+    def wait_until_ready(self, cancel, on_wait=None):
+        self._answer()
+
+    def run_multi(self, image_paths, out_dir, sink, cancel):
+        self._answer()
+        return super().run_multi(image_paths, out_dir, sink, cancel)
+
+    def run_single(self, image_path, out_dir, sink, cancel):
+        self.down = self.down or self._page_of(image_path) == self.lost_at
+        self._answer()
+        return super().run_single(image_path, out_dir, sink, cancel)
+
+
+def test_a_chunk_whose_page_check_was_interrupted_is_read_again(client, monkeypatch):
+    """본문은 다 읽었어도 검사를 못 끝낸 청크를 넘기면 빠진 본문이 완료된 결과에 그대로 남는다."""
+    monkeypatch.setattr("app.pipeline.runner._OUTAGE_SETTLE_S", 0.0)
+    st = client.app.state
+    st.settings.pages_per_chunk = 4
+    engine = _LostEngine({2, 6})
+    engine.load()
+    st.worker.engine = engine
+    pdf = make_texty_pdf(12)
+
+    def _start() -> str:
+        return client.post(
+            "/api/jobs", files={"file": ("a.pdf", pdf)}, data={"dpi": "72"}).json()["job_id"]
+
+    straight = _start()
+    assert wait_done(client, straight, _TIMEOUT_S)["status"] == "done"
+    assert engine.single_calls == [2, 6]
+    engine.lost_at = 6
+    jid = _start()
+    body = wait_done(client, jid, _TIMEOUT_S)
+    assert body["status"] == "error" and body["retryable"] is True
+    assert len(_pages(client, jid)) == 8  # 둘째 청크의 본문은 병합된 뒤에 멈췄다
+    engine.lost_at, engine.down = 0, False
+    engine.single_calls, engine.multi_calls = [], 0
+    assert _retried(client, jid)["status"] == "done"
+    assert (engine.single_calls, engine.multi_calls) == ([6], 2)
     _assert_same_result(client, jid, straight)
 
 

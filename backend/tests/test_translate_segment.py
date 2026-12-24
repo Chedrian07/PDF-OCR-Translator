@@ -661,6 +661,23 @@ def test_layout이_서지를_구분하지_않으면_내용으로_서지만_남�
     assert [u.src for u in layout if u.skip_reason] == [entry]
 
 
+def test_본문_쪽에도_있는_머리글은_서지_쪽에서도_번역한다():
+    header = "Journal of Harbor Studies 12 (2020) 1–10"
+    entries = [f"Smith, J. (20{n}). A study of harbor cranes. Journal of Cranes, {n}(3), 1-10." for n in (18, 19)]
+    texts = [[header, "The controller moves containers."], [header, "References", entries[0]], [header, entries[1]]]
+    pages = [
+        {"page": n, "blocks": [
+            {"type": "title" if text == "References" else "text", "content": text} for text in page
+        ]} for n, page in enumerate(texts, 1)
+    ]
+    md = split_markdown(
+        SEP.join("\n\n".join(page) for page in texts).replace("References", "## References"), SEP,
+    )
+    layout = layout_units(pages)
+    settle_references(md, layout)
+    assert [u.src for u in layout if u.skip_reason] == entries
+
+
 def test_제목_표시가_있는_줄도_layout_제목_번역을_쓴다():
     assert layout_covers_unit("## 1 Intro", {"1 Intro"})
     assert map_unit_lines("## 1 Intro", {"1 Intro": "1 서론"}) == "1 서론"

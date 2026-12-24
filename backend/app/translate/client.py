@@ -86,6 +86,9 @@ _SERVER_WAIT_BUDGET_S = 180.0
 _RATE_LIMIT_MIN_WAIT_S = 1.0
 # 429 대기가 끝난 뒤 요청을 하나씩 내보내는 최소 간격(실제 간격은 1–2배로 흩는다).
 _RESUME_SPACING_S = 0.5
+# 아무도 나아가지 못하는 동안 한 요청이 맨 앞에서 이만큼 기다려도 거절되면 줄 맨 뒤로 보낸다.
+# 분당 한도라면 그 전에 풀린다. 이후 다른 요청만 성공하면 한도가 아니라 그 원문의 문제로 본다.
+_HEAD_WAIT_LIMIT_S = 60.0
 
 # 잘린 출력이 '쓸 수 없을 만큼 길다'고 보는 최소 길이(문자) — _hopeless_truncation 참조.
 _OVERLONG_MIN_CHARS = 2000
@@ -255,6 +258,24 @@ def _wait_too_long(status: int, asked: float) -> TranslateAPIError:
     )
 
 
+def _wait_exhausted(status: int, asked: float | None, detail: str) -> TranslateAPIError:
+    what = "요청 한도" if status == 429 else "일시 오류"
+    last = f"(서버가 마지막으로 요청한 대기: {_duration(asked)})" if asked else ""
+    return TranslateAPIError(
+        f"번역 API의 {what}(HTTP {status})가 자동으로 기다리는 시간"
+        f"({_duration(_SERVER_WAIT_BUDGET_S)}) 안에 풀리지 않았습니다{last} — 잠시 뒤 다시 번역하거나 "
+        "TRANSLATE_CONCURRENCY를 낮추세요. 이미 번역한 부분은 이어서 사용합니다. "
+        f"서버 응답: {detail}"
+    )
+
+
+def _only_this_limited(detail: str) -> TranslateUnitRejected:
+    return TranslateUnitRejected(
+        "번역 API가 다른 요청은 처리하면서 이 원문만 요청 한도(HTTP 429)로 계속 거절했습니다. "
+        f"서버 응답: {detail}"
+    )
+
+
 def _finish_kind(reason) -> str:
     """종료 사유를 stop | length | content_filter | error로 통일한다. 모르는 값이면 ""."""
     if reason is None or reason == "":
@@ -274,74 +295,129 @@ def _unknown_finish(field: str, reason) -> TranslateUnitRejected:
     )
 
 
+class _Refusals:
+    """요청 하나가 429로 거절된 이력 — 요청 한도와 그 원문만의 문제를 가르는 데 쓴다."""
+
+    __slots__ = ("waited", "progress", "yielded_at")
+
+    def __init__(self) -> None:
+        self.waited = 0.0    # 아무도 나아가지 못하는 동안 이 요청의 429로 기다린 시간
+        self.progress = 0    # waited를 세기 시작한 때의 _RateGate._progress
+        self.yielded_at: int | None = None  # 줄 맨 뒤로 물러난 때의 성공 수
+
+
 class _RateGate:
     """429를 받으면 이 클라이언트의 모든 worker가 함께 멈췄다가 차례로 재개하게 한다.
 
     worker마다 따로 재시도하면 같은 한도 창 안에서 저마다 횟수를 다 쓰고 잡이 실패한다.
     대기 구간(round)마다 번호를 붙여, 그 전에 떠난 요청들이 함께 받은 429는 한 번으로 센다.
-    예산은 기다린 시간의 합이고, 대기 뒤에 떠난 요청이 성공하면 처음부터 다시 센다.
+    예산은 성공한 요청 가운데 가장 늦게 떠난 것이 떠난 뒤로 기다린 시간의 합이다. 429는 곧바로
+    오고 성공은 생성이 끝나야 오므로, 성공이 도착한 때가 아니라 떠난 때를 기준으로 센다.
+    거절된 요청은 줄 맨 앞을 지켜, 빡빡한 한도에서도 순서대로 통과한다.
     """
 
     def __init__(self, workers: int) -> None:
         self._workers = max(1, workers)
         self._lock = threading.Lock()
-        self._round = 0
+        self._waited = [0.0]     # round마다, 그 round가 시작될 때까지 기다린 시간의 합
+        self._progress = 0       # 성공한 요청이 떠난 round 중 가장 늦은 것
         self._until = 0.0        # 이 시각 전에는 새 요청을 보내지 않는다
         self._next_start = 0.0   # 재개 중 다음 요청의 출발 시각
+        self._next_last = 0.0    # 재개 중 맨 뒤로 물러난 요청의 출발 시각
         self._resuming = 0       # 간격을 두고 내보낼 남은 요청 수
         self._waits = 0          # 성공 없이 이어진 대기 횟수
-        self._spent = 0.0
+        self._queued = 0         # 출발을 기다리는 요청 수
+        self._active = 0         # 응답을 기다리는 요청 수
+        self._accepted = 0       # 성공한 요청 수
 
-    def reserve(self) -> tuple[int, float]:
+    def enqueue(self) -> None:
+        with self._lock:
+            self._queued += 1
+
+    def reserve(self, refusals: _Refusals) -> tuple[int, float]:
         """(현재 round, 출발까지 기다릴 초). 기다리는 동안 round가 바뀌면 다시 예약해야 한다."""
         with self._lock:
             now = time.monotonic()
+            round_ = len(self._waited) - 1
             if self._resuming <= 0:
-                return self._round, max(0.0, self._until - now)
+                return round_, max(0.0, self._until - now)
             self._resuming -= 1
-            start = max(now, self._next_start)
-            self._next_start = start + _RESUME_SPACING_S * (1 + random.random())
-            return self._round, start - now
+            last = refusals.yielded_at is not None
+            start = max(now, self._next_last if last else self._next_start)
+            following = start + _RESUME_SPACING_S * (1 + random.random())
+            if last:
+                self._next_last = following
+            else:
+                self._next_start = following
+            return round_, start - now
 
-    def is_current(self, round_: int) -> bool:
+    def depart(self, round_: int) -> bool:
+        """예약한 차례에 떠난다. 기다리는 동안 새 대기가 시작됐으면 False."""
         with self._lock:
-            return round_ == self._round
+            if round_ != len(self._waited) - 1:
+                return False
+            self._queued -= 1
+            self._active += 1
+            return True
+
+    def give_up(self) -> None:
+        """떠나지 않고 줄에서 빠진다(취소)."""
+        with self._lock:
+            self._queued -= 1
+
+    def answered(self) -> None:
+        with self._lock:
+            self._active -= 1
 
     def succeeded(self, round_: int) -> None:
         with self._lock:
-            if round_ == self._round:
+            self._accepted += 1
+            if round_ > self._progress:
+                self._progress = round_
                 self._waits = 0
-                self._spent = 0.0
 
-    def limited(self, round_: int, asked: float | None, detail: str) -> float | None:
+    def limited(
+        self, round_: int, asked: float | None, detail: str, refusals: _Refusals,
+    ) -> float | None:
         """round_에 떠난 요청이 429를 받았다. 새 대기를 시작했으면 그 초를, 아니면 None을 준다.
 
-        자동으로 기다릴 수 있는 시간을 넘으면 TranslateAPIError.
+        자동으로 기다릴 수 있는 시간을 넘으면 TranslateAPIError, 이 원문만 거절되면
+        TranslateUnitRejected.
         """
         with self._lock:
+            passed_over = 0 if refusals.yielded_at is None else self._accepted - refusals.yielded_at
+            if passed_over >= 2 * self._workers:
+                raise _only_this_limited(detail)
+            if asked is not None and asked > _SERVER_WAIT_BUDGET_S:
+                raise _wait_too_long(429, asked)
             now = time.monotonic()
             pending = max(0.0, self._until - now)
-            if round_ != self._round and (asked is None or asked <= pending + 1.0):
+            if round_ != len(self._waited) - 1 and (asked is None or asked <= pending + 1.0):
                 return None  # 이미 시작한 대기가 이 거절도 덮는다
-            remaining = _SERVER_WAIT_BUDGET_S - self._spent
-            if asked is not None and asked > remaining + pending:
-                raise _wait_too_long(429, asked)
-            if remaining <= 0:
-                raise TranslateAPIError(
-                    f"번역 API의 요청 한도(HTTP 429)가 {_duration(_SERVER_WAIT_BUDGET_S)} 동안 "
-                    "풀리지 않았습니다 — 잠시 뒤 다시 번역하거나 TRANSLATE_CONCURRENCY를 "
-                    f"낮추세요. 이미 번역한 부분은 이어서 사용합니다. 서버 응답: {detail}"
-                )
-            if asked is None:
+            if refusals.progress != self._progress:
+                refusals.progress, refusals.waited = self._progress, 0.0
+            if refusals.yielded_at is None and refusals.waited >= _HEAD_WAIT_LIMIT_S:
+                refusals.yielded_at = self._accepted
+                wait = max(_RATE_LIMIT_MIN_WAIT_S, asked or 0.0)  # 다른 요청을 바로 보내 본다
+            elif asked is None:
                 wait = min(_MAX_BACKOFF_S, _RATE_LIMIT_MIN_WAIT_S * 3 ** min(self._waits, 9))
             else:
                 wait = max(_RATE_LIMIT_MIN_WAIT_S, asked)
-            wait = min(wait, remaining + pending)
-            self._spent += wait - pending
+            room = _SERVER_WAIT_BUDGET_S - (self._waited[-1] - self._waited[self._progress]) + pending
+            if room > pending and (asked is None or asked <= room):
+                wait = min(wait, room)
+            elif self._active <= 0:
+                if passed_over > 0:
+                    raise _only_this_limited(detail)
+                raise _wait_exhausted(429, asked, detail)
+            # else: 429는 곧바로 오므로 아직 답이 없는 요청은 받아들여졌을 수 있다 — 결과를 기다린다.
+            self._waited.append(self._waited[-1] + wait - pending)
             self._waits += 1
-            self._round += 1
+            if self._active <= 0:  # 응답 중인 요청이 있으면 그것이 한도를 채우고 있을 수 있다
+                refusals.waited += wait - pending
             # 같은 한도를 나눠 쓰는 다른 잡·프로세스와도 어긋나게 조금 늦춘다.
             self._until = self._next_start = now + wait * (1 + 0.05 * random.random())
+            self._next_last = self._until + self._queued * _RESUME_SPACING_S * 1.5
             self._resuming = self._workers
             return wait
 
@@ -587,19 +663,26 @@ class OpenAICompatClient:
                 return
             time.sleep(min(0.1, remaining))
 
-    def _enter_gate(self) -> int:
+    def _enter_gate(self, refusals: _Refusals) -> int:
         """요청 한도 대기가 끝나고 이 요청의 차례가 될 때까지 기다린다. 떠나는 round를 준다."""
+        self._gate.enqueue()
         while True:
-            round_, wait = self._gate.reserve()
+            round_, wait = self._gate.reserve(refusals)
             if wait > 0:
-                self._wait_or_cancel(wait)
-            if self._gate.is_current(round_):
+                try:
+                    self._wait_or_cancel(wait)
+                except BaseException:
+                    self._gate.give_up()
+                    raise
+            if self._gate.depart(round_):
                 return round_
 
-    def _rate_limited(self, round_: int, headers: dict, body: dict | str) -> None:
-        """429 하나를 공동 대기에 알린다 — 기다릴 수 없는 한도면 TranslateAPIError."""
+    def _rate_limited(
+        self, round_: int, headers: dict, body: dict | str, refusals: _Refusals,
+    ) -> None:
+        """429 하나를 공동 대기에 알린다 — 기다릴 수 없으면 TranslateAPIError."""
         wait = self._gate.limited(
-            round_, _retry_after(headers), _body_preview(body, self._credentials),
+            round_, _retry_after(headers), _body_preview(body, self._credentials), refusals,
         )
         if wait is not None:
             asked = _header(headers, "Retry-After")
@@ -1012,11 +1095,15 @@ class OpenAICompatClient:
         store_probe = False   # store 파라미터가 거부돼 store 없이 재시도 중
         policy_retries = 0    # 콘텐츠 정책 거부 뒤 같은 요청을 다시 보낸 횟수
         server_wait = 0.0     # 5xx·408의 Retry-After를 따라 기다린 시간의 합
+        refusals = _Refusals()
         while True:
             self._raise_if_cancelled()
-            round_ = self._enter_gate()
+            round_ = self._enter_gate(refusals)
             try:
-                status, body, headers = self._post(path, payload)
+                try:
+                    status, body, headers = self._post(path, payload)
+                finally:
+                    self._gate.answered()
                 if status == 200:
                     result = self._parse(mode, body)
                     self._gate.succeeded(round_)
@@ -1049,7 +1136,7 @@ class OpenAICompatClient:
                 # 반환한 경우(아래)라 이 절과 무관하다.
                 stream_error = isinstance(e, _StreamErrorEvent)
                 if stream_error and e.status == 429:
-                    self._rate_limited(round_, {}, str(e))
+                    self._rate_limited(round_, {}, str(e), refusals)
                     continue
                 if attempt < self.cfg.max_retries:
                     wait = self._backoff({}, attempt)
@@ -1172,14 +1259,18 @@ class OpenAICompatClient:
                 raise (_NeedsFallback(error) if allow_fallback else error)
             if status == 429:
                 # 횟수가 아니라 시간으로 센다 — 한도 창은 보통 1분이라 재시도 몇 번으로는 못 넘는다.
-                self._rate_limited(round_, headers, body)
+                self._rate_limited(round_, headers, body, refusals)
                 continue
             if _retryable(status) and attempt < self.cfg.max_retries:
                 wait = self._backoff(headers, attempt)
                 if (asked := _retry_after(headers)) is not None:
                     server_wait += asked
-                    if server_wait > _SERVER_WAIT_BUDGET_S:
+                    if asked > _SERVER_WAIT_BUDGET_S:
                         raise _wait_too_long(status, asked)
+                    if server_wait > _SERVER_WAIT_BUDGET_S:
+                        raise _wait_exhausted(
+                            status, asked, _body_preview(body, self._credentials),
+                        )
                 ra = _header(headers, "Retry-After")[:60] or None
                 logger.warning(
                     "번역 API HTTP %d — %.1fs 후 재시도 (%d/%d)%s",

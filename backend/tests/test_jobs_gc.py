@@ -128,8 +128,7 @@ def test_work_dir_removed_on_done(tmp_path):
 
 
 def _textless_pdf_bytes(pages: int) -> bytes:
-    """텍스트 레이어가 없는 PDF — 1페이지 청크는 텍스트 레이어부터 시도해 복구되므로
-    (C-1), 전 청크 실패를 재현하려면 복구할 텍스트가 없어야 한다."""
+    """텍스트 레이어가 없는 PDF."""
     import pymupdf
 
     doc = pymupdf.open()

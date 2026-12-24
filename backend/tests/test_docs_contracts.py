@@ -131,3 +131,41 @@ def test_architecture_cache_version_table_matches_the_code():
     assert upgrade and upgrade.group(1) == code["PDF_EXPORT_FORMAT_VERSION"]
     changelog = re.search(r"`PDF_EXPORT_FORMAT_VERSION` is now (\d+)", _read("CHANGELOG.md"))
     assert changelog and changelog.group(1) == code["PDF_EXPORT_FORMAT_VERSION"]
+
+
+# ── ARCHITECTURE의 기준 절: §5는 모든 API 라우트를, §7 표는 모든 운영 설정을 담는다 ─────────
+# 라우트나 설정을 더하면서 문서를 빠뜨려도 다른 테스트는 깨지지 않는다.
+
+
+def test_architecture_api_section_names_every_route():
+    from fastapi import FastAPI
+
+    from app.api import router
+
+    app = FastAPI()
+    app.include_router(router)
+    routes = {
+        f"{method.upper()} {re.sub(r'{[^}]*}', '{}', path)}"
+        for path, methods in app.openapi()["paths"].items() for method in methods
+    }
+    section = _section(_read("docs/ARCHITECTURE.md"), "## 5. REST / SSE API 계약 (v1)")
+    named = {
+        re.sub(r"\{[^}]*\}", "{}", route)
+        for route in re.findall(r"\b(?:GET|POST|PUT|PATCH|DELETE) /api/[\w./{}-]*", section)
+    }
+    assert routes - named == set(), "§5에 없는 라우트"
+    assert named - routes == set(), "§5에만 있는 라우트"
+
+
+def test_architecture_settings_table_matches_the_env_registry():
+    from app.config import KNOWN_ENV_KEYS
+
+    section = _section(_read("docs/ARCHITECTURE.md"), "## 7. 환경변수")
+    first_cells = "\n".join(
+        line.split("|")[1] for line in section.splitlines() if line.startswith("| `")
+    )
+    listed = set(re.findall(r"`([A-Z][A-Z0-9_]+)`", first_cells))
+    example = set(re.findall(r"^#?\s*([A-Z][A-Z0-9_]+)=", _read(".env.example"), re.M))
+    assert example - listed == set(), "§7 표에 없는 설정"
+    # 표에 있으면 쓸 수 있는 설정으로 읽힌다 — 폐기된 키는 표 밖에서 설명한다
+    assert listed - KNOWN_ENV_KEYS == set(), "§7 표에 있지만 코드가 모르는 설정"

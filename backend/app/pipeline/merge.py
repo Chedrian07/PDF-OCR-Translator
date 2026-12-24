@@ -63,6 +63,7 @@ _HEADING_MARKS = re.compile(r"^#{1,6}[ \t]+", re.MULTILINE)
 _OVERLAP_MIN_CHARS = 20
 _OVERLAP_MIN_BLOCK = 12
 _OVERLAP_BOX_SLACK = 20  # 같은 자리를 두 번 읽은 상자의 오차(0~999)
+_OVERLAP_MIN_COVER = 0.5  # 상자의 이만큼이 다른 글에 덮이면 그 자리에는 다른 글이 인쇄돼 있다
 
 
 def _align_norm(text: str) -> str:
@@ -118,7 +119,7 @@ def overlapping_blocks(blocks: list[dict], reread: list[dict], *, at_end: bool) 
     return found
 
 
-def same_places(blocks: list[dict], reread: list[dict]) -> bool:
+def _same_places(blocks: list[dict], reread: list[dict]) -> bool:
     """blocks가 모두 다시 읽은 쪽에서 같은 글이 있는 자리의 것인가.
 
     표시가 어긋나 붙은 글은 제 쪽의 좌표를 그대로 갖는다. 두 쪽에 따로 인쇄된 같은 글(앞쪽의 끝줄과
@@ -141,6 +142,38 @@ def same_places(blocks: list[dict], reread: list[dict]) -> bool:
 def _is_own(text: str, source: str, rest: str) -> bool:
     """이 쪽의 원본에 있고 나머지 블록이 아직 내지 않은 글인가(모두 _align_norm한 글)."""
     return source.count(text) > rest.count(text)
+
+
+def _covered(box: list[int], others: list[list[int]]) -> float:
+    """box의 넓이 가운데 others에 덮인 비율."""
+    x0, y0, x1, y1 = box
+    shared = sum(
+        max(0, min(x1, right) - max(x0, left)) * max(0, min(y1, bottom) - max(y0, top))
+        for left, top, right, bottom in others
+    )
+    return shared / max(1, (x1 - x0) * (y1 - y0))
+
+
+def is_misplaced(
+    blocks: list[dict], rest: list[dict], reread: list[dict], source: str,
+) -> bool:
+    """이웃 쪽(reread)과 글자가 같은 blocks가 이 쪽에 인쇄된 것일 수 없는가.
+
+    원본 글자(source)에 없다는 것만으로는 모자란다 — 그림으로 인쇄된 머리말·꼬리말은 어느 쪽의
+    원본 글자에도 없고 쪽마다 같은 자리에 있다. blocks의 자리마다 이 쪽의 다른 글(rest 가운데
+    원본에서 확인된 것)이 인쇄돼 있을 때만 참이다. 이웃 쪽에 그 글 말고 글이 거의 없으면 본문
+    위에 찍힌 줄일 수도 있어 거짓이다."""
+    size, whole = (
+        sum(len(_bare(str(b.get("content") or ""))) for b in some) for some in (blocks, reread)
+    )
+    if whole - size < _OVERLAP_MIN_CHARS or not _same_places(blocks, reread):
+        return False
+    printed = []
+    for block in rest:
+        text = _align_norm(str(block.get("content") or ""))
+        if text and (text in source or _probe_score(text, source) >= _ALIGN_MIN_SCORE):
+            printed.append(block["bbox"])
+    return all(_covered(block["bbox"], printed) >= _OVERLAP_MIN_COVER for block in blocks)
 
 
 def owns_any(blocks: list[dict], rest: list[dict], source: str) -> bool:

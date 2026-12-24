@@ -94,13 +94,15 @@ KOREAN_TABLES = [
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--out", type=Path, default=Path("benchmark_docs/unlimited2"))
+    parser.add_argument("--out", type=Path, help="Output folder (default: benchmark_docs/unlimited2; required with --pdf)")
     parser.add_argument("--pdf", type=Path, help="Copy pages of this PDF instead of generating the set")
     parser.add_argument("--pages", help="Pages to copy with --pdf, such as 1-3,7 (default: all)")
     args = parser.parse_args()
     if args.pages and not args.pdf:
         parser.error("--pages needs --pdf")
-    out = args.out
+    if args.pdf and not args.out:
+        parser.error("--pdf needs --out: the default folder holds the fixed evaluation set")
+    out = args.out or Path("benchmark_docs/unlimited2")
     out.mkdir(parents=True, exist_ok=True)
     if args.pdf:
         select_pages(args.pdf, args.pages, out)

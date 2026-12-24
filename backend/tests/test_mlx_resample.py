@@ -10,7 +10,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from app.vendor.unlimited_ocr_mlx import mlx_status
+from mlx_support import mlx_status
 from app.vendor.unlimited_ocr_mlx.resample import bicubic_aa_matrix, linear_matrix
 
 torch = pytest.importorskip("torch")

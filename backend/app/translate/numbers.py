@@ -13,9 +13,16 @@ from collections import Counter
 from dataclasses import dataclass, field
 from decimal import Decimal
 
-# 전각 숫자·구두점과, 자릿수 구분에 쓰는 좁은 공백
-_NORMALIZE = str.maketrans("０１２３４５６７８９，．：", "0123456789,.:", "\u200b\u2060")
+# 전각 숫자·구두점·빼기 부호와, 자릿수 구분에 쓰는 좁은 공백
+_NORMALIZE = str.maketrans("０１２３４５６７８９，．：−", "0123456789,.:-", "\u200b\u2060")
 _THIN_GROUP_RE = re.compile(r"(?<=\d)[\u00a0\u2009\u202f'’](?=\d{3}(?!\d))")
+# `3 × 10^-4`·`10⁻⁴` — `3e-4`와 같은 꼴로 바꿔 읽는다. `^`가 없는 `3 × 10-4`도 OCR에서 나온다
+_SUPERSCRIPT = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺", "0123456789-+")
+_POWER_RE = re.compile(
+    r"(?:(?<![\d.,A-Za-z])(?P<mantissa>\d+(?:\.\d+)?)\s*(?P<times>[×xX*·⋅])\s*)?(?<![\d.,A-Za-z])"
+    r"10(?:\s?\^\s?\{?(?P<caret>[+-]?\d{1,2})\}?|(?P<raised>[⁻⁺]?[⁰¹²³⁴-⁹]{1,2})"
+    r"|(?(times)(?P<plain>-\d{1,2})|(?!)))(?!\d)"
+)
 
 _WORD_SCALES = {
     "hundred": 10**2, "thousand": 10**3, "million": 10**6, "billion": 10**9,
@@ -29,7 +36,7 @@ _KO_BIG = {"만": 10**4, "억": 10**8, "조": 10**12, "경": 10**16}
 
 _NUMBER_RE = re.compile(
     r"(?P<num>(?<![\w.])\.\d+|\d+(?:,\d+)*(?:\.\d+)*)"
-    r"(?:[eE](?P<exp>[+-]?\d{1,2})(?!\w)"
+    r"(?:[eE](?P<exp>[+-]?\d{1,2})(?![A-Za-z0-9_])"
     r"|[\s-]{0,3}(?P<word>hundred|thousand|million|billion|trillion|lakh|crore)s?\b"
     r"|(?P<gap>[ \t]?)(?P<suffix>[KkMmBbTt]|[mbt]n)(?![A-Za-z0-9])"
     r"|\s?(?P<small>[십백천])?\s?(?P<big>[만억조경])"
@@ -40,17 +47,26 @@ _MERIDIEM_RE = re.compile(r"(?::\d\d)?\s?[ap]\.?m\b", re.IGNORECASE)
 _SHORT_YEAR_RE = re.compile(
     r"(?:['’]|\b[FC]Y\s?|\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*[\s.-]{1,2})$"
 )
-_ORDINAL_RE = re.compile(r"(?:st|nd|rd|th)\b")
-# `10th` → `열 번째`처럼 낱말로 쓴 서수 — 십의 자리별 낱말
-_KO_TENS = ("", "열|십", "스물|스무|이십", "서른|삼십", "마흔|사십", "쉰|오십",
-            "예순|육십", "일흔|칠십", "여든|팔십", "아흔|구십")
+_SHORT_END_RE = re.compile(r"\s*[-‐-―~/]\s*")
 
-
-# 숫자 없이 쓰는 큰 수 — `1 million` → `백만`, `1,000` → `천`
-_KO_BARE = {
-    100: "백", 10**3: "천", 10**4: "만", 10**5: "십만", 10**6: "백만", 10**7: "천만",
-    10**8: "일?억", 10**12: "일?조",
-}
+# 숫자 없이 낱말로 쓴 수 — `1 million` → `백만`, `1,000 runs` → `천 번`, `10th` → `열 번째`.
+# 홀로 선 낱말만 읽는다: `백본`·`만든`·`조건`의 첫 음절은 수가 아니다.
+_KO_DIGITS = {ch: n for n, ch in enumerate("일이삼사오육칠팔구", 1)}
+_KO_TENS = {"열": 10, "스물": 20, "스무": 20, "서른": 30, "마흔": 40, "쉰": 50,
+            "예순": 60, "일흔": 70, "여든": 80, "아흔": 90}
+_KO_ONES = {"한": 1, "두": 2, "세": 3, "네": 4, "다섯": 5, "여섯": 6, "일곱": 7, "여덟": 8, "아홉": 9}
+_KO_COUNTED = (
+    r"(?:번\s?째|째|번|개|명|회|배|건|원|달러|가지)"
+    r"(?:의|를|을|이|가|은|는|에|로|으로|에서|까지|부터|이상|이하|미만)?"
+)
+_KO_WORD_RE = re.compile(
+    r"(?<![\d가-힣])(?<!\d )(?P<word>[일이삼사오육칠팔구십백천만억]*[십백천만억][일이삼사오육칠팔구]?)"
+    rf"여?(?:{_KO_COUNTED}|을|에서|까지|부터|이상|이하|미만)?(?![가-힣])(?!\s?\d)"  # `만 18세`는 나이다
+)
+_KO_NATIVE_RE = re.compile(
+    rf"(?<![가-힣])(?P<tens>{'|'.join(_KO_TENS)})\s?(?P<ones>{'|'.join(_KO_ONES)})?\s?{_KO_COUNTED}(?![가-힣])"
+)
+_NOON_RE = re.compile(r"(?<![가-힣])(?:정오|자정)(?:에|까지|부터|이후|이전)?(?![가-힣])")
 
 
 @dataclass
@@ -62,7 +78,6 @@ class _Number:
     parts: list[Decimal] = field(default_factory=list)  # `128,256`·`3.11.4`를 나눠 읽은 값
     scaled: bool = False    # 원문이 배수(K·million)를 밝혔다 — 단위까지 맞아야 한다
     required: bool = False  # 번역에 있어야 하는 수인가
-    ordinal: int = 0
 
 
 def _read(match: re.Match) -> _Number:
@@ -70,14 +85,21 @@ def _read(match: re.Match) -> _Number:
     parts = [Decimal(p) for p in re.split(r"[.,]", token) if p]
     if token.count(".") > 1:
         number = _Number(set(), set(), parts)  # 버전·날짜(`12.05.2021`)
+        if re.fullmatch(r"\d{1,3}(?:\.\d{3})+", token):  # 유럽식 자릿수 구분 `1.000.000`
+            value = Decimal(token.replace(".", ""))
+            number.values, number.plain = {value}, {value}
     else:
         value = Decimal(token.replace(",", ""))
-        number = _Number({value}, {value}, parts if "," in token and "." not in token else [])
+        # `1,000`의 `000`처럼 0으로 시작하는 조각이 있으면 목록이 아니라 수 하나다
+        listed = "," in token and "." not in token and not re.search(r",0\d", token)
+        number = _Number({value}, {value}, parts if listed else [])
         if re.fullmatch(r"\d+,(?:\d\d?|\d{4,})", token):
             number.values.add(Decimal(token.replace(",", ".")))  # 소수점 쉼표 `0,95`
     number.required = "." in token or any(p >= 10 for p in number.parts or number.values)
     if match["exp"]:
-        number.values |= {v.scaleb(int(match["exp"])) for v in number.plain}
+        # 가수만 맞으면 되는 수가 아니다 — `1e-4`와 `1e-3`은 다른 값이다
+        number.values = {v.scaleb(int(match["exp"])) for v in number.values}
+        number.plain, number.parts, number.required = set(number.values), [], True
     return number
 
 
@@ -107,8 +129,38 @@ def _chain(text: str, matches: list[re.Match], start: int) -> tuple[Decimal, int
     return total + section, index
 
 
+def _power(match: re.Match) -> str:
+    exponent = match["caret"] or match["plain"] or match["raised"].translate(_SUPERSCRIPT)
+    return f"{match['mantissa'] or 1}e{exponent}"
+
+
+def _word_value(word: str) -> int:
+    """`사천오백만` → 45000000."""
+    total = section = digit = 0
+    for ch in word:
+        if ch in _KO_DIGITS:
+            digit = _KO_DIGITS[ch]
+        elif ch in _KO_SMALL:
+            section += (digit or 1) * _KO_SMALL[ch]
+            digit = 0
+        else:
+            total += (section + digit or 1) * _KO_BIG[ch]
+            section = digit = 0
+    return total + section + digit
+
+
+def _spelled(text: str) -> Counter[Decimal]:
+    """숫자 없이 낱말로 쓴 수의 값과 개수."""
+    values = Counter(Decimal(_word_value(m["word"])) for m in _KO_WORD_RE.finditer(text))
+    values.update(
+        Decimal(_KO_TENS[m["tens"]] + _KO_ONES.get(m["ones"], 0)) for m in _KO_NATIVE_RE.finditer(text)
+    )
+    values[Decimal(12)] += len(_NOON_RE.findall(text))  # `12 pm` → `정오`
+    return values
+
+
 def _numbers(text: str) -> list[_Number]:
-    text = _THIN_GROUP_RE.sub(",", text.translate(_NORMALIZE))
+    text = _POWER_RE.sub(_power, _THIN_GROUP_RE.sub(",", text.translate(_NORMALIZE)))
     matches = list(_NUMBER_RE.finditer(text))
     numbers = [_read(m) for m in matches]
     scales: list[Decimal | None] = [None] * len(matches)
@@ -157,14 +209,17 @@ def _numbers(text: str) -> list[_Number]:
             number.values |= {Decimal(value + 12), Decimal(value % 12)}
         elif 12 < value < 24 and re.match(r":\d\d", after):
             number.values.add(Decimal(value - 12))
+        head = matches[i - 1]["num"] if i else ""
+        if len(match["num"]) < len(head) <= 4 and head.isdigit() and _SHORT_END_RE.fullmatch(
+            text, matches[i - 1].end(), match.start(),
+        ):
+            # `2019-20` → `2019~2020`, `pp. 123–45` → `123~145쪽` — 앞자리를 줄여 쓴 범위의 끝
+            end = int(head[:-len(match["num"])] + match["num"])
+            if end > int(head):
+                number.values.add(Decimal(end))
         if len(match["num"]) == 2:
-            century = re.search(r"(\d\d)\d\d\s*[-‐-―~/]\s*$", before)
-            if century:  # `2019-20` → `2019~2020`
-                number.values.add(Decimal(int(century[1]) * 100 + value))
             if _SHORT_YEAR_RE.search(before) or re.match(r"s\b", after):
                 number.values |= {Decimal(1900 + value), Decimal(2000 + value)}
-            if _ORDINAL_RE.match(after):
-                number.ordinal = value
     return numbers
 
 
@@ -189,20 +244,23 @@ def numbers_differ(source: str, output: str, *, repeated: bool = False) -> bool:
         if not number.parts:
             apart |= number.values | number.plain
 
-    groups = Counter(frozenset(n.values) for n in wanted)
+    seen: Counter[frozenset[Decimal]] = Counter()
+    counts: dict[tuple[frozenset[Decimal], bool], int] = {}  # 같은 값의 수마다 다시 세지 않는다
+    spelled = _spelled(output)
     for number in wanted:
-        need = groups[frozenset(number.values)] if repeated else 1
-        index = exact if number.scaled else loose
-        hits = set().union(*(index.get(value, ()) for value in number.values))
-        if number.values and len(hits) >= need:
+        group = frozenset(number.values)
+        seen[group] += 1
+        if (hits := counts.get((group, number.scaled))) is None:
+            index = exact if number.scaled else loose
+            hits = len(set().union(*(index.get(value, ()) for value in group)))
+            counts[group, number.scaled] = hits
+        if hits and (not repeated or seen[group] <= hits):
             continue
         # 쉼표로 이은 목록(`128,256,512`)과 버전·날짜는 나눠 쓴 수가 모두 있으면 된다
         if len(number.parts) > 1 and (apart if number.values else loose.keys()) >= set(number.parts):
             continue
-        if number.ordinal and re.search(_KO_TENS[number.ordinal // 10], output):
-            continue
-        words = [_KO_BARE[value] for value in number.values if value in _KO_BARE]
-        if words and re.search(rf"(?<![\d가-힣])(?:{'|'.join(words)})", output):
-            continue
-        return True
+        word = next((value for value in number.values if spelled[value] > 0), None)
+        if word is None:
+            return True
+        spelled[word] -= repeated  # 표에서는 낱말 하나가 수 하나만 대신한다
     return False

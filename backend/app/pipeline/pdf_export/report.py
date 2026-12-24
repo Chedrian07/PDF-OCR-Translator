@@ -43,7 +43,9 @@ _WARNINGS_SAMPLE = 50
 # 18: 리댁션이 걷어낸 링크 annotation(인용·절·URL)을 다시 달고 번역문의 같은 글자 위로 옮김,
 #     글자 크기 없는 스캔 블록의 크기를 번역문이 아니라 원문 글자로 추정(쪽 본문 중앙값 상한).
 #     캐시된 PDF에 링크가 빠져 있으므로 올린다. 조판 결과가 달라진다.
-PDF_EXPORT_FORMAT_VERSION = 18
+# 19: 글자 뒤에 깔린 도형(페이지 배경·콜아웃·상자)을 그 안의 블록에는 장애물로 보지 않고 번역문을
+#     제 상자 안에 놓음, 원문 글자색·투명도를 번역문에 옮김. 조판 결과가 달라진다.
+PDF_EXPORT_FORMAT_VERSION = 19
 
 
 class PdfExportError(RuntimeError):

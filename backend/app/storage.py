@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 import uuid
 import weakref
 from pathlib import Path
@@ -44,24 +45,45 @@ def atomic_json(path: Path, value, *, durable: bool = True) -> None:
             raise DirectorySyncError(str(exc)) from exc
 
 
+# How long close() waits for all network transfers together. A canceled transfer
+# ends at once unless it is still connecting.
+_TRANSFER_JOIN_S = 2.0
+
+
 class BackgroundWriters:
-    """Own the threads allowed to write into one app's jobs directory."""
+    """Own the threads allowed to write into one app's jobs directory.
+
+    Network transfers started by those threads are tracked separately. They
+    never touch the directory, so shutdown does not depend on a remote server.
+    """
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._threads: weakref.WeakSet[threading.Thread] = weakref.WeakSet()
+        self._transfers: weakref.WeakSet[threading.Thread] = weakref.WeakSet()
         self._closed = False
 
     def start(self, thread: threading.Thread) -> None:
+        self._start(thread, self._threads)
+
+    def start_transfer(self, thread: threading.Thread) -> None:
+        """Start a daemon thread that only moves bytes over the network."""
+        self._start(thread, self._transfers)
+
+    def _start(self, thread: threading.Thread, group: weakref.WeakSet) -> None:
         with self._lock:
             if self._closed:
                 raise RuntimeError("서버가 종료 중입니다")
             thread.start()
-            self._threads.add(thread)
+            group.add(thread)
 
     def close(self) -> None:
         with self._lock:
             self._closed = True
-            active = list(self._threads)
-        for thread in active:
+            writers = list(self._threads)
+            transfers = list(self._transfers)
+        for thread in writers:
             thread.join()
+        deadline = time.monotonic() + _TRANSFER_JOIN_S
+        for thread in transfers:
+            thread.join(max(0.0, deadline - time.monotonic()))

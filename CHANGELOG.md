@@ -25,6 +25,7 @@ Upgrading from 0.1.0? Follow [0.1.0에서 업그레이드](README.md#010에서-�
 - Jobs translated with `TRANSLATE_EXTRA_BODY`, or with `TRANSLATE_REASONING` behind `*.api.openai.com` or `*.localhost`, `*.lan`, `*.home.arpa` and `*.internal` hosts, re-translate once. An internal gateway that forwards to OpenAI must set `TRANSLATE_REASONING_STYLE` explicitly.
 - Export failures return 409 instead of 500.
 - Layouts with only image blocks (jobs of older engines) count as no layout: coordinate routes return 404 and `/pdf` returns 409.
+- A browser that used 0.1.0 may still show its cached page after the upgrade. One normal reload loads the new one: scripts and styles now come from `/assets`, which 0.1.0 never served.
 - After upgrading, every cached export PDF and `archive.zip` is rebuilt once, and layout fonts are re-measured once.
 - `PDF_EXPORT_MAX_CONCURRENT=1` disables export prewarming. Behind a proxy that is not on loopback, set `TRUSTED_PROXY_IPS`.
 - `POST /render-preview` accepts at most 96 KiB per request (before: 256 KiB).

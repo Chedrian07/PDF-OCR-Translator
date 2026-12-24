@@ -1544,20 +1544,28 @@ export function jobRowSignature(job, active) {
   const j = job || {};
   return JSON.stringify([
     String(j.job_id || ''), String(j.filename || ''), j.status || 'queued', statusLabel(j),
-    String(j.created_at || ''), j.workflow || 'reader', !!active, jobNotices(j).warnings.length,
+    String(j.created_at || ''), fmtJobTime(j.created_at), j.workflow || 'reader', !!active, jobNotices(j).warnings.length,
   ]);
 }
 
-export function fmtTime(iso) {
-  if (!iso) return '';
-  const d = new Date(iso);
-  if (isNaN(d.getTime())) return '';
-  try {
-    return d.toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit', hour12: false });
-  } catch (_) {
-    const p = (n) => String(n).padStart(2, '0');
-    return `${p(d.getHours())}:${p(d.getMinutes())}`;
-  }
+// 작업 시각 표시 — 오늘은 'HH:MM', 다른 날은 'MM.DD HH:MM', 다른 해는 연도까지. 작업은 기본으로
+// 계속 보관되므로 시각만으로는 며칠 간격으로 올린 같은 이름의 문서를 구별할 수 없다.
+const pad2 = (n) => String(n).padStart(2, '0');
+
+export function fmtJobTime(iso, now = new Date()) {
+  const d = iso ? new Date(iso) : null;
+  if (!d || isNaN(d.getTime())) return '';
+  const time = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  const day = `${pad2(d.getMonth() + 1)}.${pad2(d.getDate())}`;
+  if (d.getFullYear() !== now.getFullYear()) return `${d.getFullYear()}.${day} ${time}`;
+  return d.getMonth() === now.getMonth() && d.getDate() === now.getDate() ? time : `${day} ${time}`;
+}
+
+export function fmtFullTime(iso) {
+  const d = iso ? new Date(iso) : null;
+  if (!d || isNaN(d.getTime())) return '';
+  return `${d.getFullYear()}.${pad2(d.getMonth() + 1)}.${pad2(d.getDate())} `
+    + `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
 }
 
 export function fmtBytes(n) {

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc
 import logging
+import re
 import shutil
 import sys
 import threading
@@ -14,6 +15,7 @@ from typing import TYPE_CHECKING, Callable
 
 from ..engine.base import (
     EngineError,
+    EngineUnavailable,
     JobCanceled,
     OCREngine,
     OutputLimitError,
@@ -59,6 +61,17 @@ _LOST_PAGE_SHARE = 0.10
 # 문서 단위 회로 차단 — 이만큼 재처리했는데 하나도 채택되지 않으면 이 문서에서는
 # 지표가 전사를 제대로 재지 못하는 것이다. 이후 부분 열화 페이지 재처리를 멈춘다.
 _GATE_BREAKER_ATTEMPTS = 3
+# 모델 서비스가 끊긴 뒤 준비 확인을 시작하기까지 두는 시간(초) — 추론 프로세스가 죽는 순간에는
+# HTTP 서버가 아직 '준비됨'으로 답할 수 있어, 바로 다시 보내면 멀쩡한 페이지가 실패로 굳는다.
+# 같은 요청에서 되풀이되면 두 배씩 늘린다.
+_OUTAGE_SETTLE_S = 1.0
+# 한 요청(청크·페이지)을 보내려고 시도하는 총 횟수 — 준비됐다고 답하면서 요청은 받지 않는
+# 서비스에서 끝없이 돌지 않게 한다(대기 합 약 1분).
+_OUTAGE_MAX_ATTEMPTS = 6
+
+
+class _ServiceLost(EngineError):
+    """모델 서비스가 대기 상한 안에 돌아오지 않음 — 페이지 격리로 넘기지 않고 잡을 끝낸다."""
 
 
 def _retry_fidelity(
@@ -343,6 +356,7 @@ def chunk_length_budget_note(settings: "Settings", engine: OCREngine) -> str | N
     )
 
 
+_IMAGE_REF = re.compile(r"!\[[^\]]*\]\([^)]*\)")
 _FAILED_PAGE_MD = "> ⚠️ 이 페이지는 변환에 실패했습니다"
 # 영역 재처리(engine.run_single_rescue)용 렌더 해상도 — 공식 README의 PDF 변환 값이다.
 # 실측: 200 DPI에서 반복 생성으로 실패한 16쪽 중 6쪽은 300 DPI 한 장 읽기만으로 돌아왔다.
@@ -410,25 +424,39 @@ def _failure_reason(error: BaseException) -> str:
     sidecar에는 효과가 없는 설정으로 운영자를 이끈다."""
     if isinstance(error, OutputLimitError):
         return f"{error.limit_label} 도달(출력 잘림)"
+    if isinstance(error, EngineUnavailable):
+        return "모델 서비스 중단"
     if isinstance(error, RepetitiveOutputError):
         return "반복/출력 상한 감지"
     return "변환 실패"
 
 
 def _truncated_segments(error: BaseException) -> list[str]:
-    """MAX_LENGTH에서 잘린 multi 출력의 페이지 세그먼트 — 마지막이 잘린 페이지다.
+    """출력 상한이나 반복으로 끊긴 multi 출력의 페이지 세그먼트 — 마지막이 끊긴 페이지다.
 
-    엔진이 OutputLimitError.partial_output에 run_multi 형식(`<PAGE>` 구분, 산출물은
+    엔진이 RepetitiveOutputError.partial_output에 run_multi 형식(`<PAGE>` 구분, 산출물은
     out_dir에 있음)의 출력을 실어 줬을 때만이다. 어느 앞부분을 살릴지는 병합기가 원본과
     대조해 정한다(IncrementalMerger.completed_prefix). 판단할 수 없으면 빈 목록 — 청크
     전체를 페이지별로 다시 처리한다.
     """
-    if not isinstance(error, OutputLimitError):
+    if not isinstance(error, RepetitiveOutputError):
         return []
     partial = error.partial_output
     if not isinstance(partial, str) or "<PAGE>" not in partial:
         return []
     return split_pages(partial)
+
+
+def _markers_unambiguous(segments: list[str], num_pages: int) -> bool:
+    """원본 대조 없이도 '세그먼트 k = 페이지 k'로 볼 수 있는가 — 반복으로 끊긴 출력용.
+
+    반복에 빠진 모델은 마커도 되풀이할 수 있다. 세그먼트가 쪽수보다 많거나, 앞 세그먼트가
+    비었거나, 같은 본문이 두 번 나오면 믿지 않는다."""
+    if len(segments) > num_pages or not all(s.strip() for s in segments[:-1]):
+        return False
+    texts = [" ".join(_IMAGE_REF.sub("", s).split()) for s in segments]
+    texts = [t for t in texts if t]
+    return len(set(texts)) == len(texts)
 
 
 def _add_failed_chunk(
@@ -544,6 +572,69 @@ def execute_job(
                 " (결과는 동일하게 하나의 Markdown으로 병합됨)"
             )
 
+        def _service_lost(cause: Exception) -> _ServiceLost:
+            done = len(merger.pages_md)
+            kept = f"{done}페이지까지의 결과는 보존했습니다" if done else "변환된 페이지가 없습니다"
+            return _ServiceLost(
+                f"모델 서비스가 돌아오지 않아 변환을 중단했습니다. {kept}. "
+                f"모델 서비스 상태를 확인한 뒤 다시 변환하세요 ({_error_summary(cause)})"
+            )
+
+        def _await_service(
+            span: str, error: EngineUnavailable, discard: Callable[[], None], settle: float,
+        ) -> None:
+            """모델 서비스가 돌아올 때까지 잡 안에서 기다린다. 못 돌아오면 _ServiceLost."""
+            if cancel.is_set():
+                raise JobCanceled()
+            # 끊긴 시도의 부분 출력은 기다리는 동안에도 라이브에 남기지 않는다
+            discard()
+            logger.warning(
+                "%s: 모델 서비스 중단 (%s) — 복구를 기다립니다", span, _error_summary(error)
+            )
+
+            def _show_wait(_note: str = "") -> None:
+                job.progress["note"] = (
+                    f"모델 서비스 연결이 끊겨 돌아오기를 기다리는 중… ({span}부터 이어서 변환)"
+                )
+                broker.publish_progress(job)
+
+            started = time.monotonic()
+            _show_wait()
+            try:
+                if cancel.wait(settle):
+                    raise JobCanceled()
+                engine.wait_until_ready(cancel, on_wait=_show_wait)
+            except JobCanceled:
+                raise
+            except Exception as lost:  # noqa: BLE001 — 대기 상한 초과 또는 기다려도 풀리지 않는 오류
+                if cancel.is_set():
+                    raise JobCanceled() from None
+                raise _service_lost(lost) from lost
+            finally:
+                job.progress.pop("note", None)
+            broker.publish_progress(job)
+            merger.notices.append(
+                f"{span}: 모델 서비스가 중단돼 {time.monotonic() - started:.0f}초 기다린 뒤 "
+                "이어서 변환했습니다"
+            )
+
+        def _call_engine(run: Callable, span: str, discard: Callable[[], None]):
+            """엔진 호출 하나. 서비스가 내려가면 복구를 기다려 같은 요청을 한 번 더 보낸다.
+
+            다시 보낸 요청에서도 내려가면 그 입력이 원인일 수 있다. 서비스가 돌아온 뒤
+            EngineUnavailable을 올려 호출자가 그 페이지만 격리하게 한다."""
+            failed_requests = 0
+            for attempt in range(_OUTAGE_MAX_ATTEMPTS):
+                try:
+                    return run()
+                except EngineUnavailable as error:
+                    last_error = error
+                    failed_requests += error.during_request
+                    _await_service(span, error, discard, _OUTAGE_SETTLE_S * 2**attempt)
+                    if failed_requests > 1:
+                        raise
+            raise _service_lost(last_error)
+
         def _relive_text(page_number: int) -> str:
             """이미 병합한 페이지를 라이브에 **다시** 내보낼 때 쓸 본문.
 
@@ -634,7 +725,6 @@ def execute_job(
             page_dir.mkdir(parents=True, exist_ok=True)
             hires_dir = page_dir.parent / f"{page_dir.name}_hires"
             model_image = _rescue_render(page_number, hires_dir) or image_path
-            sink.set_chunk(page_number, expect_markers=False)
 
             def _on_region(calls: int) -> None:
                 # 영역 호출 사이에는 토큰을 흘리지 않는다 — 진행 알림이 라이브 안내와 워커 생존
@@ -643,12 +733,22 @@ def execute_job(
                 broker.publish_progress(job)
 
             failure = ""
-            try:
-                result = engine.run_single_rescue(
+
+            def _rescue():
+                sink.set_chunk(page_number, expect_markers=False)
+                return engine.run_single_rescue(
                     model_image, image_path, page_dir, sink, cancel, on_region=_on_region,
                     line_text=_rescue_line_text(page_number),
                 )
-            except JobCanceled:
+
+            def _discard_rescue() -> None:
+                shutil.rmtree(page_dir, ignore_errors=True)
+                page_dir.mkdir(parents=True, exist_ok=True)
+                sink.rewind_to(page_number, "모델 서비스 중단")
+
+            try:
+                result = _call_engine(_rescue, f"{page_number}페이지", _discard_rescue)
+            except (JobCanceled, _ServiceLost):
                 raise
             except RescueFailed as error:
                 failure = f"영역 재처리 실패: {error}"
@@ -726,20 +826,25 @@ def execute_job(
                 run: Callable[[], str],
                 context: str,
                 *,
-                reset_output: Callable[[], None] | None = None,
-                rewind_page: int | None = None,
+                span: str,
+                reset_output: Callable[[], None],
+                rewind_page: int,
                 retry: bool = True,
             ) -> str:
                 """엔진 호출을 1회 재시도하되 의미 반복은 즉시 호출자에게 넘긴다.
 
                 반복 감지는 재시도해도 같은 내용에서 재발하므로 재시도 대상이
                 아니다 — 복구(per_page 강등·텍스트 레이어 폴백)는 호출자 몫.
-                `retry_same_page=False`인 예외(sidecar 읽기 타임아웃 — provider가 아직 그
-                페이지를 추론 중이라 재요청은 그 뒤에 줄을 선다)와 retry=False인 호출도
-                재시도 없이 곧바로 호출자의 페이지 격리로 넘긴다."""
+                `retry_same_page=False`인 예외(읽기 시간 초과·서버가 거부한 요청)와
+                retry=False인 호출도 재시도 없이 곧바로 호출자의 페이지 격리로 넘긴다.
+                모델 서비스 중단은 여기 오기 전에 _call_engine이 기다려 다시 보낸다."""
+                def _discard() -> None:
+                    reset_output()
+                    sink.rewind_to(rewind_page, "모델 서비스 중단")
+
                 try:
-                    return run()
-                except JobCanceled:
+                    return _call_engine(run, span, _discard)
+                except (JobCanceled, _ServiceLost):
                     raise
                 except RepetitiveOutputError:
                     if cancel.is_set():
@@ -762,15 +867,13 @@ def execute_job(
                 _empty_device_cache()
                 if cancel.is_set():
                     raise JobCanceled() from None
-                if reset_output is not None:
-                    reset_output()
-                if rewind_page is not None:
-                    # 산출물과 함께 라이브 스트림도 되돌린다 — 첫 시도가 흘려보낸
-                    # 부분 출력이 남으면 재시도분과 중복된다.
-                    sink.rewind_to(rewind_page, f"{context} 재시도")
+                reset_output()
+                # 산출물과 함께 라이브 스트림도 되돌린다 — 첫 시도가 흘려보낸
+                # 부분 출력이 남으면 재시도분과 중복된다.
+                sink.rewind_to(rewind_page, f"{context} 재시도")
                 try:
-                    return run()
-                except JobCanceled:
+                    return _call_engine(run, span, _discard)
+                except (JobCanceled, _ServiceLost):
                     raise
                 except Exception as retry_error:  # noqa: BLE001 — 청크 단위 격리
                     if cancel.is_set():
@@ -918,15 +1021,33 @@ def execute_job(
                     note = ""
                     # 결과가 품질 문제가 아닌가(채택·측정 한계) — 참고로, 아니면 경고로 남긴다
                     informational = False
-                    try:
+
+                    def _retry_page(pno: int = pno, page_dir: Path = page_dir) -> str:
                         sink.set_chunk(pno, expect_markers=False)
-                        page_md = engine.run_single(
+                        return engine.run_single(
                             chunk_pages[pno - start_page], page_dir, sink, cancel
                         )
+
+                    def _discard_retry(pno: int = pno, page_dir: Path = page_dir) -> None:
+                        shutil.rmtree(page_dir, ignore_errors=True)
+                        sink.rewind_to(pno, "모델 서비스 중단")
+
+                    try:
+                        page_md = _call_engine(_retry_page, f"{pno}페이지", _discard_retry)
                         if cancel.is_set():
                             raise JobCanceled()
                     except JobCanceled:
                         _cancel_retry(pno, page_dir)
+                    except _ServiceLost:
+                        # 이 청크는 이미 병합됐다. 결과를 그대로 두고 게이트만 끝낸다 — 남은
+                        # 청크가 있으면 그 첫 요청이 잡을 끝내고, 없으면 잡은 정상 완료다.
+                        _refill(pno)
+                        left = [str(p) for p in degraded if p >= pno]
+                        merger.warnings.append(
+                            f"{', '.join(left)}페이지: 충실도 미달이지만 모델 서비스가 중단돼 "
+                            "다시 읽지 못했습니다 — 원래 결과 유지"
+                        )
+                        return
                     except Exception as retry_error:  # noqa: BLE001 — 페이지 격리
                         if cancel.is_set():
                             _cancel_retry(pno, page_dir)
@@ -1027,8 +1148,8 @@ def execute_job(
                 반복·출력 상한(RepetitiveOutputError)뿐 아니라 일반 예외(8쪽 prefill OOM,
                 벤더가 특정 페이지에서 내는 예외)도 이 길로 온다 — 예전에는 재시도까지
                 실패하면 청크 전 페이지가 플레이스홀더가 됐다(per_page 모드라면 텍스트
-                레이어로 살았을 페이지까지). MAX_LENGTH에서 잘린 청크(OutputLimitError)는
-                끝까지 생성된 앞 페이지를 그대로 살리고 잘린 페이지부터만 다시 처리한다.
+                레이어로 살았을 페이지까지). 출력 상한이나 반복으로 끊긴 청크는 끝까지
+                생성된 앞 페이지를 그대로 살리고 끊긴 페이지부터만 다시 처리한다.
                 """
                 if cancel.is_set():
                     raise JobCanceled()
@@ -1043,8 +1164,14 @@ def execute_job(
                     )
                     if segments else CompletedPrefix()
                 )
+                if (
+                    not isinstance(chunk_error, OutputLimitError)
+                    and prefix.alignment is None
+                    and not _markers_unambiguous(segments, len(chunk))
+                ):
+                    prefix = CompletedPrefix()
                 keep = prefix.pages
-                # 닿은 상한의 이름(엔진 계약) — keep>0은 OutputLimitError뿐이다
+                # 닿은 상한의 이름(엔진 계약)
                 limit = chunk_error.limit_label if isinstance(chunk_error, OutputLimitError) else ""
                 if isinstance(chunk_error, OutputLimitError):
                     head = f"{limit} 도달로 출력이 잘려 페이지별 재처리"
@@ -1052,6 +1179,8 @@ def execute_job(
                         head += f"(끝까지 생성된 앞 {keep}쪽은 유지)"
                 elif isinstance(chunk_error, RepetitiveOutputError):
                     head = "반복/출력 상한 감지로 페이지별 재처리"
+                    if keep:
+                        head += f"(끝까지 생성된 앞 {keep}쪽은 유지)"
                 else:
                     head = f"청크 변환 실패로 페이지별 재처리 ({chunk_error.__class__.__name__})"
                 logger.warning("%s: %s — %s", span, head, str(chunk_error)[:200])
@@ -1064,7 +1193,10 @@ def execute_job(
                     # 잘린 페이지·시작 못 한 페이지의 산출물만 지우고 앞 페이지는 병합한다
                     # (산출물 이름은 모델 세그먼트 번호를 따른다 — 남길 세그먼트 수로 자른다).
                     keep_leading_pages(work_dir, len(prefix.segments))
-                    reason = f"{limit} 도달 — 잘린 페이지부터 재처리"
+                    reason = (
+                        f"{limit} 도달 — 잘린 페이지부터 재처리" if limit
+                        else "반복/출력 상한 감지 — 멈춘 페이지부터 재처리"
+                    )
                     if prefix.alignment is None:
                         sink.rewind_to(start_page + keep, reason)
                     else:
@@ -1104,12 +1236,13 @@ def execute_job(
                         page_md = _run_with_retry(
                             _run_page,
                             f"{global_page}페이지 fallback OCR",
+                            span=f"{global_page}페이지",
                             reset_output=lambda directory=page_dir: shutil.rmtree(
                                 directory, ignore_errors=True
                             ),
                             rewind_page=global_page,
                         )
-                    except JobCanceled:
+                    except (JobCanceled, _ServiceLost):
                         raise
                     except Exception as page_error:  # noqa: BLE001 — 페이지 단위 격리
                         last_error = _detach(page_error)
@@ -1184,6 +1317,7 @@ def execute_job(
                 md = _run_with_retry(
                     _run_engine,
                     f"청크 {ci + 1}/{len(chunks)}",
+                    span=_page_span(start_page, len(chunk)),
                     reset_output=lambda: shutil.rmtree(work_dir, ignore_errors=True),
                     rewind_page=start_page,
                     # 페이지 단위 엔진의 여러 쪽 청크(OCR_REMOTE_PAGE_CONCURRENCY>1)는
@@ -1191,7 +1325,7 @@ def execute_job(
                     # GPU에서 다시 추론하게 된다. 곧바로 페이지별 처리로 내린다.
                     retry=caps.supports_multi_page or len(chunk) <= 1,
                 )
-            except JobCanceled:
+            except (JobCanceled, _ServiceLost):
                 raise
             except Exception as chunk_error:  # noqa: BLE001 — 청크 단위 격리
                 # 복구(페이지별 single·텍스트 레이어) 전에 실패 시도의 프레임을 놓고 캐시를

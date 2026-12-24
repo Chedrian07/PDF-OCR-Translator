@@ -277,6 +277,21 @@ def test_hairline_rule_under_a_shaded_header_is_found(degrees, level):
         assert not any(strip.contains(rule) for strips in grid.cover_rects for strip in strips)
 
 
+@pytest.mark.parametrize("degrees", [1.3, -2.0])
+def test_vertical_hairline_is_followed_into_a_shaded_header(degrees):
+    """음영이 끝나는 곳에서 세로 괘선이 끊긴 것으로 보여, 머리글 칸의 토막이 글자로 섞였다."""
+    doc = _scan_of(_draw_tilt_table(0.3, grid=True, header_fill=(0.7,) * 3), degrees, 150)
+    grid = _tilt_grid(doc, degrees)
+    doc.close()
+
+    assert grid is not None and grid.tilt is not None
+    for col in (1, 2):
+        rule = _tilted(TILT_XS[col], TILT_YS[0] + 10, degrees)
+        assert not any(strip.contains(rule) for strips in grid.cover_rects for strip in strips)
+        start = _tilted(TILT_XS[col] + 6, TILT_YS[0] + 14, degrees)
+        assert grid.cell_rects[col].x0 == pytest.approx(start.x, abs=1.5)
+
+
 @pytest.mark.parametrize("degrees", [3.0, -3.0])
 def test_box_much_lower_than_the_tilted_table_still_finds_every_row(degrees):
     """상자가 바깥 행까지 비스듬히 자른 표 — 괘선이 보이는 데까지는 표다."""

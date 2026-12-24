@@ -1236,6 +1236,9 @@ def _warm_wanted(request: _WarmRequest) -> bool:
 def _launch_warm(request: _WarmRequest) -> None:
     """예열 스레드를 띄운다 — 호출자가 _WARM_INFLIGHT에 표시한 뒤에 부른다."""
     key = (request.job.id, request.lang)
+    # 스레드가 꺼내 간다 — 여기 남겨 두면 다음 회차까지 옛 번역본을 '읽는 중'으로 붙잡아
+    # 그 PDF가 정리되지 않는다(publication.prune_exports).
+    handoff = [request]
 
     def _finish() -> None:
         with _WARM_GUARD:
@@ -1259,16 +1262,19 @@ def _launch_warm(request: _WarmRequest) -> None:
                     _WARM_INFLIGHT.discard(key)
                     if lost.is_set() and _prewarm_allowed():
                         _WARM_QUEUE[key] = current
-                    return
+                    break
                 current = _WARM_DIRTY.pop(key)
                 if rounds >= _WARM_MAX_ROUNDS:
                     _WARM_INFLIGHT.discard(key)
                     logger.warning("PDF 예열 재요청이 계속돼 %d회에서 멈춤: %s/%s", rounds, *key)
-                    return
+                    break
+        if isinstance(current.job, publication.Snapshot):
+            # 옛 번역본의 PDF를 만들던 중에 새 번역이 공개됐으면 그 PDF는 이제야 지울 수 있다.
+            publication.prune_exports(current.job.dir, current.lang)
 
     def _run() -> None:
         try:
-            _rounds(request)
+            _rounds(handoff.pop())
         except BaseException:
             _finish()
             raise

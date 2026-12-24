@@ -58,6 +58,10 @@ _ALIGN_MIN_PAGE_CHARS = 80  # 물리 페이지 텍스트가 이보다 짧으면 
 # 맞으면 근거가 약하다 — 매칭 안 된 페이지가 앞 페이지에 쌓여 위치 기반보다 나빠진다.
 _ALIGN_MIN_MATCHED_SHARE = 0.5
 _IMAGE_REF = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+_HEADING_MARKS = re.compile(r"^#{1,6}[ \t]+", re.MULTILINE)
+# 이웃 쪽과 겹친 글로 보기 위한 최소 글자 수 — 짧은 꼬리말·쪽 번호는 우연히도 같다
+_OVERLAP_MIN_CHARS = 20
+_OVERLAP_MIN_BLOCK = 12
 
 
 def _align_norm(text: str) -> str:
@@ -86,6 +90,85 @@ def _probe_score(model_text: str, page_text: str) -> float:
     if not probes:
         return 0.0
     return sum(1 for p in probes if p in page_text) / len(probes)
+
+
+def _bare(text: str) -> str:
+    """Markdown과 블록 본문을 글자 그대로 비교하기 위해 공백과 제목 표시만 뺀 글."""
+    return "".join(_HEADING_MARKS.sub("", text).split())
+
+
+def overlapping_blocks(blocks: list[dict], reread: list[dict], *, at_end: bool) -> int:
+    """쪽의 끝(at_end)이나 처음에서 다시 읽은 이웃 쪽과 글자 그대로 겹치는 블록 수.
+
+    페이지 표시가 늦으면 뒤쪽의 **첫** 글이 앞쪽 끝에, 이르면 앞쪽의 **마지막** 글이 뒤쪽 처음에
+    붙는다. 이웃 쪽의 그 자리에서 시작하는(끝나는) 글만 세므로 두 쪽에 다 있는 머리말·꼬리말은
+    걸리지 않는다. 그림이 섞이면 거기서 멈춘다."""
+    page = "".join(_bare(str(b.get("content") or "")) for b in reread)
+    text, found = "", 0
+    for count, block in enumerate(reversed(blocks) if at_end else blocks, 1):
+        if "image" in block or len(text) > len(page):
+            break
+        content = _bare(str(block.get("content") or ""))
+        text = content + text if at_end else text + content
+        if len(text) >= _OVERLAP_MIN_CHARS and (
+            page.startswith(text) if at_end else page.endswith(text)
+        ):
+            found = count
+    return found
+
+
+def _is_own(text: str, source: str, rest: str) -> bool:
+    """이 쪽의 원본에 있고 나머지 블록이 아직 내지 않은 글인가(모두 _align_norm한 글)."""
+    return source.count(text) > rest.count(text)
+
+
+def owns_any(blocks: list[dict], rest: list[dict], source: str) -> bool:
+    """blocks 가운데 이 쪽의 원본(source)에 있는 글이 하나라도 있는가."""
+    others = _align_norm("\n".join(str(b.get("content") or "") for b in rest))
+    texts = (_align_norm(str(b.get("content") or "")) for b in blocks)
+    return any(_is_own(text, source, others) for text in texts if text)
+
+
+def seems_overlapping(
+    blocks: list[dict], reread: list[dict], source: str, *, at_end: bool,
+) -> bool:
+    """쪽의 끝(처음)에 다시 읽은 이웃 쪽의 앞부분(뒷부분) 글이 남은 것으로 보이는가.
+
+    글자가 조금 다르게 읽힌 겹침까지 찾는 느슨한 판정 — 지우는 근거로는 쓰지 않는다."""
+    page = _align_norm("\n".join(str(b.get("content") or "") for b in reread))
+    texts = [_align_norm(str(b.get("content") or "")) for b in blocks]
+    for i in reversed(range(len(texts))) if at_end else range(len(texts)):
+        text = texts[i]
+        if len(text) < _OVERLAP_MIN_BLOCK:
+            continue
+        # 긴 블록은 글자 몇 개가 달라도 대부분의 조각이 그대로 있다
+        if text not in page and _probe_score(text, page) < _ALIGN_MIN_MATCHED_SHARE:
+            return False
+        others = "\n".join(texts[:i] + texts[i + 1:])
+        if _is_own(text, source, others) or (
+            text not in source and _probe_score(text, source) >= _ALIGN_MIN_SCORE
+        ):
+            return False
+        pieces = [text] if text in page else [
+            text[j:j + _ALIGN_PROBE_CHARS] for j in range(0, len(text), _ALIGN_PROBE_CHARS)
+        ]
+        at = next(found for found in map(page.find, pieces) if found >= 0)
+        if (at < len(page) / 2) == at_end:
+            return True
+    return False
+
+
+def _without_edge(markdown: str, text: str, *, at_end: bool) -> str | None:
+    """markdown의 끝(처음)에서 text(_bare한 글)만큼의 줄을 뺀 나머지. 줄 단위로 맞지 않으면 None."""
+    lines = markdown.split("\n")
+    edge, size, count = [], 0, 0
+    while size < len(text) and count < len(lines):
+        count += 1
+        edge.append(_bare(lines[-count] if at_end else lines[count - 1]))
+        size += len(edge[-1])
+    if "".join(reversed(edge) if at_end else edge) != text:
+        return None
+    return "\n".join(lines[:-count] if at_end else lines[count:]).strip()
 
 
 def align_model_pages(model_texts: list[str], page_texts: list[str]) -> list[int | None]:
@@ -935,6 +1018,27 @@ class IncrementalMerger:
 
         levels = load_title_levels(chunk.chunk_dir)
         self._replace_layout_page(page_number, raw, levels[0] if levels else None)
+        self._write_partial()
+        return True
+
+    def drop_edge_blocks(self, page_number: int, count: int, *, at_end: bool) -> bool:
+        """쪽의 끝(처음) 블록 count개를 본문과 좌표에서 함께 지운다.
+
+        본문에서 같은 글을 줄 단위로 찾지 못하거나 남는 블록이 없으면 그대로 두고 False."""
+        entry = next((p for p in self.layout_pages if p.get("page") == page_number), None)
+        if entry is None or not 0 < count < len(entry["blocks"]):
+            return False
+        blocks = entry["blocks"]
+        dropped = blocks[-count:] if at_end else blocks[:count]
+        markdown = _without_edge(
+            self.pages_md[page_number - 1],
+            "".join(_bare(str(b.get("content") or "")) for b in dropped), at_end=at_end,
+        )
+        if not markdown:
+            return False
+        self.pages_md[page_number - 1] = markdown
+        entry["blocks"] = blocks[:-count] if at_end else blocks[count:]
+        _atomic_write_json(self.out_dir / "layout.json", self.layout_pages)
         self._write_partial()
         return True
 

@@ -5,6 +5,9 @@
 #   1) backend uv.lock — 배포 이미지와 같은 cpu extra 집합을 pip-audit --strict로
 #   2) sidecar 잠금(services/*/requirements.lock)
 #      커스텀 SGLang 휠은 SHA-256·METADATA를 검증하고 정확한 버전으로 OSV 조회
+#      (이쪽 수용 목록은 services/unlimited_ocr2/audit-policy.json의 accepted_risks)
+#
+# 한쪽이 실패해도 둘 다 돌리고, 하나라도 실패하면 1로 끝난다.
 #
 # 수용한 권고(IGNORES)와 재검토 기한(DEADLINE)은 CI 잡과 **같은 목록**이어야 한다 —
 # backend/tests/test_ci_ops_contracts.py가 두 곳의 일치를 강제한다. 바꿀 때는 ci.yml과
@@ -26,6 +29,9 @@ IGNORES=(
   PYSEC-2026-2290  # CVE-2026-5241 LightGlue trust_remote_code 우회: LightGlue를 로드하지 않는다
   PYSEC-2026-3929  # CVE-2026-9856 save_pretrained chat_template 경로 탈출: 저장하지 않는다
   CVE-2026-80047   # load_custom_generate 신뢰 확인 전 원격 파일 기록: custom_generate 미사용
+  CVE-2026-145808  # `transformers serve` 서버의 모델 고정 우회: 이 명령을 실행하지 않는다
+  # pillow 13.0.0 — 수정판이 아직 없다. 나오면 올리고 이 줄을 지운다
+  CVE-2026-137940  # ImageMath의 INT32_MIN / -1 크래시: 앱도 의존 패키지도 ImageMath를 쓰지 않는다
 )
 
 command -v uv >/dev/null || { echo "uv가 필요합니다 — https://docs.astral.sh/uv/" >&2; exit 2; }
@@ -45,7 +51,9 @@ echo "== backend (uv.lock · cpu extra)"
 # torch CPU 휠의 로컬 버전(+cpu)은 PyPI에 없어 '감사 불가'로 조용히 빠진다 — 로컬 표기를 떼어
 # 같은 릴리스로 감사하고, --strict로 그런 누락 자체를 실패시킨다. (sed -i는 BSD/GNU가 달라 쓰지 않는다)
 sed -E 's/^([A-Za-z0-9._-]+==[^ ;+]+)\+[A-Za-z0-9._]+/\1/' "$tmp/req.raw.txt" > "$tmp/req.txt"
-uvx "$PIP_AUDIT" -r "$tmp/req.txt" --disable-pip --no-deps --strict "${args[@]}"
+status=0
+uvx "$PIP_AUDIT" -r "$tmp/req.txt" --disable-pip --no-deps --strict "${args[@]}" || status=1
 
 echo "== services/unlimited_ocr2"
-python3 "$REPO/scripts/audit_unlimited_ocr2.py"
+python3 "$REPO/scripts/audit_unlimited_ocr2.py" || status=1
+exit "$status"

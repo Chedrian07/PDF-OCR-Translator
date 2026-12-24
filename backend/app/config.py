@@ -13,6 +13,7 @@ from pathlib import Path
 
 from dotenv import dotenv_values
 
+from .cross_site import parse_origin
 from .llm.validate import local_openai_url, local_url, openai_url
 
 logger = logging.getLogger(__name__)
@@ -71,7 +72,8 @@ _APP_ENV_KEYS = frozenset("""
     LLM_OPENAI_CHAT_MODEL LLM_LOCAL_OPENAI_BASE_URL LLM_LOCAL_OPENAI_MODEL
     LLM_LOCAL_OPENAI_MODELS LLM_LOCAL_OPENAI_API_KEY OLLAMA_BASE_URL OLLAMA_MODEL
     QA_RATE_LIMIT_PER_MIN QA_MAX_CONCURRENT TRANSLATE_RATE_LIMIT_PER_MIN TRANSLATE_MAX_ACTIVE
-    TRUSTED_PROXY_HOPS TRUSTED_PROXY_IPS
+    UPLOAD_RATE_LIMIT_PER_MIN MAX_QUEUED_JOBS MIN_FREE_DISK_MB
+    TRUSTED_PROXY_HOPS TRUSTED_PROXY_IPS TRUSTED_ORIGINS
     PDF_EXPORT_FONT PDF_EXPORT_MAX_CONCURRENT PDF_EXPORT_QUEUE_TIMEOUT_S PDF_EXPORT_WARM_WAIT_S
     PDF_WORKER_MODE PDF_PAGE_TIMEOUT_S PDF_EXPORT_BUILD_TIMEOUT_S PDF_WORKER_MEM_LIMIT_MB
     PDF_MAX_PAGE_CONTENT_MB PDF_MAX_PAGE_XOBJECT_CALLS
@@ -344,6 +346,19 @@ def _env_csv(name: str, default: str) -> tuple[str, ...]:
     return tuple(item.strip() for item in os.environ.get(name, default).split(",") if item.strip())
 
 
+def _trusted_origins() -> tuple[str, ...]:
+    """TRUSTED_ORIGINS — `scheme://host[:port]` 목록. 잘못된 항목은 기동 시 바로 실패한다:
+    조용히 버리면 운영자는 허용한 줄 아는데 프록시 뒤의 모든 업로드·번역이 403이 된다."""
+    origins = tuple(item.rstrip("/") for item in _env_csv("TRUSTED_ORIGINS", ""))
+    for origin in origins:
+        if parse_origin(origin) is None:
+            raise ValueError(
+                f"TRUSTED_ORIGINS={origin!r}: https://ocr.example.com 처럼 "
+                "스킴·호스트(·포트)만 적으세요"
+            )
+    return origins
+
+
 def _env_choice(name: str, default: str, allowed: tuple[str, ...]) -> str:
     """허용값 검증형 env — 잘못된 값은 기동 시점(ValueError)에 즉시 실패한다."""
     v = os.environ.get(name, default)
@@ -488,6 +503,8 @@ class Settings:
     allowed_hosts: list[str] = field(default_factory=lambda: _split_hosts(_DEFAULT_ALLOWED_HOSTS))
     # from_env에서 ALLOWED_HOSTS 미설정 시에만 켠다. 직접 지정한 목록은 그대로 제한한다.
     allow_server_ip_host: bool = False
+    # 상태 변경 요청의 Origin이 Host와 달라도 허용할 출처 — Host를 바꾸는 프록시용(cross_site.py)
+    trusted_origins: tuple[str, ...] = ()
     # ── 번역 및 Q&A 프로바이더 ──
     ollama_base_url: str = "http://127.0.0.1:11434"  # local_url 검증 — 온디바이스 allowlist 전용
     ollama_model: str = "qwen3:8b"          # 기본 로컬 Ollama 모델
@@ -520,6 +537,9 @@ class Settings:
     qa_max_concurrent: int = 4           # 동시에 처리 중인 Q&A 수
     translate_rate_limit_per_min: int = 12   # 잡·IP 단위 번역 시작 요청 수/분
     translate_max_active: int = 4            # 동시에 도는 번역 스레드 수
+    upload_rate_limit_per_min: int = 60      # IP 단위 업로드 접수 수/분
+    max_queued_jobs: int = 100               # 시작을 기다리는 잡 수
+    min_free_disk_mb: int = 1024             # 데이터 디스크의 빈 공간이 이보다 적으면 업로드 거절
     # .env의 모르는 키 안내(load_dotenv_file) — /api/health의 config_warnings로 보인다.
     # 직접 생성(테스트·스크립트)은 .env를 읽지 않으므로 빈 값이다.
     config_warnings: tuple[str, ...] = ()
@@ -579,6 +599,7 @@ class Settings:
             job_ttl_days=_env_int("JOB_TTL_DAYS", 0, lo=0),
             allowed_hosts=_split_hosts(allowed_hosts or _DEFAULT_ALLOWED_HOSTS),
             allow_server_ip_host=allowed_hosts is None,
+            trusted_origins=_trusted_origins(),
             sidecar_url=os.environ.get("OCR_SIDECAR_URL", "").strip().rstrip("/"),
             sidecar_connect_timeout_s=_env_float(
                 "OCR_SIDECAR_CONNECT_TIMEOUT_S", 10.0, positive=True,
@@ -621,6 +642,9 @@ class Settings:
             qa_max_concurrent=_env_int_or_warn("QA_MAX_CONCURRENT", 4),
             translate_rate_limit_per_min=_env_int_or_warn("TRANSLATE_RATE_LIMIT_PER_MIN", 12),
             translate_max_active=_env_int_or_warn("TRANSLATE_MAX_ACTIVE", 4),
+            upload_rate_limit_per_min=_env_int_or_warn("UPLOAD_RATE_LIMIT_PER_MIN", 60),
+            max_queued_jobs=_env_int_or_warn("MAX_QUEUED_JOBS", 100),
+            min_free_disk_mb=_env_int_or_warn("MIN_FREE_DISK_MB", 1024),
             config_warnings=dotenv_warnings,
         )
 

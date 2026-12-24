@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import gc
 import logging
 import shutil
@@ -32,7 +34,8 @@ from .merge import (
     split_pages,
 )
 from . import pdf_worker
-from .pdf import render_pdf_pages
+from .page_index import read_markdown_text, read_pages
+from .pdf import render_pdf_pages, storage_error
 
 if TYPE_CHECKING:  # pragma: no cover
     from ..config import Settings
@@ -72,8 +75,62 @@ _OUTAGE_MAX_ATTEMPTS = 6
 _OUTAGE_MAX_LOST_PAGES = 3
 
 
-class _ServiceLost(EngineError):
-    """모델 서비스가 돌아오지 않거나 요청마다 내려감 — 페이지 격리로 넘기지 않고 잡을 끝낸다."""
+class _JobStopped(EngineError):
+    """계속하면 남은 쪽을 모두 잃는 오류 — 페이지 격리로 넘기지 않고 잡을 끝낸다."""
+
+
+class _ServiceLost(_JobStopped):
+    """모델 서비스가 돌아오지 않거나 요청마다 내려감."""
+
+
+class _StorageFailed(_JobStopped):
+    """저장 공간이 없거나 저장 장치에 쓸 수 없음 — __cause__가 원래 오류다."""
+
+
+def _storage_reason(error: OSError) -> str:
+    if error.errno in (errno.ENOSPC, errno.EDQUOT):
+        return "저장 공간이 부족해"
+    return "저장 장치에 쓸 수 없어"
+
+
+def _kept_pages(pages: list[str]) -> str:
+    done = len(pages)
+    while done and _FAILED_PAGE_MD in pages[done - 1]:
+        done -= 1  # 끝에 붙은 자리표시자는 변환된 쪽이 아니다
+    return f"{done}페이지까지의 결과는 보존했습니다" if done else "변환된 페이지가 없습니다"
+
+
+def _stop_on_storage_error(
+    job_dir: Path, merger: "IncrementalMerger | None", error: OSError, separator: str,
+) -> str:
+    """저장 장치 오류로 끝나는 잡의 결과를 지키고 사용자에게 보일 오류 문구를 만든다."""
+    # 작업 파일을 먼저 비운다 — 남은 공간으로 결과와 작업 상태를 쓸 수 있어야 한다
+    shutil.rmtree(job_dir / "work", ignore_errors=True)
+    with contextlib.suppress(OSError):
+        for unfinished in job_dir.glob(".*.tmp"):
+            unfinished.unlink()
+    if merger is not None and merger.pages_md:
+        try:
+            # 병합 도중 끊기면 result.md와 페이지 정보가 어긋나 결과 전체를 읽을 수 없다
+            merger.finalize()
+        except OSError as again:
+            logger.warning("저장 장치 오류 뒤 결과를 다시 쓰지 못함: %s", again)
+    markdown = job_dir / "result.md"
+    try:
+        # 메모리가 아니라 디스크에 실제로 남은 페이지를 알린다
+        kept = _kept_pages(read_pages(markdown, read_markdown_text(markdown), separator, strict=True))
+    except FileNotFoundError:
+        kept = _kept_pages([])
+    except (OSError, ValueError):
+        kept = "저장된 결과가 온전하지 않을 수 있습니다"
+    remedy = (
+        "디스크 공간을 확보한" if error.errno in (errno.ENOSPC, errno.EDQUOT)
+        else "저장 장치 상태를 확인한"
+    )
+    return (
+        f"{_storage_reason(error)} 변환을 중단했습니다. {kept}. "
+        f"{remedy} 뒤 다시 변환하세요 ({error.strerror or errno.errorcode[error.errno]})"
+    )
 
 
 def _retry_fidelity(
@@ -582,12 +639,8 @@ def execute_job(
         def _service_lost(
             cause: Exception, what: str = "모델 서비스가 돌아오지 않아",
         ) -> _ServiceLost:
-            done = len(merger.pages_md)
-            while done and _FAILED_PAGE_MD in merger.pages_md[done - 1]:
-                done -= 1  # 끝에 붙은 자리표시자는 변환된 쪽이 아니다
-            kept = f"{done}페이지까지의 결과는 보존했습니다" if done else "변환된 페이지가 없습니다"
             return _ServiceLost(
-                f"{what} 변환을 중단했습니다. {kept}. "
+                f"{what} 변환을 중단했습니다. {_kept_pages(merger.pages_md)}. "
                 f"모델 서비스 상태를 확인한 뒤 다시 변환하세요 ({_error_summary(cause)})"
             )
 
@@ -663,8 +716,12 @@ def execute_job(
                     waited += time.monotonic() - started
                     if given_up:
                         raise
-                except Exception:
+                except Exception as error:
                     _answered()  # 실패로 답했어도 서비스는 살아 있다
+                    if storage_error(error) is not None:
+                        if cancel.is_set():
+                            raise JobCanceled() from None
+                        raise _StorageFailed(_error_summary(error)) from error
                     raise
                 else:
                     _answered()
@@ -783,7 +840,7 @@ def execute_job(
 
             try:
                 result = _call_engine(_rescue, f"{page_number}페이지", _discard_rescue)
-            except (JobCanceled, _ServiceLost):
+            except (JobCanceled, _JobStopped):
                 raise
             except RescueFailed as error:
                 failure = f"영역 재처리 실패: {error}"
@@ -880,7 +937,7 @@ def execute_job(
 
                 try:
                     return _call_engine(run, span, _discard, num_pages=num_pages)
-                except (JobCanceled, _ServiceLost):
+                except (JobCanceled, _JobStopped):
                     raise
                 except RepetitiveOutputError:
                     if cancel.is_set():
@@ -909,7 +966,7 @@ def execute_job(
                 sink.rewind_to(rewind_page, f"{context} 재시도")
                 try:
                     return _call_engine(run, span, _discard, num_pages=num_pages)
-                except (JobCanceled, _ServiceLost):
+                except (JobCanceled, _JobStopped):
                     raise
                 except Exception as retry_error:  # noqa: BLE001 — 청크 단위 격리
                     if cancel.is_set():
@@ -1074,13 +1131,17 @@ def execute_job(
                             raise JobCanceled()
                     except JobCanceled:
                         _cancel_retry(pno, page_dir)
-                    except _ServiceLost:
+                    except _JobStopped as stopped:
                         # 이 청크는 이미 병합됐다. 결과를 그대로 두고 게이트만 끝낸다 — 남은
                         # 청크가 있으면 그 첫 요청이 잡을 끝내고, 없으면 잡은 정상 완료다.
+                        shutil.rmtree(page_dir, ignore_errors=True)
+                        sink.rewind_to(pno, "재처리 중단")
                         _refill(pno)
                         left = [str(p) for p in degraded if p >= pno]
+                        broken = storage_error(stopped)
+                        why = _storage_reason(broken) if broken else "모델 서비스가 중단돼"
                         merger.warnings.append(
-                            f"{', '.join(left)}페이지: 충실도 미달이지만 모델 서비스가 중단돼 "
+                            f"{', '.join(left)}페이지: 충실도 미달이지만 {why} "
                             "다시 읽지 못했습니다 — 원래 결과 유지"
                         )
                         return
@@ -1168,6 +1229,8 @@ def execute_job(
                 except JobCanceled:
                     raise
                 except Exception as gate_error:  # noqa: BLE001 — 게이트 단위 격리
+                    if storage_error(gate_error) is not None:
+                        raise  # 페이지를 갈아끼우다 끊겼다 — 남은 청크도 쓸 수 없다
                     logger.warning(
                         "충실도 게이트 실패 (%s) — 원래 결과를 유지하고 계속",
                         _error_summary(gate_error),
@@ -1278,7 +1341,7 @@ def execute_job(
                             ),
                             rewind_page=global_page,
                         )
-                    except (JobCanceled, _ServiceLost):
+                    except (JobCanceled, _JobStopped):
                         raise
                     except Exception as page_error:  # noqa: BLE001 — 페이지 단위 격리
                         last_error = _detach(page_error)
@@ -1362,7 +1425,7 @@ def execute_job(
                     # GPU에서 다시 추론하게 된다. 곧바로 페이지별 처리로 내린다.
                     retry=caps.supports_multi_page or len(chunk) <= 1,
                 )
-            except (JobCanceled, _ServiceLost):
+            except (JobCanceled, _JobStopped):
                 raise
             except Exception as chunk_error:  # noqa: BLE001 — 청크 단위 격리
                 # 복구(페이지별 single·텍스트 레이어) 전에 실패 시도의 프레임을 놓고 캐시를
@@ -1487,10 +1550,14 @@ def execute_job(
     except Exception as e:  # noqa: BLE001 — 잡 단위 격리
         sink.flush()
         logger.exception("잡 실패: %s", job.id)
+        message = str(e) or e.__class__.__name__
+        broken = storage_error(e)
+        if broken is not None:
+            message = _stop_on_storage_error(job.dir, merger, broken, settings.page_separator)
         if merger is not None:
             job.warnings = merger.warnings
             job.notices = merger.notices
-        store.finish(job, "error", str(e)[:2000] or e.__class__.__name__)
+        store.finish(job, "error", message[:2000])
         broker.publish(job.id, "error", {"message": job.error})
     finally:
         if job.delete_requested:

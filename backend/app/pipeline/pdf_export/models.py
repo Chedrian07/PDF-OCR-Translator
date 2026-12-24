@@ -8,6 +8,14 @@ from dataclasses import dataclass
 
 
 @dataclass(frozen=True)
+class _TextPaint:
+    """글자를 칠하는 색(sRGB 0–1)과 불투명도."""
+
+    color: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    opacity: float = 1.0
+
+
+@dataclass(frozen=True)
 class _TextFitPlan:
     """리댁션 전에 검증을 끝낸 텍스트 삽입 계획.
 
@@ -39,6 +47,8 @@ class _Replacement:
     block_index: int = -1
     bold_prefix: tuple[str, str] | None = None
     redact_rects: tuple[object, ...] = ()
+    # 원문 글자의 색. 보이는 원문 글자가 없으면(스캔 픽셀 등) None — 검정으로 찍는다.
+    paint: _TextPaint | None = None
 
 
 @dataclass(frozen=True)
@@ -67,6 +77,7 @@ class _FlowCandidate:
     # 번역이 바뀐 OCR 줄 중 원문 시각 줄에 정렬되지 않아 세그먼트가 되지 못한 줄 수.
     # 줄 단위로 조판하면 그 줄의 원문은 그대로 남으므로 보존 사유로 세어야 한다.
     listing_dropped: int = 0
+    paint: _TextPaint | None = None
 
 
 @dataclass(frozen=True)
@@ -135,3 +146,7 @@ class _SourceSpan:
     # 붙인 span이면 True — 그 블록을 교체하면 함께 지우지만 줄 구조 판단(시각 줄 수·리스팅
     # 정렬·굵은 접두)에는 쓰지 않는다(spans._edge_symbol_owner).
     edge: bool = False
+    paint: _TextPaint = _TextPaint()
+    # 공백이 아닌 첫 글자의 원점. get_texttrace의 같은 글자를 찾아 그린 순서를 읽는 열쇠다 —
+    # MuPDF가 줄 안에 끼워 넣은 공백은 그 기록에 없어 `origin`으로는 못 찾는다.
+    anchor: tuple[float, float] | None = None

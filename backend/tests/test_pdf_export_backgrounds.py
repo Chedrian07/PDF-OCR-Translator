@@ -461,6 +461,27 @@ def test_text_beside_a_dark_wedge_does_not_run_onto_it(tmp_path):
         assert ink.y1 <= 520 - (ink.x1 - 40) * 380 / 880, span
 
 
+def test_frame_drawn_as_a_filled_ring_keeps_its_text(tmp_path):
+    """검은 채움이지만 가운데가 빈 테두리(변마다 굵기가 다른 상자) — 검은 글자가 그 안에 남는다."""
+    inner = fitz.Rect(59, 101, 539, 154)
+    doc = fitz.open()
+    page = doc.new_page()
+    shape = page.new_shape()
+    for left, top, right, bottom, cut in ((55, 100, 540, 155, 6), (*inner, 5)):
+        shape.draw_polyline([
+            (left + cut, top), (right - cut, top), (right, top + cut), (right, bottom - cut),
+            (right - cut, bottom), (left + cut, bottom), (left, bottom - cut), (left, top + cut),
+            (left + cut, top),
+        ])
+    shape.finish(fill=(0, 0, 0), color=None, even_odd=True, closePath=False)
+    shape.commit()
+    page.insert_textbox((70, 110, 530, 153), EN, fontsize=11)
+    result, exported = _build(tmp_path, doc, [("text", (70, 110, 530, 140), EN, KO)])
+
+    assert (result.replaced, result.warnings) == (1, [])
+    _assert_inside(inner, _korean_spans(exported[0]))
+
+
 @pytest.mark.parametrize("rotation", [0, 90, 270])
 def test_light_text_does_not_leave_its_dark_ellipse(tmp_path, rotation):
     """타원 안의 흰 문단 — bbox 모서리의 흰 종이까지 자라지 않는다."""

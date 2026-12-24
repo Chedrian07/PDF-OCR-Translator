@@ -1415,3 +1415,22 @@ def test_pages_that_lost_text_in_place_are_not_moved(tmp_path):
 
     assert engine.single_calls == [3, 6]  # 예산 2쪽은 통째로 잃은 쪽에 쓴다
     assert not any("제자리로 옮겼습니다" in n for n in job.notices), job.notices
+
+
+def test_unreadable_coordinates_do_not_stop_the_rereads(tmp_path, monkeypatch):
+    """한 쪽의 좌표를 해석하지 못해도 그 쪽을 포함해 다시 읽을 쪽은 모두 다시 읽는다."""
+    import app.pipeline.runner as runner_mod
+
+    real = runner_mod.parse_page_blocks
+
+    def flaky(raw):
+        if "p2w0x" in raw:
+            raise ValueError("기형 grounding")
+        return real(raw)
+
+    monkeypatch.setattr(runner_mod, "parse_page_blocks", flaky)
+    job, events, held = _shifted(tmp_path, ShiftingEngine(keep={2: 0.4, 5: 0.4}), 8)
+
+    assert held == [_distinct_text(n).replace(" ", "") for n in range(1, 9)]
+    assert job.warnings == []
+    assert len(client_view(events).split(PAGE_MARKER)) == 9

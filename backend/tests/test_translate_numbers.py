@@ -36,7 +36,9 @@ _PAIRS = pathlib.Path(__file__).parent / "fixtures" / "real_translation_pairs.js
     ("the 90s", "1990년대"), ("FY21", "2021 회계연도"), ("2019-20", "2019~2020년"),
     ("2019–2020", "2019~20년"), ("21st century", "21세기"), ("10th", "열 번째"),
     ("the 21st layer", "스물한 번째 층"), ("the 19th layer", "십구 번째 층"),
-    ("12 pm", "정오"), ("12:00 a.m.", "자정"),
+    ("12 pm", "정오"), ("12:00 a.m.", "자정"), ("12 noon", "정오"), ("noon to 12 pm", "정오부터 정오까지"),
+    # 강조·따옴표로 감싼 낱말 수
+    ("**1 million** rows", "**백만** 행"), ('"10,000"', '"만"'),
     # 낱말로 쓴 수와 한 자리 수는 보지 않는다
     ("twelve apples", "사과 12개"), ("3 stages", "세 단계"),
     # 순서
@@ -58,6 +60,12 @@ def test_표기만_달라진_숫자는_같은_값이다(source, output):
     ("1e-4", "1e-3"), ("1e-4", "3e-4"), ("5e-2", "2e-5"), ("3 × 10^-4", "3 × 10^-5"), ("10⁻⁴", "10⁻³"),
     # 수를 뜻하는 음절로 시작할 뿐인 낱말
     ("ResNet-50 backbone 100 epochs", "ResNet-50 백본 200 에폭"), ("100 percent", "백분율 90"),
+    # 다른 낱말에 붙은 조사 `만`
+    ("ImageNet only, 10,000", "ImageNet만, 70,000"), ("(BERT) only 10,000", "(BERT)만 쓴 70,000"),
+    ("5% only of 10,000", "70,000 중 5%만"), ("**Ours** only 10,000", "**Ours**만 쓴 70,000"),
+    ('"Ours" only 10,000', '"Ours"만 쓴 70,000'), ("ResNet only 10,000", "ResNet만을 쓴 70,000"),
+    # `noon`을 옮긴 `정오`는 다른 12를 대신하지 않는다
+    ("noon and 12 items", "정오에 17개"), ("at midnight, 12 pm", "자정, 오후 5시"),
     ("10,000 samples were made", "20,000개의 표본을 만들었다"), ("10,000 if any", "만약 있다면 70,000"),
     ("10,000 in 3 years", "3년 만에 70,000"), ("over 10,000 adults", "만 18세 이상 70,000명"),
     ("1,000 slowly", "천천히 7,000"), ("1 trillion conditions", "조건 2조 개"),
@@ -73,6 +81,14 @@ def test_표는_같은_값의_개수까지_본다():
     # 낱말로 쓴 수 하나는 수 하나만 대신한다
     assert not numbers_differ("1,000 and 1,000", "천 개와 1,000개", repeated=True)
     assert numbers_differ("1,000 and 1,000 and 1,000", "천 개와 1,000개와 7,000개", repeated=True)
+
+
+@pytest.mark.parametrize(("source", "output"), [
+    ("2,000  3,000", "2천  3천"), ("1,000  1,000", "1천  1천"), ("2,000 3,000", "2천 3천"),
+    ("3,000  500", "3천  5백"), ("20,000  5,000", "2만  5천"),
+])
+def test_나란한_칸의_수를_하나로_더하지_않는다(source, output):
+    assert not numbers_differ(source, output, repeated=True)
 
 
 def test_아주_긴_숫자열도_예외_없이_본다():
@@ -102,6 +118,35 @@ def test_표의_숫자가_바뀐_번역은_거부한다(table):
     mapping = mask(table)[1]
     assert untranslated_reason(table, translated("92.3"), mapping) == ""
     assert untranslated_reason(table, translated("93.2"), mapping) == "number-mismatch"
+
+
+def _table_reason(cells, translated):
+    def table(values, note):
+        return f"<table><tr>{''.join(f'<td>{v}</td>' for v in values)}<td>{note}</td></tr></table>"
+
+    source = table(cells, "The remaining rows")
+    return untranslated_reason(source, table(translated, "나머지 행"), mask(source)[1])
+
+
+@pytest.mark.parametrize(("cells", "translated"), [
+    (["2,000", "3,000"], ["2천", "3천"]), (["3,000", "500"], ["3천", "5백"]),
+    (["20,000", "5,000"], ["2만", "5천"]), (["20,000<br>5,000"], ["2만<br>5천"]),
+    (["25,000", "35 million"], ["2만 5천", "3천 5백만"]),
+    (["<b>2 million</b>", "<b>2</b> million"], ["<b>200</b>만", "<b>200만</b>"]),
+    (["10,000 runs", "ImageNet only"], ["만 번", "ImageNet만"]), (["1 million", "10,000"], ["백만", "만"]),
+])
+def test_칸마다_한국어로_쓴_수가_맞으면_표를_받는다(cells, translated):
+    assert _table_reason(cells, translated) == ""
+
+
+@pytest.mark.parametrize(("cell", "translated"), [
+    ("ImageNet only", "ImageNet만"), ("(BERT) only", "(BERT)만 사용"), ("`bert` only", "`bert`만"),
+    ("$x$ only", "$x$만"), ("Table 2 only", "Table 2만"), ("[12] only", "[12]만"),
+    ("<b>Ours</b> only", "<b>Ours</b>만"),
+])
+def test_조사_만은_바뀐_10000을_가리지_않는다(cell, translated):
+    assert _table_reason([cell, "10,000"], [translated, "10,000"]) == ""
+    assert _table_reason([cell, "10,000"], [translated, "70,000"]) == "number-mismatch"
 
 
 def test_참조와_수식_안의_숫자는_본문_숫자가_아니다():

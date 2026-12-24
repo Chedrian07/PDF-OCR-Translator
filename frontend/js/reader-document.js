@@ -210,7 +210,8 @@ function clearReaderRail() {
 
 function showReaderLoading(text) {
   el.viewerRoot.setAttribute('aria-busy', 'true');
-  el.readerPageInput.disabled = true;
+  // 쪽 번호를 적는 중이면 두고 본다 — 스스로 새로 고칠 때 키보드 포커스가 body로 빠지지 않게
+  el.readerPageInput.disabled = document.activeElement !== el.readerPageInput;
   clearReaderRail();
   el.readerContent.appendChild(h('div', { class: 'reader-loading', role: 'status' },
     h('span', { class: 'spinner', 'aria-hidden': 'true' }),

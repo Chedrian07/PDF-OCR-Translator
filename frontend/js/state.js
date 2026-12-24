@@ -189,6 +189,7 @@ export const EL_IDS = {
   fileSize: 'file-size',
   fileClear: 'file-clear',
   uploadError: 'upload-error',
+  uploadWait: 'upload-wait',
   uploadModelNotice: 'upload-model-notice',
   uploadModelNoticeText: 'upload-model-notice-text',
   uploadModelNoticeSpinner: 'upload-model-notice-spinner',

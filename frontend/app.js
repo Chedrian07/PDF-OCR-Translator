@@ -33,7 +33,7 @@ import {
 } from './js/live.js';
 import {
   armDelete, clearJobSearch, deleteJob, loadMoreJobs, onJobSearchInput, onJobSearchKey, openJob,
-  pollJobs, refreshJobs, requestCancel, retryJob, showEmptyState, toggleJobWarnings,
+  pollJobs, refreshJobs, requestCancel, retryJob, returnToJobList, showEmptyState, toggleJobWarnings,
 } from './js/jobs.js';
 import { downloadArtifact } from './js/downloads.js';
 import { teardownConnections } from './js/sse.js';
@@ -97,6 +97,7 @@ function init() {
   el.jobListMore.addEventListener('click', loadMoreJobs); // 최신 50건 뒤의 기록을 한 쪽씩 더
   el.streamPane.addEventListener('scroll', onStreamScroll, { passive: true });
   el.livePreview.addEventListener('scroll', onPreviewScroll, { passive: true });
+  el.jobBack.addEventListener('click', () => returnToJobList());
   el.jobStop.addEventListener('click', requestCancel);
   el.jobRetry.addEventListener('click', retryJob);
   el.jobRetryPages.addEventListener('click', retryJob);
@@ -367,7 +368,7 @@ function init() {
   // 우리가 만드는 변경은 replaceState라 hashchange가 발생하지 않는다(루프 없음).
   window.addEventListener('hashchange', () => {
     const id = jobIdFromHash(location.hash);
-    if (id && (state.opening || id !== state.currentJobId)) openJob(id);
+    if (id && (state.opening || id !== state.currentJobId)) openJob(id, { reveal: true });
   });
   window.addEventListener('popstate', () => {
     const next = parseViewerSearch(location.search);
@@ -389,7 +390,7 @@ function init() {
     // 첫 잡 목록 수신 직후 해시의 잡 복원 — 새로고침·공유 링크 진입.
     // 404면 openJob의 기존 처리(토스트)가 동작하고 해시를 비운다.
     const id = jobIdFromHash(location.hash);
-    if (id) openJob(id);
+    if (id) openJob(id, { reveal: true });
   });
   state.jobsTimer = setInterval(pollJobs, 5000); // 이전 갱신이 진행 중이면 그 틱은 건너뛴다
 

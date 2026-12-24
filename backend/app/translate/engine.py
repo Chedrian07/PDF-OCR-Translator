@@ -557,7 +557,7 @@ class _TranslationRun:
         시간 초과가 유닛 단위 거부가 된 뒤로는(TranslateTimeout ⊂ TranslateUnitRejected)
         첫 성공 뒤 응답을 멈춘 엔드포인트에서도 유닛마다 최초 패스와 분할 반쪽의 시간
         초과를 모두 태운 뒤 영어 원문으로 done이 됐다 — 기본값이면 유닛당 ~12분, 그동안
-        전역 번역 슬롯도 붙잡는다(translate-2). 서로 다른 원문 수로 센다 — 같은 문단이
+        전역 번역 슬롯도 붙잡는다. 서로 다른 원문 수로 센다 — 같은 문단이
         layout 블록과 Markdown 문단으로, 또는 여러 쪽에서 이어 나가도 멈춘 것은 그 문단
         하나다(래더가 원문 유지로 처리). 동시 실행 한 파도(concurrency개)만큼의 문단이
         모두 멈춰야 엔드포인트 고장으로 본다. 어떤 API 왕복이든 성공하면 _run_pass가 0으로
@@ -1452,6 +1452,8 @@ class _TranslationRun:
     @staticmethod
     def _touches(u, mapping: LineMap) -> bool:
         """md 유닛에 이 layout 줄이 하나라도 들어 있는가."""
+        if not mapping:
+            return False
         lines, runs = mapping.on_page(u.page + 1)
         return map_unit_lines(u.src, lines, partial=True, runs=runs) is not None
 

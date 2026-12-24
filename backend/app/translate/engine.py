@@ -47,7 +47,6 @@ from .masking import (
 from .segment import (
     apply_layout,
     assemble_pages,
-    follow_layout_references,
     join_list,
     layout_covers_unit,
     layout_line_map,
@@ -57,6 +56,7 @@ from .segment import (
     map_unit_lines,
     reference_rule_mismatch,
     restore_structure,
+    settle_references,
     split_list,
     split_markdown,
 )
@@ -1191,7 +1191,7 @@ class _TranslationRun:
         # 유닛 분리 — md(문서 순서) + layout
         self.md_units = split_markdown(self.md_text, self.page_separator, pages=self.md_pages)
         self.lay_units = layout_units(self.layout_pages) if self.layout_pages else []
-        follow_layout_references(self.md_units, self.lay_units)
+        settle_references(self.md_units, self.lay_units)
         all_units = self.md_units + self.lay_units
 
         targets = []
@@ -1314,7 +1314,10 @@ class _TranslationRun:
         # (코드·참고문헌)의 등장은 번역되지 않으므로 첫 등장으로 치지 않는다.
         md_seq = [u for u in self.md_units if u.id not in self.md_skipped and not u.skip_reason]
         lay_seq = [u for u in self.lay_units if u.id not in self.preserved_layout]
-        changed = glossary.compute_first_units(md_seq, lay_seq)
+        # 용어집을 이어 쓸 때는 이미 정한 자리를 지킨다 — 옮기면 병기를 잃은 유닛의 캐시 키가 바뀐다.
+        changed = glossary.compute_first_units(
+            md_seq, lay_seq, settled=() if built else (*self.md_units, *self.lay_units),
+        )
         if built or changed:
             glossary.save(gpath)
         if built and glossary.llm_failed:

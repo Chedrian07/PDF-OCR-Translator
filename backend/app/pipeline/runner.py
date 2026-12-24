@@ -733,9 +733,7 @@ def _detach(error: BaseException) -> BaseException:
 def _failure_reason(error: BaseException) -> str:
     """사용자 경고에 쓰는 실패 사유 — 원인(특히 닿은 출력 상한)을 이름으로 드러낸다.
 
-    상한 이름은 엔진이 OutputLimitError.limit_label로 알린다(in-process 엔진은 MAX_LENGTH,
-    sidecar는 페이지당 출력 토큰 상한) — sidecar 잘림을 'MAX_LENGTH 도달'로 적으면
-    sidecar에는 효과가 없는 설정으로 운영자를 이끈다."""
+    상한 이름은 OutputLimitError.limit_label로 온다(기본은 MAX_LENGTH)."""
     if isinstance(error, OutputLimitError):
         return f"{error.limit_label} 도달(출력 잘림)"
     if isinstance(error, EngineUnavailable):
@@ -914,9 +912,7 @@ def execute_job(
         if single_pages:
             chunk_size = 1
         else:
-            # 엔진 capability가 청크 크기를 결정한다: 페이지 단위 sidecar 엔진은
-            # preferred_chunk_size(=OCR_REMOTE_PAGE_CONCURRENCY, 기본 1),
-            # Unlimited는 None → 기존 PAGES_PER_CHUNK.
+            # 엔진이 preferred_chunk_size를 정하지 않으면(None) PAGES_PER_CHUNK를 쓴다.
             chunk_size = caps.preferred_chunk_size or settings.pages_per_chunk
         chunk_size = max(1, chunk_size)
         # MAX_LENGTH와 청크 최악 예산의 조합은 설정의 성질이라 잡마다 알리지 않는다 — 기동 시
@@ -1969,7 +1965,7 @@ def execute_job(
                     reset_output=lambda: shutil.rmtree(work_dir, ignore_errors=True),
                     rewind_page=start_page,
                     num_pages=len(chunk),
-                    # 페이지 단위 엔진의 여러 쪽 청크(OCR_REMOTE_PAGE_CONCURRENCY>1)는
+                    # 여러 쪽을 한 문맥으로 읽지 못하는 엔진의 여러 쪽 청크는
                     # 청크를 통째로 다시 보내지 않는다 — 실패한 한 쪽 때문에 정상 페이지까지
                     # GPU에서 다시 추론하게 된다. 곧바로 페이지별 처리로 내린다.
                     retry=caps.supports_multi_page or len(chunk) <= 1,
@@ -1997,7 +1993,7 @@ def execute_job(
                         failed_chunks += 1
                         last_chunk_error = _detach(last_error)
             # 엔진이 남긴 정화/절단 경고를 잡 warnings로 승격 — 내용이 빠졌는데
-            # 조용히 done이 되지 않게 한다 (sidecar 엔진의 bbox 폐기·상한 절단 등).
+            # 조용히 done이 되지 않게 한다 (엔진의 상자 폐기·상한 절단 등).
             # 페이지 범위는 여기서 붙인다 (엔진은 전역 번호를 모른다).
             span = _page_span(start_page, len(chunk))
             for warning in engine.drain_warnings():

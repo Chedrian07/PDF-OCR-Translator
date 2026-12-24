@@ -3,17 +3,20 @@ import { ICON, readerPosKey } from './constants.js';
 import {
   JOB_LIST_LIMIT_MAX, JOB_LIST_PAGE, appendJobPage, armTransition, clampReaderPage, fmtFullTime,
   fmtJobTime, groundAnnounce, jobListMoreLabel, jobListUrl, jobModelChip, jobNotices,
-  jobRowSignature, normalizeJobPage, parseViewerSearch, progressPhaseText, statusLabel, warningSegments,
+  jobRowSignature, normalizeJobPage, parseViewerSearch, progressPhaseText, rateLimitNotice,
+  statusLabel, warningSegments,
 } from './core.js';
 import { armTimers, el, state } from './state.js';
 import { h, isTerminal, localGet, localRemove, safeParse, showToast } from './ui.js';
-import { POLL_TIMEOUT_MS, apiDelete, apiGet, fetchJob, requestSignal } from './api.js';
+import {
+  POLL_TIMEOUT_MS, apiDelete, apiGet, checkedJob, errorDetail, fetchJob, requestSignal,
+} from './api.js';
 import {
   drainGroundToUI, flushStream, renderOverlay, resetLiveState, retryPageImageIfNeeded,
   updateLeftPane,
 } from './live.js';
 import { onJobError, startStream, teardownConnections } from './sse.js';
-import { renderError, renderPartialResult, renderResult } from './results.js';
+import { renderError, renderPartialResult, renderResult, renderRetry } from './results.js';
 import {
   readerIsActive, readerLangKey, readerTotal, resetReaderForJob, setReaderPage,
 } from './reader.js';
@@ -95,6 +98,10 @@ async function refreshJobsOnce() {
       if (state.displayedStatus != null
           && isTerminal(open.status) && !isTerminal(state.displayedStatus)) {
         syncOpenJob();
+      } else if (isTerminal(state.displayedStatus) && !isTerminal(open.status)) {
+        followRestartedJob(); // 다른 탭에서 다시 시도했다
+      } else if (open.status === state.displayedStatus && 'retryable' in open) {
+        renderRetry(open); // 번역이 끝나는 등으로 다시 시도할 수 있게 되거나 없게 된다
       }
     } else if (state.displayedStatus != null
         && !page.hasMore && page.total != null) {
@@ -609,7 +616,12 @@ export async function openJob(id, options = {}) {
   }
   if (state.opening !== request) return;
 
-  // Commit the identity, visible header and all action targets in one turn.
+  showJob(job, intent);
+}
+
+// Commit the identity, visible header and all action targets in one turn.
+// 작업을 처음 열 때와, 같은 작업이 다시 시작해 이전 화면이 모두 옛것이 됐을 때 쓴다.
+function showJob(job, intent) {
   teardownConnections();
   state.currentJobId = job.job_id;
   state.viewerIntent = intent;
@@ -632,9 +644,74 @@ export async function openJob(id, options = {}) {
   renderJobList(); // refresh active highlight
 
   renderWorkflowChoice(job.workflow === 'markdown_zip' ? 'markdown_zip' : 'reader');
-  syncJobHash(id); // 성공 경로에서만 해시 동기화 — 새로고침 복원·링크 공유
+  syncJobHash(job.job_id); // 성공 경로에서만 해시 동기화 — 새로고침 복원·링크 공유
   renderJob(job);
-  if (job.status === 'queued' || job.status === 'running') startStream(id);
+  if (job.status === 'queued' || job.status === 'running') startStream(job.job_id);
+}
+
+/* ============================ 다시 시도 ============================ */
+
+// 열린 작업이 다시 대기열에 들어갔다 — 방금 접수한 작업처럼 처음부터 보인다.
+function showRestartedJob(job) {
+  const focused = typeof document !== 'undefined'
+    && [el.jobRetry, el.jobRetryPages].includes(document.activeElement);
+  closeViewer({ restoreFocus: false });
+  state.jobs = state.jobs.map((row) => (row.job_id === job.job_id ? job : row));
+  showJob(job, { open: false, page: 1, lang: 'orig' });
+  if (focused) el.jobStop.focus({ preventScroll: true });
+}
+
+// 끝난 것으로 보이는 열린 작업이 서버에서 다시 돌고 있으면 그 화면으로 넘어간다. 완료 직전에
+// 떠난 목록 응답일 수도 있으므로 상세로 확인한다.
+async function followRestartedJob() {
+  const id = state.currentJobId;
+  const gen = state.openGen;
+  let job;
+  try { job = await fetchJob(id); } catch (_) { return; }
+  if (state.currentJobId !== id || state.openGen !== gen || state.opening) return;
+  if (!isTerminal(job.status) && isTerminal(state.displayedStatus)) showRestartedJob(job);
+}
+
+function setRetryPending(on) {
+  state.retryPending = on;
+  for (const btn of [el.jobRetry, el.jobRetryPages]) {
+    if (on) btn.setAttribute('aria-busy', 'true');
+    else btn.removeAttribute('aria-busy');
+  }
+}
+
+export async function retryJob() {
+  const id = state.currentJobId;
+  if (!id || state.retryPending || state.opening) return;
+  const gen = state.openGen;
+  setRetryPending(true);
+  let job = null;
+  let message = '';
+  let status = 0;
+  try {
+    const res = await fetch(`/api/jobs/${id}/retry`, { method: 'POST', signal: requestSignal(POLL_TIMEOUT_MS) });
+    status = res.status;
+    if (res.ok) {
+      job = checkedJob(safeParse(await res.text()), id);
+    } else {
+      const detail = await errorDetail(res);
+      const retryAfter = res.headers.get('Retry-After');
+      message = retryAfter && (status === 429 || status === 503)
+        ? rateLimitNotice(retryAfter, detail).message
+        : detail || `다시 시도하지 못했습니다. (${status})`;
+    }
+  } catch (_) {
+    message = '다시 시도 요청의 응답을 받지 못했습니다. 작업 상태를 확인합니다.';
+  } finally {
+    setRetryPending(false);
+  }
+  if (state.currentJobId === id && state.openGen === gen && !state.opening) {
+    if (job) showRestartedJob(job);
+    else if (status === 404) closeDeletedJob(id);
+    else if (!status || status === 409 || status < 300) followRestartedJob(); // 이미 접수됐을 수 있다
+  }
+  if (message) showToast(message, 'error');
+  refreshJobs();
 }
 
 // Re-render the currently open job without tearing down the live panes.
@@ -721,6 +798,7 @@ export function renderJob(job) {
     else renderPartialResult(job);
   }
   if (failed) renderError(job.error, false);
+  renderRetry(job);
 }
 
 /* ============================ 잡 품질 경고 ============================ */

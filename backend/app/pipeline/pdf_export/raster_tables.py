@@ -101,9 +101,12 @@ _TILT_MIN_GAIN = 1.05
 # 바로 세운 렌더의 흐린 괘선: 세 행의 농도 합이 검정 한 행의 이 비율 이상이면 선이다. 한 행만으로
 # 잉크가 되는 농도(1 - _DARK_RATIO)보다 낮아, 토막이라도 잉크로 보이는 괘선은 전체가 잡힌다.
 _FAINT_RULE_LEVEL = 0.3
-# 그 선에서 이만큼(px) 떨어진 위아래 행은 이 비율보다 옅어야 한다(글자 획이 아니다).
+# 그 선에서 이만큼(px) 떨어진 위아래 행에는 잉크가 이 비율까지만 있어야 한다. 글자 획은 넘고,
+# 옅은 셀 음영과 가로지르는 세로 괘선은 넘지 않는다.
 _FAINT_RULE_REACH_PX = 3
-_FAINT_RULE_BLANK = 0.12
+_FAINT_RULE_BLANK = 0.15
+# 가장 짙은 행은 위아래보다 이만큼 짙어야 한다 — 셀 음영의 경계는 선이 아니다.
+_FAINT_RULE_PEAK = 0.08
 # 잡음과 JPEG 얼룩이 괘선을 끊지 않게 농도를 선을 따라 평균하는 길이(px).
 _FAINT_RULE_MEAN_PX = 16
 # 기운 띠를 똑바른 사각형으로 나눠 덮을 때 한 장이 띠 밖으로 나가도 되는 높이. 글자가
@@ -527,23 +530,33 @@ def _rule_ink(dark, gray, background: int):
 
     0.2~0.4pt 괘선은 분석 배율에서 1px이 안 된다. 두세 행에 나뉘면 잉크 문턱을 군데군데만
     넘어, 남은 토막이 글자로 섞이고 덮개가 그 괘선을 지웠다. 그래서 문턱을 넘은 픽셀이 아니라
-    선을 따라 평균한 세 행의 농도 합으로 찾는다. 위아래가 빈 곳만이다(셀 음영·글자 획은
-    위아래가 비어 있지 않다).
+    선을 따라 평균한 세 행의 농도 합으로 찾는다. 글자 획이 아니게 위아래에 잉크가 없는
+    곳만이다.
     """
     import numpy as np
 
     height, width = dark.shape
     reach, half = _FAINT_RULE_REACH_PX, _FAINT_RULE_MEAN_PX // 2
-    total = np.zeros((height + 2 * reach, width + 1), dtype=np.int32)
-    np.cumsum(background - gray.astype(np.int32), axis=1, out=total[reach:-reach, 1:])
     xs = np.arange(width)
     low, high = np.clip(xs - half, 0, None), np.clip(xs + half, None, width)
-    level = (total[:, high] - total[:, low]).astype(np.float32)
-    level /= ((high - low) * background).astype(np.float32)
+
+    def mean(values):
+        """행마다 선을 따라 평균한 값. 렌더 밖(위아래 `reach`행)은 0이다."""
+        total = np.zeros((height + 2 * reach, width + 1), dtype=np.int32)
+        np.cumsum(values, axis=1, out=total[reach:-reach, 1:])
+        out = (total[:, high] - total[:, low]).astype(np.float32)
+        out /= (high - low).astype(np.float32)
+        return out
+
+    level = mean(background - gray.astype(np.int32)) / np.float32(background)
     above, below = level[:-2 * reach], level[2 * reach:]
-    middle = level[reach - 1:-reach - 1] + level[reach:-reach] + level[reach + 1:-reach + 1]
-    line = middle - 1.5 * (above + below) >= _FAINT_RULE_LEVEL
-    line &= (above < _FAINT_RULE_BLANK) & (below < _FAINT_RULE_BLANK)
+    rows = [level[reach + shift:height + reach + shift] for shift in (-1, 0, 1)]
+    line = rows[0] + rows[1] + rows[2] - 1.5 * (above + below) >= _FAINT_RULE_LEVEL
+    line &= np.maximum(np.maximum(rows[0], rows[1]), rows[2]) >= (
+        np.maximum(above, below) + _FAINT_RULE_PEAK
+    )
+    blank = mean(dark) <= _FAINT_RULE_BLANK
+    line &= blank[:-2 * reach] & blank[2 * reach:]
     return _grown(dark) | line
 
 

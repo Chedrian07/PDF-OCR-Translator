@@ -220,37 +220,26 @@ def test_a_region_cut_at_its_limit_is_not_taken_as_complete(rescue, finish):
 def test_the_time_budget_stops_inside_a_crop_and_keeps_what_was_read(rescue):
     from app.engine.region_rescue import UNREADABLE_REGION_TEXT
 
-    # 줄 하나에 20초 — 240초 예산으로 다 읽지 못한다
+    # 줄 하나에 60초 — 15분 예산으로 다 읽지 못한다
     started = rescue.clock[0]
-    result = rescue(lambda call: (["<PAGE>", *_lines(0, 20)], "stop"), step=20)
+    result = rescue(lambda call: (["<PAGE>", *_lines(0, 20)], "stop"), step=60)
     assert "line0" in result.markdown and "line3" in result.markdown
     assert UNREADABLE_REGION_TEXT in result.markdown and result.unreadable > 0
-    assert rescue.clock[0] - started <= 240 + 20
+    assert rescue.clock[0] - started <= 900 + 60
 
 
-@pytest.mark.parametrize("page_seconds, budget", [(10, 240), (100, 500), (4000, 900)])
-def test_the_rescue_budget_follows_the_time_of_the_failed_read(rescue, page_seconds, budget):
-    rescue.engine._single_seconds = page_seconds
-    started = rescue.clock[0]
-    # 끝나지 않는 크롭 — 첫 크롭은 예산의 절반에서 멈춘다
-    stops = []
+def test_the_whole_page_read_leaves_half_of_the_budget_for_its_regions(rescue):
+    started, starts = rescue.clock[0], []
 
     def answer(call):
-        stops.append(rescue.clock[0] - started)
-        return ["<PAGE>", *_lines(0, 2), *(f"word{i} " for i in range(5000))], "stop"
+        starts.append(rescue.clock[0] - started)
+        if call == 1:  # 끝나지 않는 페이지
+            return ["<PAGE>", *_lines(0, 2), *(f"word{i} " for i in range(5000))], "stop"
+        return [f"<PAGE><BLOCK>text[50, 100, 950, 900]<FORK>region {call}"], "stop"
 
-    rescue(answer)
-    assert stops[1] == pytest.approx(budget / 2, abs=2)
-    assert rescue.clock[0] - started == pytest.approx(budget, abs=5)
-
-
-def test_the_failed_read_is_timed(rescue, tmp_path):
-    from app.engine.base import RepetitiveOutputError
-
-    rescue.engine._model = CropModel(rescue.clock, lambda _: (["and $X$ "] * 700, "stop"))
-    with pytest.raises(RepetitiveOutputError):
-        rescue.engine.run_single(tmp_path / "page.png", tmp_path / "x", NullSink(), threading.Event())
-    assert rescue.engine._single_seconds > 300
+    result = rescue(answer)
+    assert starts[1] == pytest.approx(450, abs=2)
+    assert "line0" in result.markdown and "region 2" in result.markdown and result.unreadable == 0
 
 
 def test_progress_is_reported_while_one_crop_is_being_read(rescue):

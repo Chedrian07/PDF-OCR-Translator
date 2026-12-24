@@ -852,6 +852,7 @@ button.chip { appearance: none; font-family: inherit; cursor: pointer; }
 .error-section.canceled .error-title { color: var(--text); }
 .error-message { font-size: 13px; color: var(--text); word-break: break-word; }
 .error-hint { font-size: 12px; color: var(--text-muted); margin-top: 6px; }
+#job-retry { margin-top: 10px; }
 
 /* ---- Result ------------------------------------------------------------- */
 .result-section { display: flex; flex-direction: column; gap: 14px; }
@@ -1045,6 +1046,20 @@ button.chip { appearance: none; font-family: inherit; cursor: pointer; }
 }
 .translate-summary:hover { color: var(--text); }
 .translate-summary.is-warn { color: var(--warn); border-color: var(--warn); background: var(--warn-weak); }
+
+/* 읽지 못한 쪽 안내 — 그 쪽만 다시 읽는 버튼을 함께 둔다 */
+.failed-pages {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 9px 13px;
+  border: 1px solid color-mix(in srgb, var(--warn) 40%, var(--border));
+  border-radius: var(--radius);
+  background: var(--warn-weak);
+  font-size: 12.5px;
+}
+.failed-pages .btn { margin-left: auto; }
 
 /* 전체 다시 번역 확인 — 비용이 드는 동작이라 툴바 바로 아래에서 한 번 더 묻는다 */
 .translate-confirm {

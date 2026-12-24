@@ -569,6 +569,7 @@ def _run_translate_thread(
             if (not job.delete_requested and not st.shutdown.requested
                     and getattr(result, "total", 0)):
                 _warm_export_pdf(st, published, lang)
+            publication.prune_exports(job.dir, lang)
             broker.publish(channel, "done", {
                 "phase": "translate", "lang": lang, "run_id": run_id,
                 "no_targets": not getattr(result, "total", 0),
@@ -2367,8 +2368,11 @@ def job_pdf(
     }
     stem = Path(job.filename).stem or "document"
     # 확인과 전송 사이에 무효화(번역 완료)·삭제가 끼면 500이 아니라 404다.
-    return _JobFileResponse(
+    response = _JobFileResponse(
         out, media_type="application/pdf", filename=f"{stem}.{lang}.pdf", headers=headers)
+    # 전송이 끝날 때까지 이 번역본을 읽는 중으로 둔다 — 그 사이 새 번역이 공개돼도 PDF를 지우지 않는다.
+    response.reading = job
+    return response
 
 
 @router.get("/jobs/{job_id}/pdf/report")

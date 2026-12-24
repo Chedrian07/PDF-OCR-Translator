@@ -134,6 +134,16 @@ def test_다른_모델이_남긴_캐시는_초반_중단을_막지_않는다(tmp
     assert client.unit_calls < 60
 
 
+def test_전체_재번역은_이전_캐시가_있어도_초반에_멈춘다(tmp_path, cfg):
+    """force는 캐시를 쓰지 않는다 — 읽지 않을 번역을 근거로 문서 전체를 보내지 않는다."""
+    job = _job(tmp_path, *PARAGRAPHS)
+    run_translation(job, "ko", cfg, client=EchoClient())
+    client = FunctionClient(lambda src: src)
+    with pytest.raises(TranslateError, match="english-only-model"):
+        run_translation(job, "ko", cfg, client=client, force=True)
+    assert client.unit_calls < 60
+
+
 def test_원문_그대로인_제목은_한국어_번역으로_치지_않는다(tmp_path, cfg):
     client = FunctionClient(lambda src: src)
     with pytest.raises(TranslateError, match="english-only-model"):

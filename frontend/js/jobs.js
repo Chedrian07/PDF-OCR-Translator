@@ -24,7 +24,7 @@ import { closeViewer, narrowViewer, openViewer } from './viewer.js';
 import { activateTab } from './tabs.js';
 import { forgetReaderNotes } from './notes.js';
 import { cancelJobDownloads } from './downloads.js';
-import { forgetQaDraft } from './qa.js';
+import { forgetQaForJob } from './qa.js';
 
 /* ============================ Job history ============================ */
 
@@ -561,7 +561,7 @@ export function closeDeletedJob(id, options = {}) {
     showEmptyState();
     syncJobHash(null); // 삭제된 잡을 가리키는 해시 정리
   }
-  forgetQaDraft(id);
+  forgetQaForJob(id);
   cancelJobDownloads(id);
   const messages = [
     options.remote && wasOpen && !deletingJobs.has(id) && '열려 있던 작업이 삭제되었습니다.',

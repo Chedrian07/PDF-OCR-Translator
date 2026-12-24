@@ -8,10 +8,12 @@ import {
 } from './core.js';
 import { el, state } from './state.js';
 import {
-  applyRetryLock, h, localGet, localSet, lockRetry, retryLockRemaining, safeParse, setTrustedHtml,
-  showToast, typesetMath,
+  applyRetryLock, copyTextToClipboard, h, localGet, localSet, lockRetry, retryLockRemaining, safeParse,
+  setTrustedHtml, showToast, typesetMath,
 } from './ui.js';
 import { POLL_TIMEOUT_MS, apiGet, requestSignal } from './api.js';
+import { forgetQa, loadQaLog, recordQaAnswer } from './qa-history.js';
+import { saveAnswerNote } from './reader-notes.js';
 
 /* ============================ 질문 (Q&A) ============================
  * 완료된 잡의 페이지 텍스트에 대해 선택한 LLM(OpenAI Responses/Chat·Ollama)에게
@@ -24,8 +26,10 @@ import { POLL_TIMEOUT_MS, apiGet, requestSignal } from './api.js';
 const drafts = new Map();
 let sending = null;
 
-export function forgetQaDraft(id) {
+// 지운 작업의 쓰다 만 질문과 문답.
+export function forgetQaForJob(id) {
   drafts.delete(id);
+  forgetQa(id);
 }
 
 export function selectionQuestion(text) {
@@ -82,10 +86,25 @@ export function initQaForJob(job) {
   state.qaPageTouched = !!draft;
   if (total >= 1) el.qaPage.max = String(total);
   else el.qaPage.removeAttribute('max');
+  if (!el.qaLog.firstChild) restoreQaLog(job.job_id);
+}
+
+// 되살린 뒤 질문 탭을 처음 열 때 한 번 맨 아래로 내린다 — 숨은 동안에는 스크롤되지 않는다.
+let scrollRestored = false;
+
+function restoreQaLog(id) {
+  const items = loadQaLog(id);
+  for (const item of items) {
+    appendQaMessage('user', item.question);
+    renderQaAnswer(appendQaMessage('assistant', ''), item);
+  }
+  scrollRestored = items.length > 0;
 }
 
 // 질문 탭 활성화 진입점 — 카탈로그 미로드 시에만 fetch (실패 시 다음 활성화에 재시도).
 export function initQaTab() {
+  if (scrollRestored) el.qaLog.scrollTop = el.qaLog.scrollHeight;
+  scrollRestored = false;
   if (state.qaCatalog || state.qaCatalogLoading) return;
   loadQaCatalog();
 }
@@ -211,7 +230,8 @@ export function renderQaAnswer(node, d) {
   } else {
     node.textContent = String(d.answer || '');
   }
-  const meta = [qaProviderLabel(d.provider || state.qaProvider), d.model, d.reasoning_effort]
+  const meta = [qaProviderLabel(d.provider || state.qaProvider), d.model, d.reasoning_effort,
+    d.page && `${d.page}페이지`]
     .filter((x) => typeof x === 'string' && x)
     .join(' · ');
   if (meta) node.appendChild(h('div', { class: 'qa-meta', text: meta }));
@@ -220,7 +240,19 @@ export function renderQaAnswer(node, d) {
       h('summary', { text: 'Reasoning summary' }),
       h('p', { text: String(d.reasoning_summary) })));
   }
+  if (d.question) node.appendChild(answerActions(d));
   el.qaLog.scrollTop = el.qaLog.scrollHeight;
+}
+
+function answerActions(item) {
+  const copy = h('button', { class: 'btn btn-small', type: 'button', text: '복사' });
+  copy.addEventListener('click', async () => {
+    const ok = await copyTextToClipboard(item.answer);
+    showToast(ok ? '답변을 Markdown으로 복사했습니다.' : '클립보드 복사에 실패했습니다.', ok ? '' : 'error');
+  });
+  const keep = h('button', { class: 'btn btn-small', type: 'button', text: '메모에 저장' });
+  keep.addEventListener('click', () => saveAnswerNote(item));
+  return h('div', { class: 'qa-actions' }, copy, keep);
 }
 
 export function setQaBusyUI(on) {
@@ -337,7 +369,9 @@ export async function submitQaQuestion() {
   }
 
   drafts.delete(id);
-  renderQaAnswer(loading, data);
+  const item = { ...data, question, page };
+  recordQaAnswer(id, item);
+  renderQaAnswer(loading, item);
 }
 
 // 질문 탭 활성화 시 리더의 현재 페이지를 페이지 입력에 프리필 — 사용자가 이 잡에서

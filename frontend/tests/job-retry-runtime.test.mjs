@@ -231,3 +231,32 @@ test('번역이 끝나 다시 시도할 수 있게 되면 목록 폴링이 버�
   await refreshJobs();
   assert.equal(el.jobFailedPages.hidden, false);
 });
+
+test('쪽 번호가 없는 목록 줄은 상세가 알려 준 실패한 쪽을 지우지 않는다', async (t) => {
+  let row = job('done', { retryable: true });
+  setup(t, row, { list: () => [row] });
+  renderJob(job('done', { retryable: true, failed_pages: [3, 7] }));
+  await refreshJobs();
+  assert.equal(el.jobFailedPages.hidden, false);
+  assert.equal(el.jobRetryPages.textContent, '실패한 2쪽 다시 읽기');
+  row = job('done', { retryable: false });
+  await refreshJobs();
+  assert.equal(el.jobFailedPages.hidden, true, '번역이 시작돼 지금은 다시 읽을 수 없다');
+  row = job('done', { retryable: true });
+  await refreshJobs();
+  assert.equal(el.jobFailedPages.hidden, false);
+  row = job('done', { retryable: true, failed_pages: [] });
+  await refreshJobs();
+  assert.equal(el.jobFailedPages.hidden, true, '모두 읽었다고 알려 오면 내린다');
+});
+
+test('실패한 작업의 버튼은 쪽 번호 없이도 목록을 따라간다', async (t) => {
+  let row = job('error', { retryable: true });
+  setup(t, row, { list: () => [row] });
+  renderJob(job('error', { retryable: false }));
+  await refreshJobs();
+  assert.equal(el.jobRetry.hidden, false);
+  row = job('error', { retryable: false });
+  await refreshJobs();
+  assert.equal(el.jobRetry.hidden, true);
+});

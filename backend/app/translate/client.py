@@ -315,7 +315,7 @@ class _RateGate:
 
     worker마다 따로 재시도하면 같은 한도 창 안에서 저마다 횟수를 다 쓰고 잡이 실패한다.
     대기 구간(round)마다 번호를 붙여, 그 전에 떠난 요청들이 함께 받은 429는 한 번으로 센다.
-    예산은 마지막 성공 뒤로 멈춘 시간과, 멈췄다가 보낸 요청이 거절되기까지 걸린 시간의 합이다.
+    예산은 마지막 성공 뒤로 멈춘 시간과, 멈춤이 끝난 뒤 다시 거절되기까지 흐른 시간의 합이다.
     429도 늦게 올 수 있어(상류에 재시도하는 게이트웨이) 답이 없는 요청이 받아들여졌는지는 알 수
     없다. 예산이 다하면 그때 답을 기다리던 요청까지만 결과를 보고, 모두 거절되면 끝낸다.
     거절된 요청은 줄 맨 앞을 지켜, 빡빡한 한도에서도 순서대로 통과한다.
@@ -327,7 +327,8 @@ class _RateGate:
         self._accepting = [False]  # round마다, 그때 떠난 요청이 성공했는가
         self._progress = 0       # 성공한 요청이 떠난 round 중 가장 늦은 것
         self._paused = 0.0       # 마지막 성공 뒤로 멈춘 시간의 합
-        self._refusing = 0.0     # 그동안 멈췄다가 보낸 요청이 거절되기까지 걸린 시간의 합
+        self._refusing = 0.0     # 그동안 멈춤이 끝난 뒤 다시 거절되기까지 흐른 시간의 합
+        self._counted = 0.0      # 두 합에 넣은 마지막 시각
         self._last_call = -1     # 예산이 다한 round — 여기까지 떠난 요청의 답은 기다린다
         self._awaited = 0        # 그중 아직 답이 없는 요청 수
         self._until = 0.0        # 이 시각 전에는 새 요청을 보내지 않는다
@@ -372,9 +373,11 @@ class _RateGate:
         with self._lock:
             self._queued -= 1
 
-    def answered(self, round_: int) -> None:
+    def answered(self, round_: int, refused: bool) -> None:
         with self._lock:
             self._active -= 1
+            if not refused:  # 받아들여진 요청에 든 시간일 수 있다
+                self._counted = max(self._counted, time.monotonic())
             if round_ <= self._last_call:
                 self._awaited -= 1
 
@@ -389,10 +392,11 @@ class _RateGate:
                 self._waits = 0
 
     def limited(
-        self, round_: int, asked: float | None, detail: str, refusals: _Refusals, took: float,
+        self, round_: int, asked: float | None, detail: str, refusals: _Refusals, queued: float,
     ) -> float | None:
-        """round_에 떠난 요청이 took초 만에 429를 받았다. 새 대기를 시작했으면 그 초를, 아니면 None을 준다.
+        """round_에 떠난 요청이 429를 받았다. 새 대기를 시작했으면 그 초를, 아니면 None을 준다.
 
+        queued는 그 요청이 다른 잡에 밀려 전송 차례를 기다린 시간이다 — 서버의 거절이 아니다.
         자동으로 기다릴 수 있는 시간을 넘으면 TranslateAPIError, 이 원문만 거절되면
         TranslateUnitRejected.
         """
@@ -408,12 +412,14 @@ class _RateGate:
             if round_ <= self._last_call and self._awaited <= 0:
                 raise exhausted
             now = time.monotonic()
+            if now > self._counted:
+                if self._paused > 0:
+                    self._refusing += max(0.0, now - self._counted - queued)
+                self._counted = now
             pending = max(0.0, self._until - now)
             current = len(self._accepting) - 1
             if round_ != current and (asked is None or asked <= pending + 1.0):
                 return None  # 이미 시작한 대기가 이 거절도 덮는다
-            if round_ == current and self._paused > 0:
-                self._refusing += took
             if refusals.progress != self._progress:
                 refusals.progress, refusals.waited = self._progress, 0.0
             if not refusals.yielded and refusals.waited >= _HEAD_WAIT_LIMIT_S:
@@ -438,7 +444,7 @@ class _RateGate:
             if self._active <= 0:  # 응답 중인 요청이 있으면 그것이 한도를 채우고 있을 수 있다
                 refusals.waited += wait - pending
             # 같은 한도를 나눠 쓰는 다른 잡·프로세스와도 어긋나게 조금 늦춘다.
-            self._until = now + wait
+            self._until = self._counted = now + wait
             self._next_start = now + wait * (1 + 0.05 * random.random())
             self._next_last = self._next_start + self._queued * _RESUME_SPACING_S * 1.5
             self._resuming = self._workers
@@ -641,7 +647,7 @@ class OpenAICompatClient:
         self._temperature_disabled = False
         self._responses_input_list = False
         self._gate = _RateGate(cfg.concurrency)
-        self._sent = threading.local()  # at: 이 스레드의 요청이 전송 차례를 얻은 시각
+        self._slot = threading.local()  # queued: 이 스레드의 요청이 전송 차례를 기다린 초
 
     def set_cancel_check(self, check: Callable[[], bool] | None) -> None:
         """엔진의 cancel+abort predicate를 주입한다 (사용자 제공 client와 호환용 선택 API)."""
@@ -707,7 +713,7 @@ class OpenAICompatClient:
         """429 하나를 공동 대기에 알린다 — 기다릴 수 없으면 TranslateAPIError."""
         wait = self._gate.limited(
             round_, _retry_after(headers), _body_preview(body, self._credentials), refusals,
-            time.monotonic() - self._sent.at,
+            getattr(self._slot, "queued", 0.0),
         )
         if wait is not None:
             asked = _header(headers, "Retry-After")
@@ -769,9 +775,10 @@ class OpenAICompatClient:
                 done.set()
 
         if semaphore is not None:
+            started = time.monotonic()
             while not semaphore.acquire(timeout=_CANCEL_POLL_S):
                 self._raise_if_cancelled()
-            self._sent.at = time.monotonic()  # 다른 잡에 밀려 기다린 시간은 서버의 거절이 아니다
+            self._slot.queued = time.monotonic() - started
         if check is None:
             return transfer()
         try:
@@ -1125,12 +1132,16 @@ class OpenAICompatClient:
         while True:
             self._raise_if_cancelled()
             round_ = self._enter_gate(refusals)
-            self._sent.at = time.monotonic()
+            refused = False
             try:
                 try:
                     status, body, headers = self._post(path, payload)
+                    refused = status == 429
+                except _StreamErrorEvent as e:
+                    refused = e.status == 429
+                    raise
                 finally:
-                    self._gate.answered(round_)
+                    self._gate.answered(round_, refused)
                 if status == 200:
                     result = self._parse(mode, body)
                     self._gate.succeeded(round_)

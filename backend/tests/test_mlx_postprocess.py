@@ -229,8 +229,8 @@ def test_p23_missing_leading_marker_keeps_page_one(tmp_path):
     md = pp.save_results_multi(f"{page1}\n<PAGE>{page2}", _solid_pages(2), str(out))
 
     assert md == (
-        "<PAGE>\nPage one text\n![](images/page_0_0.jpg)\n\n"
-        "<PAGE>\nPage two text\n![](images/page_1_0.jpg)\n"
+        "<PAGE>\nPage one text\n\n![](images/page_0_0.jpg)\n"
+        "<PAGE>\nPage two text\n\n![](images/page_1_0.jpg)"
     )
     assert (out / "result.md").read_text(encoding="utf-8") == md
     raw = json.loads((out / "raw_pages.json").read_text(encoding="utf-8"))
@@ -249,7 +249,7 @@ def test_p23_output_without_any_marker_is_one_page(tmp_path):
     out = tmp_path / "o"
     page = "Only page text\n<|det|>image [100, 100, 500, 400]<|/det|>"
     md = pp.save_results_multi(page, _solid_pages(1), str(out))
-    assert md == "<PAGE>\nOnly page text\n![](images/page_0_0.jpg)\n"
+    assert md == "<PAGE>\nOnly page text\n\n![](images/page_0_0.jpg)"
     assert json.loads((out / "raw_pages.json").read_text(encoding="utf-8")) == {"pages": [page]}
     assert _near(_crop_color(out / "images" / "page_0_0.jpg"), PAGE_COLORS[0])
 
@@ -312,7 +312,7 @@ def test_p22_unusable_image_box_still_consumes_its_figure_number(tmp_path, bad):
     md = pp.save_results_multi(
         f"<PAGE>{bad}\nfig A\n{GOOD_IMAGE_DET}\nfig B", _solid_pages(1, (W, H)), str(out)
     )
-    assert md == "<PAGE>\n![](images/page_0_0.jpg)\n\nfig A\n![](images/page_0_1.jpg)\n\nfig B"
+    assert md == "<PAGE>\n![](images/page_0_0.jpg)\n\nfig A\n\n![](images/page_0_1.jpg)\n\nfig B"
     # 쓸 수 없는 그림은 파일이 없고, 정상 그림은 마크다운 둘째 자리 번호로 저장된다
     assert sorted(p.name for p in (out / "images").iterdir()) == ["page_0_1.jpg"]
     assert json.loads((out / "boxes.json").read_text(encoding="utf-8")) == {

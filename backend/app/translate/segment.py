@@ -141,28 +141,42 @@ def _with_marker(source_line: str, line: str) -> str:
 
 
 _BARE_QUOTE_RE = re.compile(r"[ \t>]*>[ \t]*")
-_INLINE_QUOTE_RE = re.compile(r"(?<=\s)(?:>[ \t]+)+")
 
 
-def _drop_joined_quote_marks(source: str, translated: str) -> str | None:
-    """줄을 합친 인용문 번역의 문장 가운데 남은 `>`를 뺀다. 본문의 `>`와 섞이면 None.
+def _quote_marks(text: str) -> tuple[int, int]:
+    """본문이 있는 줄들의 (앞머리에 있는 인용 기호 수, 본문에 있는 `>` 수)."""
+    marks = signs = 0
+    for line in text.split("\n"):
+        body = _ITEM_PREFIX.sub("", line)
+        if body.strip():
+            marks += line[:len(line) - len(body)].count(">")
+            signs += body.replace("&gt;", ">").count(">")
+    return marks, signs
 
-    줄마다 있는 `>`는 토큰으로 보호돼 번역에 모두 남으므로, 줄을 합치면 문장 안으로 들어온다.
+
+def _separate_signs(source: str, translated: str) -> str | None:
+    """번역의 `>`를 인용 기호와 본문의 부등호로 가른다. 가를 수 없으면 None.
+
+    번역은 부등호의 띄어쓰기와 자리를 바꾸므로(`p>0.05` → `p > 0.05`) 모양이 아니라 수로 본다.
     """
-    originals = source.split("\n")
-    lines = translated.split("\n")
-    texts = [_ITEM_PREFIX.sub("", line) for line in lines]
-    joined = "\n".join(texts)
-    if any(_ITEM_PREFIX.sub("", line).strip() and line.strip() in joined for line in originals[1:]):
-        return None  # 통째로 보호된 원문 줄이 문장 뒤에 붙었다 — 반만 번역된 문장이다
-    kept = sum(len(_INLINE_QUOTE_RE.findall(_ITEM_PREFIX.sub("", line))) for line in originals)
-    if sum(len(_INLINE_QUOTE_RE.findall(text)) for text in texts) <= kept:
-        return translated
-    if kept:
-        return None
-    return "\n".join(
-        line[:len(line) - len(text)] + _INLINE_QUOTE_RE.sub("", text) for line, text in zip(lines, texts)
-    )
+    source_marks, source_signs = _quote_marks(source)
+    missing = source_signs - _quote_marks(translated)[1]
+    if missing > 0:
+        # `pages with >100 words` → `>100단어인 쪽` — 문장 첫머리로 온 부등호가 인용 기호로 읽힌다
+        heads = map(_ITEM_PREFIX.match, source.split("\n"))
+        depth = max((head[0].count(">") for head in heads if head), default=0)
+        lines = translated.split("\n")
+        for n, line in enumerate(lines):
+            head = _ITEM_PREFIX.match(line)
+            if missing > 0 and head and head[0].count(">") > depth:
+                at = head[0].rindex(">")
+                lines[n] = line[:at] + "\\" + line[at:]
+                missing -= 1
+        translated = "\n".join(lines)
+    marks, signs = _quote_marks(translated)
+    if marks < source_marks and signs > source_signs:
+        return None  # 줄을 합친 번역의 문장 가운데에 인용 기호가 남았다
+    return translated
 
 
 def _restore_items(source: str, translated: str, kind: str) -> str | None:
@@ -171,11 +185,10 @@ def _restore_items(source: str, translated: str, kind: str) -> str | None:
     이어지는 줄을 합치거나 다른 자리에서 나눈 번역은 받아들인다 — 줄 수만 비교하면 두 줄짜리
     항목을 한 줄로 옮긴 바른 번역까지 버렸다.
     """
-    if kind == "blockquote":
-        cleaned = _drop_joined_quote_marks(source, translated)
-        if cleaned is None:
-            return None
-        translated = cleaned
+    separated = _separate_signs(source, translated)
+    if separated is None:
+        return None
+    translated = separated
     original, target = source.split("\n"), translated.split("\n")
     line_for_line = [_with_marker(a, b) for a, b in zip(original, target)]
     same_length = len(original) == len(target)

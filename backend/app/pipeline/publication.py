@@ -11,14 +11,18 @@ from __future__ import annotations
 import functools
 import hashlib
 import json
+import logging
 import re
 import threading
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
 
 from ..storage import atomic_json
 from . import artifacts
 from .page_index import index_path, read_markdown_text, read_pages
+
+logger = logging.getLogger(__name__)
 
 # Only small metadata writes and the last cancellation check use this lock.
 # Model calls, validation and rendering happen outside it.
@@ -96,7 +100,8 @@ def published_image_dir(root: Path, lang: str, run_id: str) -> Path:
     return folder
 
 
-@dataclass(frozen=True)
+# eq=False: compared and hashed by identity, so each pinned use counts on its own.
+@dataclass(frozen=True, eq=False)
 class Snapshot:
     job: object
     lang: str
@@ -109,13 +114,53 @@ class Snapshot:
         return getattr(self.job, key)
 
 
+# Every live Snapshot is a reader of its directory. prune_exports decides and
+# deletes under the same lock, so a request that pinned a run either finds its
+# PDF for as long as it holds the Snapshot, or finds none and builds it again.
+_readers: weakref.WeakSet[Snapshot] = weakref.WeakSet()
+_readers_lock = threading.Lock()
+
+
 def pin(job, lang: str | None, writers=None, *, state=None):
     if not lang or isinstance(job, Snapshot):
         return job
     if state is None:
         state = state_for(job.dir, lang)
     folder = published_dir(job.dir, lang, state)
-    return Snapshot(job, lang, folder, folder.name if folder != job.dir else None, writers)
+    snapshot = Snapshot(job, lang, folder, folder.name if folder != job.dir else None, writers)
+    with _readers_lock:
+        _readers.add(snapshot)
+    return snapshot
+
+
+def prune_exports(root: Path, lang: str) -> None:
+    """Delete the exported PDFs of superseded translations; they can be rebuilt.
+
+    Everything else of an old run stays: its page images remain addressable by
+    run ID (published_image_dir). A run that is still being read is left for the
+    next call.
+    """
+    try:
+        success = last_success(root, lang, state_for(root, lang))
+        if not success:
+            return
+        current = root if success.get("legacy") else run_dir(root, lang, success.get("run_id"))
+        runs = artifacts.translate_dir(root, lang) / "runs"
+        folders = [root, *(p for p in runs.iterdir() if _RUN_ID.fullmatch(p.name))]
+        for folder in folders:
+            files = [f for f in (artifacts.export_pdf(folder, lang), artifacts.export_dual_pdf(folder, lang))
+                     if folder != current and f.is_file()]
+            if not files:
+                continue
+            with _readers_lock:
+                if any(s.published == folder and s.lang == lang for s in _readers):
+                    continue
+                for file in files:
+                    file.unlink(missing_ok=True)
+    except FileNotFoundError:
+        return  # The job was deleted, or it has no run directories yet.
+    except (OSError, ValueError):
+        logger.warning("지난 번역의 내보내기 PDF를 정리하지 못했습니다: %s", root.name, exc_info=True)
 
 
 def output_dir(job, lang: str | None) -> Path:

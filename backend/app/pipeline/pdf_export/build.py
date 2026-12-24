@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import tempfile
 import uuid
@@ -16,6 +17,7 @@ from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from statistics import median
+from urllib.parse import quote
 
 from ..layout import estimate_font_size_cqw
 from ..pdf import quiet_fitz
@@ -4253,7 +4255,8 @@ def build_dual_pdf(source_pdf: Path, translated_pdf: Path, out: Path) -> Path:
     """원본·번역 PDF를 페이지별 좌우 대조 스프레드로 원자적으로 묶는다.
 
     각 출력 페이지는 왼쪽에 원본, 오른쪽에 같은 번호의 번역 페이지를 원래 크기로
-    배치한다. ``show_pdf_page``를 써서 래스터화하지 않으므로 텍스트 선택·벡터
+    배치한다. 주석·양식 값은 쪽 내용으로 굳히고 웹 링크·문서 안 이동·책갈피를 옮긴다(능동
+    콘텐츠는 뺀다). ``show_pdf_page``를 써서 래스터화하지 않으므로 텍스트 선택·벡터
     그림·원본 해상도를 보존한다. 두 입력의 페이지 수가 다르면 잘못 짝지은 대조본을
     만들지 않고 명시적으로 실패한다. export 풀 워커에서 실행한다(위 '빌드 격리').
     """
@@ -4263,6 +4266,147 @@ def build_dual_pdf(source_pdf: Path, translated_pdf: Path, out: Path) -> Path:
         what="원문·번역 대조 PDF 생성",
         leftovers=(out.parent, (f".{out.stem}.*.tmp",)),
     )
+
+
+# 화면에 그리지 않는 주석 플래그 — Hidden(2)·NoView(32, 인쇄 전용)
+_UNSEEN_ANNOT_FLAGS = 2 | 32
+# 대조 PDF로 옮기지 않는 URI — 웹 주소가 아니라 스크립트를 돌리거나 다른 파일을 연다
+_LOCAL_URI_SCHEMES = ("javascript:", "vbscript:", "data:", "file:")
+
+
+def _open_as_shown(fitz, path: Path):
+    """대조면으로 쓸 문서를 연다 — 주석과 양식 값을 화면에 보이는 그대로 쪽 내용으로 굳힌다.
+
+    show_pdf_page는 쪽 내용만 옮긴다. 고치는 것은 메모리의 사본이고 파일은 그대로다. 굳히지 못하는
+    손상된 주석이 있으면 주석 없이라도 만든다."""
+    doc = fitz.open(str(path))
+    if doc.needs_pass:
+        return doc
+    strip_active_content(fitz, doc)
+    try:
+        _settle_annots(fitz, doc)
+        doc.bake()
+    except Exception:  # noqa: BLE001 — MuPDF 예외 타입이 다양함
+        logger.warning("대조 PDF: 주석·양식 값을 옮기지 못했습니다: %s", path.name, exc_info=True)
+        doc.close()
+        doc = fitz.open(str(path))
+        strip_active_content(fitz, doc)
+    return doc
+
+
+def _settle_annots(fitz, doc) -> None:
+    """주석·필드를 화면에 보이는 대로 맞춘다 — bake()는 저장된 모양을 있는 그대로 굳힌다.
+
+    인쇄 전용이거나 꺼진 레이어의 것은 뺀다. 값만 바꾸고 모양은 뷰어에 맡긴 양식
+    (/NeedAppearances)은 낡은 모양을 버려, 쪽을 읽을 때 MuPDF가 지금 값으로 새로 그리게 한다."""
+    mu = fitz.mupdf
+    pdoc = mu.pdf_document_from_fz_document(doc.this)
+    form = mu.pdf_dict_gets(mu.pdf_dict_gets(mu.pdf_trailer(pdoc), "Root"), "AcroForm")
+    redraw = mu.pdf_to_bool(mu.pdf_dict_gets(form, "NeedAppearances"))
+    for index in range(doc.page_count):
+        annots = mu.pdf_dict_gets(mu.pdf_lookup_page_obj(pdoc, index), "Annots")
+        for i in reversed(range(mu.pdf_array_len(annots))):
+            annot = mu.pdf_array_get(annots, i)
+            flags = mu.pdf_to_int(mu.pdf_dict_gets(annot, "F"))
+            layer = mu.pdf_dict_gets(annot, "OC")
+            if flags & _UNSEEN_ANNOT_FLAGS or mu.pdf_is_ocg_hidden(
+                pdoc, mu.PdfResourceStack(), "View", layer,
+            ):
+                mu.pdf_array_delete(annots, i)
+            elif redraw and mu.pdf_to_name(
+                mu.pdf_dict_gets_inheritable(annot, "FT")
+            ) in ("Tx", "Ch"):
+                mu.pdf_dict_dels(annot, "AP")
+        doc.load_page(index)  # 모양이 없는 주석은 쪽을 읽을 때 만들어진다
+
+
+def _jump_target(doc, uri: str | None, is_external: bool):
+    """링크·책갈피가 가는 곳 — 웹 주소(str)나 문서 안 (쪽 번호, x, y), 옮기지 않을 것이면 None.
+
+    좌표는 그 쪽의 화면 좌표다. 이름 붙은 목적지는 get_links()의 'to'가 PDF 좌표라 쓰지 않는다."""
+    if not uri:
+        return None
+    if is_external:
+        if uri.startswith("file://www."):
+            return uri.removeprefix("file://")  # 스킴 없는 주소('www.…')에 MuPDF가 붙인 것
+        scheme = re.sub(r"[\x00-\x20]", "", uri).lower()
+        return None if scheme.startswith(_LOCAL_URI_SCHEMES) else uri
+    index, x, y = doc.resolve_link(uri)
+    if not 0 <= index < doc.page_count:
+        return None
+    # 자리를 정하지 않은 목적지(/Fit 등)는 NaN이다 — 쪽의 왼쪽 위로 본다
+    return index, x if math.isfinite(x) else 0.0, y if math.isfinite(y) else 0.0
+
+
+def _page_jumps(fitz, doc, index: int) -> list[tuple]:
+    """쪽의 링크 [(화면 좌표 사각형, 가는 곳)]."""
+    page = doc[index]
+    jumps = []
+    for link in fitz.mupdf.fz_load_links(page.this):
+        box, uri = link.m_internal.rect, link.m_internal.uri
+        rect = fitz.Rect(box.x0, box.y0, box.x1, box.y1) & page.rect
+        target = _jump_target(doc, uri, fitz.mupdf.fz_is_external_link(uri or ""))
+        if target is not None and not rect.is_empty:
+            jumps.append((rect, target))
+    return jumps
+
+
+def _write_jumps(fitz, dual, index: int, jumps, spreads: list[tuple[float, float]]) -> None:
+    """대조 쪽에 링크를 단다 — jumps는 (사각형, 가는 곳, 오른쪽 면인가), spreads는 쪽마다
+    (왼쪽 면 너비, 높이)."""
+    left_width, height = spreads[index]
+    refs = []
+    for rect, target, is_right in jumps:
+        x = left_width if is_right else 0.0
+        if isinstance(target, str):
+            # URI는 ASCII만 담는다 — 그 밖의 글자는 퍼센트 표기로
+            uri = "".join(c if " " <= c <= "~" else quote(c, errors="replace") for c in target)
+            action = f"/S/URI/URI{fitz.get_pdf_str(uri)}"
+        else:
+            goal, to_x, to_y = target
+            goal_left_width, goal_height = spreads[goal]
+            to_x += goal_left_width if is_right else 0.0
+            to_y = goal_height - to_y
+            action = f"/S/GoTo/D[{dual.page_xref(goal)} 0 R/XYZ {to_x:.2f} {to_y:.2f} 0]"
+        xref = dual.get_new_xref()
+        dual.update_object(xref, (
+            f"<</Type/Annot/Subtype/Link/Border[0 0 0]/Rect[{rect.x0 + x:.2f} "
+            f"{height - rect.y1:.2f} {rect.x1 + x:.2f} {height - rect.y0:.2f}]/A<<{action}>>>>"
+        ))
+        refs.append(f"{xref} 0 R")
+    if refs:
+        dual.xref_set_key(dual.page_xref(index), "Annots", f"[{' '.join(refs)}]")
+
+
+def _bookmarks(fitz, doc) -> list[list]:
+    """책갈피를 set_toc 형식으로 — 단계·펼침 상태를 지키고, 가는 곳은 왼쪽 면이다."""
+    items = []
+    stack = [(doc.outline, 1, False)]
+    while stack:
+        item, level, collapsed = stack.pop()
+        if item is None or not item.this.m_internal:  # 책갈피 없는 문서는 빈 껍데기를 준다
+            continue
+        target = _jump_target(doc, item.uri, item.is_external)
+        page_number, dest = -1, {"kind": fitz.LINK_NONE}
+        if isinstance(target, str):
+            dest = {"kind": fitz.LINK_URI, "uri": target}
+        elif target is not None:
+            page_number = target[0] + 1
+            dest = {"kind": fitz.LINK_GOTO, "to": fitz.Point(target[1], target[2])}
+        title = (item.title or "").encode("utf-8", "ignore").decode("utf-8")  # 깨진 글자는 뺀다
+        items.append([level, title or " ", page_number, {**dest, "collapse": collapsed}])
+        stack.append((item.next, level, collapsed))
+        stack.append((item.down, level + 1, not item.is_open))
+    return items
+
+
+def _best_effort(what: str, default, build, *args):
+    """링크·책갈피는 부가 정보다 — 손상돼 읽지 못해도 대조 PDF는 만든다."""
+    try:
+        return build(*args)
+    except Exception:  # noqa: BLE001 — MuPDF 예외 타입이 다양함
+        logger.warning("대조 PDF: %s 옮기지 못했습니다", what, exc_info=True)
+        return default
 
 
 def dual_pdf_local(source_pdf: Path, translated_pdf: Path, out: Path) -> Path:
@@ -4282,8 +4426,8 @@ def dual_pdf_local(source_pdf: Path, translated_pdf: Path, out: Path) -> Path:
     source = translated = dual = None
     tmp = out.parent / f".{out.stem}.{uuid.uuid4().hex}.tmp"
     try:
-        source = fitz.open(str(source_pdf))
-        translated = fitz.open(str(translated_pdf))
+        source = _open_as_shown(fitz, source_pdf)
+        translated = _open_as_shown(fitz, translated_pdf)
         if source.needs_pass or translated.needs_pass:
             raise PdfExportError("암호화된 PDF는 원문·번역 대조 내보내기를 지원하지 않습니다")
         if source.page_count != translated.page_count:
@@ -4293,20 +4437,22 @@ def dual_pdf_local(source_pdf: Path, translated_pdf: Path, out: Path) -> Path:
         if source.page_count == 0:
             raise PdfExportError("페이지가 없는 PDF는 대조 내보내기를 지원하지 않습니다")
 
+        # 링크·책갈피의 좌표는 아래에서 회전을 풀기 전의 화면 좌표다
+        jumps = [
+            [
+                (rect, target, half is translated)
+                for half in (source, translated)
+                for rect, target in _best_effort(
+                    f"{index + 1}쪽의 링크를", [], _page_jumps, fitz, half, index)
+            ]
+            for index in range(source.page_count)
+        ]
+        bookmarks = _best_effort("책갈피를", [], _bookmarks, fitz, source)
+        spreads = []
         dual = fitz.open()
         for index in range(source.page_count):
-            source_page = source[index]
-            translated_page = translated[index]
-            # show_pdf_page()는 원본 페이지의 /Rotate를 Form XObject에 자동으로
-            # 승계하지 않는다. 저장본은 건드리지 않고 열린 문서 메모리에서만
-            # 회전을 평탄화해, 회전된 원본·번역본도 각자 화면에 보이던 방향과
-            # 크기로 대조 스프레드에 들어가게 한다.
-            if source_page.rotation:
-                source_page.remove_rotation()
-            if translated_page.rotation:
-                translated_page.remove_rotation()
-            left = source_page.rect
-            right = translated_page.rect
+            left = source[index].rect
+            right = translated[index].rect
             left_width, left_height = float(left.width), float(left.height)
             right_width, right_height = float(right.width), float(right.height)
             if min(left_width, left_height, right_width, right_height) <= 0:
@@ -4314,14 +4460,16 @@ def dual_pdf_local(source_pdf: Path, translated_pdf: Path, out: Path) -> Path:
 
             page_height = max(left_height, right_height)
             page = dual.new_page(width=left_width + right_width, height=page_height)
-            page.show_pdf_page(
-                fitz.Rect(0, 0, left_width, left_height), source, index,
-            )
-            page.show_pdf_page(
-                fitz.Rect(left_width, 0, left_width + right_width, right_height),
-                translated,
-                index,
-            )
+            spreads.append((left_width, page_height))
+            for half, area in (
+                (source, fitz.Rect(0, 0, left_width, left_height)),
+                (translated, fitz.Rect(left_width, 0, left_width + right_width, right_height)),
+            ):
+                # show_pdf_page()는 원본 페이지의 /Rotate를 승계하지 않는다 — 열린 사본에서
+                # 회전을 풀고 그만큼 돌려 놓아 화면에 보이던 방향·자르기 그대로 들어가게 한다.
+                rotation = half[index].rotation
+                half[index].set_rotation(0)
+                page.show_pdf_page(area, half, index, rotate=-rotation)
             # 대조할 두 면을 명확히 나누는 1pt 중앙선. 참조 Doclingo 대조 PDF와
             # 같은 구조이며 페이지 여백 안에만 있으므로 원문 콘텐츠를 가리지 않는다.
             page.draw_line(
@@ -4331,6 +4479,10 @@ def dual_pdf_local(source_pdf: Path, translated_pdf: Path, out: Path) -> Path:
                 width=1,
             )
 
+        for index, page_jumps in enumerate(jumps):
+            _write_jumps(fitz, dual, index, page_jumps, spreads)
+        if bookmarks:
+            _best_effort("책갈피를", 0, dual.set_toc, bookmarks, 0)
         dual.save(str(tmp), garbage=3, deflate=True)
         tmp.replace(out)
         return out

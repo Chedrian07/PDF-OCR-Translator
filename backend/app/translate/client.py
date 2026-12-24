@@ -315,17 +315,21 @@ class _RateGate:
 
     worker마다 따로 재시도하면 같은 한도 창 안에서 저마다 횟수를 다 쓰고 잡이 실패한다.
     대기 구간(round)마다 번호를 붙여, 그 전에 떠난 요청들이 함께 받은 429는 한 번으로 센다.
-    예산은 성공한 요청 가운데 가장 늦게 떠난 것이 떠난 뒤로 기다린 시간의 합이다. 429는 곧바로
-    오고 성공은 생성이 끝나야 오므로, 성공이 도착한 때가 아니라 떠난 때를 기준으로 센다.
+    예산은 마지막 성공 뒤로 멈춘 시간과, 멈췄다가 보낸 요청이 거절되기까지 걸린 시간의 합이다.
+    429도 늦게 올 수 있어(상류에 재시도하는 게이트웨이) 답이 없는 요청이 받아들여졌는지는 알 수
+    없다. 예산이 다하면 그때 답을 기다리던 요청까지만 결과를 보고, 모두 거절되면 끝낸다.
     거절된 요청은 줄 맨 앞을 지켜, 빡빡한 한도에서도 순서대로 통과한다.
     """
 
     def __init__(self, workers: int) -> None:
         self._workers = max(1, workers)
         self._lock = threading.Lock()
-        self._waited = [0.0]     # round마다, 그 round가 시작될 때까지 기다린 시간의 합
         self._accepting = [False]  # round마다, 그때 떠난 요청이 성공했는가
         self._progress = 0       # 성공한 요청이 떠난 round 중 가장 늦은 것
+        self._paused = 0.0       # 마지막 성공 뒤로 멈춘 시간의 합
+        self._refusing = 0.0     # 그동안 멈췄다가 보낸 요청이 거절되기까지 걸린 시간의 합
+        self._last_call = -1     # 예산이 다한 round — 여기까지 떠난 요청의 답은 기다린다
+        self._awaited = 0        # 그중 아직 답이 없는 요청 수
         self._until = 0.0        # 이 시각 전에는 새 요청을 보내지 않는다
         self._next_start = 0.0   # 재개 중 다음 요청의 출발 시각
         self._next_last = 0.0    # 재개 중 맨 뒤로 물러난 요청의 출발 시각
@@ -342,7 +346,7 @@ class _RateGate:
         """(현재 round, 출발까지 기다릴 초). 기다리는 동안 round가 바뀌면 다시 예약해야 한다."""
         with self._lock:
             now = time.monotonic()
-            round_ = len(self._waited) - 1
+            round_ = len(self._accepting) - 1
             if self._resuming <= 0:
                 return round_, max(0.0, self._until - now)
             self._resuming -= 1
@@ -357,7 +361,7 @@ class _RateGate:
     def depart(self, round_: int) -> bool:
         """예약한 차례에 떠난다. 기다리는 동안 새 대기가 시작됐으면 False."""
         with self._lock:
-            if round_ != len(self._waited) - 1:
+            if round_ != len(self._accepting) - 1:
                 return False
             self._queued -= 1
             self._active += 1
@@ -368,21 +372,26 @@ class _RateGate:
         with self._lock:
             self._queued -= 1
 
-    def answered(self) -> None:
+    def answered(self, round_: int) -> None:
         with self._lock:
             self._active -= 1
+            if round_ <= self._last_call:
+                self._awaited -= 1
 
     def succeeded(self, round_: int) -> None:
         with self._lock:
             self._accepting[round_] = True
+            self._paused = max(0.0, self._until - time.monotonic())
+            self._refusing = 0.0
+            self._last_call, self._awaited = -1, 0
             if round_ > self._progress:
                 self._progress = round_
                 self._waits = 0
 
     def limited(
-        self, round_: int, asked: float | None, detail: str, refusals: _Refusals,
+        self, round_: int, asked: float | None, detail: str, refusals: _Refusals, took: float,
     ) -> float | None:
-        """round_에 떠난 요청이 429를 받았다. 새 대기를 시작했으면 그 초를, 아니면 None을 준다.
+        """round_에 떠난 요청이 took초 만에 429를 받았다. 새 대기를 시작했으면 그 초를, 아니면 None을 준다.
 
         자동으로 기다릴 수 있는 시간을 넘으면 TranslateAPIError, 이 원문만 거절되면
         TranslateUnitRejected.
@@ -393,10 +402,18 @@ class _RateGate:
                 raise _only_this_limited(detail)
             if asked is not None and asked > _SERVER_WAIT_BUDGET_S:
                 raise _wait_too_long(429, asked)
+            exhausted = (
+                _only_this_limited(detail) if passed_over else _wait_exhausted(429, asked, detail)
+            )
+            if round_ <= self._last_call and self._awaited <= 0:
+                raise exhausted
             now = time.monotonic()
             pending = max(0.0, self._until - now)
-            if round_ != len(self._waited) - 1 and (asked is None or asked <= pending + 1.0):
+            current = len(self._accepting) - 1
+            if round_ != current and (asked is None or asked <= pending + 1.0):
                 return None  # 이미 시작한 대기가 이 거절도 덮는다
+            if round_ == current and self._paused > 0:
+                self._refusing += took
             if refusals.progress != self._progress:
                 refusals.progress, refusals.waited = self._progress, 0.0
             if not refusals.yielded and refusals.waited >= _HEAD_WAIT_LIMIT_S:
@@ -406,24 +423,24 @@ class _RateGate:
                 wait = min(_MAX_BACKOFF_S, _RATE_LIMIT_MIN_WAIT_S * 3 ** min(self._waits, 9))
             else:
                 wait = max(_RATE_LIMIT_MIN_WAIT_S, asked)
-            room = _SERVER_WAIT_BUDGET_S - (self._waited[-1] - self._waited[self._progress]) + pending
-            if room > pending and (asked is None or asked <= room):
+            room = _SERVER_WAIT_BUDGET_S - self._paused + pending
+            if room > pending + self._refusing and (asked is None or asked <= room):
                 wait = min(wait, room)
             elif self._active <= 0:
-                if passed_over > 0:
-                    raise _only_this_limited(detail)
-                raise _wait_exhausted(429, asked, detail)
-            # else: 429는 곧바로 오므로 아직 답이 없는 요청은 받아들여졌을 수 있다 — 결과를 기다린다.
-            self._waited.append(self._waited[-1] + wait - pending)
+                raise exhausted
+            elif self._awaited <= 0:
+                self._last_call, self._awaited = current, self._active
+            self._paused += wait - pending
             self._accepting.append(False)
             if refusals.yielded:
-                refusals.rounds.append(len(self._waited) - 1)
+                refusals.rounds.append(current + 1)
             self._waits += 1
             if self._active <= 0:  # 응답 중인 요청이 있으면 그것이 한도를 채우고 있을 수 있다
                 refusals.waited += wait - pending
             # 같은 한도를 나눠 쓰는 다른 잡·프로세스와도 어긋나게 조금 늦춘다.
-            self._until = self._next_start = now + wait * (1 + 0.05 * random.random())
-            self._next_last = self._until + self._queued * _RESUME_SPACING_S * 1.5
+            self._until = now + wait
+            self._next_start = now + wait * (1 + 0.05 * random.random())
+            self._next_last = self._next_start + self._queued * _RESUME_SPACING_S * 1.5
             self._resuming = self._workers
             return wait
 
@@ -624,6 +641,7 @@ class OpenAICompatClient:
         self._temperature_disabled = False
         self._responses_input_list = False
         self._gate = _RateGate(cfg.concurrency)
+        self._sent = threading.local()  # at: 이 스레드의 요청이 전송 차례를 얻은 시각
 
     def set_cancel_check(self, check: Callable[[], bool] | None) -> None:
         """엔진의 cancel+abort predicate를 주입한다 (사용자 제공 client와 호환용 선택 API)."""
@@ -689,6 +707,7 @@ class OpenAICompatClient:
         """429 하나를 공동 대기에 알린다 — 기다릴 수 없으면 TranslateAPIError."""
         wait = self._gate.limited(
             round_, _retry_after(headers), _body_preview(body, self._credentials), refusals,
+            time.monotonic() - self._sent.at,
         )
         if wait is not None:
             asked = _header(headers, "Retry-After")
@@ -752,6 +771,7 @@ class OpenAICompatClient:
         if semaphore is not None:
             while not semaphore.acquire(timeout=_CANCEL_POLL_S):
                 self._raise_if_cancelled()
+            self._sent.at = time.monotonic()  # 다른 잡에 밀려 기다린 시간은 서버의 거절이 아니다
         if check is None:
             return transfer()
         try:
@@ -1105,11 +1125,12 @@ class OpenAICompatClient:
         while True:
             self._raise_if_cancelled()
             round_ = self._enter_gate(refusals)
+            self._sent.at = time.monotonic()
             try:
                 try:
                     status, body, headers = self._post(path, payload)
                 finally:
-                    self._gate.answered()
+                    self._gate.answered(round_)
                 if status == 200:
                     result = self._parse(mode, body)
                     self._gate.succeeded(round_)

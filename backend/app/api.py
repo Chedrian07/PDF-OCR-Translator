@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import functools
 import hashlib
 import ipaddress
@@ -2410,6 +2411,13 @@ def job_archive(request: Request, job_id: str, scope: str = "all") -> FileRespon
             tmp.replace(zip_path)
         except FileNotFoundError:
             raise HTTPException(404, "잡을 찾을 수 없습니다") from None  # 삭제 경합
+        except OSError as exc:
+            logger.warning("ZIP을 만들지 못했습니다: %s", job_id, exc_info=True)
+            full = exc.errno in (errno.ENOSPC, errno.EDQUOT)
+            raise HTTPException(507, (
+                "저장 공간이 부족해 ZIP을 만들지 못했습니다 — 서버의 공간을 확보한 뒤 다시 받으세요" if full
+                else "저장 장치 오류로 ZIP을 만들지 못했습니다 — 서버의 저장 장치를 확인하세요"
+            )) from exc
         finally:
             tmp.unlink(missing_ok=True)
         if _archive_stamp(members_for_job(job), _served_meta(job)) == stamp:

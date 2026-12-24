@@ -143,14 +143,18 @@ def _with_marker(source_line: str, line: str) -> str:
 _BARE_QUOTE_RE = re.compile(r"[ \t>]*>[ \t]*")
 
 
+# 본문의 부등호 — `>=`는 `≥`로 바뀌기도 하고, 화살표(`->`·`=>`)는 부등호가 아니다
+_SIGN_RE = re.compile(r"(?<![-=])>|&gt;|≥")
+
+
 def _quote_marks(text: str) -> tuple[int, int]:
-    """본문이 있는 줄들의 (앞머리에 있는 인용 기호 수, 본문에 있는 `>` 수)."""
+    """본문이 있는 줄들의 (앞머리에 있는 인용 기호 수, 본문에 있는 부등호 수)."""
     marks = signs = 0
     for line in text.split("\n"):
         body = _ITEM_PREFIX.sub("", line)
         if body.strip():
             marks += line[:len(line) - len(body)].count(">")
-            signs += body.replace("&gt;", ">").count(">")
+            signs += len(_SIGN_RE.findall(body))
     return marks, signs
 
 
@@ -174,9 +178,15 @@ def _separate_signs(source: str, translated: str) -> str | None:
                 missing -= 1
         translated = "\n".join(lines)
     marks, signs = _quote_marks(translated)
-    if marks < source_marks and signs > source_signs:
-        return None  # 줄을 합친 번역의 문장 가운데에 인용 기호가 남았다
-    return translated
+    if marks >= source_marks:
+        return translated
+    # 줄을 합친 번역 — 문장 가운데에 인용 기호나 통째로 보호된 원문 줄(`> …`)이 남았으면 버린다
+    bodies = "\n".join(_ITEM_PREFIX.sub("", line) for line in translated.split("\n"))
+    attached = any(
+        line.lstrip().startswith(">") and _quote_marks(line)[0] and line.strip() in bodies
+        for line in source.split("\n")
+    )
+    return None if attached or signs > source_signs else translated
 
 
 def _restore_items(source: str, translated: str, kind: str) -> str | None:

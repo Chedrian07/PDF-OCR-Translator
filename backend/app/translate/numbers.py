@@ -50,7 +50,9 @@ _SHORT_YEAR_RE = re.compile(
 _SHORT_END_RE = re.compile(r"\s*[-‐-―~/]\s*")
 
 # 숫자 없이 낱말로 쓴 수 — `1 million` → `백만`, `1,000 runs` → `천 번`, `10th` → `열 번째`.
-# 홀로 선 낱말만 읽는다: `백본`·`만든`·`조건`의 첫 음절은 수가 아니다.
+# 홀로 선 낱말만 읽는다: `백본`·`만든`·`조건`의 첫 음절도, `ImageNet만`·`(BERT)만`의 조사도 수가
+# 아니다. TOKEN은 수식·코드·참조가 있던 자리다(`Table 2만`).
+TOKEN = "\ufffc"
 _KO_DIGITS = {ch: n for n, ch in enumerate("일이삼사오육칠팔구", 1)}
 _KO_TENS = {"열": 10, "스물": 20, "스무": 20, "서른": 30, "마흔": 40, "쉰": 50,
             "예순": 60, "일흔": 70, "여든": 80, "아흔": 90}
@@ -60,13 +62,15 @@ _KO_COUNTED = (
     r"(?:의|를|을|이|가|은|는|에|로|으로|에서|까지|부터|이상|이하|미만)?"
 )
 _KO_WORD_RE = re.compile(
-    r"(?<![\d가-힣])(?<!\d )(?P<word>[일이삼사오육칠팔구십백천만억]*[십백천만억][일이삼사오육칠팔구]?)"
+    rf"(?<![\w)\]}}%{TOKEN}])(?<!\d )(?P<word>[일이삼사오육칠팔구십백천만억]*[십백천만억][일이삼사오육칠팔구]?)"
     rf"여?(?:{_KO_COUNTED}|을|에서|까지|부터|이상|이하|미만)?(?![가-힣])(?!\s?\d)"  # `만 18세`는 나이다
 )
 _KO_NATIVE_RE = re.compile(
     rf"(?<![가-힣])(?P<tens>{'|'.join(_KO_TENS)})\s?(?P<ones>{'|'.join(_KO_ONES)})?\s?{_KO_COUNTED}(?![가-힣])"
 )
+_EMPHASIS = str.maketrans("", "", "*\"'“”‘’")  # `**BERT**만`은 조사, `**백만**`은 수다
 _NOON_RE = re.compile(r"(?<![가-힣])(?:정오|자정)(?:에|까지|부터|이후|이전)?(?![가-힣])")
+_BARE_NOON_RE = re.compile(r"(?<!12 )(?<!12:00 )\b(?:noon|midday|midnight)\b", re.IGNORECASE)
 
 
 @dataclass
@@ -106,25 +110,27 @@ def _read(match: re.Match) -> _Number:
 def _chain(text: str, matches: list[re.Match], start: int) -> tuple[Decimal, int]:
     """`3억 5천만`·`2만 5,000`처럼 이어 쓴 한국어 수의 값과 마지막 조각 다음 위치."""
     total = section = Decimal(0)
-    limit: float = float("inf")
+    limit = unit = float("inf")
     index = start
     while index < len(matches):
         match = matches[index]
-        if index > start and text[matches[index - 1].end():match.start()].strip(" "):
-            break
+        if index > start and text[matches[index - 1].end():match.start()] not in ("", " "):
+            break  # 공백이 둘 이상이면 표의 다른 칸이다
         if match["num"].count(".") > 1:
             break
         value = Decimal(match["num"].replace(",", ""))
         value *= _KO_SMALL.get(match["small"] or match["only"] or "", 1)
         big = _KO_BIG.get(match["big"] or "", 1)
-        if big >= limit or value >= limit:
-            break  # 큰 단위 뒤에 더 큰 수 — 별개의 수다
+        if big >= limit or value >= min(limit, unit):
+            break  # 앞 단위보다 작지 않은 수(`2만 3만`·`2천 3천`) — 별개의 수다
         section += value
         index += 1
         if big > 1:
             total += section * big
-            section, limit = Decimal(0), big
-        elif not match["only"]:
+            section, limit, unit = Decimal(0), big, float("inf")
+        elif match["only"]:
+            unit = _KO_SMALL[match["only"]]
+        else:
             break
     return total + section, index
 
@@ -151,11 +157,11 @@ def _word_value(word: str) -> int:
 
 def _spelled(text: str) -> Counter[Decimal]:
     """숫자 없이 낱말로 쓴 수의 값과 개수."""
+    text = text.translate(_EMPHASIS)
     values = Counter(Decimal(_word_value(m["word"])) for m in _KO_WORD_RE.finditer(text))
     values.update(
         Decimal(_KO_TENS[m["tens"]] + _KO_ONES.get(m["ones"], 0)) for m in _KO_NATIVE_RE.finditer(text)
     )
-    values[Decimal(12)] += len(_NOON_RE.findall(text))  # `12 pm` → `정오`
     return values
 
 
@@ -247,6 +253,8 @@ def numbers_differ(source: str, output: str, *, repeated: bool = False) -> bool:
     seen: Counter[frozenset[Decimal]] = Counter()
     counts: dict[tuple[frozenset[Decimal], bool], int] = {}  # 같은 값의 수마다 다시 세지 않는다
     spelled = _spelled(output)
+    # `12 pm` → `정오` — 원문의 `noon`을 옮긴 것은 뺀다
+    spelled[Decimal(12)] += max(0, len(_NOON_RE.findall(output)) - len(_BARE_NOON_RE.findall(source)))
     for number in wanted:
         group = frozenset(number.values)
         seen[group] += 1

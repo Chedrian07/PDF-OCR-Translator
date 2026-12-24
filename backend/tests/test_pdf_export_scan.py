@@ -162,6 +162,31 @@ def test_scanned_page_translation_covers_the_english_pixels(tmp_path, invisible_
     assert len(images) == 1                           # 스캔 이미지 객체는 그대로다
 
 
+def test_small_image_inside_a_scanned_paragraph_does_not_remove_the_scan(tmp_path):
+    """문단 안의 작은 이미지를 이모지로 보고 지우면, 같은 자리의 스캔까지 통째로 지워졌다."""
+    job_dir = _scan_job(tmp_path, "scan-stamp")
+    stamp = io.BytesIO()
+    Image.new("RGB", (40, 40), (220, 20, 20)).save(stamp, "PNG")
+    with fitz.open(job_dir / "source.pdf") as doc:
+        doc[0].insert_image(fitz.Rect(200, 125, 212, 137), stream=stamp.getvalue())
+        data = doc.tobytes()
+    (job_dir / "source.pdf").write_bytes(data)
+
+    result = build_translated_pdf(job_dir, "ko")
+
+    assert result.replaced == 1, result.report()
+    with fitz.open(job_dir / "source.pdf") as source:
+        equation = len(_dark_pixels(source[0], EQUATION))
+    with fitz.open(result.path) as exported:
+        assert len(exported[0].get_image_info()) == 2
+        assert len(_dark_pixels(exported[0], EQUATION)) == equation > 100
+        pixmap = exported[0].get_pixmap(dpi=100, alpha=False)
+    red = sum(
+        r - g > 80 for r, g in zip(pixmap.samples[0::3], pixmap.samples[1::3])
+    )
+    assert red == 0                                   # 원문 자리라 덮개 아래에 있다
+
+
 def test_scan_cover_uses_the_paper_colour_and_keeps_the_scan_image_untouched(tmp_path):
     """흰 사각형이 도드라지지 않게 바탕색으로 덮고, 스캔 이미지를 다시 인코딩하지 않는다.
 

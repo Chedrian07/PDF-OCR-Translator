@@ -1,8 +1,11 @@
 """원문 ZIP 서비스의 저장·호환·완전성 계약."""
+import errno
 import io
 import json
+import os
 import re
 import zipfile
+from pathlib import Path
 
 import pytest
 
@@ -186,3 +189,39 @@ def test_zip_and_html_share_table_math_and_page_parsing(client, sample_pdf, scop
     replace_pages([r"\( " + example + r" \)", "```\n" + example + "\n```", "end"])
     assert "/files/images/missing.jpg" not in client.get(url + "/html").text
     assert client.get(url + "/archive?scope=" + scope).status_code == 200
+
+
+@pytest.mark.parametrize('scope', ['all', 'original'])
+@pytest.mark.parametrize('error, said', [(errno.ENOSPC, '공간이 부족해'), (errno.EIO, '저장 장치 오류')])
+def test_archive_that_cannot_be_written_says_why(client, sample_pdf, monkeypatch, scope, error, said):
+    jid = upload(client, sample_pdf).json()['job_id']
+    wait_done(client, jid)
+    url = f'/api/jobs/{jid}/archive?scope={scope}'
+    root = client.app.state.store.get(jid).dir
+
+    def fail(self, path, name):
+        raise OSError(error, os.strerror(error))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(zipfile.ZipFile, 'write', fail)
+        response = client.get(url)
+    assert response.status_code == 507 and said in response.json()['detail']
+    assert not list(root.glob('.archive*')) and not artifacts.archive(root, scope).exists()
+    assert client.get(url).status_code == 200
+
+
+@pytest.mark.skipif(not Path('/dev/full').exists(), reason='/dev/full이 없는 시스템')
+def test_archive_on_a_device_that_is_really_full(client, sample_pdf, monkeypatch):
+    jid = upload(client, sample_pdf).json()['job_id']
+    wait_done(client, jid)
+    root = client.app.state.store.get(jid).dir
+
+    def on_full_device(job_dir, scope='all'):
+        tmp = job_dir / '.archive.full.tmp'
+        tmp.symlink_to('/dev/full')
+        return tmp
+
+    monkeypatch.setattr(artifacts, 'archive_tmp', on_full_device)
+    response = client.get(f'/api/jobs/{jid}/archive')
+    assert response.status_code == 507 and '공간이 부족해' in response.json()['detail']
+    assert not (root / '.archive.full.tmp').is_symlink()

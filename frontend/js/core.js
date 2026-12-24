@@ -638,28 +638,43 @@ export function searchMatches(text, needle) {
   return out;
 }
 
-const SEARCH_CONTEXT = 24;
+// 짝을 찾을 때 견주는 앞뒤 글자 수 — 많이 같은 짝부터 잇는다.
+const SEARCH_CONTEXTS = [24, 8, 3].flatMap((n) => [[n, n], [0, n], [n, 0]]).concat([[0, 0]]);
 
-// 원문(source)의 sourceAt에 있는 결과가 화면 글자(shown)의 몇 번째 일치인가. 좌표 카드와 본문은
-// 글자나 순서가 조금 다를 수 있어 앞뒤 글자가 가장 많이 같은 곳을 고르고, 같으면 순서로 고른다.
-export function closestSearchMatch(shown, shownAt, source, sourceAt, ordinal, length) {
-  const same = (a, b, step) => {
-    let n = 0;
-    while (n < SEARCH_CONTEXT && shown[a + n * step] !== undefined
-      && shown[a + n * step] === source[b + n * step]) n += 1;
-    return n;
+// 본문(source)의 일치마다 화면 글자(shown)의 몇 번째 일치인가, 없으면 -1. 좌표 카드는 본문과 순서가
+// 다르거나 일부를 빠뜨릴 수 있어 앞뒤 글자로 짝을 찾고, 구별할 수 없으면 앞에서부터 잇는다.
+// 화면의 한 자리는 한 번만 쓴다 — 빠진 글자가 같은 말의 다른 자리를 가리키지 않게 한다.
+export function pairSearchMatches(shown, shownAt, source, sourceAt, length) {
+  // 문단 안의 앞뒤 글자만 견준다 — 문단 사이의 빈칸·경계는 본문과 화면이 다르게 적는다.
+  const near = (text, at, before, after) => {
+    const end = at + length;
+    const left = text.slice(Math.max(0, at - before), at).split(SEARCH_BREAK).pop();
+    const right = text.slice(end, end + after).split(SEARCH_BREAK)[0];
+    // 한쪽만 볼 때는 다 채워야 한다 — '문단의 끝'이라는 것만으로는 같은 자리라 할 수 없다.
+    if (before !== after && left.length + right.length < before + after) return null;
+    return `${left.length < before ? left.trimStart() : left}${SEARCH_BREAK}${
+      right.length < after ? right.trimEnd() : right}`;
   };
-  let best = -1;
-  let bestScore = -1;
-  shownAt.forEach((at, i) => {
-    const score = same(at - 1, sourceAt - 1, -1) + same(at + length, sourceAt + length, 1);
-    if (score > bestScore
-      || (score === bestScore && Math.abs(i - ordinal) < Math.abs(best - ordinal))) {
-      best = i;
-      bestScore = score;
+  const pairs = sourceAt.map(() => -1);
+  let rest = shownAt.map((_, j) => j);
+  for (const [before, after] of SEARCH_CONTEXTS) {
+    const waiting = new Map();
+    for (const j of rest) {
+      const key = near(shown, shownAt[j], before, after);
+      if (waiting.has(key)) waiting.get(key).push(j);
+      else if (key !== null) waiting.set(key, [j]);
     }
-  });
-  return best;
+    const used = new Set();
+    sourceAt.forEach((at, i) => {
+      const next = pairs[i] < 0 && waiting.get(near(source, at, before, after))?.shift();
+      if (!Number.isInteger(next)) return;
+      pairs[i] = next;
+      used.add(next);
+    });
+    rest = rest.filter((j) => !used.has(j));
+    if (!rest.length) break;
+  }
+  return pairs;
 }
 
 // 리더 페이지 번호 보정 — clampQaPage와 동일 규칙(1 이상, total을 알면 그 이하,

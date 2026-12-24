@@ -183,7 +183,7 @@ class Glossary:
                       if e.policy == "A" and self._matcher(e.src).search(scan)})
         return out[:12]
 
-    def compute_first_units(self, ordered_units, lay_units=()) -> bool:
+    def compute_first_units(self, ordered_units, lay_units=(), *, settled=()) -> bool:
         """문서 순서의 유닛들을 스캔해 각 엔트리의 첫 등장 유닛 id를 채운다.
 
         md 순서(ordered_units)는 first_unit, layout 순서(lay_units)는 first_lay에 둔다.
@@ -191,11 +191,17 @@ class Glossary:
         한다 — layout이 있는 잡은 PDF·리더가 lay:* 번역을, result.{lang}.md도 layout으로
         덮이는 줄은 lay:* 번역을 쓴다. 매칭은 for_unit과 같은 규칙(마스킹 잔여 스캔)이라
         수식·코드 안의 등장은 첫 등장으로 치지 않는다. 바뀐 값이 있으면 True.
+        settled(문서의 모든 유닛)를 주면 이미 정한 첫 등장이 그 용어를 아직 담고 있는 한 옮기지
+        않는다 — 병기 목록은 캐시 키 재료라 자리가 옮겨가면 번역한 유닛을 다시 과금한다.
         """
         before = [(e.first_unit, e.first_lay) for e in self.entries]
+        chosen = {uid for pair in before for uid in pair if uid}
+        scans = {u.id: _strip_tokens(u.src) for u in settled if u.id in chosen}
         for e in self.entries:
-            e.first_unit = ""
-            e.first_lay = ""
+            if not self._mentions(e, scans.get(e.first_unit, "")):
+                e.first_unit = ""
+            if not self._mentions(e, scans.get(e.first_lay, "")):
+                e.first_lay = ""
         for attr, units in (("first_unit", ordered_units), ("first_lay", lay_units)):
             for unit in units:
                 scan = _strip_tokens(unit.src)

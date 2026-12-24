@@ -15,6 +15,7 @@ import {
   hydrateReaderPages, readerRailLayoutIndex, readerRailCardEntries, renderReaderPage,
   syncReaderInteractiveTabStops, updateReaderProgress,
 } from './reader-render.js';
+import { followReaderFind, stopFollowingReaderFind } from './reader-find.js';
 
 // 레일 레이아웃이 바뀌기 직전의 스크롤 앵커. 개별(sync off) 모드에서만 의미가
 // 있다 — 연동 모드는 원문 면 눈높이가 기준이라 앵커가 필요 없다.
@@ -32,7 +33,7 @@ export function captureRailAnchor() {
 // 원문 면의 현재 눈높이에 레일을 다시 맞춘다 (레일 레이아웃이 바뀐 뒤 호출).
 // 개별 모드에서는 대신 captureRailAnchor()로 잡아 둔 위치를 되돌린다.
 export function resyncRailToSource(anchor) {
-  if (readerJumpActive()) return;
+  if (readerJumpActive() || followReaderFind()) return;
   if (!state.readerSync) { restoreRailAnchor(anchor); return; }
   if (!state.readerBands.length) return;
   const pane = el.readerPagePane;
@@ -95,7 +96,7 @@ export function restoreReaderMeasureAnchor(anchor) {
   state.readerLastFocus = { page: state.readerPage, fraction: anchor.fraction };
   renderReaderPage();
   hydrateReaderPages();
-  if (state.readerSync) syncRailFromSource(anchor);
+  if (!followReaderFind() && state.readerSync) syncRailFromSource(anchor);
 }
 
 export function remeasureReaderWithAnchor(anchor, after) {
@@ -182,6 +183,7 @@ export function cancelReaderJump(ev) {
   // 뒤처지고, 다음 스크롤이 있을 때까지 다시 맞춰지지 않는다.
   if (ev && ev.currentTarget === el.readerPagePane) state.readerPaneQuietUntil = 0;
   if (ev && ev.currentTarget === el.readerContent) state.readerRailQuietUntil = 0;
+  if (ev) stopFollowingReaderFind();
   if (!state.readerScrollTarget) return;
   state.readerScrollTarget = null;
   clearTimeout(state.readerJumpTimer);
@@ -217,16 +219,56 @@ export function scrollRailToPage(page, behavior) {
   rail.scrollTo({ top: Math.max(0, top - 2), behavior: behavior || 'auto' });
 }
 
+// 레일을 range가 읽는 줄에 오도록 옮기고, 연동이면 원문 면도 같은 자리에 맞춘다. 페이지 이동의
+// 스크롤 목표는 버린다 — 남겨 두면 이동이 끝날 때 페이지 맨 위로 되돌아간다.
+export function scrollRailToRange(range, page) {
+  const rail = el.readerContent;
+  const section = state.readerRailEls.get(page);
+  const from = range.startContainer.parentElement;
+  if (!section || !from) return;
+  cancelReaderJump();
+  // 폭이 넘치는 표 안의 글자는 그 표부터 옆으로 옮긴다.
+  for (let box = from; box && box !== rail; box = box.parentElement) {
+    if (box.scrollWidth <= box.clientWidth) continue;
+    const rect = range.getBoundingClientRect();
+    const view = box.getBoundingClientRect();
+    if (rect.left < view.left || rect.right > view.right) box.scrollLeft += rect.left - view.left - 16;
+  }
+  const rect = range.getBoundingClientRect();
+  const top = rail.scrollTop + rect.top - rail.getBoundingClientRect().top
+    - rail.clientHeight * READER_FOCUS_RATIO;
+  quietRail();
+  rail.scrollTo({ top: Math.max(0, Math.round(top)), behavior: 'auto' });
+  state.readerRailAnchor = null;
+  if (!state.readerSync) return;
+  const alignment = state.readerAlignments[readerLangKey()].get(page);
+  const card = from.closest('.reader-map-card[data-block-id]');
+  const block = card && alignment && alignment.blocks.find((b) => b.id === card.dataset.blockId);
+  const area = section.getBoundingClientRect();
+  const fraction = block ? block.rect.top / 100
+    : area.height > 0 ? (range.getBoundingClientRect().top - area.top) / area.height : 0;
+  const band = state.readerBands.find((b) => b.page === page);
+  if (!band) return;
+  const pane = el.readerPagePane;
+  quietPane();
+  pane.scrollTo({
+    top: Math.max(0, Math.round(band.top + band.height * Math.min(1, Math.max(0, fraction))
+      - pane.clientHeight * READER_FOCUS_RATIO)),
+    behavior: 'auto',
+  });
+}
+
 // 페이지 컨트롤(◀▶·번호 입력·썸네일·목차)의 단일 착지점 — 그 페이지로 스크롤.
-export function setReaderPage(n) {
+export function setReaderPage(n, behavior = readerScrollBehavior()) {
   if (!state.readerPages[readerLangKey()]) return; // 본문 로드 전 — 컨트롤 비활성 상태
+  stopFollowingReaderFind();
   const next = clampReaderPage(n, readerTotal());
   state.readerPage = next;
   state.readerLastFocus = { page: next, fraction: 0 };
   if (state.viewerOpen) state.viewerIntent.page = next;
   renderReaderPage();
   hydrateReaderPages();
-  scrollReaderToPage(next, readerScrollBehavior());
+  scrollReaderToPage(next, behavior);
   if (state.viewerOpen) syncViewerSearch();
   saveReaderPosition();
 }

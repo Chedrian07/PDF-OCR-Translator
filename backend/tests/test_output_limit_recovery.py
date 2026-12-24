@@ -3,7 +3,7 @@
 UnlimitedEngine은 EOS 없이 MAX_LENGTH에 닿은 생성을 OutputLimitError로 올린다
 (audit decode-correctness-1, gap1-metal-real-e2e-5). RepetitiveOutputError의 하위
 클래스라 runner는 잘린 multi 청크를 채택하지 않고 페이지별 single로 다시 처리하며,
-per_page 모드에서는 재시도 없이 텍스트 레이어 폴백으로 간다.
+per_page 모드에서는 재시도 없이 플레이스홀더를 남긴다.
 """
 
 from pathlib import Path
@@ -55,8 +55,8 @@ def test_length_capped_multi_chunk_is_reprocessed_page_by_page(tmp_path):
     assert job.warnings == []
 
 
-def test_length_capped_single_page_falls_back_to_text_layer(tmp_path):
-    """single 폴백까지 상한에 닿으면 재시도 없이 그 페이지만 텍스트 레이어로 복구."""
+def test_length_capped_single_page_becomes_a_placeholder(tmp_path):
+    """single 폴백까지 상한에 닿으면 재시도 없이 그 페이지만 플레이스홀더가 된다."""
     engine = LengthCappedEngine(capped_single_pages={2})
     job = _run_job(tmp_path, engine, pages=4, pages_per_chunk=2)
 
@@ -64,7 +64,7 @@ def test_length_capped_single_page_falls_back_to_text_layer(tmp_path):
     assert engine.single_calls == {1: 1, 2: 1}  # 상한 오류는 재시도 대상이 아니다
     md = (job.dir / "result.md").read_text(encoding="utf-8")
     assert FAILED_MARK in md
-    assert "Sample page 2" not in md  # 텍스트 레이어 복구
+    assert "Sample page 2" not in md  # PDF의 글자로 메우지 않는다
 
 
 # ── 잘린 청크의 앞부분은 세그먼트 수가 아니라 원본 대조로 정한다 ─────────────────

@@ -2067,9 +2067,9 @@ def job_viewer_manifest(
             "alignment": source_layout_ok and target_layout_ok,
             "outline": target_layout_ok,
         },
-        # 품질 상태는 실제 품질 저하(warnings)로만 정한다. 처리 경위·안내(notices — 페이지
-        # 단위 엔진 안내, 페이지별 재처리로 복구됨, 충실도 재처리 채택·측정 한계)까지 세면
-        # 복구에 성공한 잡과 sidecar 엔진의 모든 잡이 'degraded'가 된다.
+        # 품질 상태는 실제 품질 저하(warnings)로만 정한다. 처리 경위·안내(notices —
+        # 페이지별 재처리로 복구됨, 충실도 재처리 채택·측정 한계 등)까지 세면 복구에 성공한
+        # 잡도 'degraded'가 된다.
         "quality": {
             "state": "degraded" if warnings else "ok",
             "warning_count": len(warnings),

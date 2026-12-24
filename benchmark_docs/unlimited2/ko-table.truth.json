@@ -1,0 +1,23 @@
+{
+  "reference_text": [
+    "2026년 지역별 판매 보고서\n아래 표의 금액 단위는 백만 원이며, 증감률은 전년 대비 값입니다.\n표 1. 지역별 판매액\n지역\n상반기\n하반기\n합계\n증감률\n서울\n2,345\n2,871\n5,216\n8.4%\n부산\n1,234\n1,567\n2,801\n12.1%\n대구\n987\n1,042\n2,029\n-3.6%\n광주\n654\n708\n1,362\n5.0%\n제주\n731\n769\n1,500\n10.2%\n표 2. 제품별 재고와 단가\n제품\n재고(개)\n단가(원)\n재고 금액(원)\n연필\n10,250\n450\n4,612,500\n공책\n3,408\n1,800\n6,134,400\n지우개\n7,716\n600\n4,629,600\n가위\n129\n3,250.50\n419,314.50\n총 판매액은 12,908백만 원으로 지난해보다 7.5% 늘었습니다.\n"
+  ],
+  "figure_boxes": [
+    []
+  ],
+  "expected_figures": [
+    0
+  ],
+  "reference_origin": "Text inserted by the synthetic generator; scan inherits the clean Korean source.",
+  "reading_order_landmarks": [],
+  "table_shapes": [
+    [
+      6,
+      5
+    ],
+    [
+      5,
+      4
+    ]
+  ]
+}

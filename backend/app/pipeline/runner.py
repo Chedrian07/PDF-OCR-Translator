@@ -27,6 +27,7 @@ from ..engine.base import (
 from ..engine.objc_pool import autorelease_pool
 from ..engine.region_rescue import RescueFailed
 from .fidelity import (
+    _INFLATION_SLACK,
     InkCoverage,
     PageFidelity,
     evaluate_layout_pages,
@@ -123,6 +124,8 @@ def _stop_on_storage_error(
             merger.finalize()
         except OSError as again:
             logger.warning("저장 장치 오류 뒤 결과를 다시 쓰지 못함: %s", again)
+        # 마지막 저장에서 끊겼으면 빈 페이지 경고를 이미 남겼다
+        merger.warnings[:] = dict.fromkeys(merger.warnings)
     markdown = job_dir / "result.md"
     try:
         # 메모리가 아니라 디스크에 실제로 남은 페이지를 알린다
@@ -285,14 +288,14 @@ class _PageCheck:
 
 
 def _page_ranges(pages: list[int]) -> str:
-    """[1, 2, 3, 7] → '1–3, 7'."""
+    """[1, 2, 3, 7] → '1–3페이지, 7페이지' — 화면은 'N페이지'마다 그 쪽으로 가는 링크를 건다."""
     parts: list[list[int]] = []
     for page in sorted(pages):
         if parts and page == parts[-1][-1] + 1:
             parts[-1] = [parts[-1][0], page]
         else:
             parts.append([page])
-    return ", ".join("–".join(map(str, part)) for part in parts)
+    return ", ".join("–".join(map(str, part)) + "페이지" for part in parts)
 
 
 @dataclass
@@ -342,13 +345,16 @@ class _GateState:
             else:
                 hinted[page] = check  # 품질을 모르는 숨은 레이어의 분량만 근거다
 
-        def listed(checks: dict[int, _PageCheck]) -> str:
-            return ", ".join(f"{page} ({checks[page].label})" for page in sorted(checks))
+        def listed(checks: dict[int, _PageCheck], remedy: str = "") -> str:
+            # 번호만 이어 쓴다 — 화면이 '페이지: 5, 6'의 각 번호를 그 쪽으로 가는 링크로 만든다
+            pages = sorted(checks)
+            labels = ", ".join(checks[page].label for page in pages)
+            return f"{', '.join(map(str, pages))} (차례로 {labels}{remedy})"
 
         if over:
             merger.warnings.append(
-                f"충실도 미달이지만 재처리 예산이 모자라 건너뛴 페이지: {listed(over)} "
-                "(OCR_FIDELITY_MAX_RETRY_RATIO로 상한 조정)"
+                "충실도 미달이지만 재처리 예산이 모자라 건너뛴 페이지: "
+                + listed(over, "; OCR_FIDELITY_MAX_RETRY_RATIO로 상한 조정")
             )
         if missing:
             merger.warnings.append(
@@ -362,12 +368,12 @@ class _GateState:
         if hinted:
             merger.notices.append(
                 "숨은 글자 레이어에 비해 본문이 거의 없지만 재처리 예산이 모자라 건너뛴 페이지: "
-                f"{_page_ranges(list(hinted))}"
+                f"{', '.join(map(str, sorted(hinted)))}"
             )
         if self.scanned:
             merger.notices.append(
-                f"{_page_ranges(self.scanned)}페이지: 스캔한 페이지라 원본 글자와 대조하지 "
-                "못했습니다 — 빠진 글자 줄이 있는지만 이미지로 확인했습니다"
+                f"{_page_ranges(self.scanned)}: 스캔처럼 이미지로 된 페이지라 원본 글자와 "
+                "대조하지 못했습니다 — 빠진 글자 줄이 있는지만 이미지로 확인했습니다"
             )
         self.over_budget, self.after_breaker, self.scanned = {}, {}, []
 
@@ -1196,6 +1202,7 @@ def execute_job(
             def _plan_page_order(
                 start_page: int, chunk_pages: list[Path], work_dir: Path,
                 layout: list[dict], scored: dict[int, _PageCheck],
+                judge: Callable[[PageFidelity, list, str], _PageCheck],
             ) -> list[tuple[_PageCheck, ChunkResult]]:
                 """밀린 페이지마다 제자리에 놓을 내용과 그 판정 — 옮길 것이 없으면 빈 목록.
 
@@ -1226,16 +1233,30 @@ def execute_job(
                 }
                 source_pdf = job.dir / "source.pdf"
                 after: dict[int, _PageCheck] = {}
+                gains: list[float] = []
                 for slot, held in sources.items():
-                    if held != [slot]:
-                        page = start_page + slot
-                        after[page] = _PageCheck(evaluate_raw_page(
-                            source_pdf, "\n".join(raws[k] for k in held), page, cancel.is_set
-                        ))
-                gain = sum(c.value - scored[page].value for page, c in after.items())
-                if not after or not all(
-                    c.measured and scored[page].measured for page, c in after.items()
-                ) or gain < _FIDELITY_ACCEPT_MARGIN * len(after):
+                    if held == [slot]:
+                        continue
+                    page = start_page + slot
+                    raw = "\n".join(raws[k] for k in held)
+                    before = scored[page]
+                    check = after[page] = judge(
+                        evaluate_raw_page(source_pdf, raw, page, cancel.is_set),
+                        parse_page_blocks(raw),
+                        "\n\n".join(merger.pages_md[start_page - 1 + k] for k in held),
+                    )
+                    if before.measured and check.measured:
+                        # 한 쪽만 보면 점수가 내려갈 수 있다(건너뛴 쪽은 비고, 이웃 쪽의 글도
+                        # 우연히 높은 점수를 낸다) — 조각을 모은 쪽만 따로, 나머지는 합으로 본다
+                        gains.append(check.value - before.value)
+                        if len(held) > 1 and gains[-1] <= 0:
+                            return []
+                    elif len(held) > 1 and (
+                        check.fidelity.ocr_chars > check.fidelity.truth_chars * _INFLATION_SLACK
+                    ):
+                        return []  # 글자가 적은 쪽에 그 쪽의 분량을 넘는 조각이 모였다
+                # 글자가 적어 점수가 없는 쪽은 점수로 확인된 이웃을 따라 함께 옮긴다
+                if len(gains) < 2 or sum(gains) < _FIDELITY_ACCEPT_MARGIN * len(gains):
                     return []
                 return [
                     (check, _page_from_slots(
@@ -1248,6 +1269,7 @@ def execute_job(
             def _restore_page_order(
                 start_page: int, chunk_pages: list[Path], work_dir: Path,
                 layout: list[dict], scored: dict[int, _PageCheck],
+                judge: Callable[[PageFidelity, list, str], _PageCheck],
             ) -> list[int]:
                 """이웃 쪽의 본문이 들어앉은 페이지들을 제자리로 옮기고, 옮긴 쪽을 돌려준다.
 
@@ -1255,7 +1277,9 @@ def execute_job(
                 칸씩 밀린다. 옮긴 뒤의 점수가 실제로 더 높을 때만 바꾸고, scored를 옮긴 쪽의
                 새 판정으로 갱신한다."""
                 try:
-                    plan = _plan_page_order(start_page, chunk_pages, work_dir, layout, scored)
+                    plan = _plan_page_order(
+                        start_page, chunk_pages, work_dir, layout, scored, judge
+                    )
                 except JobCanceled:
                     raise
                 except Exception as error:  # noqa: BLE001 — 못 옮기면 아래에서 다시 읽는다
@@ -1266,19 +1290,43 @@ def execute_job(
                 if not plan:
                     return []
                 # 옮길 내용을 모두 읽어 둔 뒤에 바꾼다 — 한 쪽씩 읽고 바꾸면 앞에서 바꾼 쪽을 읽는다
+                pages: list[int] = []
+                stuck: list[int] = []
                 for check, moved in plan:
-                    merger.replace_page(moved.start_page, moved)
-                    # 밀린 자리의 이미지에 그려진 박스 그림은 쓰지 않는다
-                    (job.dir / "layout" / f"page_{moved.start_page:04d}.jpg").unlink(
-                        missing_ok=True
+                    page = moved.start_page
+                    try:
+                        merger.replace_page(page, moved)
+                        # 밀린 자리의 이미지에 그려진 박스 그림은 쓰지 않는다
+                        (job.dir / "layout" / f"page_{page:04d}.jpg").unlink(missing_ok=True)
+                    except Exception as error:  # noqa: BLE001 — 남은 쪽은 마저 옮긴다
+                        if storage_error(error) is not None:
+                            raise
+                        logger.warning(
+                            "%d페이지를 제자리로 옮기지 못함 (%s)", page, _error_summary(error)
+                        )
+                        stuck.append(page)
+                        # 이 쪽의 본문은 이제 어디에도 없다 — 통째로 잃은 쪽으로 보고 다시 읽는다
+                        fidelity = scored[page].fidelity
+                        scored[page] = _PageCheck(
+                            replace(
+                                fidelity, score=0.0 if fidelity.measurable else None, ocr_chars=0
+                            ),
+                            blank=not fidelity.measurable,
+                        )
+                    else:
+                        pages.append(page)
+                        scored[page] = check
+                if pages:
+                    merger.notices.append(
+                        f"{_page_ranges(pages)}: 본문이 이웃 쪽의 자리에 들어가 있어 원본 "
+                        "본문과 대조해 제자리로 옮겼습니다"
                     )
-                    scored[moved.start_page] = check
-                pages = [moved.start_page for _check, moved in plan]
-                merger.notices.append(
-                    f"{_page_ranges(pages)}페이지: 본문이 이웃 쪽의 자리에 들어가 있어 원본 "
-                    "본문과 대조해 제자리로 옮겼습니다"
-                )
-                return pages
+                if stuck:
+                    merger.warnings.append(
+                        f"{_page_ranges(stuck)}: 이웃 쪽의 자리에 들어간 본문을 제자리로 옮기지 "
+                        "못했습니다 — 다시 읽지 못하면 이웃 쪽의 본문이 남으니 원본을 확인하세요"
+                    )
+                return pages + stuck
 
             def _repair_low_fidelity_pages(
                 start_page: int, chunk_pages: list[Path], work_dir: Path,
@@ -1343,7 +1391,9 @@ def execute_job(
                         source_pdf, layout, should_cancel=cancel.is_set
                     )
                 }
-                moved = _restore_page_order(start_page, chunk_pages, work_dir, layout, scored)
+                moved = _restore_page_order(
+                    start_page, chunk_pages, work_dir, layout, scored, _check
+                )
                 gate.scanned.extend(pno for pno, c in scored.items() if c.fidelity.scanned)
                 skipped_checks = sorted(pno for pno, c in scored.items() if c.fidelity.timed_out)
                 if skipped_checks:

@@ -42,6 +42,10 @@ make setup-mlx
 make dev
 ```
 
+화면 위 배지가 `MLX · <칩 이름>`인지 확인하세요. `Metal`이나 `CPU`로 나오면 MLX가 아니라 훨씬 느린
+torch로 돌고 있는 것입니다. `.env`에 `OCR_DEVICE`를 적었다면 그 줄을 지우세요. 적지 않았다면 mlx를 쓸 수
+없는 것이니 `make setup-mlx`를 다시 실행하세요. 자세한 이유는 로컬 서버의 시작 로그에 나옵니다.
+
 호스트 `.env`의 오타는 키 이름만 검사합니다. 실행 중인 웹 서비스에 맞게 아래의 `ocr-cpu`를 `ocr-cuda`로 바꿀 수 있습니다.
 
 ```bash
@@ -263,7 +267,8 @@ curl http://127.0.0.1:8080/v1/models                                  # 떠 있�
   `TRANSLATE_CONCURRENCY`·`TRANSLATE_GLOBAL_CONCURRENCY`를 1–2로 낮추세요.
 - 모델: 0.8B급은 출력 게이트를 자주 통과하지 못해(프롬프트 echo·반복) 원문이 많이 남습니다 —
   4B 이상의 비-thinking Instruct 모델을 권장합니다.
-- OCR(MLX)과 로컬 번역 모델은 같은 GPU를 씁니다. 큰 문서는 OCR이 끝난 뒤 번역하세요.
+- OCR(MLX)과 로컬 번역 모델은 같은 GPU를 씁니다. 함께 돌리면 OCR이 2배 넘게 느려집니다. 전체는 조금
+  일찍 끝나지만(합성 부하 실측 약 18%), OCR 결과를 먼저 보려면 OCR이 끝난 뒤 번역하세요.
 
 `.env` 예시 (mlx_lm.server 기준 — 다른 서버는 base URL과 모델 id만 바꾼다):
 
@@ -488,7 +493,9 @@ E2E_BASE_URL=http://127.0.0.1:8001 npm --prefix frontend run test:e2e
 인증 오류는 성공으로 세지 않고 별도로 기록합니다.
 
 실모델 측정은 `scripts/benchmark_unlimited2.py`를 사용합니다. 모델 없는 테스트는
-실모델 품질·성능 검증을 대신하지 않습니다. Apple Silicon 실기기 검증은 사용자 측에서 진행합니다.
+실모델 품질·성능 검증을 대신하지 않습니다. Apple Silicon에서는 `make test-mlx`와 `make test-mlx-real`로
+확인하고 `scripts/benchmark_mlx.py`로 속도와 메모리를 잽니다. 측정값은
+[운영 문서](docs/UNLIMITED_OCR_2.md#mlx-설정과-측정)에 있습니다.
 
 기본 Docker 이미지에는 C++ 확장이 들어가지 않습니다. 선택 설치는 `make setup-native`입니다.
 기록된 37쪽을 외부 요청 없이 재생하려면 저장소 루트에서 아래 명령을 사용하세요.
@@ -504,7 +511,7 @@ REF_TYPE=tag RELEASE_TAG=v0.1.0 python3 scripts/verify_release.py
 - [현재 서비스 구조와 데이터 복구](docs/SERVICE_ARCHITECTURE.md)
 - [Unlimited-OCR-2 설치·운영·검증](docs/UNLIMITED_OCR_2.md)
 - [전환 검증 기록](docs/UNLIMITED_OCR_2_VALIDATION.md)
-- [이전 아키텍처의 상세 기록과 Apple Silicon 자료](docs/ARCHITECTURE.md)
+- [이전 아키텍처의 상세 기록과 v1 모델의 Apple Silicon 측정](docs/ARCHITECTURE.md)
 - [네이티브 모듈](native/README.md)
 
 ## 라이선스

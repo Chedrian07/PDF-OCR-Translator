@@ -11,6 +11,8 @@
 접두어는 모두 마지막 w개 토큰 안에 있다 — 그래서 마지막 w개만 GPU에 유지해도 결과가
 같다(native_ops.py 독스트링의 증명과 동일). ``window<=0``(또는 None)은 무제한 창 —
 torch infer의 ``no_repeat_ngram_size``만 준 경우(HF NoRepeatNGram)와 같은 의미다.
+
+생성 루프(generation.py)가 쓰는 것은 v2 레퍼런스처럼 **생성 토큰만** 보는 ``NgramIndex``다.
 """
 
 from __future__ import annotations
@@ -80,6 +82,37 @@ class NoRepeatNgramProcessor:
         if ban is None:
             return logits
         return mx.where(ban, mx.array(-mx.inf, dtype=logits.dtype), logits)
+
+
+class NgramIndex:
+    """생성 토큰만 보는 증분 no-repeat-ngram 색인 (호스트, 토큰당 사전 조회 한 번).
+
+    토큰 k를 push한 직후의 ``banned()``가 토큰 k+1의 금지 집합이다 — 생성 루프가 전체 창을
+    매 토큰 다시 훑지 않게 한다. ``window<=0``은 무제한 창."""
+
+    def __init__(self, ngram_size: int, window: int):
+        self.ngram_size = int(ngram_size)
+        self.window = int(window)
+        self._tokens: list[int] = []
+        self._starts: dict[tuple[int, ...], list[int]] = {}  # (n-1)-그램 → 시작 위치
+
+    def push(self, token: int) -> None:
+        self._tokens.append(token)
+        start = len(self._tokens) - self.ngram_size
+        if start >= 0:
+            self._starts.setdefault(tuple(self._tokens[start:-1]), []).append(start)
+
+    def clear(self) -> None:
+        self._tokens.clear()
+        self._starts.clear()
+
+    def banned(self) -> list[int]:
+        n, length = self.ngram_size, len(self._tokens)
+        if length < n:
+            return []
+        first = max(0, length - self.window) if self.window > 0 else 0
+        starts = self._starts.get(tuple(self._tokens[length - n + 1 :]), ())
+        return sorted({self._tokens[i + n - 1] for i in starts if i >= first})
 
 
 def banned_tokens(sequence, ngram_size: int, window: int | None) -> list[int]:

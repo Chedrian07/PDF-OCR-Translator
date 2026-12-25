@@ -581,7 +581,7 @@ def _page_visual_obstacles(
     drawing_obstacles: dict[int, tuple[int, ...]] = {}
     try:
         drawings = page.get_drawings()
-        runs, hatched = fill_runs(drawings), hatches(drawings)
+        runs, hatched = _visible_fill_runs(page, drawings), hatches(drawings)
         # 얇은 띠와 촘촘한 가로줄은 수식 선이 아니다 — 문단이 소유하면 번역할 때 지워진다.
         patterned = {
             number for run in runs for low, high in run.shades
@@ -886,6 +886,55 @@ def _outline_points(item) -> list:
         ]
     shape = item[1].quad if item[0] == "re" else item[1]
     return [shape.ul, shape.ur, shape.lr, shape.ll, shape.ul]
+
+
+def _visible_fill_runs(page, drawings: list) -> list:
+    """이어 칠한 띠들(surfaces)에서 클립 안에 남아 보이는 부분.
+
+    클립으로 잘라 낸 띠는 좌표만 카드 밖까지 이어질 뿐 종이에는 없다. 클립을 읽지 못하면 어디까지
+    보이는지 모르므로 묶지 않는다 — 띠는 예전처럼 장애물이다.
+    """
+    if not fill_runs(drawings):
+        return []
+    try:
+        clips = _clips_in_force(page)
+    except Exception:  # noqa: BLE001
+        logger.warning("PDF 내보내기: 도형의 클립을 읽지 못해 띠로 칠한 바탕을 가리지 않음")
+        return []
+    return fill_runs(drawings, clips)
+
+
+def _clips_in_force(page) -> dict:
+    """{도형의 순번: 그릴 때 걸린 클립 사각형}. 상자 모양이 아닌 클립이면 None, 클립이 없으면 없다."""
+    fitz = quiet_fitz()
+    unclipped = fitz.INFINITE_RECT()
+    out = {}
+    # 깊이(level)마다 거기까지 걸린 클립. 글자·이미지로 자른 클립은 목록에 없이 깊이만 늘린다(None).
+    stack: list = []
+    for entry in page.get_cdrawings(extended=True):
+        level = entry.get("level", 0)
+        del stack[level:]
+        stack.extend([None] * (level - len(stack)))
+        clip = stack[-1] if stack else unclipped
+        if entry.get("type") == "clip":
+            boxy = clip is not None and _is_box_clip(fitz, entry["items"])
+            stack.append(fitz.Rect(entry["scissor"]) if boxy else None)
+        elif entry.get("type") == "group":
+            stack.append(clip)
+        elif clip is not unclipped:
+            out[entry["seqno"]] = clip
+    return out
+
+
+def _is_box_clip(fitz, items) -> bool:
+    """클립 path가 상자(모서리가 둥글어도 된다) 하나인가."""
+    if len(items) == 1 and items[0][0] == "re":
+        return True
+    if any(kind not in ("l", "c") for kind, *_points in items):
+        return False
+    path = [(kind, *map(fitz.Point, points)) for kind, *points in items]
+    xs, ys = zip(*(point for _kind, *points in path for point in points))
+    return _follows_box_outline(path, fitz.Rect(min(xs), min(ys), max(xs), max(ys)))
 
 
 def _span_in_panel(span: _SourceSpan, panel) -> bool:

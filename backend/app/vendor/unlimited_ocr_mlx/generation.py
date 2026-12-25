@@ -10,17 +10,16 @@
 - ``max_length``는 프롬프트 + 생성 **총 길이** 상한(HF max_length). 상한에서 EOS 없이
   끊기면 ``finish_reason == "length"`` / ``hit_max_length`` — 출력이 잘린 것이다
   (엔진은 OutputLimitError로 올려 runner의 페이지 단위 복구를 태운다).
-- no-repeat-ngram: n, 창 w는 프롬프트+생성 시퀀스 기준(ngram.py).
+- no-repeat-ngram: n, 창 w는 v2 레퍼런스처럼 **생성 토큰만** 기준이고 이력은 ``<PAGE>``마다 새로
+  시작한다(torch 루프와 같은 로컬 규칙) — 쪽마다 같은 머리말·서식은 루프가 아니다.
 - ``max_page_tokens``: 한 페이지의 생성 토큰 상한(0 = 없음). 닿으면 다음 토큰을 ``<PAGE>``
   (남은 페이지가 있을 때)나 EOS로 강제하고 그 페이지를 ``capped_pages``에 남긴 뒤 멈춘다 —
   판정은 torch ``_uocr_page_count_guard``와 같고, 버려질 뒤 페이지는 더 생성하지 않는다.
 - ``on_token(id)``: 생성 토큰마다 순서대로(EOS 포함) 호출 — 스트리밍용.
 - ``should_stop()``: 토큰마다 호출, True면 그 토큰까지 내고 멈춘다(취소·반복 감지).
 
-파이프라이닝: 토큰 k의 값을 호스트로 읽기(``.item()``) 전에 토큰 k+1 그래프를 만들어
-``mx.async_eval``로 띄운다 — GPU가 쉬지 않는다. 멈출 때(EOS·stop) 이미 띄운 다음
-스텝 1개는 버린다(방출하지 않음, 계산 낭비 최대 1토큰). 길이 상한에 닿는 스텝은 아예
-띄우지 않는다.
+토큰마다 값을 호스트로 읽은 뒤 다음 스텝을 계산한다(동기식) — 멈출 때 버리는 계산은 없다.
+길이 상한에 닿는 스텝은 돌리지 않는다.
 """
 
 from __future__ import annotations
@@ -109,9 +108,10 @@ def generate(
                 finish = FINISH_STOP
                 break
             n = no_repeat_ngram_size
-            if n > 0 and len(tokens) >= n:
+            # 이력은 현재 쪽 안에서만 본다 — 쪽마다 같은 머리말·서식은 반복 루프가 아니다
+            if n > 0 and page_len >= n:
                 prefix = tuple(tokens[-(n-1):]) if n > 1 else ()
-                start = max(0,len(tokens)-ngram_window) if ngram_window > 0 else 0
+                start = len(tokens) - (min(page_len, ngram_window) if ngram_window > 0 else page_len)
                 banned = {tokens[i+n-1] for i in range(start,len(tokens)-n+1)
                           if tuple(tokens[i:i+n-1]) == prefix}
                 for token in banned:

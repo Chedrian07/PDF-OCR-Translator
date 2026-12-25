@@ -1,4 +1,4 @@
-"""baidu/Unlimited-OCR의 Apple Silicon in-process MLX 엔진 (OCR_DEVICE=mlx · auto의 1순위).
+"""baidu/Unlimited-OCR-2의 Apple Silicon in-process MLX 엔진 (OCR_DEVICE=mlx · auto의 1순위).
 
 계약은 torch 엔진(unlimited.py)과 같다 — 같은 프롬프트(단일·멀티 공통 문구)·해상도·
 no-repeat-ngram(35, 창 1024/128)·MAX_LENGTH, 같은 산출물(result.md·raw_pages.json·boxes.json·images/·
@@ -7,8 +7,9 @@ layout·figure). 모델 코드는 app/vendor/unlimited_ocr_mlx이고, torch 벤�
 패리티는 그 PROVENANCE.md와 tests/test_mlx_*.py가 고정한다.
 
 - 스트리밍: HF TextStreamer(skip_special_tokens=False)와 같은 텍스트를 같은 단위로
-  sink.on_text에 낸다(EOS 문자열은 '\\n' — torch와 동일). TextStreamer가 줄 단위 캐시를
-  토큰마다 통째로 다시 디코드하는 O(L²)만 접두 메모(_PrefixMemoDecoder)로 없앤다.
+  sink.on_text에 낸다. EOS 문자열은 '\\n'으로 바꿔 낸다(torch v2 루프는 EOS를 내지 않는다).
+  TextStreamer가 줄 단위 캐시를 토큰마다 통째로 다시 디코드하는 O(L²)만 접두 메모
+  (_PrefixMemoDecoder)로 없앤다.
 - 반복 감지: SemanticRepetitionDetector에 스트림 텍스트를 공급하고, 감지되면 생성을 멈춰
   RepetitiveOutputError를 던진다.
 - 페이지 토큰 상한(MAX_PAGE_OUTPUT_TOKENS)은 감지기가 아니라 생성 루프가 센다 — 처음 닿은
@@ -61,11 +62,12 @@ logger = logging.getLogger(__name__)
 # 폴백)가, metal만 고르면 mlx가 지워진다.
 MLX_INSTALL_HINT = "cd backend && uv sync --extra metal --extra mlx (= make setup-mlx)"
 
-# OCR_DTYPE → MLX 가중치 dtype. auto = bfloat16: Apple GPU가 bf16을 네이티브로 돌리고, 감사
-# 스파이크·패리티 측정(8쪽 3.9 s/쪽, 재현율 0.9748)이 bf16 기준이다.
+# OCR_DTYPE → MLX 가중치 dtype. auto = bfloat16: 체크포인트의 dtype이고 v2 검증과 측정이
+# bf16 기준이다.
 # vendor loader.DTYPES와 같은 이름이어야 한다(tests/test_mlx_engine.py가 대조).
 MLX_DTYPES = ("bfloat16", "float16", "float32")
-# 0 = 양자화 없음. 8 = vendor loader.SUPPORTED_QUANT_BITS — 4비트는 숫자 오인식(2504→2304) 실측.
+# 0 = 양자화 없음. 8 = vendor loader.SUPPORTED_QUANT_BITS — 4비트는 v1 모델에서 숫자를
+# 잘못 읽었고(2504→2304) v2에서는 재지 않았다.
 MLX_QUANT_BITS = (0, 8)
 
 # 생성하는 동안의 파이썬 스레드 전환 간격(초). 토큰마다 이 스레드가 다음 스텝을 띄우는데, 기본값 5 ms면
@@ -156,10 +158,9 @@ def _decode_is_char_additive(tokenizer) -> bool:
 def make_sink_streamer(
     tokenizer, sink: StreamSink, repetition: SemanticRepetitionDetector, eos_text: str
 ):
-    """생성 토큰 → sink 텍스트 델타 스트리머 (torch 엔진 _SinkStreamer와 같은 의미).
+    """생성 토큰 → sink 텍스트 델타 스트리머 (torch 엔진 SinkStreamer와 같은 의미).
 
-    on_token 콜백은 생성 토큰만 넘기므로 skip_prompt=False다(torch는 generate가 프롬프트를
-    먼저 put해 skip_prompt=True). 토큰마다 put(np.array([id]))로 호출한다."""
+    생성 토큰만 받으므로 skip_prompt=False다. 토큰마다 put(np.array([id]))로 호출한다."""
     from transformers import TextStreamer  # torch 없이도 임포트된다 (토크나이저와 같은 패키지)
 
     class _SinkStreamer(TextStreamer):
@@ -185,7 +186,7 @@ class UnlimitedMLXEngine(OCREngine):
         if bits not in MLX_QUANT_BITS:
             raise ValueError(
                 f"OCR_MLX_QUANT_BITS={bits!r}: 0 또는 8만 지원합니다 "
-                "(4비트는 숫자 오인식으로 미지원)"
+                "(4비트는 검증하지 않아 미지원)"
             )
         self._settings = settings
         self.device = "mlx"
@@ -267,7 +268,9 @@ class UnlimitedMLXEngine(OCREngine):
         return model, tokenizer
 
     def _warmup(self, model, tokenizer) -> None:
-        """Metal 커널 JIT를 프리로드에서 치른다 — 없으면 첫 잡의 첫 토큰이 수배 늦다(실측 4배)."""
+        """Metal 커널 JIT를 프리로드에서 치르고 모델이 실제로 도는지 확인한다.
+
+        v2에서 첫 잡이 버는 시간은 0.04 s뿐이다(M4 Max, OS 셰이더 캐시가 있을 때)."""
         from ..vendor.unlimited_ocr_mlx import warmup
 
         try:
@@ -346,7 +349,8 @@ class UnlimitedMLXEngine(OCREngine):
             gen.decode_tokens_per_s, gen.finish_reason,
         )
         if cancel.is_set():
-            # 취소 시에도 부분 출력을 반환한다 — 병합 후 취소 처리는 runner 몫 (torch와 동일)
+            # 취소 시에도 부분 출력을 반환한다 — 병합 후 취소 처리는 runner 몫이다. torch와
+            # SGLang 엔진은 JobCanceled를 던진다. 끝난 페이지를 살리는 이 동작을 유지한다.
             return result
         if repetition.detected:
             raise RepetitiveOutputError(repetition.message)

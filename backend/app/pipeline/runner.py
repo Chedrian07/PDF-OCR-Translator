@@ -788,9 +788,9 @@ def execute_job(
             ) -> None:
                 """청크 병합 직후, 원본 텍스트 레이어와 대조해 열화 페이지만 재처리.
 
-                멀티페이지 추론은 처리량을 위해 8쪽을 한 컨텍스트에 넣는데, 모델은
+                멀티페이지 추론은 처리량을 위해 8쪽을 한 컨텍스트에 넣는데, v1 모델은
                 sliding_window=128의 12층 MoE라 그 범위에 걸친 구조 기록을 유지할
-                수단이 없다. 실측(46쪽 논문): p34·p39가 프로덕션에서 **0자**,
+                수단이 없었다. v1 실측(46쪽 논문): p34·p39가 프로덕션에서 **0자**,
                 p38이 0.409였는데 **같은 페이지를 단독 실행하면 0.945/0.972/0.971**이다.
                 해상도 문제가 아니다(타일 모드는 +0.01~0.02) — 청크에서 빼내는 것이 번다.
 
@@ -892,9 +892,9 @@ def execute_job(
                 def _cancel_retry(pno: int, page_dir: Path) -> None:
                     """재처리 도중 취소 — 판정·채택·경고 없이 원래 결과로 되돌리고 끝낸다.
 
-                    torch·MLX는 취소되면 예외 대신 그때까지의 부분 출력을 정상 반환한다. 그것을
-                    판정하면 취소된 잡에 '개선되지 않음' 품질 경고가 영구히 남고, 점수가 오르면
-                    잘린 단독 결과가 채택될 수도 있었다(감사 pipeline-5)."""
+                    MLX는 취소되면 그때까지의 부분 출력을 정상 반환한다(torch·SGLang은
+                    JobCanceled). 그것을 판정하면 취소된 잡에 '개선되지 않음' 품질 경고가 영구히
+                    남고, 점수가 오르면 잘린 단독 결과가 채택될 수도 있었다(감사 pipeline-5)."""
                     shutil.rmtree(page_dir, ignore_errors=True)
                     sink.rewind_to(pno, "취소 — 재처리 중단")
                     sink.emit_page(pno, _relive_text(pno))
@@ -1023,7 +1023,7 @@ def execute_job(
             def _recover_chunk_per_page(chunk_error: Exception) -> tuple[bool, Exception]:
                 """multi 청크의 실패를 페이지 단위로 격리한다.
 
-                순서는 페이지별 single(1회 재시도) → PDF 텍스트 레이어 → 플레이스홀더다.
+                순서는 페이지별 single(1회 재시도) → 영역 재처리(SGLang만, 반복 생성 페이지) → 플레이스홀더다.
                 반복·출력 상한(RepetitiveOutputError)뿐 아니라 일반 예외(8쪽 prefill OOM,
                 벤더가 특정 페이지에서 내는 예외)도 이 길로 온다 — 예전에는 재시도까지
                 실패하면 청크 전 페이지가 플레이스홀더가 됐다(per_page 모드라면 텍스트
@@ -1129,8 +1129,9 @@ def execute_job(
                             )
                     else:
                         if cancel.is_set():
-                            # 엔진은 취소돼도 그때까지의 부분 출력을 정상 반환한다 — 메인 경로처럼
-                            # 생성된 부분까지만 병합하고 잘린 페이지임을 경고로 남긴 뒤 끝낸다.
+                            # MLX는 취소돼도 그때까지의 부분 출력을 정상 반환한다(torch·SGLang은
+                            # JobCanceled) — 메인 경로처럼 생성된 부분까지만 병합하고 잘린 페이지임을
+                            # 경고로 남긴 뒤 끝낸다.
                             # 그냥 병합하면 잘린 페이지가 정상 페이지처럼 굳는다(감사 pipeline-5).
                             sink.flush()
                             merger.add_chunk(
@@ -1234,8 +1235,8 @@ def execute_job(
                 else:
                     logger.info("잡 %s 참고(생략됨): %s: %s", job.id, span, notice)
             if md is not None and cancel.is_set():
-                # 엔진은 취소돼도 그때까지의 부분 출력을 정상 반환한다. 그 부분까지만
-                # 병합하고 곧바로 끝낸다 — 모자란 마커를 채우면(finish_chunk) 진행률이
+                # MLX는 취소돼도 그때까지의 부분 출력을 정상 반환한다(torch·SGLang은 JobCanceled).
+                # 그 부분까지만 병합하고 곧바로 끝낸다 — 모자란 마커를 채우면(finish_chunk) 진행률이
                 # 실제(2~3쪽)와 달리 청크 끝으로 뛰고, 마커 보정·충실도 게이트는 '모델이
                 # 페이지를 놓쳤다'·'재처리 예산 부족' 같은 엉뚱한 품질 경고를 영구히 남긴다.
                 sink.flush()

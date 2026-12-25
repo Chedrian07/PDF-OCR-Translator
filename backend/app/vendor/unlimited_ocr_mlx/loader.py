@@ -1,7 +1,7 @@
 # Adapted from mlx-vlm 0.7.4 (MIT): mlx_vlm/utils.py (load_model의 safetensors 수집·
 # sanitize·strict load 흐름, quantize의 class_predicate). 로컬 패치: [local patch M5]
 # 8비트 전용 인메모리 양자화. 출처·패치 내역: PROVENANCE.md
-"""고정 HF 스냅샷(baidu/Unlimited-OCR)을 변환 없이 MLX로 올린다.
+"""고정 HF 스냅샷(baidu/Unlimited-OCR-2)을 변환 없이 MLX로 올린다.
 
 - 스냅샷 해석: ``huggingface_hub.snapshot_download`` (HF_HOME/HF_HUB_CACHE/
   HF_HUB_OFFLINE 등 표준 env를 그대로 따른다 — torch 경로와 같은 캐시·blob 공유).
@@ -21,7 +21,7 @@ from pathlib import Path
 
 import mlx.core as mx
 import mlx.nn as nn
-from mlx.utils import tree_flatten, tree_map
+from mlx.utils import tree_flatten, tree_map_with_path
 
 from .config import ModelConfig
 from .model import Model, sanitize
@@ -31,6 +31,10 @@ DTYPES = {"bfloat16": mx.bfloat16, "float16": mx.float16, "float32": mx.float32}
 # arXiv 번호 2504 → 2304 같은 숫자 오인식 — 8비트만 허용한다.
 SUPPORTED_QUANT_BITS = (8,)
 DEFAULT_GROUP_SIZE = 64
+# MLX는 돌려받은 버퍼를 풀에 쌓아 두고 기본 상한은 사실상 없다(크기가 매번 다른 할당이 섞이면
+# 수십 GB까지 는다). 이 모델의 디코드에는 0.1 GB면 충분하고, 1 GB로 묶어도 느려지지 않으면서 비전·
+# 프리필 구간의 최대 메모리가 1.6 GB 준다(M4 Max 실측). 프로세스 전체에 걸리는 설정이다.
+CACHE_LIMIT_BYTES = 10**9
 # 스냅샷에서 필요한 파일만 (config·인덱스·토크나이저 json + 가중치)
 ALLOW_PATTERNS = ["*.json", "*.safetensors", "tokenizer.model"]
 
@@ -95,17 +99,17 @@ def quantize_decoder(
 
     대상: embed_tokens·q/k/v/o·dense MLP·shared experts·switch_mlp(전문가 스택)·lm_head.
     제외: SAM·CLIP·projector(비전 경로 — 스파이크 변환본은 projector도 양자화했지만
-    여기서는 bf16 유지), MoE 게이트·RMSNorm(Linear가 아니라 to_quantized가 없다). 게이트
-    라우팅은 업스트림대로 모델 dtype(기본 bf16) matmul이다 — fp32 라우팅 패치 M6은 측정 후
-    기각했다(language.py MoEGate·PROVENANCE.md M6)."""
+    여기서는 bf16 유지), MoE 게이트·RMSNorm(Linear가 아니라 to_quantized가 없다), 그리고
+    dash_router 투영 — 업스트림(mlx-vlm)과 같게 둔다. 양자화로 아끼는 양이 토큰당 약
+    4 MB뿐이고, 넣든 빼든 결과가 달라지는 것은 측정되지 않았다."""
     if bits not in SUPPORTED_QUANT_BITS:
         raise ValueError(
             f"OCR MLX 양자화는 {SUPPORTED_QUANT_BITS}비트만 지원합니다 (요청 {bits}) — "
             "4비트는 숫자 오인식(2504→2304)이 측정됐다"
         )
 
-    def predicate(_path: str, module: nn.Module) -> bool:
-        if not hasattr(module, "to_quantized"):
+    def predicate(path: str, module: nn.Module) -> bool:
+        if "dash_router" in path or not hasattr(module, "to_quantized"):
             return False
         weight = getattr(module, "weight", None)
         return weight is not None and weight.shape[-1] % group_size == 0
@@ -132,17 +136,21 @@ def build_model(
     model.load_weights(list(weights.items()), strict=True)
     del weights
     target = DTYPES[dtype]
-    model.update(
-        tree_map(
-            lambda p: p.astype(target) if mx.issubdtype(p.dtype, mx.floating) else p,
-            model.parameters(),
-        )
-    )
+
+    def cast(path: str, p: mx.array) -> mx.array:
+        if not mx.issubdtype(p.dtype, mx.floating):
+            return p
+        # MoE 게이트는 fp32로 계산한다 — 스텝마다 캐스트하지 않게 가중치를 fp32로 올려 둔다.
+        return p.astype(mx.float32 if path.endswith("mlp.gate.weight") else target)
+
+    model.update(tree_map_with_path(cast, model.parameters()))
     quant = None
     if quantize_bits:
         quant = quantize_decoder(model, bits=int(quantize_bits), group_size=group_size)
     model.eval()
     mx.eval(model.parameters())
+    # 읽기·전치·양자화에 쓴 임시 버퍼(1.5~2.5 GB)를 돌려줘 이어지는 워밍업의 최대 메모리를 낮춘다.
+    mx.clear_cache()
     return model, quant
 
 
@@ -164,6 +172,7 @@ def load(
 ):
     """(model, tokenizer, LoadInfo). model_path를 주면 HF 해석 없이 그 디렉터리를 쓴다."""
     t0 = time.perf_counter()
+    mx.set_cache_limit(CACHE_LIMIT_BYTES)
     path = (
         Path(model_path)
         if model_path is not None

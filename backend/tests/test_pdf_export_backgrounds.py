@@ -942,10 +942,11 @@ def test_stepped_gradient_drawn_as_one_path_is_one_background(tmp_path):
     )
 
 
+@pytest.mark.parametrize("first", [-24, 0])       # 띠의 경계가 제목을 가르거나 바로 밑에 있다
 @pytest.mark.parametrize("fill, color", [(NAVY, (1, 1, 1)), ((0.9, 0.95, 1), (0, 0, 0))])
-def test_title_across_the_edge_of_bands_of_one_colour(tmp_path, fill, color):
+def test_bands_of_one_colour_are_one_background(tmp_path, fill, color, first):
     def bands(page):
-        for top in range(-24, 540, 90):
+        for top in range(first, 540, 90):
             page.draw_rect((0, max(0, top), 960, min(540, top + 90)), fill=fill, color=None)
 
     assert _placed_on(tmp_path, "bands", bands, color) == _placed_on(
@@ -1110,20 +1111,21 @@ def test_bands_painted_over_the_text_are_not_background(tmp_path):
     )
 
 
-@pytest.mark.parametrize("fills", [
-    [(0.93, 0.95, 1), (1, 1, 1)] * 6,
-    [(0.97, 0.97, 0.97), (1, 1, 1)] * 6,
-    [(0.93, 0.95, 1)] * 12,
-    [_step_fill((1, 1, 1), (0.7, 0.8, 1), index, 12) for index in range(12)],
+@pytest.mark.parametrize("fills, sides", [
+    ([(0.93, 0.95, 1), (1, 1, 1)] * 6, (55, 540)),
+    ([(0.97, 0.97, 0.97), (1, 1, 1)] * 6, (55, 540)),
+    ([(0.97, 0.97, 0.97), (1, 1, 1)] * 6, (0, 595)),
+    ([(0.93, 0.95, 1)] * 12, (55, 540)),
+    ([_step_fill((1, 1, 1), (0.7, 0.8, 1), index, 12) for index in range(12)], (55, 540)),
 ])
-def test_shaded_rows_stay_separate(tmp_path, fills):
+def test_shaded_rows_stay_separate(tmp_path, fills, sides):
     """행마다 칠한 바탕은 색이 이어져도 저마다 상자다 — 긴 번역은 제 행에서 줄어든다."""
     doc = fitz.open()
     page = doc.new_page()
     blocks = []
     for index in range(12):
         top = 100 + 20 * index
-        page.draw_rect((55, top, 540, top + 20), fill=fills[index], color=None)
+        page.draw_rect((sides[0], top, sides[1], top + 20), fill=fills[index], color=None)
     for index in range(12):
         top = 100 + 20 * index
         page.insert_text((60, top + 14), f"Row {index} accuracy and latency", fontsize=11)

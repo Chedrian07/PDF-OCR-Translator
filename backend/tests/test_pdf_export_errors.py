@@ -104,8 +104,9 @@ def _raise(error, cause=None):
 @pytest.mark.parametrize("error", [
     MemoryError(), _MupdfError("code=2: malloc (243000000 bytes) failed"),
     _MupdfError("code=3: exception in callback: MemoryError()"),
+    _MupdfError("code=3: deflateInit failed: -4"),
     ImportError("numpy.so: failed to map segment from shared object"),
-], ids=["python", "mupdf", "callback", "import"])
+], ids=["python", "mupdf", "callback", "zlib", "import"])
 @pytest.mark.parametrize("stage", ["_process_page", "_unregistered_layout_pages", "_restore_space_tounicode"])
 def test_memory_failures_of_the_translated_build_name_the_limit(tmp_path, monkeypatch, stage, error):
     job_dir = _unit_job(tmp_path)
@@ -149,8 +150,11 @@ def _run_instead(monkeypatch, target: str, *args) -> None:
     # OpenBLAS는 메모리를 못 얻으면 exit(1)로 끝낸다 — 상한을 건 워커에서만 그렇게 읽는다
     ("pdf_worker_tasks:exit_now", (1,), "4096", True),
     ("pdf_worker_tasks:exit_now", (1,), "0", False),
+    # SIGABRT도 같다 — 메모리를 못 얻은 C++ 런타임이 끝낸다
+    ("pdf_worker_tasks:abort", (), "4096", True),
+    ("pdf_worker_tasks:abort", (), "0", False),
     ("pdf_worker_tasks:segfault", (), "4096", False),
-], ids=["sigkill", "exit-1-limited", "exit-1", "segfault"])
+], ids=["sigkill", "exit-1-limited", "exit-1", "abort-limited", "abort", "segfault"])
 def test_a_killed_worker_is_not_reported_as_a_damaged_pdf(
     pdf_worker_processes, tmp_path, monkeypatch, target, args, limit, memory,
 ):

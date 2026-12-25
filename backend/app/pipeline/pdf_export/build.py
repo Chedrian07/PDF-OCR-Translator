@@ -3425,7 +3425,7 @@ _SAMPLE_REACH_PT = 4.0
 _RASTER_ERASE_PAD_PT = 0.8
 # 잡음 낀 종이는 이만큼의 밝기 단계(0–255)에 흩어진다. 한 색만 세면 한 줄이 고른 회색인 괘선이
 # 종이의 어느 색보다 흔할 수 있다.
-_PAPER_NOISE = 13
+_PAPER_NOISE = 7
 # 바탕색이 이보다 어두우면(어두운 띠 위 흰 글자 등) 검은 번역 글자가 보이지 않으므로
 # 흰색으로 덮는다.
 _RASTER_DARK_LUMA = 0.5
@@ -3599,9 +3599,9 @@ def _raster_erase_regions(ctx: _PageContext, targets) -> tuple[list, list, set[i
                     part for piece in pieces for part in _subtract_rect(piece, keep_out)
                 ]
         if target.kind != "table":
-            whole = pieces
-            pieces = _clear_of_table_rules(ctx, whole, table_rules)
-            split = pieces != whole
+            uncut = pieces
+            pieces = _clear_of_table_rules(ctx, uncut, table_rules)
+            split = pieces != uncut
         pieces = [
             piece for piece in pieces
             if piece.width > _RASTER_ERASE_MIN_PIECE_PT
@@ -3617,12 +3617,8 @@ def _raster_erase_regions(ctx: _PageContext, targets) -> tuple[list, list, set[i
             seen.add(key)
             spread = _REDACT_FILL_SPREAD_PT if target.kind == "table" else 0.0
             regions.append(piece + (spread, spread, -spread, -spread))
-            if sliced:
-                samples.append(target.source_rect)
-            elif split:
-                samples.append(cover)
-            else:
-                samples.append(_beside_glyphs(ctx, piece) if target.kind == "table" else piece)
+            whole = target.source_rect if sliced else cover if split else piece
+            samples.append(_beside_glyphs(ctx, whole) if target.kind == "table" else whole)
     return regions, samples, uncovered
 
 

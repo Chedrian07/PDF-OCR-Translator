@@ -58,7 +58,10 @@ def test_each_half_shows_what_its_own_page_shows(tmp_path, rotate, cropped):
         page = doc.new_page(width=420, height=720)
         page.draw_rect(fitz.Rect(20, 30, 400, 700), color=(1, 0, 0), width=3)
         page.insert_text((62, 100), body, fontsize=14)
-        _annotate(page, doc.add_ocg("off", on=False))
+        off = doc.add_ocg("off", on=False)
+        page.insert_text((62, 200), _UNSEEN, fontsize=14, oc=off)
+        page.insert_text((62, 230), "Shown layer", fontsize=14, oc=doc.add_ocg("on"))
+        _annotate(page, off)
         if not rotate:  # 뷰어는 메모 아이콘만 쪽 회전과 상관없이 세워 그린다
             page.add_text_annot(fitz.Point(300, 430), "sticky")
         if cropped:
@@ -82,6 +85,7 @@ def test_each_half_shows_what_its_own_page_shows(tmp_path, rotate, cropped):
             assert np.abs(half - shown)[:, 2:-2].max() <= 2
         text = dual[0].get_text().replace("\xa0", " ")
         assert text.count(_NOTE) == 2 and text.count(_VALUE) == 2
+        assert text.count("Shown layer") == 2 and _UNSEEN not in text
         assert not dual.is_form_pdf and not list(dual[0].annots())
 
 
@@ -321,3 +325,142 @@ def test_owner_locked_source_keeps_its_annotations(tmp_path):
     with fitz.open(out) as dual:
         assert dual[0].get_text().replace("\xa0", " ").count(_NOTE) == 2
     assert [goal for _where, goal in _links(out)][0] == "https://doi.org/10.1000/a(1)"
+
+
+# 레이어 이름 → (설정 /D에서 꺼져 있는가, 레이어 사전에 더할 것)
+_GROUPS = {
+    "on": (False, ""),
+    "off": (True, ""),
+    "print": (False, "/Usage<</Print<</PrintState/ON>>/View<</ViewState/OFF>>>>"),
+}
+# 쪽 내용이 걸린 레이어나 묶음과, 그 내용이 보이는가 — {이름}은 레이어의 참조로 바뀐다
+_LAYER_CASES = [
+    ("{on}", True),
+    ("{off}", False),
+    ("{print}", False),
+    ("<</Type/OCMD/OCGs {off}>>", False),
+    ("<</Type/OCMD/OCGs[{on} {off}]>>", True),
+    ("<</Type/OCMD/OCGs[{off} {print}]/P/AnyOn>>", False),
+    ("<</Type/OCMD/OCGs[{on} {off}]/P/AllOn>>", False),
+    ("<</Type/OCMD/OCGs[{off}]/P/AllOn>>", False),
+    ("<</Type/OCMD/OCGs[{on} {on}]/P/AllOn>>", True),
+    ("<</Type/OCMD/OCGs[{on} {off}]/P/AnyOff>>", True),
+    ("<</Type/OCMD/OCGs[{on}]/P/AnyOff>>", False),
+    ("<</Type/OCMD/OCGs[{off}]/P/AllOff>>", True),
+    ("<</Type/OCMD/OCGs[{on} {off}]/P/AllOff>>", False),
+    ("<</Type/OCMD/OCGs[null {off}]>>", False),
+    ("<</Type/OCMD/OCGs[null]>>", True),
+    ("<</Type/OCMD/VE[/Not {on}]>>", False),
+    ("<</Type/OCMD/VE[/And {on} [/Not {off}]]/OCGs {off}>>", True),
+    ("<</Type/OCMD/VE[/Or {off} [/And {on} {print}]]>>", False),
+    # 값을 정할 수 없으면 보인다
+    ("<</Type/OCMD/VE[/Xor {on} {off}]>>", True),
+    ("<</Type/OCMD/VE[/Not {on} {on}]>>", True),
+    ("<</Type/Other>>", True),
+]
+
+
+def _layered_page(doc, groups: dict[str, tuple[bool, str]], way: str) -> None:
+    """경우마다 20pt 칸 하나를 칠한다 — 왼쪽 위부터 한 줄에 10칸."""
+    refs = {}
+    for name, (_off, extra) in groups.items():
+        xref = doc.get_new_xref()
+        doc.update_object(xref, f"<</Type/OCG/Name(Layer){extra}>>")
+        refs[name] = f"{xref} 0 R"
+    off = " ".join(refs[name] for name, (is_off, _extra) in groups.items() if is_off)
+    doc.xref_set_key(doc.pdf_catalog(), "OCProperties",
+                     f"<</OCGs[{' '.join(refs.values())}]/D<</OFF[{off}]>>>>")
+
+    def stream(body: str, data: str) -> str:
+        xref = doc.get_new_xref()
+        doc.update_object(xref, body)
+        doc.update_stream(xref, data.encode())
+        return f"{xref} 0 R"
+
+    page = doc.new_page(width=200, height=60)
+    content, properties, forms = [], "", ""
+    form = "<</Type/XObject/Subtype/Form/BBox[0 0 200 60]"
+    for index, (layer, _shown) in enumerate(_LAYER_CASES):
+        layer = layer.format(**refs)
+        paint = f"{index % 10 * 20} {40 - index // 10 * 20} 20 20 re f"
+        marked = f"/OC /L{index} BDC {paint} EMC"
+        if way == "form":  # 폼 자체가 레이어에 있다
+            forms += f"/F{index} {stream(f'{form}/OC {layer}>>', paint)}"
+            content.append(f"/F{index} Do")
+        elif way == "in-form":  # 폼 안의 구간이 레이어에 있다
+            inner = f"{form}/Resources<</Properties<</L{index} {layer}>>>>>>"
+            forms += f"/F{index} {stream(inner, marked)}"
+            content.append(f"/F{index} Do")
+        else:
+            properties += f"/L{index} {layer}"
+            content.append(marked)
+    doc.xref_set_key(page.xref, "Contents", stream("<<>>", "\n".join(content)))
+    doc.xref_set_key(page.xref, "Resources",
+                     f"<</Properties<<{properties}>>/XObject<<{forms}>>>>")
+
+
+def _painted(doc, x: int = 0) -> list[bool]:
+    pixels = _render(doc, clip=fitz.Rect(x, 0, x + 200, 60))
+    return [bool(pixels[index // 10 * 20 + 10, index % 10 * 20 + 10, 0] < 128)
+            for index in range(len(_LAYER_CASES))]
+
+
+@pytest.mark.parametrize("way", ["page", "form", "in-form"])
+def test_layers_are_shown_as_a_viewer_shows_them_first(tmp_path, way):
+    source = tmp_path / "source.pdf"
+    with fitz.open() as doc:
+        _layered_page(doc, _GROUPS, way)
+        doc.save(source)
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    out = build_dual_pdf(source, source, tmp_path / "export.ko.dual.pdf")
+    expected = [shown for _layer, shown in _LAYER_CASES]
+    with fitz.open(out) as dual:
+        assert [_painted(dual), _painted(dual, 200)] == [expected, expected]
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == digest
+
+
+def test_each_half_keeps_its_own_layer_states(tmp_path):
+    """두 문서의 같은 레이어가 서로 다르게 켜져 있어도 섞이지 않는다."""
+    source, translated = tmp_path / "source.pdf", tmp_path / "export.ko.pdf"
+    swapped = {**_GROUPS, "on": _GROUPS["off"], "off": _GROUPS["on"]}
+    for path, groups in ((source, _GROUPS), (translated, swapped)):
+        with fitz.open() as doc:
+            _layered_page(doc, groups, "page")
+            doc.save(path)
+    out = build_dual_pdf(source, translated, tmp_path / "export.ko.dual.pdf")
+    with fitz.open(out) as dual:
+        assert _painted(dual)[:2] == [True, False]
+        assert _painted(dual, 200)[:2] == [False, True]
+
+
+def test_annotations_follow_layer_memberships(tmp_path):
+    source = tmp_path / "source.pdf"
+    with fitz.open() as doc:
+        page = doc.new_page(width=400, height=300)
+        on, off = (doc.add_ocg("layer", on=state) for state in (True, False))
+        for y, policy, text in ((40, "AllOn", _UNSEEN), (80, "AnyOff", _NOTE)):
+            layer = doc.set_ocmd(ocgs=[on, off], policy=policy)
+            page.add_freetext_annot(
+                fitz.Rect(40, y, 300, y + 30), text, fontsize=14).set_oc(layer)
+        doc.save(source)
+    out = build_dual_pdf(source, source, tmp_path / "export.ko.dual.pdf")
+    with fitz.open(out) as dual:
+        text = dual[0].get_text().replace("\xa0", " ")
+    assert text.count(_NOTE) == 2 and _UNSEEN not in text
+
+
+@pytest.mark.parametrize("step", ["settle_layers", "declare_hidden_layers"])
+def test_unusable_layers_do_not_block_the_dual_pdf(tmp_path, monkeypatch, caplog, step):
+    source = tmp_path / "source.pdf"
+    with fitz.open() as doc:
+        _layered_page(doc, _GROUPS, "page")
+        doc.save(source)
+
+    def _boom(*_args):
+        raise RuntimeError("broken layers")
+
+    monkeypatch.setattr(f"app.pipeline.pdf_export.build.{step}", _boom)
+    out = build_dual_pdf(source, source, tmp_path / "export.ko.dual.pdf")
+    with fitz.open(out) as dual:
+        assert all(_painted(dual)) and all(_painted(dual, 200))
+    assert "레이어" in caplog.text

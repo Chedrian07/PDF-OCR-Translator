@@ -31,10 +31,13 @@ transformers>=5.14를 요구해 backend의 transformers==4.57.1 고정과 해소
 - 업스트림: mlx-vlm **0.7.4** (PyPI 휠, MIT — `LICENSE`, Copyright © 2025 Prince Canuma)
 - 모델 가중치: `baidu/Unlimited-OCR` revision `ee63731b6461c8afcdcc7b15352e7d2ffecc2ead`
   (torch 경로와 같은 스냅샷·같은 safetensors를 변환 없이 strict 로드)
-- 런타임 의존: `mlx==0.32.3`(backend `mlx` extra), numpy, Pillow, huggingface_hub,
+- 런타임 의존: `mlx==0.32.5`(backend `mlx` extra), numpy, Pillow, huggingface_hub,
   transformers 4.57.1(토크나이저만). **torch·mlx-vlm을 임포트하지 않는다**
   (tests/test_mlx_runtime.py가 torch·mlx_vlm 임포트를 막고 전 구간을 돌려 고정).
   단, transformers는 torch가 설치돼 있으면 `AutoTokenizer` 임포트 때 torch를 함께 올린다.
+  0.32.3 → 0.32.5는 `baidu/Unlimited-OCR-2` 고정 가중치(fp32)로 Linux CPU에서 640px 합성 1쪽을
+  EOS까지 돌려 비교했다 — 이미지 특징, 87스텝 로짓, 토큰이 비트 단위로 같다. Apple GPU에서는
+  0.32.5를 아직 돌리지 않았다(`make test-mlx-real`로 확인).
 - 수치 레퍼런스: torch 벤더 `app/vendor/unlimited_ocr` (P1–P21 적용본, 기준 커밋 77224246 —
   후처리는 P22(det 모양 검사·`_is_image_ref` 포함)·P23까지 들어간 커밋 1958c50 판을 따른다).
   전처리·후처리·infer 흐름은 baidu/Unlimited-OCR `modeling_unlimitedocr.py`(MIT,

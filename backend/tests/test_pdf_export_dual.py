@@ -493,6 +493,8 @@ def test_a_visible_layer_may_have_the_name_of_the_hidden_one(tmp_path, with_hidd
         pixels = _render(dual)
     for x in (0, 200):
         assert pixels[30, x + 50, 0] == 0 and pixels[30, x + 90, 0] == 255
+    # 만든 레이어의 표시가 남으면, 다시 올린 대조본에서 사용자가 켜 둔 레이어도 꺼진다
+    assert b"UOCRHidden" not in out.read_bytes()
 
 
 @pytest.mark.parametrize("way", ["groups", "expression", "annotations"])

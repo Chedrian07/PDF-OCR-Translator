@@ -950,6 +950,8 @@ layout/page_0001.jpg ...    # 레이아웃 박스 오버레이
 
 ### GET /api/jobs/{id}/outline?lang=ko
 - layout의 `title` 블록을 페이지·레벨·텍스트 목록으로 반환한다. 쓸 수 있는 layout이 없으면 404.
+  레벨은 모델이 준 제목 단계(layout 블록의 `level` 1–6, Markdown의 `#` 수)이며 응답에서는 3까지로
+  줄인다. 단계 기록이 없는 이전 결과는 글자 크기로 정한다.
 
 ### GET /api/jobs/{id}/alignment?page=N&lang=ko
 - 원문 bbox와 같은 인덱스의 원문/번역 블록을 연결한다. 번역 페이지·블록 수,

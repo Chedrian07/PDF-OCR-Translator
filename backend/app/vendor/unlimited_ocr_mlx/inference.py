@@ -8,7 +8,7 @@ torch와 다른 점(의도):
 - 반환이 ``InferResult``다 — 엔진이 잘림(``generation.hit_max_length``)·중단 사유를 알아야
   한다(torch는 마크다운 문자열만 돌려줘 MAX_LENGTH 잘림을 알 수 없었다).
 - 스트리머/StoppingCriteria/logits_processor 대신 ``on_token``·``should_stop`` 콜백과
-  ``no_repeat_ngram_size``/``ngram_window``(GPU 프로세서)를 받는다. 그리디 전용
+  ``no_repeat_ngram_size``/``ngram_window``를 받는다. 그리디 전용
   (torch temperature 인자 없음 — 앱은 그리디만 쓴다).
 - 기본 TPS 출력 스트리머(stdout 출력)가 없다.
 """
@@ -24,6 +24,7 @@ from dataclasses import dataclass
 import mlx.core as mx
 from PIL import Image
 
+from ...engine.page_budget import first_capped_page, through_page
 from .generation import GenerationResult, generate
 from .model import Model
 from .postprocess import count_output_tokens, decode_outputs, save_results_multi, save_results_single, _split_multi_pages
@@ -39,6 +40,15 @@ class InferResult:
     output_tokens: int | None
     raw_text: str  # 치환 전 디코드 원문 (EOS 문자열 제거·strip)
     generation: GenerationResult
+    # max_page_tokens에 처음 닿은 페이지(1부터) — text·산출물은 그 페이지까지만 담는다
+    capped_page: int | None = None
+
+
+def _capped_page(gen: GenerationResult, max_page_tokens: int) -> int | None:
+    """torch 엔진과 같은 판정 — 경계를 강제하기 전에 MAX_LENGTH로 끝난 페이지도 센다."""
+    if gen.capped_pages:
+        return gen.capped_pages[0]
+    return first_capped_page(gen.token_ids, max_page_tokens) if max_page_tokens > 0 else None
 
 
 def infer_multi(
@@ -52,6 +62,7 @@ def infer_multi(
     max_length: int = 32768,
     no_repeat_ngram_size: int = 0,
     ngram_window: int = 0,
+    max_page_tokens: int = 0,
     on_token: Callable[[int], None] | None = None,
     should_stop: Callable[[], bool] | None = None,
 ) -> InferResult:
@@ -66,15 +77,20 @@ def infer_multi(
         eos_token_id=tokenizer.eos_token_id,
         no_repeat_ngram_size=no_repeat_ngram_size,
         ngram_window=ngram_window,
+        max_page_tokens=max_page_tokens,
         on_token=on_token,
         should_stop=should_stop,
     )
     outputs = decode_outputs(tokenizer, gen.token_ids)
     raw = outputs
     output_tokens = count_output_tokens(tokenizer, outputs)
+    capped = _capped_page(gen, max_page_tokens)
+    if capped:
+        outputs = through_page(outputs, capped)
     if save_results:
         outputs = save_results_multi(outputs, inputs.images, output_path)
-    return InferResult(text=outputs, output_tokens=output_tokens, raw_text=raw, generation=gen)
+    return InferResult(text=outputs, output_tokens=output_tokens, raw_text=raw, generation=gen,
+                       capped_page=capped)
 
 
 def infer(
@@ -90,6 +106,7 @@ def infer(
     max_length: int = 32768,
     no_repeat_ngram_size: int = 0,
     ngram_window: int = 0,
+    max_page_tokens: int = 0,
     on_token: Callable[[int], None] | None = None,
     should_stop: Callable[[], bool] | None = None,
 ) -> InferResult:
@@ -108,12 +125,15 @@ def infer(
         eos_token_id=tokenizer.eos_token_id,
         no_repeat_ngram_size=no_repeat_ngram_size,
         ngram_window=ngram_window,
+        max_page_tokens=max_page_tokens,
         on_token=on_token,
         should_stop=should_stop,
     )
     outputs = decode_outputs(tokenizer, gen.token_ids)
-    text = save_results_single("\n".join(_split_multi_pages(outputs)), inputs.images[0], output_path) if save_results else None
-    return InferResult(text=text, output_tokens=None, raw_text=outputs, generation=gen)
+    capped = _capped_page(gen, max_page_tokens)
+    kept = through_page(outputs, capped) if capped else outputs
+    text = save_results_single("\n".join(_split_multi_pages(kept)), inputs.images[0], output_path) if save_results else None
+    return InferResult(text=text, output_tokens=None, raw_text=outputs, generation=gen, capped_page=capped)
 
 
 def warmup(model: Model, tokenizer, *, max_new_tokens: int = 4) -> float:
@@ -130,7 +150,7 @@ def warmup(model: Model, tokenizer, *, max_new_tokens: int = 4) -> float:
         Image.new("RGB", (1280, 640), (255, 255, 255)).save(wide)  # 2x1 타일 경로
         for inputs in (
             prepare_multi(tokenizer, "<image>Multi page parsing.", [page], image_size=1024),
-            prepare_single(tokenizer, "<image>document parsing.", wide),
+            prepare_single(tokenizer, "<image>Multi page parsing.", wide),
         ):
             generate(
                 model, inputs, max_length=inputs.prompt_length + max_new_tokens,

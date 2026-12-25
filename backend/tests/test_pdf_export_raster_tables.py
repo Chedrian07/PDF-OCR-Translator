@@ -400,6 +400,45 @@ def test_slope_search_does_not_grow_with_the_square_of_the_page_size():
     assert steps(6400) < steps(1600) * 4
 
 
+def test_cover_pieces_do_not_multiply_on_a_page_measured_in_pixels():
+    """300dpi 스캔의 픽셀 하나를 1pt로 만든 쪽 — 같은 표를 4배 큰 좌표로 볼 뿐인데 덮개 조각이
+    10배로 늘어 한 쪽에 십여 초가 걸렸다. 큰 조각도 글자를 다 덮고 괘선에는 닿지 않는다."""
+    degrees, scale = 1.5, 300 / 72
+
+    def enlarged(**parts):
+        with _scan_of(_draw_tilt_table(0.8, **parts), degrees, 300) as doc:
+            pixmap = doc[0].get_pixmap(dpi=300, colorspace=fitz.csGRAY)
+        big = fitz.open()
+        page = big.new_page(width=PAGE_W * scale, height=PAGE_H * scale)
+        page.insert_image(page.rect, stream=pixmap.tobytes("png"))
+        return big
+
+    cells, rows, cols = _table_cells(_html(TILT_ROWS))
+    with _scan_of(_draw_tilt_table(0.8), degrees, 300) as doc:
+        normal = _tilt_grid(doc, degrees)
+    with enlarged() as doc:
+        grid = raster_table_grid(doc[0], _tilted_box(degrees) * fitz.Matrix(scale, scale), cells, rows, cols)
+
+    def count(found) -> int:
+        return sum(len(pieces) for pieces in found.cover_rects)
+
+    assert grid is not None and grid.tilt is not None
+    assert count(grid) <= 2 * count(normal), (count(grid), count(normal))
+    layers = []
+    for parts in ({"rules": False}, {"cells": ()}):
+        with enlarged(**parts) as doc:
+            pixmap = doc[0].get_pixmap(colorspace=fitz.csGRAY)
+        layers.append(np.frombuffer(pixmap.samples, dtype=np.uint8).reshape(
+            pixmap.height, pixmap.stride,
+        )[:, :pixmap.width] < 120)
+    text, rules = layers
+    covered = np.zeros_like(text)
+    for piece in (piece for pieces in grid.cover_rects for piece in pieces):
+        covered[round(piece.y0):round(piece.y1), round(piece.x0):round(piece.x1)] = True
+    assert text.sum() > 5000 and (text & ~covered).sum() == 0
+    assert rules.sum() > 5000 and (rules & covered).sum() == 0
+
+
 def _gray(page) -> np.ndarray:
     pixmap = page.get_pixmap(dpi=144, colorspace=fitz.csGRAY, alpha=False)
     pixels = np.frombuffer(pixmap.samples, dtype=np.uint8)

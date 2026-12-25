@@ -36,7 +36,7 @@
 | 고정 의존성 | 모델 README 기준 — torch==2.10.0, torchvision==0.25.0, transformers==4.57.1 등. 벤더 모델 코드가 이 API에 묶여 고정하며, 남은 pip-audit 권고는 수용한 잔여 위험이다(근거는 `backend/pyproject.toml` 고정 옆 주석) |
 | 보안 고정 | 모델 수치와 무관한 I/O 라이브러리는 README 고정에서 이탈 — pymupdf==1.28.2(동봉 MuPDF의 CVE-2026-3308 수정), pillow==13.0.0(native storage·JPEG 디코더 보안 수정). 전이 의존 certifi≥2026.10.18·filelock≥4.2.1·setuptools≥84.1.0·urllib3≥2.8.0·anyio≥4.14.2와 함께 `backend/tests/test_dependency_floor.py`가 하한을 지킨다 |
 | MLX extra | `mlx==0.32.3`(darwin-arm64 마커, macOS 14+ 휠) — in-process MLX OCR 엔진(§6)의 런타임. torch와 겹치지 않아 `uv sync --extra metal --extra mlx`(= `make setup-mlx`)로 함께 설치한다. metal 단독·mlx 단독 sync는 서로를(그리고 `uv pip`로 넣은 C++ 모듈을) 지운다 |
-| MLX 포팅 | `backend/app/vendor/unlimited_ocr_mlx/` — mlx-vlm **0.7.4**의 Unlimited-OCR 모델 코드를 벤더링(MIT). mlx-vlm(transformers≥5.14 요구)·torch에 의존하지 않고 transformers 4.57.1은 토크나이저에만 쓴다. torch 경로와 **같은 스냅샷**을 변환 없이 strict 로드한다 |
+| MLX 포팅 | `backend/app/vendor/unlimited_ocr_mlx/` — mlx-vlm **0.7.4**의 Unlimited-OCR 모델 코드를 벤더링(MIT). v2 디코더(`sparse.py`)는 Baidu DASH 코드를 옮긴 것이고 구조는 mlx-vlm 커밋 `a1d02377`의 `dash.py`를 따른다. mlx-vlm(transformers≥5.14 요구)·torch에 의존하지 않고 transformers 4.57.1은 토크나이저에만 쓴다. torch 경로와 **같은 스냅샷**을 변환 없이 strict 로드한다 |
 | CUDA 휠 | cu129 (README 테스트 환경 CUDA 12.9, Blackwell sm_120 포함) |
 | flash-attn | 선택 사항 (미설치 시 eager attention) — 본 프로젝트는 미사용 |
 
@@ -77,14 +77,14 @@ mlx-vlm 0.7.4 원본 대비 로컬 패치(전체 내역·sha256·측정은 그 �
 | # | 내용 | 이유 |
 |---|---|---|
 | M1 | CLIP MLP를 `quick_gelu`, LayerNorm eps 1e-5로 | mlx-vlm 버그 — 원본(torch)과 달라 CLIP 출력 상대오차 0.309, 1쪽 det 블록 19 → 11 |
-| M2 | 원샷 프리필(`prefill_length = P`) | mlx-vlm chunked prefill은 P-1을 기록해 마지막 프롬프트 토큰이 링 캐시에서 밀려났다(8쪽 출력이 토큰 105에서 갈림) |
-| M3 | 생성 모듈 — GPU no-repeat-ngram, 토큰 콜백, 토큰마다 취소·반복 확인, `hit_max_length` | 엔진의 스트리밍·취소·반복 감지·`OutputLimitError` 계약 |
+| M2 | 원샷 프리필(v1은 링 캐시에 `prefill_length = P`를 기록, v2에는 링 캐시가 없다) | mlx-vlm 0.7.4의 chunked prefill은 P-1을 기록해 마지막 프롬프트 토큰이 링 캐시에서 밀려났다(8쪽 출력이 토큰 105에서 갈림) |
+| M3 | 생성 모듈 — no-repeat-ngram(생성 토큰만, 쪽마다 새로 시작), 토큰 콜백, 토큰마다 취소·반복 확인, `hit_max_length` | 엔진의 스트리밍·취소·반복 감지·`OutputLimitError` 계약 |
 | M4 | torch 없는 후처리(`ast.literal_eval`만 — P9) + torch P22(bbox clamp, 쓸 수 없는 image 상자·좌표를 못 읽은 image ref·상자 목록이 아닌 det 값도 크롭 번호 소비)·P23(첫 `<PAGE>` 앞 보존) | 산출물(마크다운·크롭·boxes.json·raw_pages.json)이 torch 흐름과 바이트 동일 — tests/test_mlx_postprocess.py가 모서리·무작위 입력으로 대조 |
 | M5 | 인메모리 8비트 양자화 — 디코더만(group 64), 8 이외 비트 거부 | 처리량 약 1.44배·재현율 동일, 4비트는 숫자 오인식(2504 → 2304) |
-| M6 | **기각** — MoE 게이트 fp32 계산 | 측정상 스파이크·MPS 출력에서 오히려 멀어짐 |
+| M6 | MoE 게이트 fp32 계산 — v1에서는 **기각**, v2에서는 적용 | v1에서는 스파이크·MPS 출력에서 오히려 멀어졌다. v2는 torch 레퍼런스처럼 게이트·softmax·가중합을 fp32로 계산한다 |
 | M7 | gundam 크롭의 위치 임베딩 리샘플을 torch `F.interpolate`와 같은 가중치로 | mlx-vlm이 CLIP 채널 축을 리샘플하고 SAM rel_pos 좌표가 틀렸다 |
 
-M1·M7은 mlx-vlm 업스트림에 알릴 만한 버그다. bf16 MLX 출력은 torch MPS bf16과 토큰 단위로
+M1·M7은 mlx-vlm 0.7.4의 버그이고 업스트림은 0.7.11에서 고쳤다. bf16 MLX 출력은 torch MPS bf16과 토큰 단위로
 같지 않다(1쪽 첫 분기 122번째 토큰 — MPS의 fp16·bf16끼리도 같은 지점에서 갈린다). fp32에서는
 torch CPU와 로짓 상대오차 1e-5 수준으로 맞으므로, 엔진 간 회귀 판정은 토큰 일치가 아니라
 유사도·재현율로 한다.
@@ -1246,7 +1246,7 @@ auto·cpu·cuda·metal·mlx) 후 엔진 생성. CUDA/MPS/MLX 가용성 검증은
   1024/128, 이력은 쪽마다 새로 시작)·`MAX_LENGTH`, 같은 산출물 이름 규약, 같은 capability(멀티페이지 문맥·토큰
   스트리밍·full layout·figure — 테스트가 고정). 충실도 게이트·청크 복구도 그대로 탄다.
 - dtype: `OCR_DTYPE=auto` → bfloat16(float16·float32도 가능), `OCR_MLX_QUANT_BITS=8`이면
-  디코더만 인메모리 8비트(group 64, affine — SAM·CLIP·projector·MoE 게이트는 그대로)로
+  디코더만 인메모리 8비트(group 64, affine — SAM·CLIP·projector·MoE 게이트·dash_router는 그대로)로
   health `dtype`은 `bfloat16+q8`. 0·8 밖의 값은 기동 시 실패한다.
 - `load()`: 가용성 확인 → 고정 스냅샷 해석 — 커밋 고정 리비전이 캐시에 완전하면(설정·토크나이저
   설정·인덱스의 샤드 전부) 그 디렉터리를 바로 쓰고(Hub 조회 0회), 아니면
@@ -1270,12 +1270,18 @@ auto·cpu·cuda·metal·mlx) 후 엔진 생성. CUDA/MPS/MLX 가용성 검증은
   있으면 함께 올린다(약 1.2초·메모리). GPU를 기다리는 동안 GIL을 놓아 이벤트 루프가 막히지 않는다.
 - gundam 모드는 torch처럼 크롭 전부(최대 32타일)를 SAM 배치 하나로 인코딩한다 — 아주 긴 이미지는
   메모리가 작은 Mac에서 순간적으로 튈 수 있다.
-- 메모리: 파라미터 bf16 6.67 GB(8비트 3.92 GB), 8쪽 청크 피크 약 8.3 GB(8비트 5.5 GB). 생성 중
-  256토큰마다·실행 뒤 캐시를 비워 활성 메모리가 파라미터 크기로 돌아온다. 프로세스 phys_footprint는
-  잡 사이 약 7,300 MB이고 최고치(약 11,600 MB)는 위 gundam 크롭 경로에서 나온다 — 로드 직후 워밍업도
-  이 경로를 돈다. 잡 단위 ObjC 풀은 쓰지 않는다(§4 — 실측상 누적 없음). 속도 실측은
-  OCR_BENCHMARK.md(M4 Max, 조용한 머신, 2026-10-02: bf16 8쪽 청크 3.8 s/쪽, 25쪽 잡 3.85 s/쪽).
-- `mlx==0.32.3` 고정. `mx.fast.rope`·`scaled_dot_product_attention`·`gather_mm`/`gather_qmm`·
+- 메모리: 파라미터 bf16 6.67 GB(8비트 3.92 GB), 8쪽 청크 피크 약 8.3 GB(8비트 5.5 GB). 첫 토큰
+  뒤와 실행 뒤 캐시를 비워 활성 메모리가 파라미터 크기로 돌아온다. MLX 버퍼 풀은 로더가 1 GB로
+  묶는다(`loader.CACHE_LIMIT_BYTES` — 기본은 사실상 무제한이라 버퍼 크기가 매번 다른 코드가 들어오면
+  수십 GB까지 쌓인다. 속도 차이는 없다). 프로세스 phys_footprint는 청크 사이 약 7,700–8,500 MB이고
+  최고치(약 10,600 MB, 8비트 7,900 MB)는 위 gundam 크롭 경로에서 나온다. MLX 피크는 살아 있는
+  배열만 세므로 메모리 문제는 footprint(활성 상태 보기)로 본다. 잡 단위 ObjC 풀은 쓰지
+  않는다(§4 — 실측상 누적 없음). 속도 실측(v2, M4 Max 128 GB, bf16, 2026-12-25): 디코드 약
+  4.7 ms/토큰으로 문맥 길이와 거의 무관하고, 25쪽 잡은 5.1 s/쪽이다. OCR_BENCHMARK.md의 MLX
+  수치는 v1 모델이다.
+- 디코드 스텝은 한 토큰 앞서 띄운다(look-ahead) — 콜백·스트리밍이 GPU를 세우지 않는다. 같은
+  프로세스의 다른 파이썬 스레드가 GIL을 오래 쥐면 여전히 느려진다.
+- `mlx==0.32.3` 고정. `mx.compile`·`scaled_dot_product_attention`·`gather_mm`/`gather_qmm`·
   `nn.quantize`에 기대므로, 올릴 때는 `make test-mlx`와 `make test-mlx-real`을 다시 돌린다(§11).
 
 ### Metal(MPS) 구현 노트
@@ -1757,8 +1763,11 @@ def banned_ngram_tokens_ref(sequence: list[int], ngram_size: int, window: int) -
     `tests/_mlx_gate.py` 한 곳이 정한다 — 기본은 제품과 같은 `mlx_status()`라 mlx·Metal이 없으면
     사유를 남기고 건너뛰고, `OCR_MLX_CPU_TESTS=1`이면 CPU 장치로 돌며 mlx가 없으면 실패한다.
     수치의 기준은 torch fp32 대조다: 어텐션 한 층(`test_unlimited2_sparse.py` — 헤드 1·2개, 타일
-    페이지, 블록 경계)과 비전 인코더(`test_mlx_vision_parity.py` — 1024·640). 실제 속도는 재지
-    않는다. 전처리·후처리 패리티는 mlx 없는 잡에서도 돈다.
+    페이지, 블록 경계), 비전 인코더(`test_mlx_vision_parity.py` — 1024·640), 작은 전체 모델의 그리디
+    토큰(`test_mlx_torch_e2e.py`). 라우팅의 작은 결함(상위 16블록 창·12블록·바이어스)은 실가중치
+    텍스트로는 보이지 않는다(쪽당 CER 0.003 이하). 느려질 구조(그래프 크기·버퍼 풀·K/V 복사·선행
+    실행)는 `test_mlx_decode_cost.py`가 시계 없이 막는다 — 실제 속도는 재지 않는다. 전처리·후처리
+    패리티는 mlx 없는 잡에서도 돈다.
   - 문서·계약 드리프트 검사: `test_ci_ops_contracts.py`(env 키·compose·Dockerfile·워크플로·
     SECURITY.md), `test_config_env_registry.py`(키 레지스트리), `test_dependency_floor.py`
     (보안 하한·레거시 `import fitz` 금지), `test_security_headers.py`(CSP 두 층 동기화).
@@ -1769,8 +1778,11 @@ def banned_ngram_tokens_ref(sequence: list[int], ngram_size: int, window: int) -
     MPS에서 P11·정적 ngram·P18·P17 뷰·ObjC 풀 회수를 확인한다. torch·macOS 업그레이드 전후에
     돌린다(M4 Max 약 4초).
   - `make test-mlx-real` = `OCR_MLX_REAL_TESTS=1` `tests/test_mlx_model_parity.py` — 실가중치로
-    합성 한 쪽을 끝까지 읽는 스모크 테스트다(출력에 "OCR"이 있는지만 본다). 수치 게이트는
-    `make test-mlx`다. 고정 스냅샷이 로컬 HF 캐시
+    표본 논문 1–8쪽 청크와 1쪽 단독(타일)을 앱 엔진으로 돌려 기준 토큰(`tests/fixtures/mlx-golden`)과
+    비교한다: 쪽별 글자 오류율·길이·본문 중복·상자, 토큰을 강제했을 때 torch와 다른 선택의 비율,
+    디코드 중 버퍼 풀·프로세스 메모리, 취소(M4 Max에서 bf16 약 100초, `OCR_MLX_QUANT_BITS=8`이면
+    약 80초). 작은 라우팅 결함은 여기서 보이지 않으므로 `make test-mlx`와 함께 돌린다. 속도는
+    `scripts/benchmark_mlx.py`로 잰다. 고정 스냅샷이 로컬 HF 캐시
     (`HF_HOME`, 기본 `~/.cache/huggingface`)에 있어야 한다(`local_files_only` — `make dev`를 한
     번 띄우면 받아진다). 테스트는 `.env`를 읽지 않으므로(`DISABLE_DOTENV=1`) 앞단
     `scripts/require_hf_snapshot.py`가 `make dev`와 같은 `.env`(cwd → 저장소 루트)에서 HF 캐시 위치
@@ -1860,7 +1872,7 @@ def banned_ngram_tokens_ref(sequence: list[int], ngram_size: int, window: int) -
 |---|---|
 | `backend` | `uv sync --locked --extra cpu` → Noto CJK 설치 → `pytest --cov`(term+xml), coverage.xml 아티팩트 업로드. **네이티브 미설치 = 순수 파이썬 폴백 경로** |
 | `backend-native` | 선택 모듈을 `uv pip install ../native`로 설치하고 `HAVE_NATIVE=True`를 확인한 뒤 `.venv/bin/python -m pytest`로 전체 스위트를 다시 실행한다. |
-| `backend-mlx-cpu` | pyproject `mlx` extra와 같은 버전의 Linux CPU 휠(`mlx[cpu]`)을 넣고 import·연산을 단언한 뒤 `OCR_MLX_CPU_TESTS=1`로 MLX 연산 테스트(§11 `make test-mlx`와 같은 파일)를 돌린다. 다른 잡에는 mlx가 없어 이 테스트들이 건너뛰어진다. Metal에서만 나는 결함은 Mac에서 `make test-mlx`로 보고, 속도는 `scripts/benchmark_mlx.py`로 잰다 |
+| `backend-mlx-cpu` | pyproject `mlx` extra와 같은 버전의 Linux CPU 휠(`mlx[cpu]`)을 넣고 import·연산을 단언한 뒤 `OCR_MLX_CPU_TESTS=1`로 MLX 연산 테스트(§11 `make test-mlx`와 같은 파일)를 돌린다. 다른 잡에는 mlx가 없어 이 테스트들이 건너뛰어진다. Metal에서만 나는 결함·버퍼 풀·K/V 복사는 Mac에서 `make test-mlx`로 보고, 속도는 `scripts/benchmark_mlx.py`로 잰다 |
 | `lint` | `ruff check . ../services` — sidecar는 backend uv.lock에 고정된 ruff를 재사용 |
 | `dependency-audit` | backend `uv.lock`(배포 이미지와 같은 cpu extra)을 `uv export`로 풀어 `pip-audit==2.10.1 --strict`로 검사(torch `+cpu` 같은 로컬 버전 표기는 떼고 감사 — 안 떼면 조용히 빠진다). 수용 권고 9건(torch 2·transformers 7)은 이유 주석과 함께 `--ignore-vuln`, **2027-04-01**이 지나면 잡이 실패한다. 두 sidecar의 `requirements.lock`도 감사하고 `paddlepaddle==3.3.1`은 OSV로 본다. `make audit`(`scripts/dependency_audit.sh`)이 같은 검사를 로컬에서 돌린다(수용 목록·기한·pip-audit 버전이 같은지 계약 테스트가 본다) |
 | `frontend` | `node --test` 단위 테스트 |

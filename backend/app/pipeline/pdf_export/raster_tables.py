@@ -112,18 +112,22 @@ _FAINT_RULE_HALF_PX = 8
 # 괘선은 끊기지 않는다: 3px 평균이 어디서도 그 선 농도의 이 비율 아래로 꺼지지 않는다. 실측한
 # 최솟값은 괘선이 0.9(잡음 낀 가장 흐린 선은 0.5), 여러 행에 겹쳐 선 글자 세로획은 0.05다.
 _RULE_SOLID = 0.4
-# 흐린 괘선은 이만큼(행)씩 나눠 찾는다.
-_RULE_CHUNK_ROWS = 512
+# 쪽 전체를 여러 배열로 계산하는 단계는 이만큼(행)씩 나눠 메모리를 묶는다.
+_CHUNK_ROWS = 512
 # 기운 띠를 똑바른 사각형으로 나눠 덮을 때 한 장이 띠 밖으로 나가도 되는 높이. 글자가
 # 괘선에 이보다 가까우면 그 틈만큼으로 줄인다(하한까지) — 덮개는 괘선에 닿지 않는다.
 _TILT_STEP_PT = 0.4
 _TILT_MIN_STEP_PT = 0.15
+# 글자가 이보다 크면(픽셀 하나가 1pt인 스캔 쪽) 조각도 그 비율로 키운다 — 조각 수가 쪽의 크기가
+# 아니라 표의 셀 수를 따른다.
+_TILT_STEP_FONT_PT = 14.0
 # 이웃한 덮개 조각이 겹치는 폭 — 딱 맞대면 안티앨리어싱된 이음매로 원문이 비친다.
 _TILT_LAP_PT = 0.5
 # 괘선 상자에서 가장 짙은 행의 이 비율에 못 미치는 행은 선이 아니라 상자의 여백이다.
 _RULE_CORE = 0.3
-# 괘선에 닿은 디센더의 끝은 이만큼(px)까지 덮개 밖에 남아도 된다.
+# 괘선에 닿은 디센더의 끝은 이만큼(px, 큰 글자는 em 비율)까지 덮개 밖에 남아도 된다.
 _MAX_TICK_PX = 4
+_MAX_TICK_EM = 0.2
 # 덮개나 필드 밑에서 이만큼(px)까지의 잉크는 글자의 번진 가장자리다.
 _MAX_LOST_INK_PX = 3
 # 스캔에 인쇄된 입력란의 선: 이보다 얇고, 가로줄은 이보다 길며, 옆변은 필드 높이의 이 비율을 넘는다.
@@ -131,7 +135,7 @@ _FIELD_LINE_MAX_PT = 2.0
 _FIELD_LINE_MIN_PT = 12.0
 _FIELD_EDGE_SHARE = 0.8
 # 필드 밑의 이보다 작은 점은 점선이나 티끌이다.
-_SPECK_PT = 2.5
+_FIELD_SPECK_PT = 2.5
 
 
 @dataclass(frozen=True)
@@ -276,7 +280,7 @@ class _CellGlyphs:
         inside = np.zeros_like(ink)
         inside[rows[covered], cols[covered]] = True
         left = ink & ~lines
-        speck = _SPECK_PT * _ZOOM
+        speck = _FIELD_SPECK_PT * _ZOOM
         for y, x in zip(*np.nonzero(left & inside)):
             if not left[y, x]:
                 continue
@@ -727,16 +731,15 @@ def _tilted_rules(dark, gray, background: int, length: int):
     return _follow_rules(_long_runs(_grown(dark), length), dark, gray, background, length)
 
 
-def _straight_rules(dark, gray, background: int, length: int):
-    """바른 렌더에서 길이 `length`px 이상인 가로 괘선의 픽셀.
+def _straight_rules(rule, dark, gray, background: int, length: int):
+    """바른 렌더의 긴 잉크 런 `rule`에 길이 `length`px 이상인 흐린 가로 괘선을 더한 마스크.
 
-    짙은 괘선은 잉크의 긴 런 그대로다. 그 런이 없는 자리에는 흐린 괘선이 실제로 그려진 행만
-    더한다 — 넓게 잡으면 촘촘한 표의 글자 자리가 준다.
+    짙은 괘선은 그대로 두고, 흐린 괘선은 실제로 그려진 행만 더한다 — 넓게 잡으면 촘촘한 표의
+    글자 자리가 준다.
     """
-    rule = _long_runs(dark, length)
     out = rule.copy()
     near = _grown(_grown(rule))
-    found = _follow_rules(rule.copy(), dark, gray, background, length)
+    found = _follow_rules(rule, dark, gray, background, length)
     for x0, y0, x1, y1 in _rule_boxes(found, horizontal=True):
         if near[y0:y1, x0:x1].any(axis=0).all():
             continue
@@ -761,11 +764,12 @@ def _follow_rules(rule, dark, gray, background: int, length: int):
 
     height, reach = dark.shape[0], _FAINT_RULE_REACH_PX
     out = np.zeros_like(rule)
-    for top in range(0, height, _RULE_CHUNK_ROWS):
-        low, high = max(0, top - reach), min(height, top + _RULE_CHUNK_ROWS + reach)
-        rows = slice(top, min(height, top + _RULE_CHUNK_ROWS))
+    for top in range(0, height, _CHUNK_ROWS):
+        low, high = max(0, top - reach), min(height, top + _CHUNK_ROWS + reach)
+        rows = slice(top, min(height, top + _CHUNK_ROWS))
         part = _follow_rules_in(
-            rule[low:high], dark[low:high], gray[low:high], background, length,
+            *(np.ascontiguousarray(mask[low:high]) for mask in (rule, dark, gray)),
+            background, length,
         )
         out[rows] = part[top - low:top - low + rows.stop - rows.start]
     return out
@@ -848,6 +852,26 @@ def _drawn_rows(gray, background: int, y0: int, y1: int, x0: float, x1: float) -
     return y0 + int(drawn[0]), y0 + int(drawn[-1]) + 1
 
 
+def _rule_lengths(table) -> tuple[int, int]:
+    """px 표 상자에서 (가로, 세로) 선분이 괘선이려면 넘어야 할 길이(px)."""
+    x0, y0, x1, y1 = table
+    return (
+        max(int(round(_HRULE_MIN_PT * _ZOOM)), int(round((x1 - x0) * _HRULE_MIN_FRACTION))),
+        max(int(round(_VRULE_MIN_PT * _ZOOM)), int(round((y1 - y0) * _VRULE_MIN_FRACTION))),
+    )
+
+
+def _with_faint_rules(pixels: _TablePixels) -> _TablePixels:
+    """바른 표의 괘선에 잉크 문턱보다 옅은 것까지 더한다."""
+    dark, gray, background = pixels.dark, pixels.gray, pixels.background
+    h_length, v_length = _rule_lengths(pixels.table)
+    return replace(
+        pixels,
+        hrule=_straight_rules(pixels.hrule, dark, gray, background, h_length),
+        vrule=_straight_rules(pixels.vrule.T, dark.T, gray.T, background, v_length).T,
+    )
+
+
 def _table_pixels(page, shown, slope: float = 0.0) -> _TablePixels | None:
     """표 영역을 렌더해 잉크와 괘선을 가른다. `slope`가 있으면 그만큼 바로 세워 렌더한다."""
     import numpy as np
@@ -879,8 +903,13 @@ def _table_pixels(page, shown, slope: float = 0.0) -> _TablePixels | None:
     if slope:
         # 돌린 렌더의 네 귀퉁이에는 표 상자 밖(위 캡션·아래 본문)이 들어온다 — 뺀다.
         tilt = _Tilt(cos, sin, origin_x, origin_y, page.derotation_matrix)
-        xs, ys = tilt.shown(np.arange(width)[None, :] + 0.5, np.arange(height)[:, None] + 0.5)
-        inside = (xs >= clip.x0) & (xs < clip.x1) & (ys >= clip.y0) & (ys < clip.y1)
+        inside = np.empty((height, width), dtype=bool)
+        for top in range(0, height, _CHUNK_ROWS):
+            rows = np.arange(top, min(height, top + _CHUNK_ROWS))
+            xs, ys = tilt.shown(np.arange(width)[None, :] + 0.5, rows[:, None] + 0.5)
+            inside[rows] = (
+                (xs >= clip.x0) & (xs < clip.x1) & (ys >= clip.y0) & (ys < clip.y1)
+            )
         # 기운 표를 감싼 상자에서 표 자신의 폭·높이를 되찾는다.
         bounds = tilt.unwrap(shown)
     else:
@@ -909,17 +938,10 @@ def _table_pixels(page, shown, slope: float = 0.0) -> _TablePixels | None:
     # 2) 괘선을 떼어 낸다 — 글자 잉크의 투영을 흐리고, 덮개가 지워서는 안 되는 픽셀이다.
     #    바로 세운 렌더의 괘선은 픽셀 행 두셋에 번져 있다. 1px 키워 이어 붙이고, 키운
     #    채로 떼어 내야 가장자리의 옅은 픽셀이 글자로 남지 않는다.
-    h_length = max(
-        int(round(_HRULE_MIN_PT * _ZOOM)),
-        int(round((table_x1 - table_x0) * _HRULE_MIN_FRACTION)),
-    )
-    v_length = max(
-        int(round(_VRULE_MIN_PT * _ZOOM)),
-        int(round((table_y1 - table_y0) * _VRULE_MIN_FRACTION)),
-    )
+    h_length, v_length = _rule_lengths((table_x0, table_y0, table_x1, table_y1))
     if tilt is None:
-        hrule = _straight_rules(dark, gray, background, h_length)
-        vrule = _straight_rules(dark.T, gray.T, background, v_length).T
+        hrule = _long_runs(dark, h_length)
+        vrule = _long_runs(dark.T, v_length).T
     else:
         # OCR 상자가 기운 표의 모서리를 자르면 괘선과 글자가 상자 밖으로 이어진다. 괘선은 상자
         # 밖까지 따라가고, 맨 위와 맨 아래 괘선 사이는 상자 밖이어도 표다.
@@ -962,6 +984,8 @@ def _estimate_grid(page, table_rect, cells, rows: int, cols: int) -> RasterTable
         # 바로 세워도 괘선이 없으면 기울기의 근거가 없다(괘선 없는 표는 기운 채로도 풀린다).
         if upright is not None and (upright.hrule.any() or upright.vrule.any()):
             pixels = upright
+    if pixels.tilt is None:
+        pixels = _with_faint_rules(pixels)
     tilt = pixels.tilt
     dark, hrule, vrule = pixels.dark, pixels.hrule, pixels.vrule
     table_x0, table_y0, table_x1, table_y1 = pixels.table
@@ -1130,6 +1154,17 @@ def _estimate_grid(page, table_rect, cells, rows: int, cols: int) -> RasterTable
         else:
             aligns.append(0)
 
+    def baseline_px(y0: int, y1: int, x0: int, x1: int) -> int:
+        """줄 띠 [y0, y1)·열 [x0, x1)에서 투영이 짙은 마지막 픽셀 줄의 아랫변."""
+        counts = ink[y0:y1, x0:x1].sum(axis=1)
+        dense = np.flatnonzero(counts >= max(1, counts.max() * _BASELINE_DENSITY))
+        return y0 + int(dense[-1]) + 1 if len(dense) else y1
+
+    ascents = [
+        (baseline_px(y0, y1, 0, width) - y0) / _ZOOM for y0, y1 in bands
+    ]
+    font_pt = median(ascents) / _ASCENT_EM if ascents else None
+
     # 9) 조판 사각형과 덮개. 괘선은 셀 안쪽으로 들어온 것만 잘라 낸다.
     rule_gap = (_RULE_TEXT_GAP_PT if tilt is None else _TILT_RULE_TEXT_GAP_PT) * _ZOOM
     edge = _CELL_EDGE_PAD_PT * _ZOOM
@@ -1139,6 +1174,8 @@ def _estimate_grid(page, table_rect, cells, rows: int, cols: int) -> RasterTable
     cover_rects = []
     tilted_cells = []
     cut_cells = set()
+    enlarged = max(1.0, (font_pt or 0.0) / _TILT_STEP_FONT_PT)
+    tick = max(_MAX_TICK_PX, _MAX_TICK_EM * (font_pt or 0.0) * _ZOOM)
     for cell, box, align in zip(cells, boxes, aligns):
         x0, x1 = col_bounds[cell.col], col_bounds[cell.col + cell.colspan]
         y0, y1 = row_bounds[cell.row], row_bounds[cell.row + cell.rowspan]
@@ -1208,7 +1245,7 @@ def _estimate_grid(page, table_rect, cells, rows: int, cols: int) -> RasterTable
         # 기운 덮개 조각은 띠를 `step`만큼 넘으므로 괘선 앞에서 그만큼 먼저 멈춘다.
         step = 0.0
         if tilt is not None:
-            step = min([_TILT_STEP_PT * _ZOOM] + [
+            step = min([_TILT_STEP_PT * _ZOOM * enlarged] + [
                 max(gap, _TILT_MIN_STEP_PT * _ZOOM)
                 for rx0, ry0, rx1, ry1 in hrules
                 if rx1 > cover[0] and rx0 < cover[2]
@@ -1248,7 +1285,7 @@ def _estimate_grid(page, table_rect, cells, rows: int, cols: int) -> RasterTable
         if cover[2] <= cover[0] or cover[3] <= cover[1]:
             return None                      # 글자를 덮을 자리가 없으면 번역과 겹친다
         # 세로 괘선 너머의 잉크는 옆 칸의 것(입력란 테두리 등)이라 세지 않는다.
-        if max(cover[1] - box[1], box[3] - cover[3]) > _MAX_TICK_PX + step:
+        if max(cover[1] - box[1], box[3] - cover[3]) > tick + step:
             cut_cells.add(len(ink_rects))
         if tilt is None:
             ink_rects.append(to_rect(*cover))
@@ -1260,16 +1297,6 @@ def _estimate_grid(page, table_rect, cells, rows: int, cols: int) -> RasterTable
             ink_rects.append(bounds)
             cover_rects.append(strips)
 
-    def baseline_px(y0: int, y1: int, x0: int, x1: int) -> int:
-        """줄 띠 [y0, y1)·열 [x0, x1)에서 투영이 짙은 마지막 픽셀 줄의 아랫변."""
-        counts = ink[y0:y1, x0:x1].sum(axis=1)
-        dense = np.flatnonzero(counts >= max(1, counts.max() * _BASELINE_DENSITY))
-        return y0 + int(dense[-1]) + 1 if len(dense) else y1
-
-    ascents = [
-        (baseline_px(y0, y1, 0, width) - y0) / _ZOOM for y0, y1 in bands
-    ]
-    font_pt = median(ascents) / _ASCENT_EM if ascents else None
     baselines = []
     for box in boxes:
         # 셀 잉크가 시작하는 줄 띠에서 그 셀 글자의 baseline.

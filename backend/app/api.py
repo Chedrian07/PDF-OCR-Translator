@@ -686,8 +686,11 @@ def health(request: Request) -> dict:
         "qa_available": _qa_available(st),
         "llm_default_provider": st.settings.llm_provider,
         # .env에 있지만 이 앱이 읽지 않는 키의 짧은 안내(키 이름·오타 후보만, 값 없음) —
-        # 예: REASONING_EFFORT(번역은 TRANSLATE_REASONING). 없으면 빈 목록.
-        "config_warnings": list(getattr(st.settings, "config_warnings", ()) or ()),
+        # 예: REASONING_EFFORT(번역은 TRANSLATE_REASONING). 뒤에 엔진 안내(MLX → torch MPS
+        # 폴백 등)를 잇는다. 없으면 빈 목록.
+        "config_warnings": [
+            *(getattr(st.settings, "config_warnings", ()) or ()), *engine.config_warnings,
+        ],
     }
 
 

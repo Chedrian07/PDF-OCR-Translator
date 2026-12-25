@@ -68,6 +68,7 @@ from .geometry import (
     _rect_overlap_area,
     _subtract_rect,
 )
+from .layers import declare_hidden_layers, layer_hidden, settle_layers
 from .models import (
     _FlowCandidate,
     _Replacement,
@@ -4390,7 +4391,8 @@ _LINK_SCHEMES = ("http:", "https:", "mailto:", "tel:")
 
 
 def _open_as_shown(fitz, path: Path):
-    """대조면으로 쓸 문서를 연다 — 주석과 양식 값을 화면에 보이는 그대로 쪽 내용으로 굳힌다.
+    """대조면으로 쓸 문서를 연다 — 주석과 양식 값을 화면에 보이는 그대로 쪽 내용으로 굳히고,
+    레이어를 기본 상태로 맞춘다.
 
     show_pdf_page는 쪽 내용만 옮긴다. 고치는 것은 메모리의 사본이고 파일은 그대로다. 굳히지 못하는
     손상된 주석이 있으면 주석 없이라도 만든다."""
@@ -4408,6 +4410,7 @@ def _open_as_shown(fitz, path: Path):
         doc.close()
         doc = fitz.open(str(path))
         strip_active_content(fitz, doc)
+    _best_effort("레이어 상태를", None, settle_layers, fitz, doc)
     return doc
 
 
@@ -4426,11 +4429,11 @@ def _settle_annots(fitz, doc) -> None:
             annot = mu.pdf_array_get(annots, i)
             flags = mu.pdf_to_int(mu.pdf_dict_gets(annot, "F"))
             layer = mu.pdf_dict_gets(annot, "OC")
-            if flags & _UNSEEN_ANNOT_FLAGS or mu.pdf_is_ocg_hidden(
-                pdoc, mu.PdfResourceStack(), "View", layer,
-            ):
+            if flags & _UNSEEN_ANNOT_FLAGS or layer_hidden(mu, pdoc, layer):
                 mu.pdf_array_delete(annots, i)
-            elif redraw and mu.pdf_to_name(
+                continue
+            mu.pdf_dict_dels(annot, "OC")  # 보이는 것으로 정했다 — 굳힐 때 다시 따지지 않게 한다
+            if redraw and mu.pdf_to_name(
                 mu.pdf_dict_gets_inheritable(annot, "FT")
             ) in ("Tx", "Ch"):
                 mu.pdf_dict_dels(annot, "AP")
@@ -4518,7 +4521,7 @@ def _bookmarks(fitz, doc) -> list[list]:
 
 
 def _best_effort(what: str, default, build, *args):
-    """링크·책갈피는 부가 정보다 — 손상돼 읽지 못해도 대조 PDF는 만든다."""
+    """링크·책갈피·레이어 상태는 부가 정보다 — 손상돼 읽지 못해도 대조 PDF는 만든다."""
     try:
         return build(*args)
     except Exception as error:  # noqa: BLE001 — MuPDF 예외 타입이 다양함
@@ -4599,6 +4602,7 @@ def dual_pdf_local(source_pdf: Path, translated_pdf: Path, out: Path) -> Path:
                 width=1,
             )
 
+        _best_effort("레이어 상태를", None, declare_hidden_layers, fitz, dual)
         dual.save(str(tmp), garbage=3, deflate=True)
         if bookmarks or any(jumps):
             # 중복 제거(garbage=3)는 객체를 서로 견줘 수의 제곱으로 느려진다 — 링크·책갈피는

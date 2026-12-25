@@ -50,8 +50,9 @@ class _Piece:
 class FillRun:
     """차례로 그려 맞닿거나 겹친 사각형들.
 
-    `axis`는 띠가 쌓이는 방향(0 가로, 1 세로), None이면 안으로 줄어드는 사각형들이다. `parts`는
-    조각마다 뒤 조각에 덮이지 않고 보이는 자리다. `shades`는 색이 이어진 구간의 (처음, 끝) 번호.
+    `axis`는 띠가 쌓이는 방향(0 가로, 1 세로), None이면 안으로 줄어드는 사각형들(네 변이든 마주
+    보는 두 변이든)이다. `parts`는 조각마다 뒤 조각에 덮이지 않고 보이는 자리다. `shades`는 색이
+    이어진 구간의 (처음, 끝) 번호.
     """
 
     pieces: tuple
@@ -155,8 +156,12 @@ class Hatch:
         return False
 
 
-def fill_runs(drawings: list) -> list[FillRun]:
-    """차례로 그린 채움 사각형들에서 이어진 바탕이 될 수 있는 것들."""
+def fill_runs(drawings: list, clips: dict | None = None) -> list[FillRun]:
+    """차례로 그린 채움 사각형들에서 이어진 바탕이 될 수 있는 것들.
+
+    `clips`는 `{도형의 순번: 걸린 클립 사각형}` — 조각은 클립 안의 보이는 만큼이고, 클립의 모양을
+    모르는(None) 도형은 어디까지 보이는지 모르므로 뺀다.
+    """
     runs: list[FillRun] = []
     chain: list[_Piece] = []
     kind = None
@@ -167,20 +172,20 @@ def fill_runs(drawings: list) -> list[FillRun]:
             runs.append(run)
 
     for number, drawing in enumerate(drawings):
-        for piece in _fill_pieces(number, drawing):
+        for piece in _fill_pieces(number, drawing, clips or {}):
             step = _continues(chain[-1].rect, piece.rect) if chain else None
-            if step is not None and kind in (None, step):
-                kind = step
-            else:
+            if step is None or kind not in (None, step):
                 close()
-                chain, kind = [], None
+                # 앞의 큰 바탕에 이어진 첫 띠도 이 띠들의 조각이다.
+                chain = [] if step is None else chain[-1:]
+            kind = step
             chain.append(piece)
     close()
     return runs
 
 
-def _fill_pieces(number: int, drawing: dict):
-    """칠하기만 한 도형의 사각형들. 사각형이 아닌 조각이 섞였으면 없다."""
+def _fill_pieces(number: int, drawing: dict, clips: dict):
+    """칠하기만 한 도형에서 보이는 사각형들. 사각형이 아닌 조각이 섞였으면 없다."""
     fill, seqno, items = drawing.get("fill"), drawing.get("seqno"), drawing.get("items") or ()
     if fill is None or seqno is None or not items or drawing.get("rect") is None:
         return
@@ -188,6 +193,9 @@ def _fill_pieces(number: int, drawing: dict):
         return                    # 테두리가 보이는 상자는 저마다 상자다
     fitz = quiet_fitz()
     whole = fitz.Rect(drawing["rect"])
+    clip = clips.get(seqno, whole)
+    if clip is None:
+        return
     if all(item[0] == "re" for item in items):
         rects = [fitz.Rect(item[1]) for item in items]
     elif len(items) in (3, 4) and _is_drawn_box(items, whole):
@@ -195,7 +203,9 @@ def _fill_pieces(number: int, drawing: dict):
     else:
         return
     opacity = drawing.get("fill_opacity")
+    whole &= clip
     for rect in rects:
+        rect &= clip
         if not rect.is_empty:
             yield _Piece(
                 rect, tuple(fill), 1.0 if opacity is None else float(opacity), seqno, number, whole,
@@ -231,12 +241,16 @@ def _color_gap(first, second) -> float:
 
 def _continues(before, after) -> tuple[int | None, int] | None:
     """`after`가 `before`에 이어진 조각이면 (쌓이는 축, 방향), 안으로 줄어들었으면 (None, 1)."""
-    if all(
-        inset > 0.01 for inset in (
-            after.x0 - before.x0, after.y0 - before.y0, before.x1 - after.x1, before.y1 - after.y1,
-        )
-    ):
+    sides = (
+        (after.x0 - before.x0, before.x1 - after.x1), (after.y0 - before.y0, before.y1 - after.y1),
+    )
+    if min(*sides[0], *sides[1]) > 0.01:
         return None, 1
+    for insets, others in (sides, sides[::-1]):
+        # 가운데로 모이는 띠는 마주 보는 두 변이 고르게 줄어든다. 한 변의 반올림 오차만큼 줄어든
+        # 것은 끝을 맞춰 겹친 사각형이다.
+        if min(insets) > max(0.01, max(insets) / 4) and max(map(abs, others)) <= 0.01:
+            return None, 1
     for axis in (1, 0):
         across = 1 - axis
         if (

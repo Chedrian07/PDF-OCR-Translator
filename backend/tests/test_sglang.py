@@ -35,6 +35,20 @@ def test_v2_block_headers_across_every_stream_boundary():
         assert "<|ref|>image<|/ref|>" in sink.text
 
 
+@pytest.mark.parametrize("step", [1, 7, 4000])
+def test_unclosed_block_header_is_streamed_as_text(step):
+    """본문에 인쇄된 "<BLOCK>"은 머리글이 아니다 — 예전에는 ValueError로 정상 페이지가 실패했고
+    SGLang은 이를 연결 끊김으로 처리했다. 뒤따르는 진짜 머리글은 그대로 바뀐다."""
+    raw = "See the <BLOCK> tag. " + "word " * 300 + "\n<BLOCK>text[1,2,3,4]<FORK>next"
+    sink = Sink()
+    stream = BlockStream(sink)
+    for i in range(0, len(raw), step):
+        stream.on_text(raw[i : i + step])
+    stream.end()
+    assert sink.text == normalize_blocks(raw)
+    assert sink.text.endswith("<|det|>[1,2,3,4]<|/det|>next")
+
+
 def test_official_prompt_and_sampling(tmp_path):
     p = tmp_path / "p.png"
     Image.new("RGB", (2, 2)).save(p)

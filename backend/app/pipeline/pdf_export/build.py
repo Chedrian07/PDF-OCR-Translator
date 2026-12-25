@@ -2998,13 +2998,18 @@ def _normalize_repeated_scheme_links(page, source_rects: list[object]) -> None:
 
 
 def _hide_visible_link_borders(page) -> None:
-    """URI 동작은 보존하고 논문 본문 위의 유색 annotation 테두리만 숨긴다."""
+    """URI 동작은 보존하고 논문 본문 위의 유색 annotation 테두리만 숨긴다.
+
+    get_links()는 링크마다 쪽의 annotation 전체를 다시 읽어 링크 수의 제곱으로 느려진다
+    (쪽마다 5,000개인 4쪽에서 39초 → 2초)."""
     doc = page.parent
-    for link in page.get_links():
-        xref = link.get("xref")
-        if link.get("kind") != quiet_fitz().LINK_URI or not isinstance(xref, int) or xref <= 0:
-            continue
+    for xref, _gen in _page_annot_refs(quiet_fitz(), doc, page):
         try:
+            if (
+                doc.xref_get_key(xref, "Subtype") != ("name", "/Link")
+                or doc.xref_get_key(xref, "A/S") != ("name", "/URI")
+            ):
+                continue
             # PDF 기본 border width 1은 Semantic Scholar 링크처럼 본문 두 행을
             # 청록색 상자로 둘러싼다. Border와 우선순위가 높은 BS를 모두 0으로
             # 만들고 기존 appearance를 제거해도 URI와 클릭 영역은 그대로다.
@@ -4316,7 +4321,10 @@ def _build_translated_pdf(job_dir: Path, lang: str, *, fontfile: str, output_dir
                 stripped = strip_active_content(fitz, doc)
                 if stripped:
                     logger.info("번역 PDF에서 원본의 능동 콘텐츠 %d개를 뺐습니다(lang=%s)", stripped, lang)
-                doc.save(tmp, garbage=3, deflate=True)
+                # 같은 객체를 합치는 garbage=3은 쓰지 않는다 — 객체를 짝지어 견줘 링크 2만 개에서
+                # 14초가 걸리고, 이름이 같은 레이어를 하나로 합쳐 켜진 내용까지 숨겼다. 크기는
+                # 객체 스트림이 더 줄인다(견본 논문 802 → 720KB).
+                doc.save(tmp, garbage=2, deflate=True, use_objstms=1)
                 tmp.replace(result.path)
             except Exception as error:  # noqa: BLE001 — 디스크 만원·삭제된 잡 디렉터리 등
                 logger.warning("번역 PDF 저장 실패(lang=%s)", lang, exc_info=True)

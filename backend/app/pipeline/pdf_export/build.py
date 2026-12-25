@@ -587,6 +587,7 @@ def _page_visual_obstacles(
             number for run in runs for low, high in run.shades
             for number in (piece.drawing for piece in run.pieces[low:high + 1])
         }.union(*(hatch.drawings for hatch in hatched))
+        cut_away = frozenset().union(*(run.hidden for run in runs))
         for number, drawing in enumerate(drawings):
             # 표 rule 보정용 가로 선분도 같은 순회에서 뽑는다 — 표 블록 × 계획 패스마다
             # 페이지 벡터 목록 전체를 다시 파싱하지 않게.
@@ -594,7 +595,7 @@ def _page_visual_obstacles(
             if has_table:
                 rule_segments.extend(_drawing_rules(drawing))
             bbox = drawing.get("rect")
-            if bbox is None:
+            if bbox is None or number in cut_away:
                 continue
             drawing_rect = fitz.Rect(bbox)
             if number not in patterned and _is_inline_rule_shape(drawing, display):
@@ -891,8 +892,8 @@ def _outline_points(item) -> list:
 def _visible_fill_runs(page, drawings: list) -> list:
     """이어 칠한 띠들(surfaces)에서 클립 안에 남아 보이는 부분.
 
-    클립으로 잘라 낸 띠는 좌표만 카드 밖까지 이어질 뿐 종이에는 없다. 클립을 읽지 못하면 어디까지
-    보이는지 모르므로 묶지 않는다 — 띠는 예전처럼 장애물이다.
+    클립으로 잘라 낸 띠는 좌표만 카드 밖까지 이어질 뿐 종이에는 없다 — 바탕도 장애물도 아니다. 클립을
+    읽지 못하면 어디까지 보이는지 모르므로 묶지 않는다 — 띠는 예전처럼 장애물이다.
     """
     if not fill_runs(drawings):
         return []

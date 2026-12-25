@@ -259,7 +259,7 @@ def test_translated_pdf_drops_associated_files_and_their_bytes(tmp_path):
     assert _PAYLOAD[:25] not in _streams(dual)
 
 
-@pytest.mark.parametrize("key", ["F", "UF"])
+@pytest.mark.parametrize("key", ["F", "UF", "DOS", "Mac", "Unix"])
 @pytest.mark.parametrize("inline", [False, True], ids=["indirect", "inline"])
 def test_related_files_without_an_embedded_file_are_dropped(tmp_path, key, inline):
     """/EF 없이 /RF(관련 파일)만 단 파일 명세도 내용물을 쥐고 있다."""
@@ -292,12 +292,14 @@ def test_fonts_named_like_removed_keys_keep_their_text(tmp_path):
     for index, name in enumerate(("AA", "AF", "EF", "RF")):
         doc[0].insert_font(fontname=name, fontbuffer=font)
         doc[0].insert_text((60, 600 + 30 * index), f"Kept {name} line", fontname=name, fontsize=14)
-    # 트리거와 이름이 같은 키(/D — 점선 배열)를 든 그래픽 상태
+    # 트리거·관련 파일과 이름이 같은 키(/D — 점선 배열, /F)를 든 그래픽 상태
     kind, value = doc.xref_get_key(doc[0].xref, "Resources")
     owner, path = (int(value.split()[0]), "") if kind == "xref" else (doc[0].xref, "Resources/")
-    doc.xref_set_key(owner, f"{path}ExtGState", "<</AA <</Type/ExtGState/D[[3 2] 0]>>/RF <</Type/ExtGState/F[(x) 1]>>>>")
+    doc.xref_set_key(owner, f"{path}ExtGState", "<</AA <</Type/ExtGState/D[[3 2] 0]>>"
+                                                "/RF <</Type/ExtGState/D[[5 1] 0]/F[(x) 1]>>>>")
     stream = doc[0].get_contents()[-1]
-    doc.update_stream(stream, doc.xref_stream(stream) + b"\nq /AA gs 60 40 m 200 40 l S Q")
+    doc.update_stream(stream, doc.xref_stream(stream) + b"\nq /AA gs 60 40 m 200 40 l S Q"
+                      b"\nq /RF gs 60 30 m 200 30 l S Q")
     doc.saveIncr()
     doc.close()
 
@@ -310,6 +312,7 @@ def test_fonts_named_like_removed_keys_keep_their_text(tmp_path):
             for name in ("AA", "AF", "EF", "RF"):
                 assert text.count(f"Kept {name} line") == copies, (path.name, name)
             dashes = [drawing["dashes"] for drawing in doc[0].get_drawings()]
-            assert dashes.count("[ 3 2 ] 0") == copies, (path.name, dashes)
+            for dash in ("[ 3 2 ] 0", "[ 5 1 ] 0"):
+                assert dashes.count(dash) == copies, (path.name, dashes)
         finally:
             doc.close()

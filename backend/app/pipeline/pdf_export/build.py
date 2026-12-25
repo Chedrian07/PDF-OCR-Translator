@@ -4276,8 +4276,8 @@ def build_dual_pdf(source_pdf: Path, translated_pdf: Path, out: Path) -> Path:
     """원본·번역 PDF를 페이지별 좌우 대조 스프레드로 원자적으로 묶는다.
 
     각 출력 페이지는 왼쪽에 원본, 오른쪽에 같은 번호의 번역 페이지를 원래 크기로
-    배치한다. 주석·양식 값은 쪽 내용으로 굳히고 웹 링크·문서 안 이동·책갈피를 옮긴다(능동
-    콘텐츠는 뺀다). ``show_pdf_page``를 써서 래스터화하지 않으므로 텍스트 선택·벡터
+    배치한다. 주석·양식 값은 쪽 내용으로 굳히고 웹·메일·전화 링크와 문서 안 이동·책갈피를
+    옮긴다(능동 콘텐츠는 뺀다). ``show_pdf_page``를 써서 래스터화하지 않으므로 텍스트 선택·벡터
     그림·원본 해상도를 보존한다. 두 입력의 페이지 수가 다르면 잘못 짝지은 대조본을
     만들지 않고 명시적으로 실패한다. export 풀 워커에서 실행한다(위 '빌드 격리').
     """
@@ -4291,8 +4291,9 @@ def build_dual_pdf(source_pdf: Path, translated_pdf: Path, out: Path) -> Path:
 
 # 화면에 그리지 않는 주석 플래그 — Hidden(2)·NoView(32, 인쇄 전용)
 _UNSEEN_ANNOT_FLAGS = 2 | 32
-# 대조 PDF로 옮기지 않는 URI — 웹 주소가 아니라 스크립트를 돌리거나 다른 파일을 연다
-_LOCAL_URI_SCHEMES = ("javascript:", "vbscript:", "data:", "file:")
+# 대조 PDF로 옮기는 URI — 그 밖의 스킴은 스크립트를 돌리거나(javascript:) 공유 폴더의 파일
+# (smb:)이나 컴퓨터의 프로그램(ms-msdt:)을 열 수 있다
+_LINK_SCHEMES = ("http:", "https:", "mailto:", "tel:")
 
 
 def _open_as_shown(fitz, path: Path):
@@ -4344,7 +4345,7 @@ def _settle_annots(fitz, doc) -> None:
 
 
 def _jump_target(doc, uri: str | None, is_external: bool):
-    """링크·책갈피가 가는 곳 — 웹 주소(str)나 문서 안 (쪽 번호, x, y), 옮기지 않을 것이면 None.
+    """링크·책갈피가 가는 곳 — 웹·메일·전화 주소(str)나 문서 안 (쪽 번호, x, y), 옮기지 않을 것이면 None.
 
     좌표는 그 쪽의 화면 좌표다. 이름 붙은 목적지는 get_links()의 'to'가 PDF 좌표라 쓰지 않는다."""
     if not uri:
@@ -4353,7 +4354,7 @@ def _jump_target(doc, uri: str | None, is_external: bool):
         if uri.startswith("file://www."):
             return uri.removeprefix("file://")  # 스킴 없는 주소('www.…')에 MuPDF가 붙인 것
         scheme = re.sub(r"[\x00-\x20]", "", uri).lower()
-        return None if scheme.startswith(_LOCAL_URI_SCHEMES) else uri
+        return uri if scheme.startswith(_LINK_SCHEMES) else None
     index, x, y = doc.resolve_link(uri)
     if not 0 <= index < doc.page_count:
         return None
@@ -4450,6 +4451,7 @@ def dual_pdf_local(source_pdf: Path, translated_pdf: Path, out: Path) -> Path:
     fitz = quiet_fitz()
     source = translated = dual = None
     tmp = out.parent / f".{out.stem}.{uuid.uuid4().hex}.tmp"
+    placed = tmp.with_suffix(".placed.tmp")  # 링크·책갈피를 달기 전의 쪽들
     try:
         source = _open_as_shown(fitz, source_pdf)
         translated = _open_as_shown(fitz, translated_pdf)
@@ -4504,11 +4506,19 @@ def dual_pdf_local(source_pdf: Path, translated_pdf: Path, out: Path) -> Path:
                 width=1,
             )
 
-        for index, page_jumps in enumerate(jumps):
-            _write_jumps(fitz, dual, index, page_jumps, spreads)
-        if bookmarks:
-            _best_effort("책갈피를", 0, dual.set_toc, bookmarks, 0)
         dual.save(str(tmp), garbage=3, deflate=True)
+        if bookmarks or any(jumps):
+            # 중복 제거(garbage=3)는 객체를 서로 견줘 수의 제곱으로 느려진다 — 링크·책갈피는
+            # 쪽만 저장해 다시 연 뒤에 단다(양면 합쳐 링크 2만 개에서 30초 → 3초).
+            dual.close()
+            dual = None
+            tmp.replace(placed)
+            dual = fitz.open(str(placed), filetype="pdf")
+            for index, page_jumps in enumerate(jumps):
+                _write_jumps(fitz, dual, index, page_jumps, spreads)
+            if bookmarks:
+                _best_effort("책갈피를", 0, dual.set_toc, bookmarks, 0)
+            dual.save(str(tmp), garbage=1)
         tmp.replace(out)
         return out
     except PdfExportError:
@@ -4525,3 +4535,4 @@ def dual_pdf_local(source_pdf: Path, translated_pdf: Path, out: Path) -> Path:
         if source is not None:
             source.close()
         tmp.unlink(missing_ok=True)
+        placed.unlink(missing_ok=True)

@@ -66,7 +66,9 @@ class BlockStream:
         self.pending += text
         text = normalize_blocks(self.pending)
         marker = text.rfind("<BLOCK>")
-        if marker >= 0 and "<FORK>" not in text[marker:]:
+        # 1,024자 안에 닫히지 않으면 머리글이 아니다(본문에 인쇄된 "<BLOCK>" 등) — 그대로 흘린다.
+        # 라이브 표시용 필터라 생성을 실패시키지 않는다. 폭주는 반복 감지·페이지 상한이 막는다.
+        if marker >= 0 and "<FORK>" not in text[marker:] and len(text) - marker <= 1024:
             cut = marker
         else:
             cut = len(text)
@@ -76,8 +78,6 @@ class BlockStream:
         self.pending = text[cut:]
         if cut:
             self.sink.on_text(text[:cut])
-        if len(self.pending) > 1024:
-            raise ValueError("Malformed Unlimited-OCR-2 block header")
 
     def end(self):
         if self.pending:

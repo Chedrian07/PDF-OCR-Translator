@@ -7,7 +7,8 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from bisect import bisect_left, bisect_right
+from dataclasses import dataclass, replace
 
 from ..pdf import quiet_fitz
 
@@ -44,6 +45,13 @@ class _Piece:
     seqno: int
     drawing: int                  # get_drawings() 목록의 자리
     whole: object                 # 이 사각형이 속한 도형 전체의 상자
+    clip: object | None = None    # 걸린 클립 — 이 밖은 종이에 없다
+
+    def cut(self) -> _Piece:
+        """클립 안에 보이는 만큼만 남긴 조각. 보이지 않으면 `rect`가 비어 있다."""
+        if self.clip is None:
+            return self
+        return replace(self, rect=self.rect & self.clip, whole=self.whole & self.clip)
 
 
 @dataclass(frozen=True)
@@ -52,7 +60,7 @@ class FillRun:
 
     `axis`는 띠가 쌓이는 방향(0 가로, 1 세로), None이면 안으로 줄어드는 사각형들(네 변이든 마주
     보는 두 변이든)이다. `parts`는 조각마다 뒤 조각에 덮이지 않고 보이는 자리다. `shades`는 색이
-    이어진 구간의 (처음, 끝) 번호.
+    이어진 구간의 (처음, 끝) 번호. `hidden`은 클립 안에 보이는 데가 없는 도형들의 번호다.
     """
 
     pieces: tuple
@@ -60,6 +68,7 @@ class FillRun:
     parts: tuple
     rect: object
     shades: tuple
+    hidden: frozenset
 
     def _touched(self, spans) -> tuple[int, int] | None:
         """글자(`spans` — 글꼴 여백을 뺀 상자들)가 놓인 조각의 처음과 끝."""
@@ -159,7 +168,7 @@ class Hatch:
 def fill_runs(drawings: list, clips: dict | None = None) -> list[FillRun]:
     """차례로 그린 채움 사각형들에서 이어진 바탕이 될 수 있는 것들.
 
-    `clips`는 `{도형의 순번: 걸린 클립 사각형}` — 조각은 클립 안의 보이는 만큼이고, 클립의 모양을
+    `clips`는 `{도형의 순번: 걸린 클립 사각형}` — 바탕은 클립 안에 보이는 만큼이다. 클립의 모양을
     모르는(None) 도형은 어디까지 보이는지 모르므로 뺀다.
     """
     runs: list[FillRun] = []
@@ -173,7 +182,12 @@ def fill_runs(drawings: list, clips: dict | None = None) -> list[FillRun]:
 
     for number, drawing in enumerate(drawings):
         for piece in _fill_pieces(number, drawing, clips or {}):
-            step = _continues(chain[-1].rect, piece.rect) if chain else None
+            step = None
+            if chain:
+                before, after = chain[-1], piece
+                if before.clip != after.clip:
+                    before, after = before.cut(), after.cut()
+                step = _continues(before.rect, after.rect)
             if step is None or kind not in (None, step):
                 close()
                 # 앞의 큰 바탕에 이어진 첫 띠도 이 띠들의 조각이다.
@@ -185,7 +199,7 @@ def fill_runs(drawings: list, clips: dict | None = None) -> list[FillRun]:
 
 
 def _fill_pieces(number: int, drawing: dict, clips: dict):
-    """칠하기만 한 도형에서 보이는 사각형들. 사각형이 아닌 조각이 섞였으면 없다."""
+    """칠하기만 한 도형의 사각형들. 사각형이 아닌 조각이 섞였으면 없다."""
     fill, seqno, items = drawing.get("fill"), drawing.get("seqno"), drawing.get("items") or ()
     if fill is None or seqno is None or not items or drawing.get("rect") is None:
         return
@@ -193,8 +207,8 @@ def _fill_pieces(number: int, drawing: dict, clips: dict):
         return                    # 테두리가 보이는 상자는 저마다 상자다
     fitz = quiet_fitz()
     whole = fitz.Rect(drawing["rect"])
-    clip = clips.get(seqno, whole)
-    if clip is None:
+    clip = clips.get(seqno)
+    if clip is None and seqno in clips:
         return
     if all(item[0] == "re" for item in items):
         rects = [fitz.Rect(item[1]) for item in items]
@@ -203,12 +217,11 @@ def _fill_pieces(number: int, drawing: dict, clips: dict):
     else:
         return
     opacity = drawing.get("fill_opacity")
-    whole &= clip
     for rect in rects:
-        rect &= clip
         if not rect.is_empty:
             yield _Piece(
                 rect, tuple(fill), 1.0 if opacity is None else float(opacity), seqno, number, whole,
+                clip,
             )
 
 
@@ -278,12 +291,30 @@ def _fill_run(chain: list[_Piece], kind: tuple[int | None, int]) -> FillRun | No
                 part[axis + 2] = following.rect[axis]
             else:
                 part[axis] = following.rect[axis + 2]
+    # 단의 수는 잘려 나간 조각까지 센다 — 작은 카드에는 긴 그러데이션의 몇 단만 보인다.
+    shades, hidden = list(_shades(chain, axis is None)), frozenset()
+    if any(piece.clip is not None for piece in chain):
+        parts = [
+            part if piece.clip is None else part & piece.clip for piece, part in zip(chain, parts)
+        ]
+        shown = [index for index, part in enumerate(parts) if not part.is_empty]
+        if not shown:
+            return None
+        hidden = frozenset(piece.drawing for piece in chain if piece.whole == piece.rect)
+        chain, parts = [chain[index].cut() for index in shown], [parts[index] for index in shown]
+        hidden -= {piece.drawing for piece in chain}
+        shades = [
+            (bisect_left(shown, low), bisect_right(shown, high) - 1) for low, high in shades
+        ]
     whole = +parts[0]
     for part in parts[1:]:
         whole.include_rect(part)
     if min(whole.width, whole.height) < _MIN_SIDE_PT:
         return None               # 토막 내어 그린 괘선·밑줄
-    return FillRun(tuple(chain), axis, tuple(parts), whole, tuple(_shades(chain, axis is None)))
+    return FillRun(
+        tuple(chain), axis, tuple(parts), whole,
+        tuple(shade for shade in shades if shade[0] <= shade[1]), hidden,
+    )
 
 
 def _shades(chain: list[_Piece], nested: bool):

@@ -54,7 +54,7 @@ CER은 공백·구두점과 일부 LaTeX wrapper를 정규화한 진단 지표�
 - CPU: 호스트와 최종 Docker 이미지에서 새 명암 보정 대상 이미지로 실제 고정 모델 추론 `Hello OCR 2` 성공.
 - CUDA: 우회 없는 표준 Compose에서 실제 스캔 추론·레이아웃·KaTeX 표시 성공. 12쪽 문서 창 추론의 첫 출력 후 약29ms에 취소됐고, 작은 페이지 출력 제한을 오류로 감지했다. 그 뒤 정상 문서 출력은 취소 전 독립 요청과 바이트까지 일치했다.
 - MLX: Linux MLX CPU에서 torch와 SR-SWA 수치 패리티 통과, 실제 활성 파라미터 691개 strict 로딩 확인. 전처리의 CPU/MLX 픽셀 패리티도 통과했다.
-- Apple MLX/Metal GPU 실기기 검증은 사용자 측 항목이다.
+- Apple MLX/Metal GPU 실기기 검증은 사용자 측 항목이다. (2026-12-25에 M4 Max에서 MLX를 검증했다. 결과는 [운영 문서](UNLIMITED_OCR_2.md#mlx-설정과-측정)에 있다.)
 - 실모델 CI는 수동 입력 `run_real_ocr=true`와 준비된 `ocr-gpu` 전용 러너를 요구하도록 수정했다. 일반 CI는 모델 없이 실행된다. CI 계약 검사62개 및 삽입 스크립트 문법 검사가 통과했다.
 - Ruff, Compose 구성, 고정 lock 검사 통과. 시스템 드라이버·사용자 `.env`는 수정하지 않았다.
 

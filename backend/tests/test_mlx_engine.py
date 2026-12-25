@@ -4,8 +4,8 @@
   같고(EOS 문자열 → '\\n'), 이어 붙이면 생성 원문과 같다. 접두 메모 디코드는 바이트 수준
   디코더에서만 켜진다.
 - 산출물: 반환 마크다운 = result.md, 파일 이름·배치가 torch 규약(engine/base.py)과 같다.
-- 취소는 토큰 1개 안에 멈추고 부분 출력을 돌려준다. 반복·페이지 예산은 RepetitiveOutputError,
-  MAX_LENGTH 잘림은 OutputLimitError(runner의 페이지 단위 복구 대상) — multi는 잘린 출력을
+- 취소는 토큰 1개 안에 멈추고 부분 출력을 돌려준다. 반복은 RepetitiveOutputError, 페이지 토큰
+  상한은 PageOutputLimit, MAX_LENGTH 잘림은 OutputLimitError(runner의 페이지 단위 복구 대상) — multi는 잘린 출력을
   partial_output으로 실어 끝까지 생성된 앞 페이지를 살린다.
 - load()는 동시 호출에도 한 번만 돌고, 로드한 스레드와 다른 스레드에서 실행해도 결과가 같다.
 - create_app → 업로드 → done까지 이 엔진으로 돈다(잘림 → 앞 페이지 유지·페이지 단위 복구 포함).
@@ -13,7 +13,7 @@
 모델은 두 가지다: 토큰을 대본대로 내는 가짜 모델(내용·파일·취소 검사)과 작은 무작위 가중치
 MLX 모델(실제 비전·프리필·링 캐시 디코드 경로). 토크나이저는 이 파일에서 만드는 바이트 단위
 BPE다(id = 2 + 바이트, 실토크나이저와 같은 ByteLevel 디코더) — 다바이트 문자가 토큰 사이에서
-쪼개지는 경우가 매번 생긴다. mlx가 필요한 검사는 mlx가 없으면(Linux CI) 건너뛴다.
+쪼개지는 경우가 매번 생긴다. 페이지 경계 검사는 <PAGE>가 실제 id(128827)인 토크나이저를 쓴다. mlx가 필요한 검사는 mlx가 없으면(Linux CI) 건너뛴다.
 """
 
 from __future__ import annotations
@@ -33,6 +33,8 @@ from PIL import Image
 from app.config import Settings
 from app.engine import unlimited_mlx as um
 from app.engine.base import EngineError, OutputLimitError, RepetitiveOutputError
+from app.engine.page_budget import PAGE_TOKEN, PageOutputLimit
+from app.engine.postprocess import BlockStream
 from app.engine.repetition import SemanticRepetitionDetector
 from app.engine.unlimited_mlx import UnlimitedMLXEngine
 from app.vendor.unlimited_ocr_mlx import IMAGE_TOKEN_ID, STOP_STR, mlx_status
@@ -67,7 +69,7 @@ def _bytes_to_unicode() -> dict[int, str]:
     return dict(zip(bs, map(chr, cs)))
 
 
-def _byte_tokenizer(*, clean_up: bool = False):
+def _byte_tokenizer(*, clean_up: bool = False, page: bool = False):
     from tokenizers import Tokenizer, decoders, models, pre_tokenizers
     from transformers import PreTrainedTokenizerFast
 
@@ -75,9 +77,13 @@ def _byte_tokenizer(*, clean_up: bool = False):
     vocab = {BOS_TEXT: 0, STOP_STR: EOS}
     for b in range(256):
         vocab[b2u[b]] = 2 + b
+    if page:
+        vocab["<PAGE>"] = PAGE_TOKEN
     tk = Tokenizer(models.BPE(vocab=vocab, merges=[]))
     tk.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)
     tk.decoder = decoders.ByteLevel()
+    if page:
+        tk.add_special_tokens(["<PAGE>"])
     return PreTrainedTokenizerFast(
         tokenizer_object=tk, bos_token=BOS_TEXT, eos_token=STOP_STR,
         clean_up_tokenization_spaces=clean_up,
@@ -88,6 +94,14 @@ def _byte_tokenizer(*, clean_up: bool = False):
 def tok():
     t = _byte_tokenizer()
     assert t.eos_token_id == EOS and t.decode([EOS]) == STOP_STR
+    return t
+
+
+@pytest.fixture(scope="module")
+def page_tok():
+    """<PAGE>가 실제 특수 토큰인 토크나이저 — 페이지 수 가드(EOS 금지·상한)가 켜진다."""
+    t = _byte_tokenizer(page=True)
+    assert t.encode("<PAGE>a", add_special_tokens=False) == [PAGE_TOKEN, 2 + ord("a")]
     return t
 
 
@@ -223,7 +237,7 @@ def test_memo_is_used_only_for_char_additive_decoders(tok):
 
 
 class _RecDetector:
-    """감지기 호출 순서 기록 (feed 텍스트 → feed_tokens 개수)."""
+    """감지기가 받은 텍스트 기록."""
 
     detected = False
 
@@ -231,15 +245,11 @@ class _RecDetector:
         self.events: list[tuple] = []
 
     def feed(self, text, *, stream_end=False):
-        self.events.append(("text", text, stream_end))
-        return False
-
-    def feed_tokens(self, count):
-        self.events.append(("tokens", count))
+        self.events.append((text, stream_end))
         return False
 
 
-def test_sink_streamer_maps_eos_to_newline_and_feeds_text_before_tokens(tok):
+def test_sink_streamer_maps_eos_to_newline_and_feeds_the_detector(tok):
     ids = _enc("Hello world 한글\nnext line") + [EOS]
     sink, det = RecSink(), _RecDetector()
     streamer = um.make_sink_streamer(tok, sink, det, eos_text=STOP_STR)
@@ -248,13 +258,9 @@ def test_sink_streamer_maps_eos_to_newline_and_feeds_text_before_tokens(tok):
     streamer.end()
     assert sink.text == "Hello world 한글\nnext line\n"
     assert STOP_STR not in sink.text
-    # 토큰마다 정확히 1개씩, 디코드된 텍스트를 먼저 본 뒤에 센다 (torch _SinkStreamer와 같은 순서)
-    assert sum(e[1] for e in det.events if e[0] == "tokens") == len(ids)
-    for i, event in enumerate(det.events):
-        if event[0] == "text" and not event[2]:
-            assert det.events[i + 1][0] == "tokens"
+    assert "".join(text for text, _ in det.events) == sink.text
     # EOS 문자열은 디코드 시점엔 개행이 아니라 'line<EOS>' 꼬리가 end()에서 플러시된다
-    assert det.events[-1] == ("text", "line\n", True)
+    assert det.events[-1] == ("line\n", True)
 
 
 # ── 생성·설정 (mlx 불필요) ──────────────────────────────────────
@@ -332,13 +338,6 @@ def test_load_without_mlx_points_to_the_install_command(monkeypatch):
 
 # ── 대본 모델 (mlx 필요) ────────────────────────────────────────
 
-MULTI_MARK = _enc("Multi")
-
-
-def _contains(seq: list[int], sub: list[int]) -> bool:
-    n = len(sub)
-    return any(seq[i : i + n] == sub for i in range(len(seq) - n + 1))
-
 
 def page_text(i: int) -> str:
     """멀티 출력 1쪽 — 페이지마다 좌표·문구가 달라 35-그램 금지가 대본을 바꾸지 않는다."""
@@ -349,8 +348,8 @@ def page_text(i: int) -> str:
     )
 
 
-SINGLE_TEXT = (
-    "<|det|>image [150, 150, 550, 450]<|/det|>\n"
+SINGLE_TEXT = (  # v2는 single에서도 <PAGE>로 시작한다
+    "<PAGE><|det|>image [150, 150, 550, 450]<|/det|>\n"
     "<|det|>text [100, 480, 900, 620]<|/det|>Single page body recovered alone.\n"
 )
 
@@ -402,12 +401,16 @@ class _ScriptedLM:
 
 class ScriptedModel:
     """vendor generate 계약(make_cache·encode_images·get_input_embeddings·language_model)만
-    갖춘 가짜 모델. 프롬프트(멀티/단일, 페이지 수)를 보고 대본 토큰을 고른다."""
+    갖춘 가짜 모델. 입력(타일이 있으면 single, 페이지 수)을 보고 대본 토큰을 고른다 — v2는 두
+    모드의 프롬프트 문구가 같다."""
 
-    def __init__(self, multi=None, single=None) -> None:
+    def __init__(self, multi=None, single=None, encode=_enc) -> None:
         self.language_model = _ScriptedLM(self)
         self._multi = multi or (lambda pages: "".join(page_text(i) for i in range(pages)))
         self._single = single or (lambda: SINGLE_TEXT)
+        self._encode = encode
+        self._tiled = False
+        self.input_ids: list[int] = []
         self.script: list[int] = []
         self.prompts: list[tuple[str, int]] = []
         self.decode_calls = 0
@@ -418,19 +421,20 @@ class ScriptedModel:
     def encode_images(self, global_views, crops=None, spatial_crop=(1, 1)):
         import mlx.core as mx
 
+        self._tiled = crops is not None
         return mx.zeros((1, 4))
 
     def get_input_embeddings(self, input_ids, images_seq_mask, image_features):
         import mlx.core as mx
 
-        ids = [int(x) for x in input_ids]
-        if _contains(ids, MULTI_MARK):
+        self.input_ids = ids = [int(x) for x in input_ids]
+        if self._tiled:
+            pages, mode, text = 1, "single", self._single()
+        else:
             pages = ids.count(IMAGE_TOKEN_ID) // TOKENS_PER_PAGE
             mode, text = "multi", self._multi(pages)
-        else:
-            pages, mode, text = 1, "single", self._single()
         self.prompts.append((mode, pages))
-        self.script = (_enc(text) + [EOS]) if text is not None else []
+        self.script = (self._encode(text) + [EOS]) if text is not None else []
         self.decode_calls = 0
         return mx.zeros((1, len(ids), 4))
 
@@ -468,11 +472,16 @@ def test_run_multi_streams_what_it_generates_and_writes_torch_named_artifacts(
     md = eng.run_multi(_page_images(tmp_path), out, sink, threading.Event())
 
     raw = page_text(0) + page_text(1)
-    # 스트림 = 생성 원문 + EOS 자리의 '\n', 그리고 TextStreamer와 같은 단위
+    # 스트림 = 생성 원문 + EOS 자리의 '\n', 그리고 TextStreamer 조각을 BlockStream에 넣은 단위
     assert sink.text == raw + "\n"
     ids = _enc(raw) + [EOS]
-    ref = [t.replace(STOP_STR, "\n") for t, _ in _reference_calls(tok, ids) if t]
-    assert sink.parts == ref
+    ref = RecSink()
+    blocks = BlockStream(ref)
+    for text, _ in _reference_calls(tok, ids):
+        if text:
+            blocks.on_text(text.replace(STOP_STR, "\n"))
+    blocks.end()
+    assert sink.parts == ref.parts
     assert model.prompts == [("multi", 2)]
     gen = eng.last_generation
     assert gen.token_ids == ids and gen.finish_reason == "eos"
@@ -567,11 +576,11 @@ def test_output_limit_raises_output_limit_error_for_page_recovery(monkeypatch, t
 @needs_mlx
 def test_single_output_limit_carries_no_partial_output(monkeypatch, tmp_path, tok):
     """single은 한 쪽이라 살릴 앞 페이지가 없다 — partial_output 없이 페이지 복구로 간다."""
-    from app.engine.unlimited import SINGLE_PROMPT
+    from app.engine.unlimited import MULTI_PROMPT
     from app.vendor.unlimited_ocr_mlx import prepare_single
 
     image = _page_images(tmp_path, 1)[0]
-    prompt_len = prepare_single(tok, SINGLE_PROMPT, str(image), base_size=1024,
+    prompt_len = prepare_single(tok, MULTI_PROMPT, str(image), base_size=1024,
                                 image_size=640, crop_mode=True).prompt_length
     model = ScriptedModel(single=lambda: endless_text(marker=False))
     eng = _engine(monkeypatch, model, tok, max_length=prompt_len + 100)
@@ -617,16 +626,119 @@ def test_canceled_output_limit_returns_partial_instead_of_raising(monkeypatch, t
 
 
 @needs_mlx
-def test_page_budget_raises_repetitive_output_and_stops_generation(monkeypatch, tmp_path, tok):
-    model = ScriptedModel(single=lambda: endless_text(marker=False))  # single은 <PAGE>를 내지 않는다
-    eng = _engine(monkeypatch, model, tok, max_page_output_tokens=50)
-    with pytest.raises(RepetitiveOutputError) as info:
-        eng.run_single(_page_images(tmp_path, 1)[0], tmp_path / "out", RecSink(), threading.Event())
-    assert not isinstance(info.value, OutputLimitError)
+@pytest.mark.parametrize("single", [False, True])
+def test_prompt_token_ids_match_the_torch_engine(monkeypatch, tmp_path, page_tok, single):
+    """두 어댑터가 같은 페이지로 모델에 넣는 프롬프트 id가 같다 — v1 문구를 보내던 MLX single은
+    모델이 <PAGE>를 내지 않아 EOS가 막힌 채 상한까지 돌았다."""
+    pytest.importorskip("torch")
+    from app.engine.unlimited import UnlimitedEngine
+    from app.vendor.unlimited_ocr2 import UnlimitedOCRForCausalLM
+
+    class TorchModel:
+        infer = UnlimitedOCRForCausalLM.infer
+
+        def _uocr_generate(self, tokenizer, input_ids, *args, **kwargs):
+            self.input_ids = input_ids.tolist()
+            return {"text": "<PAGE>x", "token_ids": [PAGE_TOKEN, 3], "finish_reason": "stop"}
+
+    def run(engine, out):
+        images = _page_images(tmp_path, 1 if single else 2)
+        args = (tmp_path / out, RecSink(), threading.Event())
+        return engine.run_single(images[0], *args) if single else engine.run_multi(images, *args)
+
+    torch_engine = UnlimitedEngine(Settings(engine="unlimited2", device="cpu"))
+    torch_engine._model, torch_engine._tokenizer = TorchModel(), page_tok
+    run(torch_engine, "torch")
+    model = ScriptedModel(encode=lambda t: page_tok.encode(t, add_special_tokens=False))
+    run(_engine(monkeypatch, model, page_tok), "mlx")
+    assert model.input_ids == torch_engine._model.input_ids
+    assert model.input_ids.count(PAGE_TOKEN) == (1 if single else 2)
+
+
+@needs_mlx
+def test_page_token_cap_keeps_earlier_pages_and_drops_later_ones(monkeypatch, tmp_path, page_tok):
+    """2쪽이 페이지 토큰 상한에 닿으면 torch처럼 경계를 강제하고 2쪽까지의 출력을 싣는다."""
+    cap = len(_enc(page_text(0)))
+    model = ScriptedModel(
+        multi=lambda pages: page_text(0) + endless_text(),
+        encode=lambda t: page_tok.encode(t, add_special_tokens=False),
+    )
+    eng = _engine(monkeypatch, model, page_tok, max_page_output_tokens=cap)
+    out = tmp_path / "out"
+    with pytest.raises(PageOutputLimit) as info:
+        eng.run_multi(_page_images(tmp_path, 3), out, RecSink(), threading.Event())
     gen = eng.last_generation
-    assert gen.finish_reason == "stop"
-    assert len(gen.token_ids) == 51  # 예산을 넘긴 토큰에서 바로 멈춘다
-    assert model.decode_calls <= len(gen.token_ids)
+    assert info.value.page == 2 and gen.capped_pages == [2]
+    # 3쪽 경계를 강제한 토큰에서 멈춘다 — 버려질 3쪽은 생성하지 않는다
+    assert gen.token_ids.count(PAGE_TOKEN) == 3 and gen.token_ids[-1] == PAGE_TOKEN and gen.stopped
+    partial = info.value.partial_output
+    assert partial == (out / "result.md").read_text(encoding="utf-8")
+    assert partial.count("<PAGE>") == 2 and "Body 1 한글 中文 😀 text." in partial
+    pages = json.loads((out / "raw_pages.json").read_text(encoding="utf-8"))["pages"]
+    assert len(pages) == 2  # 상한에 닿은 뒤의 페이지는 산출물에도 남지 않는다
+
+
+@needs_mlx
+def test_page_token_cap_wins_over_max_length(monkeypatch, tmp_path, page_tok):
+    """상한에 닿자마자 MAX_LENGTH가 끝나 경계를 강제하지 못해도 그 페이지의 상한으로 알린다."""
+    from app.engine.unlimited import MULTI_PROMPT
+    from app.vendor.unlimited_ocr_mlx import prepare_multi
+
+    images, cap = _page_images(tmp_path), 50
+    prompt = prepare_multi(page_tok, MULTI_PROMPT, [str(p) for p in images], image_size=1024)
+    model = ScriptedModel(
+        multi=lambda pages: endless_text(), encode=lambda t: page_tok.encode(t, add_special_tokens=False),
+    )
+    eng = _engine(
+        monkeypatch, model, page_tok, max_page_output_tokens=cap, max_length=prompt.prompt_length + 1 + cap,
+    )
+    with pytest.raises(PageOutputLimit) as info:
+        eng.run_multi(images, tmp_path / "out", RecSink(), threading.Event())
+    assert info.value.page == 1 and eng.last_generation.hit_max_length
+    assert eng.last_generation.capped_pages == []
+
+
+@needs_mlx
+def test_disabled_page_token_limit_uses_the_engine_default(monkeypatch, tmp_path, page_tok):
+    """MAX_PAGE_OUTPUT_TOKENS<=0(None)도 무제한이 아니다 — torch·SGLang과 같은 20000."""
+    import app.vendor.unlimited_ocr_mlx as mlx_ocr
+
+    caps = []
+
+    def spy(*_args, **kwargs):
+        caps.append(kwargs["max_page_tokens"])
+        raise RuntimeError("stop here")
+
+    monkeypatch.setitem(mlx_ocr.__dict__, "infer", spy)
+    monkeypatch.setitem(mlx_ocr.__dict__, "infer_multi", spy)
+    eng = _engine(monkeypatch, ScriptedModel(), page_tok, max_page_output_tokens=None)
+    images = _page_images(tmp_path)
+    with pytest.raises(RuntimeError, match="stop here"):
+        eng.run_multi(images, tmp_path / "out", RecSink(), threading.Event())
+    with pytest.raises(RuntimeError, match="stop here"):
+        eng.run_single(images[0], tmp_path / "out", RecSink(), threading.Event())
+    assert caps == [20000, 20000]
+
+
+@needs_mlx
+def test_successful_run_clears_the_warmup_warning(monkeypatch, tmp_path, tok):
+    eng = _engine(monkeypatch, ScriptedModel(), tok)
+    eng.config_warnings = ("MLX 워밍업 실패(RuntimeError)",)
+    eng.run_multi(_page_images(tmp_path), tmp_path / "out", RecSink(), threading.Event())
+    assert eng.config_warnings == ()
+
+
+@needs_mlx
+def test_single_page_token_cap_carries_no_partial_output(monkeypatch, tmp_path, page_tok):
+    model = ScriptedModel(
+        single=endless_text, encode=lambda t: page_tok.encode(t, add_special_tokens=False),
+    )
+    eng = _engine(monkeypatch, model, page_tok, max_page_output_tokens=50)
+    with pytest.raises(PageOutputLimit, match="페이지 토큰 상한") as info:
+        eng.run_single(_page_images(tmp_path, 1)[0], tmp_path / "out", RecSink(), threading.Event())
+    gen = eng.last_generation
+    assert info.value.page == 1 and info.value.partial_output is None
+    assert gen.finish_reason == "eos" and len(gen.token_ids) == 52  # <PAGE> + 50 + EOS
 
 
 @needs_mlx
@@ -702,6 +814,22 @@ def test_load_is_idempotent_under_concurrent_callers(monkeypatch, tok):
     assert eng.loaded and eng._eos_text == STOP_STR
 
 
+def test_failed_warmup_keeps_the_model_and_leaves_a_health_warning(monkeypatch, tok):
+    import app.vendor.unlimited_ocr_mlx as mlx_ocr
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("metal op failed")
+
+    monkeypatch.setitem(mlx_ocr.__dict__, "warmup", boom)
+    monkeypatch.setattr(um, "mlx_unavailable_reason", lambda: None)
+    eng = UnlimitedMLXEngine(Settings(engine="unlimited2", device="mlx", preload_model=False))
+    monkeypatch.setattr(eng, "_load_weights", lambda: (object(), tok))
+    assert eng.config_warnings == ()
+    eng.load()
+    assert eng.loaded
+    assert len(eng.config_warnings) == 1 and "워밍업 실패(RuntimeError)" in eng.config_warnings[0]
+
+
 # ── 작은 무작위 가중치 MLX 모델 (실제 비전·디코더 경로) ─────────────────
 
 TINY_CONFIG = {
@@ -719,6 +847,9 @@ TINY_CONFIG = {
     "first_k_dense_replace": 1,
     "topk_method": "greedy",
     "use_mla": False,
+    "sparse_attention_config": json.loads(
+        (BACKEND / "tests/fixtures/unlimited2-config.json").read_text(encoding="utf-8")
+    )["sparse_attention_config"],
     "sliding_window_size": 8,
     "projector_config": {"projector_type": "linear", "input_dim": 256, "n_embed": 64},
     "vision_config": {
@@ -768,19 +899,19 @@ def _tiny_run(eng, image: Path, out: Path):
 
 
 @needs_mlx
-def test_tiny_model_streams_its_generated_tokens(monkeypatch, tmp_path, tiny_model, tok):
-    eng = _tiny_engine(monkeypatch, tiny_model, tok, max_length=1600)
+def test_tiny_model_streams_its_generated_tokens(monkeypatch, tmp_path, tiny_model, page_tok):
+    eng = _tiny_engine(monkeypatch, tiny_model, page_tok, max_length=1600)
     image = _page_images(tmp_path, 1, size=(1280, 640))[0]  # 2x1 타일 gundam 경로 포함
     ids, streamed = _tiny_run(eng, image, tmp_path / "a")
     assert ids and all(2 <= i < 258 for i in ids)
-    assert streamed == tok.decode(ids)  # EOS가 없으니 스트림 = 생성 원문 디코드
+    assert streamed == page_tok.decode(ids)  # EOS가 없으니 스트림 = 생성 원문 디코드
     assert eng.last_generation.prompt_length + len(ids) == 1600
 
 
 @needs_mlx
-def test_tiny_model_runs_identically_off_the_loading_thread(monkeypatch, tmp_path, tiny_model, tok):
+def test_tiny_model_runs_identically_off_the_loading_thread(monkeypatch, tmp_path, tiny_model, page_tok):
     """프리로드 스레드에서 load()하고 워커 스레드에서 실행해도(동시 실행 포함) 같은 결과."""
-    eng = _tiny_engine(monkeypatch, tiny_model, tok, max_length=1560)
+    eng = _tiny_engine(monkeypatch, tiny_model, page_tok, max_length=1560)
     image = _page_images(tmp_path, 1, size=(1280, 640))[0]
     loader = threading.Thread(target=eng.load)
     loader.start()
@@ -807,9 +938,9 @@ def test_tiny_model_runs_identically_off_the_loading_thread(monkeypatch, tmp_pat
 
 
 @needs_mlx
-def test_tiny_model_cancel_returns_promptly(monkeypatch, tmp_path, tiny_model, tok):
+def test_tiny_model_cancel_returns_promptly(monkeypatch, tmp_path, tiny_model, page_tok):
     eng = _tiny_engine(
-        monkeypatch, tiny_model, tok, max_length=20000,
+        monkeypatch, tiny_model, page_tok, max_length=20000,
         max_page_output_chars=None, max_page_output_tokens=None,
     )
     eng.load()
@@ -939,6 +1070,26 @@ def test_pipeline_keeps_the_completed_pages_of_a_truncated_chunk(mlx_app):
     assert job["warnings"] == []
     layout = json.loads((settings.jobs_dir / job["job_id"] / "layout.json").read_text(encoding="utf-8"))
     assert [p["page"] for p in layout] == [1, 2]
+
+
+@needs_mlx
+def test_pipeline_keeps_the_pages_before_a_page_that_hits_the_token_cap(mlx_app, monkeypatch, page_tok):
+    """2쪽이 페이지 토큰 상한에 닿아도 1쪽은 multi 결과를 지키고 2·3쪽만 다시 처리한다 — 예전에는
+    반복 감지로 청크 전체를 버리고 처음부터 페이지별로 돌렸다."""
+    from conftest import make_pdf_bytes
+
+    client, model, _settings = mlx_app(max_page_output_tokens=400, ocr_fidelity_threshold=0.0)
+    monkeypatch.setattr(UnlimitedMLXEngine, "_load_weights", lambda self: (model, page_tok))
+    model._encode = lambda t: page_tok.encode(t, add_special_tokens=False)
+    model._multi = lambda pages: page_text(0) + endless_text()
+    with client:
+        job = _upload_and_wait(client, make_pdf_bytes(pages=3))
+        md = client.get(f"/api/jobs/{job['job_id']}/markdown").text
+    assert job["status"] == "done", job
+    assert [m for m, _ in model.prompts] == ["multi", "single", "single"]
+    assert "Body 1 한글 中文 😀 text." in md and md.count("Single page body recovered alone.") == 2
+    assert "alpha" not in md and job["warnings"] == []
+    assert any("MAX_PAGE_OUTPUT_TOKENS 도달" in n and "앞 1쪽은 유지" in n for n in job["notices"]), job
 
 
 @needs_mlx

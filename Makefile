@@ -9,8 +9,10 @@
 	test-mlx-real coverage audit e2e e2e-mock verify-e2e \
 	docker-up docker-down docker-up-ollama docker-pull-model docker-down-ollama
 
-setup:            ## backend 의존성 설치 (torch CPU)
-	cd backend && uv sync --extra cpu
+# mlx extra는 darwin-arm64 마커라 다른 플랫폼에서는 아무것도 설치하지 않는다. 빼면 uv sync가
+# Apple Silicon에서 mlx를 지워 OCR이 훨씬 느린 torch MPS로 넘어간다.
+setup:            ## backend 의존성 설치 (torch CPU, Apple Silicon은 MLX 포함)
+	cd backend && uv sync --extra cpu --extra mlx
 
 # Apple Silicon: MLX 엔진(기본) + torch MPS(폴백) + C++ 모듈. uv sync는 고른 extra만 남기고
 # 나머지(다른 extra·uv pip로 넣은 native)를 지운다 — metal 단독 sync는 mlx와 native를,

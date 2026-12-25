@@ -138,6 +138,12 @@ _RULE_FADE = 0.1
 # 괘선에 닿은 디센더의 끝은 이만큼(px, 큰 글자는 em 비율)까지 덮개 밖에 남아도 된다.
 _MAX_TICK_PX = 4
 _MAX_TICK_EM = 0.2
+# 기운 괘선에 닿은 디센더의 획은 끝까지 더 덮는다 — 그 획은 같은 행의 다른 곳보다 바탕의 이 비율
+# 넘게 짙고, 덮개는 괘선 짙기의 이 비율까지만 가져간다.
+_TICK_DARK = 0.15
+_TICK_RULE_SHARE = 0.1
+# 그 덮개의 최소 변(px) — 더 작은 조각은 내보낼 때 버려진다(build의 _RASTER_ERASE_MIN_PIECE_PT).
+_TICK_MIN_PX = 4.0
 # 덮개나 필드 밑에서 이만큼(px)까지의 잉크는 글자의 번진 가장자리다.
 _MAX_LOST_INK_PX = 3
 # 스캔에 인쇄된 입력란의 선: 이보다 얇고, 가로줄은 이보다 길며, 옆변은 필드 높이의 이 비율을 넘는다.
@@ -1018,6 +1024,43 @@ def _drawn_rows(gray, background: int, y0: int, y1: int, x0: float, x1: float) -
     return y0 + int(drawn[0]), y0 + int(drawn[-1]) + 1
 
 
+def _tick_boxes(gray, background: int, hrules, box, cover) -> list[tuple]:
+    """셀 잉크 `box`가 아래 괘선에 닿았을 때, 덮개 `cover` 밑에 남는 디센더 끝마다 더 덮을 px 상자.
+
+    글자 끝은 괘선의 옅은 가장자리 행에 섞여 있다. 덮개를 단어 폭으로 그 행까지 내리면 괘선이
+    그만큼 가늘어지므로, 획이 있는 곳만 내린다. 글자 밑에서 끝나는 괘선은 그 자신이 획처럼 보이므로
+    건드리지 않는다.
+    """
+    import numpy as np
+
+    left, right = math.ceil(cover[0]), int(cover[2])
+    touched = [
+        (y0, y1) for x0, y0, x1, y1 in hrules
+        if x0 <= box[0] and x1 >= box[2] and y0 <= box[3] and y1 > cover[3]
+        and y0 + y1 > box[1] + box[3]
+    ]
+    if not touched or right <= left:
+        return []
+    y0, y1 = min(touched)
+    depth = np.maximum(background - np.median(gray[y0:y1, left:right], axis=1), 0.0)
+    bottom, budget = float(y0), float(depth.sum()) * _TICK_RULE_SHARE
+    for row in depth.tolist():
+        if row > budget:
+            bottom += budget / row
+            break
+        bottom, budget = bottom + 1.0, budget - row
+    if bottom <= cover[3]:
+        return []
+    rows = gray[int(cover[3]):math.ceil(bottom), left:right]
+    marks = rows < np.median(rows, axis=1, keepdims=True) - background * _TICK_DARK
+    out, top = [], min(cover[3] - 1.0, bottom - _TICK_MIN_PX)     # 위 덮개와 이어진다
+    for x0, x1 in _runs(marks.any(axis=0)):
+        half = min(max(x1 - x0 + 2, _TICK_MIN_PX), cover[2] - cover[0]) / 2
+        center = min(max(left + (x0 + x1) / 2, cover[0] + half), cover[2] - half)
+        out.append((center - half, top, center + half, bottom))
+    return out
+
+
 def _with_edge_rows(gray, background: int, y0: int, y1: int, x0: float, x1: float,
                     ink_top: int, ink_bottom: int) -> tuple[int, int]:
     """바른 괘선의 행 [y0, y1)을 셀 덮개가 비킬 범위로 — 글자(행 [ink_top, ink_bottom))가 닿지 않은
@@ -1550,6 +1593,8 @@ def _estimate_grid(
             for strip in strips[1:]:
                 bounds.include_rect(strip)
             ink_rects.append(bounds)
+            for tick_box in _tick_boxes(pixels.gray, pixels.background, hrules, box, cover):
+                strips += tilt.strips(tick_box, step)
             cover_rects.append(strips)
             strip_count += len(strips)
 

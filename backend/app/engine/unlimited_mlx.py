@@ -68,6 +68,11 @@ MLX_DTYPES = ("bfloat16", "float16", "float32")
 # 0 = 양자화 없음. 8 = vendor loader.SUPPORTED_QUANT_BITS — 4비트는 숫자 오인식(2504→2304) 실측.
 MLX_QUANT_BITS = (0, 8)
 
+# 생성하는 동안의 파이썬 스레드 전환 간격(초). 토큰마다 이 스레드가 다음 스텝을 띄우는데, 기본값 5 ms면
+# 다른 스레드(번역·API)가 바쁠 때 GIL을 기다리느라 토큰당 4.7 → 12.9 ms가 된다. 0.5 ms면 5.4 ms다(M4 Max
+# 실측, 한가할 때는 차이 없음).
+SWITCH_INTERVAL_S = 0.0005
+
 
 def mlx_unavailable_reason() -> str | None:
     """MLX 엔진을 쓸 수 없는 이유(사용자 노출 문구) — 쓸 수 있으면 None.
@@ -317,6 +322,8 @@ class UnlimitedMLXEngine(OCREngine):
             return cancel.is_set() or repetition.detected
 
         with self._run_lock:
+            interval = sys.getswitchinterval()
+            sys.setswitchinterval(SWITCH_INTERVAL_S)  # 프로세스 전체 설정이라 끝나면 되돌린다
             try:
                 try:
                     result = call(on_token, should_stop)
@@ -328,6 +335,7 @@ class UnlimitedMLXEngine(OCREngine):
                         raise RepetitiveOutputError(repetition.message) from exc
                     raise
             finally:
+                sys.setswitchinterval(interval)
                 self._release_device_cache()
 
         gen = result.generation

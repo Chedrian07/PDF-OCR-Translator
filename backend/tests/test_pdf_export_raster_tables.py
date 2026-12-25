@@ -536,11 +536,15 @@ def _dark(page, level: int = 120) -> np.ndarray:
     return _gray(page) < level
 
 
+PARAGRAPH = "Values are averaged over five runs with different seeds."
+PARAGRAPH_KO = "값은 서로 다른 시드로 다섯 번 실행한 평균이다."
+
+
 def _export_tilted(
     tmp_path, source, degrees: float, rotation: int = 0, ko=TILT_KO, rows=TILT_ROWS, box=TILT_BOX,
-    cut: bool = False, figure=None,
+    cut: bool = False, figure=None, paragraph=None,
 ):
-    """`figure`는 표와 함께 스캔된 그림 블록의 (기울기 전) 상자다."""
+    """`figure`는 표와 함께 스캔된 그림 블록의, `paragraph`는 번역되는 문단의 (기울기 전) 상자다."""
     job_dir = tmp_path / "job"
     job_dir.mkdir()
     if rotation:                                    # 화면은 그대로, /Rotate만 건 쪽
@@ -562,6 +566,11 @@ def _export_tilted(
         if figure is not None:
             blocks.append({
                 "type": "image", "bbox": bbox(_tilted_box(degrees, figure)), "content": "",
+            })
+        if paragraph is not None:
+            blocks.append({
+                "type": "text", "bbox": bbox(_tilted_box(degrees, paragraph)),
+                "content": PARAGRAPH if name == "layout.json" else PARAGRAPH_KO,
             })
         layout = [{"page": 1, "width": PAGE_W, "height": PAGE_H, "blocks": blocks}]
         (job_dir / name).write_text(json.dumps(layout, ensure_ascii=False), encoding="utf-8")
@@ -838,6 +847,63 @@ def test_cover_of_a_cell_has_the_paper_colour_not_that_of_its_rules(tmp_path, pi
     with fitz.open(result.path) as after:
         fills = [drawing["fill"] for drawing in after[0].get_drawings() if drawing["fill"]]
     assert len(fills) >= 18 and min(min(fill) for fill in fills) >= 0.97, sorted(fills)[:3]
+
+
+def test_cover_of_a_cell_on_noisy_paper_has_the_colour_of_that_paper(tmp_path):
+    """잡음 낀 종이는 색이 흩어져, 회색 괘선 한 줄의 고른 색이 종이의 어느 색보다 흔했다."""
+    ys = tuple(200.5 + 13 * index for index in range(7))
+    drawn = _draw_tilt_table(
+        0.4, rows=DENSE_ROWS, ys=ys, rule_gray=0.5, grid=True, fontsize=9,
+    )
+    job_dir, result = _export_tilted(
+        tmp_path, _scan_of(drawn, 0.04, 300, noisy=True), 0.04, ko=DENSE_KO, rows=DENSE_ROWS,
+        box=(TILT_XS[0], ys[0], TILT_XS[-1], ys[-1]),
+    )
+
+    assert result.table_cells_replaced == 18, result.report()
+    with fitz.open(job_dir / "source.pdf") as before, fitz.open(result.path) as after:
+        original = _gray(before[0])
+        covers = [item for item in after[0].get_drawings() if item["fill"]]
+    assert len(covers) >= 18
+    for cover in covers:
+        x0, y0, x1, y1 = (round(value * 2) for value in cover["rect"])
+        paper = np.percentile(original[y0:y1, x0:x1], 80)
+        assert cover["fill"][0] * 255 == pytest.approx(paper, abs=8), cover["rect"]
+
+
+@pytest.mark.parametrize(
+    ("degrees", "gap", "below", "translated", "rotation"),
+    [
+        (0.0, 0.5, True, True, 0),
+        (0.0, 0.5, False, False, 0),
+        (2.5, 4, True, True, 0),
+        (-2.5, 4, False, True, 0),
+        (3.0, 4, True, False, 90),
+    ],
+)
+def test_translated_paragraph_beside_a_table_leaves_its_rules(
+    tmp_path, degrees, gap, below, translated, rotation,
+):
+    """표 상자의 가장자리는 바깥 괘선이고, 기운 표에서는 괘선 끝이 상자의 귀퉁이에 놓인다 —
+    문단의 덮개가 그 가장자리까지 덮어 괘선을 지웠다. 번역하지 않는 표도 마찬가지다."""
+    top = TILT_YS[-1] + gap if below else TILT_YS[0] - gap - 11
+    area = (TILT_XS[0], top, TILT_XS[0] + fitz.get_text_length(PARAGRAPH, fontsize=10), top + 11)
+    drawn = _draw_tilt_table(1.0, grid=True)
+    drawn[0].insert_text((area[0], top + 8), PARAGRAPH, fontsize=10)
+    _job_dir, result = _export_tilted(
+        tmp_path, _scan_of(drawn, degrees, 200), degrees, rotation,
+        ko=TILT_KO if translated else TILT_ROWS, paragraph=area,
+    )
+
+    assert result.table_cells_replaced == (len(TILT_CHANGED) if translated else 0), result.report()
+    assert result.raster_blocks_erased == 1 + translated, result.report()
+    with _scan_of(_draw_tilt_table(1.0, grid=True, cells=()), degrees, 200) as doc:
+        rules = _dark(doc[0])
+    with fitz.open(result.path) as after:
+        lost = (rules & ~_dark(after[0], 180)).sum()
+        fills = {item["fill"] for item in after[0].get_drawings() if item["fill"]}
+    assert rules.sum() > 4000 and lost == 0, lost
+    assert len(fills) == 1, fills            # 토막마다 색이 달라지지 않는다
 
 
 def _draw_table_and_figure(figure, *, table=True):

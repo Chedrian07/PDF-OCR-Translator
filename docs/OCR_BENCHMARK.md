@@ -96,8 +96,9 @@ Paddle, 길고 밀집한 영문 문서는 Ovis가 유리하다는 앞의 결론�
 
 ## Apple Silicon 실측 — Unlimited-OCR (MLX · torch MPS)
 
-**재는 방법 (Unlimited-OCR-2)**: 아래 표는 v1 모델의 기록이다. 지금 엔진은
-`scripts/benchmark_mlx.py`로 잰다 — `sample/2504.19874v1.pdf` 1–8쪽을 앱과 같은 렌더·엔진 경로로
+**재는 방법 (Unlimited-OCR-2)**: 아래 표는 v1 모델의 기록이다. 지금 모델의 측정값은
+[운영 문서](UNLIMITED_OCR_2.md#mlx-설정과-측정)에 있다. 다시 잴 때는
+`scripts/benchmark_mlx.py`를 쓴다 — `sample/2504.19874v1.pdf` 1–8쪽을 앱과 같은 렌더·엔진 경로로
 3회 돌려 TTFT, ms/token(중앙값·천 토큰별), s/쪽, MLX 피크·버퍼 풀, 프로세스 footprint, 쪽별 텍스트
 레이어 잔존율을 낸다. 디코더나 mlx 버전을 바꾸기 전에 `--json before.json`, 바꾼 뒤에
 `--json after.json --compare before.json`으로 돌린다. CPU 스레드 하나가 토큰마다 다음

@@ -259,19 +259,43 @@ def test_translated_pdf_drops_associated_files_and_their_bytes(tmp_path):
     assert _PAYLOAD[:25] not in _streams(dual)
 
 
+@pytest.mark.parametrize("key", ["F", "UF"])
+@pytest.mark.parametrize("inline", [False, True], ids=["indirect", "inline"])
+def test_related_files_without_an_embedded_file_are_dropped(tmp_path, key, inline):
+    """/EF 없이 /RF(관련 파일)만 단 파일 명세도 내용물을 쥐고 있다."""
+    job_dir = _unit_job(tmp_path)
+    src = job_dir / "source.pdf"
+    with fitz.open(src) as doc:
+        stream, spec = doc.get_new_xref(), doc.get_new_xref()
+        doc.update_object(stream, "<</Type/EmbeddedFile>>")
+        doc.update_stream(stream, _PAYLOAD)
+        body = f"<</Type/Filespec/F(kept.txt)/RF<</{key}[(part.bin) {stream} 0 R]>>>>"
+        doc.update_object(spec, body)
+        # /AF·첨부 주석이 아닌 곳 — 명세 자체는 남는다
+        doc.xref_set_key(doc[0].xref, "PieceInfo",
+                         f"<</App <</Private {body if inline else f'{spec} 0 R'}>>>>")
+        doc.saveIncr()
+    assert _PAYLOAD in _streams(src)
+
+    result = build_translated_pdf(job_dir, "ko")
+    assert _PAYLOAD[:25] not in _streams(result.path)
+    exported = _all_objects(result.path)
+    assert "kept.txt" in exported and "part.bin" not in exported
+
+
 def test_fonts_named_like_removed_keys_keep_their_text(tmp_path):
-    """리소스 이름은 만드는 쪽이 정한다 — /AA·/AF·/EF라는 글꼴을 동작·첨부로 보고 지우지 않는다."""
+    """리소스 이름은 만드는 쪽이 정한다 — /AA·/AF·/EF·/RF라는 글꼴을 동작·첨부로 보고 지우지 않는다."""
     job_dir = _unit_job(tmp_path)
     src = job_dir / "source.pdf"
     doc = fitz.open(src)
     font = fitz.Font("helv").buffer
-    for index, name in enumerate(("AA", "AF", "EF")):
+    for index, name in enumerate(("AA", "AF", "EF", "RF")):
         doc[0].insert_font(fontname=name, fontbuffer=font)
         doc[0].insert_text((60, 600 + 30 * index), f"Kept {name} line", fontname=name, fontsize=14)
     # 트리거와 이름이 같은 키(/D — 점선 배열)를 든 그래픽 상태
     kind, value = doc.xref_get_key(doc[0].xref, "Resources")
     owner, path = (int(value.split()[0]), "") if kind == "xref" else (doc[0].xref, "Resources/")
-    doc.xref_set_key(owner, f"{path}ExtGState", "<</AA <</Type/ExtGState/D[[3 2] 0]>>>>")
+    doc.xref_set_key(owner, f"{path}ExtGState", "<</AA <</Type/ExtGState/D[[3 2] 0]>>/RF <</Type/ExtGState/F[(x) 1]>>>>")
     stream = doc[0].get_contents()[-1]
     doc.update_stream(stream, doc.xref_stream(stream) + b"\nq /AA gs 60 40 m 200 40 l S Q")
     doc.saveIncr()
@@ -283,7 +307,7 @@ def test_fonts_named_like_removed_keys_keep_their_text(tmp_path):
         doc = fitz.open(path)
         try:
             text = doc[0].get_text().replace("\xa0", " ")
-            for name in ("AA", "AF", "EF"):
+            for name in ("AA", "AF", "EF", "RF"):
                 assert text.count(f"Kept {name} line") == copies, (path.name, name)
             dashes = [drawing["dashes"] for drawing in doc[0].get_drawings()]
             assert dashes.count("[ 3 2 ] 0") == copies, (path.name, dashes)

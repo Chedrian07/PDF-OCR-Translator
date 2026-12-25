@@ -116,6 +116,11 @@ SwitchGLU 소배치 가속·오프로드 경로.
 
 ## 로컬 패치 목록
 
+측정값은 v1 모델의 기록이다. v2에서는 다음이 달라졌다. M2의 링 캐시는 없어졌고, M3의
+no-repeat-ngram은 호스트에서 생성 토큰만 보며 쪽마다 새로 시작한다. M4의 후처리는
+`app/engine/postprocess.py`로 옮겨 torch와 함께 쓰고 v2의 `<BLOCK>` 출력도 읽는다. M5는 `dash_router`도
+양자화하지 않고, M6(MoE 게이트 fp32)은 v2 torch 레퍼런스를 따라 적용한다.
+
 | # | 내용 | 이유 | 측정 |
 |---|---|---|---|
 | M1 | (`vision.py`) CLIP MLP 활성함수 `nn.GELU` → `quick_gelu`(`x*sigmoid(1.702x)`), 층 LayerNorm eps 1e-6 → 1e-5 | torch `deepencoder.py` NoTPFeedForward·`layernorm_epsilon=1e-5`와 다름(MLX-02). 미수정 시 CLIP 출력 상대오차 0.309, 1쪽 det 블록 19 → 11 | 실가중치 fp32 1쪽(teacher-forced 74토큰): SAM 4.1e-5, CLIP 3.9e-5, projector 3.2e-5, 로짓 4.08e-6(KL 1.8e-6, top-4 동일) |

@@ -267,6 +267,7 @@ class _CellGlyphs:
         있는가."""
         import numpy as np
 
+        zoom = self.frame.zoom
         shown = field_rect * page.rotation_matrix
         shown.normalize()
         ink, rows, cols, (xs, ys) = self._pixels(index)
@@ -276,9 +277,9 @@ class _CellGlyphs:
             return False
 
         # 입력란의 선: 어디에 있든 긴 가로줄과, 필드 높이만큼 이어진 필드 옆변의 세로줄.
-        thick = int(_FIELD_LINE_MAX_PT * _ZOOM) + 1
-        across = max(1, int(min(_FIELD_LINE_MIN_PT, shown.width * _FIELD_EDGE_SHARE) * _ZOOM))
-        down = max(1, int(shown.height * _FIELD_EDGE_SHARE * _ZOOM))
+        thick = int(_FIELD_LINE_MAX_PT * zoom) + 1
+        across = max(1, int(min(_FIELD_LINE_MIN_PT, shown.width * _FIELD_EDGE_SHARE) * zoom))
+        down = max(1, int(shown.height * _FIELD_EDGE_SHARE * zoom))
         level = _long_runs(_grown(ink), across) & ~_long_runs(ink.T, thick).T
         upright = _long_runs(_grown(ink.T), down).T & ~_long_runs(ink, thick)
         side = np.zeros_like(ink)
@@ -290,7 +291,7 @@ class _CellGlyphs:
         inside = np.zeros_like(ink)
         inside[rows[covered], cols[covered]] = True
         left = ink & ~lines
-        speck = _FIELD_SPECK_PT * _ZOOM
+        speck = _FIELD_SPECK_PT * zoom
         for y, x in zip(*np.nonzero(left & inside)):
             if not left[y, x]:
                 continue
@@ -329,14 +330,14 @@ def _take_blob(mask, y: int, x: int):
 
 @dataclass(frozen=True)
 class _Tilt:
-    """기운 표를 바로 세운 분석 픽셀 좌표와 페이지 좌표 사이의 변환."""
+    """바로 세운 분석 픽셀 좌표와 페이지 좌표 사이의 변환."""
 
     cos: float
     sin: float
     origin_x: int
     origin_y: int
     to_page: object                     # page.derotation_matrix
-    zoom: float = _ZOOM                 # 바로 세운 px / 표시 공간 pt
+    zoom: float                         # 바로 세운 px / 표시 공간 pt
 
     def shown(self, x: float, y: float) -> tuple[float, float]:
         """바로 세운 px → 표시 공간 pt."""
@@ -453,9 +454,12 @@ class _TablePixels:
     vrule: object
     # 픽셀 좌표의 표 상자 (x0, y0, x1, y1)
     table: tuple[int, int, int, int]
-    origin_x: int
-    origin_y: int
-    tilt: _Tilt | None = None
+    # 픽셀 → 페이지. 바른 표는 기울기가 0이다.
+    frame: _Tilt
+
+    @property
+    def tilt(self) -> _Tilt | None:
+        return self.frame if self.frame.sin else None
 
 
 def raster_table_grid(
@@ -477,6 +481,61 @@ def raster_table_grid(
     if cache is not None and key is not None:
         cache[cache_key] = grid
     return grid
+
+
+@dataclass(frozen=True)
+class RasterRules:
+    """래스터 표의 괘선 — 셀 격자를 확정하지 못했거나 번역하지 않는 표에도 있다."""
+
+    # 괘선마다 px 상자 (x0, y0, x1, y1)
+    boxes: tuple
+    # 분석 px → 페이지
+    frame: "_Tilt"
+
+    def clear_of(self, piece, gap: float) -> list:
+        """똑바른 덮개 `piece`에서 괘선과 그 둘레 `gap`pt를 뺀 조각들.
+
+        기운 괘선은 똑바른 상자 하나로 빼면 옆 글자까지 남으므로, 괘선이 `_TILT_STEP_PT`만큼만
+        어긋나는 폭의 세로 토막으로 나눠 토막마다 뺀다.
+        """
+        frame, pad = self.frame, gap * self.frame.zoom
+        boxes = [
+            box for x0, y0, x1, y1 in self.boxes
+            if frame.overlap(piece, box := (x0 - pad, y0 - pad, x1 + pad, y1 + pad)) is not None
+        ]
+        if not boxes:
+            return [piece]
+        shown = piece * ~frame.to_page
+        shown.normalize()
+        count = max(1, math.ceil(shown.width * abs(frame.sin) / _TILT_STEP_PT))
+        width = shown.width / count
+        out = []
+        for index in range(count):
+            parts = [frame._page_rect(
+                shown.x0 + index * width, shown.y0, shown.x0 + (index + 1) * width, shown.y1,
+            )]
+            for box in boxes:
+                parts = [
+                    rest for part in parts
+                    for hole in [frame.overlap(part, box)]
+                    for rest in ([part] if hole is None else _subtract_rect(part, hole))
+                ]
+            out.extend(parts)
+        return out
+
+
+def raster_table_rules(page, table_rect) -> RasterRules | None:
+    """래스터 표의 괘선. 없거나 분석하지 못하면 None."""
+    shown = table_rect * page.rotation_matrix
+    shown.normalize()
+    try:
+        pixels = _ruled_pixels(page, shown)
+    except Exception:  # noqa: BLE001 — 괘선을 모르면 없는 것과 같다
+        return None
+    if pixels is None:
+        return None
+    boxes = _rule_boxes(pixels.hrule, horizontal=True) + _rule_boxes(pixels.vrule, horizontal=False)
+    return RasterRules(tuple(boxes), pixels.frame) if boxes else None
 
 
 def plan_tilted_cell(
@@ -927,6 +986,23 @@ def _tilted_zoom(page, shown) -> float:
     return zoom if _MIN_TILTED_ZOOM <= zoom < _ZOOM else _ZOOM
 
 
+def _ruled_pixels(page, shown) -> _TablePixels | None:
+    """표 영역의 잉크와, 기울었으면 바로 세워 가른 괘선."""
+    pixels = _table_pixels(page, shown)
+    if pixels is None:
+        return None
+    left, top, right, bottom = pixels.table
+    slope = _rule_slope(pixels.shade[top:bottom, left:right])
+    if slope:
+        upright = _table_pixels(page, shown, slope)
+        # 바로 세워도 괘선이 없으면 기울기의 근거가 없다(괘선 없는 표는 기운 채로도 풀린다).
+        if upright is not None and (upright.hrule.any() or upright.vrule.any()):
+            pixels = upright
+    if pixels.tilt is None:
+        pixels = _with_faint_rules(pixels)
+    return pixels
+
+
 def _table_pixels(page, shown, slope: float = 0.0) -> _TablePixels | None:
     """표 영역을 렌더해 잉크와 괘선을 가른다. `slope`가 있으면 그만큼 바로 세워 렌더한다."""
     import numpy as np
@@ -954,11 +1030,11 @@ def _table_pixels(page, shown, slope: float = 0.0) -> _TablePixels | None:
         height, pixmap.stride,
     )[:, :width]
     origin_x, origin_y = pixmap.x, pixmap.y
-    tilt = None
+    frame = _Tilt(cos, sin, origin_x, origin_y, page.derotation_matrix, zoom)
+    tilt = frame if slope else None
     inside = None
     if slope:
         # 돌린 렌더의 네 귀퉁이에는 표 상자 밖(위 캡션·아래 본문)이 들어온다 — 뺀다.
-        tilt = _Tilt(cos, sin, origin_x, origin_y, page.derotation_matrix, zoom)
         inside = np.empty((height, width), dtype=bool)
         for top in range(0, height, _CHUNK_ROWS):
             rows = np.arange(top, min(height, top + _CHUNK_ROWS))
@@ -1016,8 +1092,7 @@ def _table_pixels(page, shown, slope: float = 0.0) -> _TablePixels | None:
         dark &= inside
         shade[~inside] = 0
     return _TablePixels(
-        gray, background, dark, shade, hrule, vrule, (table_x0, table_y0, table_x1, table_y1),
-        origin_x, origin_y, tilt,
+        gray, background, dark, shade, hrule, vrule, (table_x0, table_y0, table_x1, table_y1), frame,
     )
 
 
@@ -1030,30 +1105,20 @@ def _estimate_grid(page, table_rect, cells, rows: int, cols: int) -> RasterTable
     # 분석은 표시 공간에서 한다 — 회전 페이지에서도 HTML의 행·열이 화면의 가로·세로다.
     shown = table_rect * page.rotation_matrix
     shown.normalize()
-    pixels = _table_pixels(page, shown)
+    pixels = _ruled_pixels(page, shown)
     if pixels is None:
         return None
-    left, top, right, bottom = pixels.table
-    slope = _rule_slope(pixels.shade[top:bottom, left:right])
-    if slope:
-        upright = _table_pixels(page, shown, slope)
-        # 바로 세워도 괘선이 없으면 기울기의 근거가 없다(괘선 없는 표는 기운 채로도 풀린다).
-        if upright is not None and (upright.hrule.any() or upright.vrule.any()):
-            pixels = upright
-    if pixels.tilt is None:
-        pixels = _with_faint_rules(pixels)
-    tilt = pixels.tilt
+    tilt, frame = pixels.tilt, pixels.frame
     dark, hrule, vrule = pixels.dark, pixels.hrule, pixels.vrule
     table_x0, table_y0, table_x1, table_y1 = pixels.table
-    origin_x, origin_y = pixels.origin_x, pixels.origin_y
-    zoom = _ZOOM if tilt is None else tilt.zoom
+    origin_x, origin_y, zoom = frame.origin_x, frame.origin_y, frame.zoom
     height, width = dark.shape
 
     def to_rect(x0: float, y0: float, x1: float, y1: float):
         """px 상자 → 비회전 PDF 좌표 Rect."""
         rect = fitz.Rect(
-            (origin_x + x0) / _ZOOM, (origin_y + y0) / _ZOOM,
-            (origin_x + x1) / _ZOOM, (origin_y + y1) / _ZOOM,
+            (origin_x + x0) / zoom, (origin_y + y0) / zoom,
+            (origin_x + x1) / zoom, (origin_y + y1) / zoom,
         )
         rect = rect * page.derotation_matrix
         rect.normalize()
@@ -1388,7 +1453,7 @@ def _estimate_grid(page, table_rect, cells, rows: int, cols: int) -> RasterTable
             )
             for cell in cells
         ),
-        tilt or _Tilt(1.0, 0.0, origin_x, origin_y, page.derotation_matrix),
+        frame,
     )
     if tilt is None:
         rules = tuple(to_rect(*box) for box in hrules + vrules)

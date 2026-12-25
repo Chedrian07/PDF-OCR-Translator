@@ -1,8 +1,8 @@
 """대조(나란히 보기) PDF의 두 면은 저마다의 문서를 화면에서 본 그대로다.
 
 show_pdf_page는 쪽 내용만 옮긴다 — 주석·양식 값·링크·책갈피는 따로 옮기지 않으면 사라져,
-메모와 입력값이 든 문서의 '원문' 면이 빈 양식으로 보였다. 옮기는 링크는 웹 주소와 문서 안
-이동뿐이다(위험한 동작은 test_pdf_export_active_content.py).
+메모와 입력값이 든 문서의 '원문' 면이 빈 양식으로 보였다. 옮기는 링크는 웹·메일·전화 주소와
+문서 안 이동뿐이다(위험한 동작은 test_pdf_export_active_content.py).
 """
 
 from __future__ import annotations
@@ -146,6 +146,18 @@ def test_links_of_both_halves_lead_to_the_same_half(tmp_path):
     assert _links(out) == half(0, 0) + half(400, 300)
 
 
+def test_mail_and_phone_links_are_kept(tmp_path):
+    source = tmp_path / "source.pdf"
+    extra = ["/Rect[60 500 160 520]/A<</S/URI/URI(mailto:author@example.org)>>",
+             "/Rect[60 470 160 490]/A<</S/URI/URI(TEL:+82-2-000-0000)>>",
+             "/Rect[60 440 160 460]/A<</S/URI/URI(http://plain.example/)>>"]
+    _link_pages(source, width=400, extra=extra)
+    out = build_dual_pdf(source, source, tmp_path / "export.ko.dual.pdf")
+    goals = [goal for _where, goal in _links(out)]
+    assert goals[6:9] == goals[15:18] == [
+        "mailto:author@example.org", "TEL:+82-2-000-0000", "http://plain.example/"]
+
+
 def test_links_that_leave_the_document_or_are_not_shown_stay_behind(tmp_path):
     source, translated = tmp_path / "source.pdf", tmp_path / "export.ko.pdf"
     extra = [
@@ -153,6 +165,8 @@ def test_links_that_leave_the_document_or_are_not_shown_stay_behind(tmp_path):
         "/Rect[60 470 160 490]/A<</S/URI/URI( Java\\nScript:alert\\(1\\))>>",
         "/Rect[60 440 160 460]/A<</S/URI/URI(file:///etc/passwd)>>",
         "/Rect[60 410 160 430]/A<</S/URI/URI(file://server/share/x.exe)>>",
+        "/Rect[60 535 160 555]/A<</S/URI/URI(smb://server/share/smb.exe)>>",
+        "/Rect[60 560 160 580]/A<</S/URI/URI(ms-msdt:/id PCWDiagnostic)>>",
         "/Rect[60 380 160 400]/A<</S/GoToR/F(other.pdf)/D[0/Fit]>>",
         "/Rect[60 350 160 370]/A<</S/Launch/F(calc.exe)>>",
         "/Rect[60 320 160 340]/A<</S/GoTo/D(no-such-place)>>",
@@ -169,7 +183,7 @@ def test_links_that_leave_the_document_or_are_not_shown_stay_behind(tmp_path):
     assert len(links) == 12 and all(where[3] <= 210 for where, _goal in links)
     with fitz.open(out) as dual:
         objects = "\n".join(dual.xref_object(x) for x in range(1, dual.xref_length()))
-    for marker in ("cript", "file:", "other.pdf", "calc.exe", "hidden", "/Next"):
+    for marker in ("cript", "file:", "other.pdf", "calc.exe", "smb", "msdt", "hidden", "/Next"):
         assert marker not in objects, marker
 
 
@@ -205,6 +219,30 @@ def test_bookmarks_keep_their_tree_and_places(tmp_path):
         assert toc[4][3]["uri"] == "https://example.com/"
         assert "uri" not in toc[5][3]
         assert [_is_open(dual, title) for title in ("1 서론", "1.1 Named")] == opened
+
+
+def test_links_and_bookmarks_are_added_after_duplicate_objects_are_merged(tmp_path, monkeypatch):
+    """중복 제거(garbage 3 이상)는 객체를 서로 견준다 — 링크가 만 개면 그것만으로 30초가 걸렸다."""
+    source = tmp_path / "source.pdf"
+    _link_pages(source, width=400)
+    with fitz.open(source) as doc:
+        doc.set_toc([[1, "Intro", 1]])
+        doc.saveIncr()
+    merged = []
+    save = fitz.Document.save
+
+    def _spy(self, filename, garbage=0, **options):
+        if garbage >= 3:
+            merged.append((sum(len(page.get_links()) for page in self), len(self.get_toc())))
+        return save(self, filename, garbage=garbage, **options)
+
+    monkeypatch.setattr(fitz.Document, "save", _spy)
+    out = build_dual_pdf(source, source, tmp_path / "export.ko.dual.pdf")
+    assert merged == [(0, 0)]
+    assert len(_links(out)) == 12
+    with fitz.open(out) as dual:
+        assert dual.get_toc() == [[1, "Intro", 1]]
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["export.ko.dual.pdf", "source.pdf"]
 
 
 def _is_open(doc, title: str) -> bool:

@@ -37,16 +37,23 @@ from app.engine.page_budget import PAGE_TOKEN, PageOutputLimit
 from app.engine.postprocess import BlockStream
 from app.engine.repetition import SemanticRepetitionDetector
 from app.engine.unlimited_mlx import UnlimitedMLXEngine
-from app.vendor.unlimited_ocr_mlx import IMAGE_TOKEN_ID, STOP_STR, mlx_status
+from app.vendor.unlimited_ocr_mlx import IMAGE_TOKEN_ID, STOP_STR
 
-_MLX_OK, _MLX_WHY = mlx_status()
-needs_mlx = pytest.mark.skipif(not _MLX_OK, reason=_MLX_WHY)
+from _mlx_gate import CPU_RUN, MLX_OK, MLX_WHY, needs_mlx
 
 BACKEND = Path(__file__).resolve().parents[1]
 BOS_TEXT = "<｜begin▁of▁sentence｜>"
 EOS = 1
 VOCAB = 129280  # 실제 어휘 크기 — 이미지 토큰(128815)·ngram 금지 슬롯이 로짓 범위 안에 있게
 TOKENS_PER_PAGE = 273  # 1024px 전역 뷰: (16 + 1) × 16 + 1
+
+
+@pytest.fixture(autouse=True)
+def _engine_loads_on_the_cpu_build(request, monkeypatch):
+    """CPU 실행(Linux에는 Metal이 없다)에서는 needs_mlx 검사만 엔진의 플랫폼 판정을 통과시킨다 —
+    판정 자체를 보는 검사는 진짜 함수를 그대로 쓴다."""
+    if CPU_RUN and request.node.get_closest_marker("skipif"):
+        monkeypatch.setattr(um, "mlx_unavailable_reason", lambda: None)
 
 
 # ── 테스트 토크나이저 (바이트 단위 BPE) ───────────────────────────
@@ -866,8 +873,8 @@ TINY_CONFIG = {
 
 @pytest.fixture(scope="module")
 def tiny_model():
-    if not _MLX_OK:
-        pytest.skip(_MLX_WHY)
+    if not MLX_OK:
+        pytest.skip(MLX_WHY)
     import mlx.core as mx
 
     from app.vendor.unlimited_ocr_mlx import Model, ModelConfig
@@ -943,18 +950,21 @@ def test_tiny_model_cancel_returns_promptly(monkeypatch, tmp_path, tiny_model, p
         monkeypatch, tiny_model, page_tok, max_length=20000,
         max_page_output_chars=None, max_page_output_tokens=None,
     )
-    eng.load()
-    cancel = threading.Event()
-    timer = threading.Timer(0.3, cancel.set)
-    timer.start()
-    t0 = time.perf_counter()
-    try:
-        eng.run_multi(_page_images(tmp_path, 1), tmp_path / "out", RecSink(), cancel)
-    finally:
-        timer.cancel()
-    assert time.perf_counter() - t0 < 10
+
+    class CancelAt50(threading.Event):
+        """50번째 확인에서 취소된다. 초로 재면 mlx가 C++를 컴파일하는 느린 CPU 러너에서 흔들린다."""
+        polls = 0
+
+        def is_set(self) -> bool:
+            self.polls += 1
+            if self.polls == 50:
+                self.set()
+            return super().is_set()
+
+    eng.run_multi(_page_images(tmp_path, 1), tmp_path / "out", RecSink(), CancelAt50())
     gen = eng.last_generation
-    assert gen.finish_reason == "stop" and gen.prompt_length + len(gen.token_ids) < 20000
+    # 생성 루프는 토큰마다 한 번 확인한다 — 취소 뒤에 더 만든 토큰이 있으면 50개를 넘는다.
+    assert gen.finish_reason == "stop" and 0 < len(gen.token_ids) < 50
 
 
 # ── 앱 파이프라인 (create_app → 업로드 → done) ──────────────────────
@@ -963,8 +973,8 @@ def test_tiny_model_cancel_returns_promptly(monkeypatch, tmp_path, tiny_model, p
 @pytest.fixture
 def mlx_app(monkeypatch, tmp_path, tok):
     """registry가 고른 실제 UnlimitedMLXEngine — 가중치 로드만 대본 모델로 바꾼다."""
-    if not _MLX_OK:
-        pytest.skip(_MLX_WHY)
+    if not MLX_OK:
+        pytest.skip(MLX_WHY)
     from fastapi.testclient import TestClient
 
     from app.main import create_app

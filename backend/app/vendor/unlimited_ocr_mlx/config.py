@@ -3,13 +3,13 @@
 # 필드만 남긴 축약판. 출처·패치 내역: PROVENANCE.md
 """Unlimited-OCR MLX 설정.
 
-값의 진리원은 torch 벤더 코드(app/vendor/unlimited_ocr)다 — torch는 HF config.json의
+값의 진리원은 torch 벤더 코드(app/vendor/unlimited_ocr2)다 — torch는 HF config.json의
 **최상위** 키를 DeepseekV2Config 기본값 위에 읽고(language_config 하위 dict는 쓰지
 않는다), SAM ViT-B·CLIP-L 크기는 deepencoder.py에 하드코딩한다. 여기서는 같은 값을
 같은 위치에서 읽고, 비전 크기는 config.json의 vision_config.width(정보용 사본)가 있으면
 그 값을, 없으면 torch 하드코딩 값을 쓴다(축소 설정 테스트용 — 실가중치는 strict 로드가
-모양을 검증한다). 이 포팅이 구현하지 않는 변형(MLA·YaRN·group-limited 라우팅 등)은
-조용히 다르게 돌지 않도록 로드 단계에서 거부한다.
+모양을 검증한다). DASH·page2d 설정은 sparse_attention_config에서 읽는다. 이 포팅이 구현하지
+않는 변형(MLA·YaRN·group-limited 라우팅 등)은 조용히 다르게 돌지 않도록 로드 단계에서 거부한다.
 """
 
 from __future__ import annotations

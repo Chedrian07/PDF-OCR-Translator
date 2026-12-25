@@ -75,6 +75,7 @@ def client(settings, reader):
     settings.pages_per_chunk = 1
     with TestClient(create_app(settings)) as opened:
         yield opened
+        reader.release.set()  # 종료는 읽던 페이지를 기다린다 — 붙잡아 둔 채 끝난 테스트를 풀어 준다
 
 
 def _upload(client, pages: int = 10, **form) -> str:

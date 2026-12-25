@@ -126,8 +126,30 @@ def _has_any(mu, obj, keys) -> bool:
 
 
 def _has_triggered_action(mu, actions) -> bool:
-    """/AA의 값이 추가 동작 사전인가 — 트리거 이름 아래에 동작(/S·/JS)이 있다."""
-    return any(_has_any(mu, _get(mu, actions, key), ("S", "JS")) for key in _TRIGGERS)
+    """/AA의 값이 추가 동작 사전인가 — 트리거 이름 아래에 동작이 있다."""
+    return any(_holds_action(mu, _get(mu, actions, key), 0, set()) for key in _TRIGGERS)
+
+
+def _holds_action(mu, value, depth: int, seen: set[int]) -> bool:
+    """값이 동작(/S·/JS·/Next를 단 사전)이거나 동작이 든 배열인가.
+
+    규격은 /S를 단 사전만 허용하지만 뷰어(pdf.js)는 배열과 /Next만 있는 사전도 따라가 돌린다."""
+    if value is None:
+        return False
+    if depth > _MAX_DEPTH:
+        return True
+    if mu.pdf_is_indirect(value):
+        num = mu.pdf_to_num(value)
+        if num in seen:
+            return False
+        seen.add(num)
+        value = mu.pdf_resolve_indirect(value)
+    if mu.pdf_is_array(value):
+        return any(
+            _holds_action(mu, mu.pdf_array_get(value, i), depth + 1, seen)
+            for i in range(mu.pdf_array_len(value))
+        )
+    return _has_any(mu, value, ("S", "JS", "Next"))
 
 
 def _is_associated_files(mu, value) -> bool:

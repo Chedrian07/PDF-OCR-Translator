@@ -264,7 +264,8 @@ OCR_DEVICE=mlx DISABLE_DOTENV=1 uv run --extra metal --extra mlx uvicorn app.mai
 ```
 
 MLX sparse 연산은 `tests/test_unlimited2_sparse.py`가 torch reference와 실제 배열 연산을
-비교한다. Linux에서는 선택적으로 `mlx[cpu]==0.32.3`을 설치해 실행할 수 있다.
+비교한다. Linux에서는 `mlx[cpu]==0.32.3`을 설치하고 `OCR_MLX_CPU_TESTS=1`로 실행한다(CI
+`backend-mlx-cpu` 잡과 같다). 이 변수가 없으면 mlx를 쓸 수 없는 환경으로 보고 건너뛴다.
 이 수치 검증은 Apple GPU 실검증을 대신하지 않는다.
 
 ## 실모델 CI 선택 실행

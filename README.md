@@ -475,7 +475,7 @@ overlay 없이 기본 compose로 충분합니다 — 컨테이너는 `OLLAMA_BAS
 ## 개발 및 검증
 
 ```bash
-make setup
+make setup      # Apple Silicon에서 C++ 모듈까지 쓰려면 make setup-mlx
 make dev
 make test
 npm --prefix frontend run test:e2e-mock

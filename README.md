@@ -696,11 +696,11 @@ REF_TYPE=tag RELEASE_TAG=v0.1.0 python3 scripts/verify_release.py
 
 ## 문서
 
-- [개발 보고서와 실측 결과](docs/DEVELOPMENT_REPORT.md)
-- [현재 서비스 구조와 데이터 복구](docs/SERVICE_ARCHITECTURE.md)
+- [아키텍처·API·환경 변수 기준 문서](docs/ARCHITECTURE.md)
+- [서비스 구조와 데이터 복구](docs/SERVICE_ARCHITECTURE.md)
 - [Unlimited-OCR-2 설치·운영·검증](docs/UNLIMITED_OCR_2.md)
+- [개발 보고서와 실측 결과](docs/DEVELOPMENT_REPORT.md)
 - [전환 검증 기록](docs/UNLIMITED_OCR_2_VALIDATION.md)
-- [이전 아키텍처의 상세 기록과 Apple Silicon 자료](docs/ARCHITECTURE.md)
 - [네이티브 모듈](native/README.md)
 
 ## 라이선스

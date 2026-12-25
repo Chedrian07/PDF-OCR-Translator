@@ -331,7 +331,7 @@ def test_owner_locked_source_keeps_its_annotations(tmp_path):
 _GROUPS = {
     "on": (False, ""),
     "off": (True, ""),
-    "print": (False, "/Usage<</Print<</PrintState/ON>>/View<</ViewState/OFF>>>>"),
+    "print": (False, "/Usage<</Print<</PrintState/ON>>/View<</ViewState/OFF>>>>"),  # 인쇄 전용
 }
 # 쪽 내용이 걸린 레이어나 묶음과, 그 내용이 보이는가 — {이름}은 레이어의 참조로 바뀐다
 _LAYER_CASES = [
@@ -369,7 +369,9 @@ def _layered_page(doc, groups: dict[str, tuple[bool, str]], way: str) -> None:
         refs[name] = f"{xref} 0 R"
     off = " ".join(refs[name] for name, (is_off, _extra) in groups.items() if is_off)
     doc.xref_set_key(doc.pdf_catalog(), "OCProperties",
-                     f"<</OCGs[{' '.join(refs.values())}]/D<</OFF[{off}]>>>>")
+                     f"<</OCGs[{' '.join(refs.values())}]/D<</OFF[{off}]/AS["
+                     f"<</Event/View/Category[/View]/OCGs[{refs['print']}]>>"
+                     f"<</Event/Print/Category[/Print]/OCGs[{refs['print']}]>>]>>>>")
 
     def stream(body: str, data: str) -> str:
         xref = doc.get_new_xref()
@@ -405,17 +407,21 @@ def _painted(doc, x: int = 0) -> list[bool]:
             for index in range(len(_LAYER_CASES))]
 
 
+@pytest.mark.parametrize("bookmarked", [False, True], ids=["plain", "bookmarked"])
 @pytest.mark.parametrize("way", ["page", "form", "in-form"])
-def test_layers_are_shown_as_a_viewer_shows_them_first(tmp_path, way):
+def test_layers_are_shown_as_a_viewer_shows_them_first(tmp_path, way, bookmarked):
     source = tmp_path / "source.pdf"
     with fitz.open() as doc:
         _layered_page(doc, _GROUPS, way)
+        if bookmarked:  # 링크·책갈피가 있으면 한 번 저장한 뒤 다시 열어 고친다
+            doc.set_toc([[1, "Intro", 1]])
         doc.save(source)
     digest = hashlib.sha256(source.read_bytes()).hexdigest()
     out = build_dual_pdf(source, source, tmp_path / "export.ko.dual.pdf")
     expected = [shown for _layer, shown in _LAYER_CASES]
     with fitz.open(out) as dual:
         assert [_painted(dual), _painted(dual, 200)] == [expected, expected]
+        assert len(dual.get_toc()) == int(bookmarked)
     assert hashlib.sha256(source.read_bytes()).hexdigest() == digest
 
 

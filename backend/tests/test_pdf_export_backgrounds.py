@@ -1579,11 +1579,28 @@ def test_translation_does_not_grow_over_level_lines_that_are_no_hatch(tmp_path, 
         assert not any(ink.y0 < y < ink.y1 for y in below), ink
 
 
+def test_paragraph_on_widely_spaced_rules_does_not_grow_over_the_next_ones(tmp_path):
+    """글자 한 줄보다 넓게 놓인 가로줄은 여러 줄을 지나도 빗금이 아니라 괘선이다."""
+    doc = fitz.open()
+    page = doc.new_page()
+    levels = [85 + 18 * i for i in range(12)]
+    for y in levels:
+        page.draw_line((50, y), (545, y), color=(0.6, 0.6, 0.6), width=0.5)
+    page.insert_textbox((60, 100, 535, 180), f"{EN} {EN}", fontsize=11)
+    result, exported = _build(tmp_path, doc, [
+        ("text", (60, 100, 535, 160), f"{EN} {EN}", " ".join([KO] * 4)),
+    ])
+
+    assert result.replaced + result.kept == 1
+    for span in _korean_spans(exported[0]):
+        assert not any(_ink(span).y0 < y < _ink(span).y1 for y in levels if y > 160), _ink(span)
+
+
 @pytest.mark.parametrize("lines", [
     # 표의 가로 괘선, 눈금 격자
     [((50, 85 + 18 * i), (545, 85 + 18 * i)) for i in range(12)],
-    [((50, 80 + 30 * i), (545, 80 + 30 * i)) for i in range(9)]
-    + [((50 + 45 * i, 80), (50 + 45 * i, 320)) for i in range(12)],
+    [((50, 90 + 30 * i), (545, 90 + 30 * i)) for i in range(9)]
+    + [((50 + 45 * i, 90), (50 + 45 * i, 330)) for i in range(12)],
     # 도해의 성긴 사선
     [((30 + 30 * i, 220), (130 + 30 * i, 60)) for i in range(10)],
 ])

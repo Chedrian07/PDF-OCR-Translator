@@ -150,6 +150,9 @@ _POLL_S = 0.1
 # terminate(SIGTERM) 뒤 kill(SIGKILL)까지 기다리는 시간 — 파이썬은 SIGTERM 처리기를 두지
 # 않으므로 C 코드 안이어도 커널이 즉시 끝낸다. 그래도 남아 있으면 SIGKILL.
 _KILL_GRACE_S = 1.0
+# 끝나기 시작한 워커(파이프나 sentinel이 닫혔다)가 마저 끝나기를 기다리는 시간. 보통 곧바로
+# 끝나지만 바쁜 장비에서는 늦는다 — 먼저 정리하면 종료 코드가 부모의 SIGTERM으로 바뀐다.
+_EXIT_GRACE_S = 10.0
 # 워커 안 SIGALRM 자가 종료는 부모 상한보다 이만큼 늦게 — 부모가 먼저 정리하는 것이 정상 경로다.
 _ALARM_GRACE_S = 10
 # 이 시간 동안 작업이 없으면 워커가 캐시한 문서를 닫는다(지운 잡 파일의 inode를 붙잡지 않게).
@@ -881,7 +884,7 @@ class _WorkerProcess:
             if self.conn in ready:
                 return self._receive(task_id)
             if sentinel in ready:
-                self.kill()
+                self._reap()
                 raise PdfWorkerCrashed(self.exitcode())
             if cancel is not None and cancel():
                 self.kill()
@@ -917,10 +920,14 @@ class _WorkerProcess:
             return self.last_exitcode
 
     def _reap(self) -> None:
-        """파이프를 닫은 워커가 스스로 끝나기를 잠깐 기다린 뒤 정리한다 — 바로 종료하면 원인을
-        알려 주는 종료 코드가 부모가 보낸 SIGTERM(-15)으로 바뀐다."""
+        """끝나기 시작한 워커가 스스로 끝나기를 잠깐 기다린 뒤 정리한다 — 바로 종료하면 원인을
+        알려 주는 종료 코드가 부모가 보낸 SIGTERM(-15)으로 바뀐다.
+
+        join(timeout)은 sentinel이 이미 닫혔으면 상한 없이 기다리므로 종료 코드를 직접 살핀다."""
+        deadline = time.monotonic() + _EXIT_GRACE_S
         with contextlib.suppress(ValueError):  # 이미 close()된 Process
-            self.process.join(_KILL_GRACE_S)
+            while self.process.exitcode is None and time.monotonic() < deadline:
+                time.sleep(0.01)
         self.kill()
 
     def kill(self) -> None:

@@ -1,6 +1,6 @@
 """루트 Makefile 타깃 계약 — `make -n`이 실제로 실행할 명령으로 검증한다.
 
-개발 서버의 종료 대기 상한, 기기 의존 opt-in 테스트 타깃(MPS·MLX 실가중치), CI와 같은
+개발 서버의 종료 대기 상한, 기기 의존 테스트 타깃(MLX 연산·MPS·MLX 실가중치), CI와 같은
 의존성 감사 타깃을 고정한다. 타깃이 가리키는 테스트 파일·스위치·스크립트가 바뀌면
 타깃이 조용히 아무것도 돌리지 않게 되므로 그 연결도 함께 본다.
 """
@@ -61,6 +61,46 @@ def test_opt_in_device_targets_enable_the_switch_their_tests_read(target, switch
         assert test_file.is_file(), rel
         # 스위치 이름이 바뀌면 타깃은 전부 skip인 채 초록으로 끝난다
         assert switch in test_file.read_text(encoding="utf-8"), rel
+
+
+def _expanded_test_files(script: str) -> set[str]:
+    """스크립트가 pytest에 넘기는 tests/… 인자를 셸처럼 펼친 파일 이름."""
+    return {
+        path.name
+        for pattern in re.findall(r"tests/(test_[\w*]+\.py)", script)
+        for path in (REPO / "backend" / "tests").glob(pattern)
+    }
+
+
+def test_mlx_target_runs_every_file_that_computes_with_mlx():
+    """MLX 테스트가 늘어도 타깃이 따라간다 — 이름 규칙 밖의 파일이 생기면 여기서 알린다."""
+    tests = REPO / "backend" / "tests"
+    uses_mlx = {
+        path.name for path in tests.glob("test_*.py")
+        if re.search(r"^\s*(?:import mlx\b|from (?:mlx|_mlx_gate)\b)", path.read_text(encoding="utf-8"), re.MULTILINE)
+    }
+    assert "test_unlimited2_sparse.py" in uses_mlx  # 이름 규칙(test_mlx_*) 밖의 파일도 찾는다
+    missing = uses_mlx - _expanded_test_files(_recipe("test-mlx"))
+    assert not missing, f"make test-mlx가 돌리지 않는 MLX 테스트: {sorted(missing)}"
+
+
+def test_mlx_target_fails_when_mlx_is_missing(tmp_path):
+    """mlx 없이 전부 skip인 채 초록으로 끝나지 않는다 — 단언이 pytest보다 먼저 돈다."""
+    recipe = _recipe("test-mlx")
+    assert "uv run" not in recipe and "-rs" in recipe.split()
+    check, _, run = recipe.replace("\\\n", " ").strip().partition("\n")
+    assert ".venv/bin/python -m pytest" in run and "pytest" not in check
+    code = re.search(r'-c\s+"([^"]+)"', check).group(1)
+    (tmp_path / "mlx").mkdir()
+    (tmp_path / "mlx" / "__init__.py").write_text("raise ImportError('mlx를 막았다')\n", encoding="utf-8")
+    env = {k: v for k, v in os.environ.items() if k != "OCR_MLX_CPU_TESTS"}
+    env["PYTHONPATH"] = os.pathsep.join([str(tmp_path), "tests", "."])
+    for switch in ({}, {"OCR_MLX_CPU_TESTS": "1"}):
+        out = subprocess.run(
+            [sys.executable, "-c", code], cwd=REPO / "backend", env=env | switch,
+            capture_output=True, text=True, timeout=60,
+        )
+        assert out.returncode != 0 and "Error" in out.stderr, out.stderr
 
 
 def test_audit_target_runs_the_ci_equivalent_script():

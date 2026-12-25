@@ -358,6 +358,8 @@ _LAYER_CASES = [
     # 값을 정할 수 없으면 보인다
     ("<</Type/OCMD/VE[/Xor {on} {off}]>>", True),
     ("<</Type/OCMD/VE[/Not {on} {on}]>>", True),
+    ("<</Type/OCMD/VE[/Or]>>", True),
+    ("<</Type/OCMD/VE[/And {off} /None]>>", True),
     ("<</Type/Other>>", True),
 ]
 
@@ -497,54 +499,214 @@ def test_a_visible_layer_may_have_the_name_of_the_hidden_one(tmp_path, with_hidd
     assert b"UOCRHidden" not in out.read_bytes()
 
 
-@pytest.mark.parametrize("way", ["groups", "expression", "annotations"])
-def test_work_does_not_grow_with_layers_times_memberships(tmp_path, monkeypatch, way):
-    """묶음마다 레이어 목록을 다시 훑으면 1MB가 안 되는 파일이 내보내기 제한 시간을 넘긴다. 정해 둔
-    계산량을 넘긴 묶음은 보이는 것으로 두고, 그래도 레이어 자체의 상태는 지킨다."""
-    count = 40
+# 레이어 이름 → 사전에 더할 것. d는 설정의 목록(/OCGs)에 없다
+_PLAIN_LAYERS = {
+    "a": "", "b": "/Intent/Design", "c": "/Usage<</View<</ViewState/OFF>>>>", "d": "",
+    "e": "/Intent[/Other/View]", "f": "/Intent[]", "g": "/Intent/All",
+}
+# 레이어 설정과 보이는 레이어들 — {이름}은 레이어의 참조로 바뀐다
+_SETTINGS = [
+    ("<</OCGs{listed}/D<<>>>>", "abdefg"),
+    ("<</OCGs{listed}/D<</OFF[{a} {d} {e}]>>>>", "bdfg"),  # 목록에 없는 레이어는 끄지 못한다
+    ("<</OCGs{listed}/D<</OFF[{stale}]>>>>", "abdefg"),  # 세대 번호가 다르면 다른 객체다
+    ("<</OCGs{listed}/D<</BaseState/OFF>>>>", "d"),
+    ("<</OCGs{listed}/D<</BaseState/OFF/ON[{a} {b} {c}]/OFF[{b}]>>>>", "ad"),  # /OFF가 나중이다
+    ("<</OCGs{listed}/D<</BaseState/Unchanged/OFF[{a}]>>>>", "bdefg"),
+    ("<</OCGs{listed}/D<</Intent/View>>>>", "adeg"),  # 레이어의 /Intent는 적지 않으면 View다
+    ("<</OCGs{listed}/D<</Intent[/Odd/Design]>>>>", "bg"),
+    ("<</OCGs{listed}/D<</Intent/All/OFF[{a}]>>>>", "bdeg"),
+    ("<</OCGs{listed}/D<</Intent[]>>>>", "abdefg"),
+    ("<</OCGs[]/D<</OFF[{a}]>>>>", "abcdefg"),  # 목록이나 설정이 없으면 모두 보인다
+    ("<</OCGs{listed}>>", "abcdefg"),
+]
+
+
+def _squares(doc, page, layers, y: int = 20) -> None:
+    """레이어(묶음)마다 20pt 간격으로 검은 칸 하나를 그린다."""
+    for index, layer in enumerate(layers):
+        page.draw_rect(fitz.Rect(index * 20, y, index * 20 + 16, y + 16), fill=(0, 0, 0),
+                       oc=int(str(layer).split()[0]))
+
+
+def _drawn(doc, count: int, x: int = 0, y: int = 20) -> list[bool]:
+    pixels = _render(doc)
+    return [bool(pixels[y + 8, x + index * 20 + 8, 0] < 128) for index in range(count)]
+
+
+def _add_object(doc, body: str) -> str:
+    xref = doc.get_new_xref()
+    doc.update_object(xref, body)
+    return f"{xref} 0 R"
+
+
+def _add_reference(doc, xref: int) -> str:
+    """다른 객체를 가리키기만 하는 객체 — update_object는 참조를 정수로 읽는다."""
+    mupdf, pdoc = fitz.mupdf, fitz.mupdf.pdf_document_from_fz_document(doc.this)
+    own = doc.get_new_xref()
+    mupdf.pdf_update_object(pdoc, own, mupdf.pdf_new_indirect(pdoc, xref, 0))
+    return f"{own} 0 R"
+
+
+@pytest.mark.parametrize("settings, shown", _SETTINGS)
+def test_layer_settings_are_read_as_mupdf_reads_them(tmp_path, settings, shown):
     source = tmp_path / "source.pdf"
     with fitz.open() as doc:
         page = doc.new_page(width=200, height=60)
-        layers = [doc.add_ocg("layer", on=False) for _ in range(count)]
-        shared = doc.get_new_xref()
-        refs = " ".join(f"{layer} 0 R" for layer in layers)
-        doc.update_object(shared, f"[/Or {refs}]" if way == "expression" else f"[{refs}]")
-        key = "VE" if way == "expression" else "OCGs"
-        memberships = [doc.get_new_xref() for _ in range(count)]
-        for number, membership in enumerate(memberships):
-            doc.update_object(membership, f"<</Type/OCMD/{key} {shared} 0 R/Number {number}>>")
-        for x, layer in ((0, layers[-1]), (40, memberships[0]), (80, memberships[-1])):
-            if way != "annotations" or x == 0:
-                page.draw_rect(fitz.Rect(x, 20, x + 20, 40), fill=(0, 0, 0), oc=layer)
-        if way == "annotations":  # 뒤의 것부터 정한다
-            for number, membership in enumerate(reversed(memberships)):
-                x = 80 if number == 0 else 40
-                annot = page.add_rect_annot(fitz.Rect(x, 20, x + 20, 40))
-                annot.set_colors(fill=(0, 0, 0))
-                annot.update()
-                annot.set_oc(membership)
+        refs = {name: _add_object(doc, f"<</Type/OCG/Name({name}){extra}>>")
+                for name, extra in _PLAIN_LAYERS.items()}
+        listed = [ref for name, ref in refs.items() if name != "d"]
+        settings = settings.replace("{listed}", f"[{' '.join(listed)}]").format(
+            **refs, stale=refs["a"].replace(" 0 R", " 1 R"))
+        doc.xref_set_key(doc.pdf_catalog(), "OCProperties", settings)
+        _squares(doc, page, refs.values())
         doc.save(source)
-
-    reads = []
-    array_get = fitz.mupdf.pdf_array_get
-
-    def _count(array, index):
-        item = array_get(array, index)
-        if fitz.mupdf.pdf_to_num(item) in layers:
-            reads.append(index)
-        return item
-
-    monkeypatch.setattr("app.pipeline.pdf_export.layers._MAX_WORK", 5 * count, raising=False)
-    monkeypatch.setattr(fitz.mupdf, "pdf_array_get", _count)
+    expected = [name in shown for name in _PLAIN_LAYERS]
+    with fitz.open(source) as doc:
+        assert _drawn(doc, len(refs)) == expected
     out = build_dual_pdf(source, source, tmp_path / "export.ko.dual.pdf")
-    monkeypatch.undo()
-    assert len(reads) < count * count  # 짝마다 따지면 두 면에서 2 × count × count
     with fitz.open(out) as dual:
-        pixels = _render(dual)
-    for x in (0, 200):
-        assert pixels[30, x + 10, 0] == 255 and pixels[30, x + 90, 0] < 128
-        if way != "annotations":  # 상한 안에서 정한 묶음은 가려진다
-            assert pixels[30, x + 50, 0] == 255
+        assert [_drawn(dual, len(refs), x) for x in (0, 200)] == [expected, expected]
+
+
+def _sharing_page(doc, shape: str, count: int) -> list[bool]:
+    """레이어·묶음 count개가 길이 count의 목록을 함께 쓰는 쪽 — 칸마다 보이는가를 돌려준다."""
+    page = doc.new_page(width=200, height=60)
+    keys = "".join(f"/Key{i} 0" for i in range(count)) if shape == "keys" else ""
+    off = _add_object(doc, f"<</Type/OCG/Name(off){keys}>>")
+    extra, listed, config, key = "", "", f"/OFF[{off}]", "OCGs"
+    shared = " ".join([off] * count)
+    if shape == "intents":  # 레이어마다 설정의 /Intent와 견준다 — 하나도 맞지 않는다
+        names = _add_object(doc, "[" + "".join(f"/A{i}" for i in range(count)) + "]")
+        config += "/Intent[/View" + "".join(f"/B{i}" for i in range(count)) + "]"
+        extra = f"/Intent {names}"
+    elif shape == "order":  # 레이어 창의 목록 — 펼치면 항이 2의 count제곱 개다
+        inner = f"[{off}]"
+        for _ in range(count):
+            inner = "[{0} {0}]".format(_add_object(doc, inner))
+        config += f"/Order{inner}"
+    layers = [_add_object(doc, f"<</Type/OCG/Name({i}){extra}>>") for i in range(count)]
+    if shape in ("intents", "listed"):
+        listed = " ".join(layers)
+    if shape == "listed":  # /OFF의 항마다 레이어 목록에서 찾는다
+        config = f"/OFF[{off} {' '.join(reversed(layers))}]"
+    if shape == "repeated":  # 목록에 없는 레이어는 목록을 끝까지 훑는다
+        listed = shared
+    if shape == "expression":
+        key, shared = "VE", f"/Or {shared}"
+    array = doc.get_new_xref()
+    doc.update_object(array, f"[{shared}]")
+    memberships = [
+        _add_object(doc, f"<</Type/OCMD/{key} {array} 0 R/N {i}>>" if shape != "references" else
+                    f"<</Type/OCMD/{key} {_add_reference(doc, array)}/N {i}>>")
+        for i in range(count)]
+    if shape == "membership":  # 주석들이 긴 목록을 품은 묶음 하나를 함께 가리킨다
+        memberships = [_add_object(doc, f"<</Type/OCMD/OCGs[{' '.join([shared] * 5)}]>>")] * count
+    ends = [layers[0], layers[-1], memberships[0], memberships[-1], off]
+    if shape in ("annotations", "membership"):
+        for layer in memberships:
+            annot = page.add_rect_annot(fitz.Rect(41, 21, 55, 35))  # 꺼진 레이어의 칸 위
+            annot.set_colors(fill=(0, 0, 0))
+            annot.update()
+            annot.set_oc(int(layer.split()[0]))
+        ends = [*ends[:2], off]
+    _squares(doc, page, ends)
+    # 그리는 함수가 쪽을 읽으므로 설정은 마지막에 단다
+    doc.xref_set_key(doc.pdf_catalog(), "OCProperties", f"<</OCGs[{off} {listed}]/D<<{config}>>>>")
+    return [shape not in ("intents", "listed")] * 2 + [False] * (len(ends) - 2)
+
+
+@pytest.mark.parametrize("shape", [
+    "groups", "references", "expression", "annotations", "membership", "intents", "listed",
+    "repeated", "keys", "order"])
+def test_layer_work_grows_with_the_document_only(tmp_path, monkeypatch, shape):
+    """여럿이 함께 쓰는 목록을 그때마다 다시 훑으면 1MB가 안 되는 파일이 내보내기 제한 시간을 넘긴다.
+    문서가 두 배면 일도 두 배쯤이어야 한다 — 짝마다 따지면 네 배다."""
+    mupdf = fitz.mupdf
+    array_get, dict_del, work = mupdf.pdf_array_get, mupdf.pdf_dict_del, 0
+
+    def _array_get(array, index):
+        nonlocal work
+        work += 1
+        return array_get(array, index)
+
+    def _dict_del(obj, key):  # MuPDF는 지울 키를 사전의 처음부터 찾는다
+        nonlocal work
+        name, index = mupdf.pdf_to_name(key), 0
+        while mupdf.pdf_to_name(mupdf.pdf_dict_get_key(obj, index)) != name:
+            index += 1
+        work += index + 1
+        dict_del(obj, key)
+
+    def _mupdf_lookup(*_args):  # 부를 때마다 설정의 목록을 훑고 /Order를 펼친다
+        pytest.fail("MuPDF에 레이어의 상태를 묻는다")
+
+    works = []
+    for count in (40, 80):
+        source = tmp_path / f"{count}.pdf"
+        with fitz.open() as doc:
+            expected = _sharing_page(doc, shape, count)
+            doc.save(source)
+        work = 0
+        with monkeypatch.context() as patch:
+            patch.setattr(mupdf, "pdf_array_get", _array_get)
+            patch.setattr(mupdf, "pdf_dict_del", _dict_del)
+            patch.setattr(mupdf, "pdf_is_ocg_hidden", _mupdf_lookup)
+            out = build_dual_pdf(source, source, tmp_path / "export.ko.dual.pdf")
+        works.append(work)
+        with fitz.open(out) as dual:
+            assert [_drawn(dual, len(expected), x) for x in (0, 200)] == [expected, expected]
+    assert works[1] < 3 * works[0]
+
+
+def test_a_huge_expression_does_not_uncover_hidden_layers(tmp_path):
+    """조건식 하나가 아무리 커도 그 값은 정해지고, 옆의 평범한 레이어와 묶음도 가려진 채다."""
+    source = tmp_path / "source.pdf"
+    with fitz.open() as doc:
+        page = doc.new_page(width=200, height=60)
+        on, off = (doc.add_ocg("layer", on=state) for state in (True, False))
+        plain = f"<</Type/OCMD/OCGs[{on} 0 R {off} 0 R]/P/AllOn>>"
+        before = _add_object(doc, plain)
+        double = f"[/Not {off} 0 R]"  # 펼치면 항이 2의 60제곱 개다
+        for _ in range(60):
+            double = "[/And {0} {0}]".format(_add_object(doc, double))
+        deep = f"[/And {off} 0 R]"  # 재귀로는 내려가지 못하는 깊이다
+        for _ in range(3000):
+            deep = f"[/Not {_add_object(doc, deep)}]"
+        loop = [doc.get_new_xref() for _ in range(2)]
+        for xref, other in zip(loop, reversed(loop), strict=True):
+            doc.update_object(xref, f"[/Or {on} 0 R {other} 0 R]")
+        shown, hidden, endless = (_add_object(doc, f"<</Type/OCMD/VE {expression}>>")
+                                  for expression in (double, deep, f"{loop[0]} 0 R"))
+        layers = [off, before, shown, hidden, endless, _add_object(doc, plain)]
+        _squares(doc, page, layers)
+        for index, layer in enumerate(layers):
+            annot = page.add_rect_annot(fitz.Rect(index * 20 + 1, 41, index * 20 + 15, 55))
+            annot.set_colors(fill=(0, 0, 0))
+            annot.update()
+            annot.set_oc(int(str(layer).split()[0]))
+        doc.save(source)
+    out = build_dual_pdf(source, source, tmp_path / "export.ko.dual.pdf")
+    with fitz.open(out) as dual:
+        for x in (0, 200):
+            for y in (20, 40):  # 서로를 가리키는 식은 값이 없어 보인다
+                assert _drawn(dual, 6, x, y) == [False, False, True, False, True, False]
+
+
+def test_objects_that_only_point_at_others_do_not_uncover_a_layer(tmp_path):
+    source = tmp_path / "source.pdf"
+    with fitz.open() as doc:
+        page = doc.new_page(width=200, height=60)
+        layer = doc.add_ocg("layer", on=False)
+        pointer = _add_reference(doc, layer)
+        loop = _add_reference(doc, doc.xref_length() + 1)  # 둘이 서로를 가리킨다
+        _add_reference(doc, int(loop.split()[0]))
+        membership = _add_object(doc, f"<</Type/OCMD/OCGs[{loop} {pointer}]>>")
+        _squares(doc, page, [layer, membership])
+        doc.save(source)
+    assert re.search(rb"\d 0 obj\s+%d 0 R\s+endobj" % layer, source.read_bytes())
+    out = build_dual_pdf(source, source, tmp_path / "export.ko.dual.pdf")
+    with fitz.open(out) as dual:
+        assert _drawn(dual, 2) == _drawn(dual, 2, 200) == [False, False]
 
 
 def test_memory_exhaustion_while_reading_layers_is_reported(tmp_path, monkeypatch):
@@ -556,9 +718,24 @@ def test_memory_exhaustion_while_reading_layers_is_reported(tmp_path, monkeypatc
     def _boom(*_args):
         raise MemoryError
 
-    monkeypatch.setattr(fitz.mupdf, "pdf_is_ocg_hidden", _boom)
+    monkeypatch.setattr(fitz.mupdf, "pdf_obj_parent_num", _boom)
     with pytest.raises(PdfExportError, match="메모리"):
         build_dual_pdf(source, source, tmp_path / "export.ko.dual.pdf")
+
+
+def test_layers_that_cannot_be_evaluated_are_shown(tmp_path, monkeypatch):
+    source = tmp_path / "source.pdf"
+    with fitz.open() as doc:
+        _layered_page(doc, _GROUPS, "page")
+        doc.save(source)
+
+    def _boom(*_args):
+        raise RuntimeError("broken layer")
+
+    monkeypatch.setattr("app.pipeline.pdf_export.layers.LayerStates._layer_shown", _boom)
+    out = build_dual_pdf(source, source, tmp_path / "export.ko.dual.pdf")
+    with fitz.open(out) as dual:
+        assert all(_painted(dual)) and all(_painted(dual, 200))
 
 
 @pytest.mark.parametrize("step", ["settle_layers", "declare_hidden_layers"])

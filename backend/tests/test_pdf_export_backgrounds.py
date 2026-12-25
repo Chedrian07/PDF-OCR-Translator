@@ -954,6 +954,32 @@ def test_bands_of_one_colour_are_one_background(tmp_path, fill, color, first):
     )
 
 
+@pytest.mark.parametrize("rotation", [90, 180, 270])
+def test_stepped_gradient_on_rotated_pages(tmp_path, rotation):
+    def build(name, paint):
+        doc = fitz.open()
+        sideways = rotation != 180
+        page = doc.new_page(width=540 if sideways else 960, height=960 if sideways else 540)
+        page.set_rotation(rotation)
+        paint(page)
+        blocks = []
+        for box, size, english, korean, kind in (
+            ((60, 40, 700, 100), 36, "Evaluation of learning systems", "학습 시스템의 평가", "title"),
+            ((60, 140, 900, 210), 22, EN, KO, "text"),
+        ):
+            inner = (fitz.Rect(box) + (0, 0, 0, 40)) * page.derotation_matrix
+            inner.normalize()
+            page.insert_textbox(inner, english, fontsize=size, color=(1, 1, 1), rotate=rotation)
+            blocks.append((kind, box, english, korean))
+        (tmp_path / name).mkdir()
+        result, exported = _build(tmp_path / name, doc, blocks)
+        return (result.replaced, result.kept, result.warnings), _placed(exported)
+
+    bands = build("bands", lambda page: _bands(page, 54, DARK, page.mediabox, across=rotation != 180))
+    assert bands[0] == (2, 0, [])
+    assert bands == build("fill", lambda page: page.draw_rect(page.mediabox, fill=NAVY, color=None))
+
+
 def test_title_across_two_different_bands_stays_on_them(tmp_path):
     """색이 뚝 끊기는 띠는 이어진 바탕이 아니다 — 원문이 걸친 띠만 연다."""
     fills = [NAVY, (0.1, 0.35, 0.3), (0.35, 0.1, 0.3)]
@@ -991,13 +1017,13 @@ def test_text_inside_one_band_does_not_grow_onto_the_pale_ones(tmp_path):
     doc = fitz.open()
     page = doc.new_page()
     for index in range(12):                    # 아래에서 위로 갈수록 짙어진다
-        top = 720 - 60 * (index + 1)
-        page.draw_rect((0, top, 595, top + 60), fill=(0.93 - 0.04 * index,) * 3, color=None)
-    page.insert_textbox((60, 485, 535, 525), EN, fontsize=11, color=(1, 1, 1))
-    result, exported = _build(tmp_path, doc, [("text", (60, 485, 535, 515), EN, " ".join([KO] * 4))])
+        top = 842 - 71 * (index + 1)
+        page.draw_rect((0, max(0, top), 595, top + 71), fill=(0.93 - 0.04 * index,) * 3, color=None)
+    page.insert_textbox((60, 568, 535, 608), EN, fontsize=11, color=(1, 1, 1))
+    result, exported = _build(tmp_path, doc, [("text", (60, 568, 535, 598), EN, " ".join([KO] * 5))])
 
     assert (result.replaced, result.kept) == (1, 0)
-    assert max(_ink(span).y1 for span in _korean_spans(exported[0])) <= 540
+    assert max(_ink(span).y1 for span in _korean_spans(exported[0])) <= 629
 
 
 @pytest.mark.parametrize("count", [20, 60])
@@ -1114,8 +1140,9 @@ def test_bands_painted_over_the_text_are_not_background(tmp_path):
 @pytest.mark.parametrize("fills, sides", [
     ([(0.93, 0.95, 1), (1, 1, 1)] * 6, (55, 540)),
     ([(0.97, 0.97, 0.97), (1, 1, 1)] * 6, (55, 540)),
-    ([(0.97, 0.97, 0.97), (1, 1, 1)] * 6, (0, 595)),
+    ([(0.97, 0.97, 0.97), (1, 1, 1)] * 22, (0, 595)),       # 쪽 전체
     ([(0.93, 0.95, 1)] * 12, (55, 540)),
+    ([(0.93, 0.95, 1)] * 12, (0, 595)),
     ([_step_fill((1, 1, 1), (0.7, 0.8, 1), index, 12) for index in range(12)], (55, 540)),
 ])
 def test_shaded_rows_stay_separate(tmp_path, fills, sides):
@@ -1123,9 +1150,10 @@ def test_shaded_rows_stay_separate(tmp_path, fills, sides):
     doc = fitz.open()
     page = doc.new_page()
     blocks = []
-    for index in range(12):
-        top = 100 + 20 * index
-        page.draw_rect((sides[0], top, sides[1], top + 20), fill=fills[index], color=None)
+    first = 100 if len(fills) == 12 else 0
+    for index, fill in enumerate(fills):
+        top = first + 20 * index
+        page.draw_rect((sides[0], top, sides[1], top + 20), fill=fill, color=None)
     for index in range(12):
         top = 100 + 20 * index
         page.insert_text((60, top + 14), f"Row {index} accuracy and latency", fontsize=11)
@@ -1242,6 +1270,8 @@ def test_hatch_is_an_obstacle_for_the_block_above_it(tmp_path):
     [((50, 85 + 18 * i), (545, 85 + 18 * i)) for i in range(12)],
     [((50, 80 + 30 * i), (545, 80 + 30 * i)) for i in range(9)]
     + [((50 + 45 * i, 80), (50 + 45 * i, 320)) for i in range(12)],
+    # 도해의 성긴 사선
+    [((30 + 30 * i, 220), (130 + 30 * i, 60)) for i in range(10)],
 ])
 def test_rules_under_the_text_are_still_obstacles(tmp_path, lines):
     doc = fitz.open()
@@ -1252,8 +1282,13 @@ def test_rules_under_the_text_are_still_obstacles(tmp_path, lines):
     result, exported = _build(tmp_path, doc, [
         ("text", (60, 105, 230, 119), "Latency of the held out data set", "지연 시간"),
     ])
-    levels = [start[1] for start, end in lines if start[1] == end[1]]
     for span in _korean_spans(exported[0]):
         ink = _ink(span)
-        assert not any(ink.y0 < level < ink.y1 for level in levels), ink
+        for (x0, y0), (x1, y1) in lines:
+            if x0 != x1:
+                rise = (y1 - y0) / (x1 - x0)
+                assert not any(
+                    ink.y0 < y0 + rise * (x - x0) < ink.y1
+                    for x in range(int(max(x0, ink.x0)), int(min(x1, ink.x1)) + 1)
+                ), ink
     assert result.replaced + result.kept == 1

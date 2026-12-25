@@ -412,8 +412,9 @@ def _dark(page, level: int = 120) -> np.ndarray:
 
 def _export_tilted(
     tmp_path, source, degrees: float, rotation: int = 0, ko=TILT_KO, rows=TILT_ROWS, box=TILT_BOX,
-    cut: bool = False,
+    cut: bool = False, figure=None,
 ):
+    """`figure`는 표와 함께 스캔된 그림 블록의 (기울기 전) 상자다."""
     job_dir = tmp_path / "job"
     job_dir.mkdir()
     if rotation:                                    # 화면은 그대로, /Rotate만 건 쪽
@@ -423,13 +424,20 @@ def _export_tilted(
         page.set_rotation(rotation)
         source = turned
     source.save(job_dir / "source.pdf")
+    def bbox(rect):
+        return [
+            rect.x0 / PAGE_W * 999, rect.y0 / PAGE_H * 999,
+            rect.x1 / PAGE_W * 999, rect.y1 / PAGE_H * 999,
+        ]
+
     box = _cut_box(degrees, box) if cut else _tilted_box(degrees, box)
-    bbox = [
-        box.x0 / PAGE_W * 999, box.y0 / PAGE_H * 999, box.x1 / PAGE_W * 999, box.y1 / PAGE_H * 999,
-    ]
     for name, values in (("layout.json", rows), ("layout.ko.json", ko)):
-        block = {"type": "table", "bbox": bbox, "content": _html(values)}
-        layout = [{"page": 1, "width": PAGE_W, "height": PAGE_H, "blocks": [block]}]
+        blocks = [{"type": "table", "bbox": bbox(box), "content": _html(values)}]
+        if figure is not None:
+            blocks.append({
+                "type": "image", "bbox": bbox(_tilted_box(degrees, figure)), "content": "",
+            })
+        layout = [{"page": 1, "width": PAGE_W, "height": PAGE_H, "blocks": blocks}]
         (job_dir / name).write_text(json.dumps(layout, ensure_ascii=False), encoding="utf-8")
     return job_dir, build_translated_pdf(job_dir, "ko")
 
@@ -619,6 +627,110 @@ def test_rules_of_a_straight_table_survive_under_descenders(tmp_path, rule_pt):
     assert left == 0, left
 
 
+@pytest.mark.parametrize(
+    ("degrees", "dpi", "pitch", "rule_pt", "rule_gray", "noisy", "grid"),
+    [
+        (0.0, 300, 15, 0.2, 0.3, False, False),
+        (0.0, 200, 15, 0.3, 0.5, True, False),
+        (0.03, 200, 15, 0.4, 0.5, False, True),
+        (0.02, 150, 16, 0.2, 0.0, False, True),
+    ],
+)
+def test_faint_hairlines_of_a_straight_table_survive_the_covers(
+    tmp_path, degrees, dpi, pitch, rule_pt, rule_gray, noisy, grid,
+):
+    """바른 스캔의 흐린 가는 괘선은 잉크 문턱을 넘지 못해, 디센더 아래에서 단어 폭만큼 지워졌다."""
+    result, rules, lost, left = _export_dense(
+        tmp_path, degrees, dpi, pitch, rule_pt, rule_gray=rule_gray, noisy=noisy, grid=grid,
+    )
+
+    assert result.table_cells_replaced == 18, result.report()
+    assert rules > 4000 and lost <= rules * 0.02, (rules, lost)
+    assert left == 0, left
+
+
+def test_translation_stays_right_of_a_grey_vertical_hairline(tmp_path):
+    """흐린 세로 괘선을 모르면 가운데 정렬로 본 번역이 괘선을 가로질러 놓였다."""
+    ys = tuple(200 + 16 * index for index in range(7))
+    source = _scan_of(
+        _draw_tilt_table(0.4, rows=DENSE_ROWS, ys=ys, grid=True, rule_gray=0.5), 0.0, 150,
+    )
+    _job_dir, result = _export_tilted(
+        tmp_path, source, 0.0, ko=DENSE_KO, rows=DENSE_ROWS,
+        box=(TILT_XS[0], ys[0], TILT_XS[-1], ys[-1]),
+    )
+
+    assert result.table_cells_replaced == 18, result.report()
+    with fitz.open(result.path) as after:
+        words = {word[4]: word for word in after[0].get_text("words")}
+    for row, values in enumerate(DENSE_KO):
+        for col, text in enumerate(values):
+            x0, y0, x1, y1 = words[text][:4]
+            assert TILT_XS[col] < x0 and x1 < TILT_XS[col + 1], (text, x0, x1)
+            assert ys[row] < (y0 + y1) / 2 < ys[row + 1], (text, y0, y1)
+
+
+def _draw_table_and_figure(figure, *, table=True):
+    """표와 회색 그림 상자를 함께 그린 쪽."""
+    doc = _draw_tilt_table(0.8, cells=None if table else (), rules=table)
+    doc[0].draw_rect(fitz.Rect(figure), color=(0, 0, 0), fill=(0.8, 0.8, 0.8), width=1)
+    doc[0].draw_line((figure[0] + 20, figure[3] - 5), (figure[0] + 60, figure[1] + 5), width=2)
+    return doc
+
+
+@pytest.mark.parametrize("gap", [4, 10])
+@pytest.mark.parametrize("degrees", [2.5, 3.0])
+def test_tilted_table_beside_a_figure_is_erased_completely(tmp_path, degrees, gap):
+    """기운 그림을 감싼 똑바른 상자는 위 표의 마지막 행에 걸친다 — 그만큼 덮개를 잘라 원문
+    위에 번역이 겹쳐 찍혔다."""
+    figure = (TILT_XS[0], TILT_YS[-1] + gap, TILT_XS[-1], TILT_YS[-1] + gap + 80)
+    source = _scan_of(_draw_table_and_figure(figure), degrees, 200)
+    job_dir, result = _export_tilted(tmp_path, source, degrees, figure=figure)
+
+    assert result.table_cells_replaced == len(TILT_CHANGED), result.report()
+    assert not [text for text in result.warnings if text.startswith("p1")], result.warnings
+    with _scan_of(_draw_tilt_table(0.8, cells=TILT_CHANGED, rules=False), degrees, 200) as doc:
+        text = _dark(doc[0])
+    with _scan_of(_draw_table_and_figure(figure, table=False), degrees, 200) as doc:
+        drawn = _dark(doc[0], 230)
+    with fitz.open(job_dir / "source.pdf") as before, fitz.open(result.path) as after:
+        original, exported = _gray(before[0]), _gray(after[0])
+        for info in after[0].get_images(full=True):
+            after[0].delete_image(info[0])
+        translation = _dark(after[0])
+    assert text.sum() > 1000 and (text & (exported < 120) & ~translation).sum() == 0
+    assert drawn.sum() > 50000 and (abs(original - exported)[drawn] > 8).sum() == 0
+
+
+def test_table_text_inside_a_neighbouring_figure_block_keeps_the_table(tmp_path):
+    """그림 블록이 표의 마지막 행까지 덮으면 그 글자는 어느 쪽인지 모른다 — 덮개를 자르거나
+    그림을 지우지 않고 표를 남긴다."""
+    figure = (TILT_XS[0], TILT_YS[2] + 9, TILT_XS[-1], 340)
+    source = _scan_of(_draw_tilt_table(0.8), 0.0, 200)
+    job_dir, result = _export_tilted(tmp_path, source, 0.0, figure=figure)
+
+    assert result.table_cells_replaced == 0, result.report()
+    assert result.kept_reasons == {"table_grid_untrusted": 1}, result.report()
+    assert any("이웃 블록" in text for text in result.warnings), result.warnings
+    with fitz.open(job_dir / "source.pdf") as before, fitz.open(result.path) as after:
+        assert (_gray(before[0]) == _gray(after[0])).all()
+
+
+@pytest.mark.parametrize("rule_gray", [0.0, 0.6])
+def test_rule_drawn_through_the_letters_keeps_the_table(tmp_path, rule_gray):
+    """괘선이 글자를 가로지르면(줄 친 종이) 괘선을 지우지 않고는 글자를 다 덮을 수 없다."""
+    ys = (200, 230, 260, 290)
+    source = _scan_of(
+        _draw_tilt_table(0.5, ys=ys, rule_ys=(*ys, ys[1] + 16), rule_gray=rule_gray), 0.0, 200,
+    )
+    job_dir, result = _export_tilted(tmp_path, source, 0.0, box=(TILT_XS[0], 200, TILT_XS[-1], 290))
+
+    assert result.kept_reasons == {"table_grid_untrusted": 1}, result.report()
+    assert any("원문 표 보존" in text for text in result.warnings), result.warnings
+    with fitz.open(job_dir / "source.pdf") as before, fitz.open(result.path) as after:
+        assert (_gray(before[0]) == _gray(after[0])).all()
+
+
 @pytest.mark.parametrize("degrees", [2.5, -2.5])
 def test_wide_tilted_cell_is_covered_without_touching_its_rules(tmp_path, degrees):
     """넓은 셀은 기울기만큼 괘선 높이가 달라진다 — 상자 하나로 덮으면 괘선이 지워진다."""
@@ -665,7 +777,7 @@ def test_tilted_table_keeps_the_original_when_a_translation_cannot_fit(tmp_path)
 
 @pytest.mark.parametrize("degrees", [1.3, -1.3])
 def test_tilted_cell_is_not_printed_over_a_form_field(tmp_path, degrees):
-    """바뀐 셀 위에 빈 양식 필드가 얹힌 기운 스캔 — 피할 자리가 없으면 바른 표처럼 보존한다."""
+    """바뀐 셀의 글자 위에 빈 양식 필드가 얹힌 기운 스캔 — 그 셀만 원문을 남긴다."""
     source = _scan_of(_draw_tilt_table(1.0), degrees, 200)
     start = _tilted(TILT_XS[0] + 6, TILT_YS[1] + 14, degrees)
     field = fitz.Rect(start.x - 4, start.y - 9, start.x + 16, start.y + 3)
@@ -674,7 +786,8 @@ def test_tilted_cell_is_not_printed_over_a_form_field(tmp_path, degrees):
     source[0].add_widget(widget)
     _job_dir, result = _export_tilted(tmp_path, source, degrees)
 
-    assert result.kept_reasons == {"table_cell_no_fit": len(TILT_CHANGED)}, result.report()
+    assert result.kept_reasons == {"form_field": 1}, result.report()
+    assert result.table_cells_replaced == len(TILT_CHANGED) - 1, result.report()
     with fitz.open(result.path) as after:
         printed = [fitz.Rect(word[:4]) for word in after[0].get_text("words")]
     assert not any(rect.intersects(field) for rect in printed), printed

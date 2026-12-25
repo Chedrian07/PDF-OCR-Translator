@@ -683,11 +683,14 @@ def test_scanned_table_cell_with_several_check_boxes_keeps_only_that_cell(tmp_pa
     assert _pixels(exported[0], (62, 102, 160, 122)) == before
 
 
-def _scanned_form_table(label, field, *, frame=None, degrees=0.0, kind=fitz.PDF_WIDGET_TYPE_TEXT):
+def _scanned_form_table(
+    label, field, *, frame=None, degrees=0.0, kind=fitz.PDF_WIDGET_TYPE_TEXT, line=0.7, radius=None,
+    x=66,
+):
     """첫 칸의 `label` 근처에 필드를 얹은, 텍스트 레이어 없는 표 스캔. `frame`은 인쇄된 테두리다."""
-    drawn, page = _form_table([(66, label)])
+    drawn, page = _form_table([(x, label)])
     if frame is not None:
-        page.draw_rect(frame, width=0.7)
+        page.draw_rect(frame, width=line, radius=radius)
     pixmap = page.get_pixmap(dpi=200, colorspace=fitz.csGRAY)
     image = Image.frombytes("L", (pixmap.width, pixmap.height), pixmap.samples)
     # 첫 칸을 축으로 돌려 필드 자리는 그대로 둔다.
@@ -753,6 +756,80 @@ def test_scanned_label_beside_a_field_is_translated(tmp_path, field, framed, kin
 
     assert (result.table_cells_replaced, result.kept) == (4, 0), result.report()
     assert all(not _ink(span).intersects(field) for span in _korean_spans(exported[0]))
+
+
+@pytest.mark.parametrize("degrees", [0.0, 2.0])
+@pytest.mark.parametrize(
+    "grow, shift, line, radius",
+    [
+        (2.5, (0, 0), 0.7, None),
+        (4, (0, 0), 0.7, None),
+        (-3, (0, 0), 0.7, None),
+        (0, (2, 2), 0.7, None),
+        (0, (-3, 0), 0.7, None),
+        (0, (0, 0), 2.6, None),
+        (2.5, (0, 0), 0.4, None),
+        (1.5, (0, 0), 0.7, 0.2),
+    ],
+    ids=["larger", "much-larger", "smaller", "right-down", "left", "thick", "hairline", "rounded"],
+)
+def test_box_printed_beside_a_scanned_label_need_not_match_its_field(
+    tmp_path, grow, shift, line, radius, degrees,
+):
+    """필드와 어긋난 입력란의 변을 글자로 읽어 라벨과 옆 칸을 남기거나, 라벨의 덮개로 지웠다."""
+    frame = fitz.Rect(140, 104, 224, 120)
+    field = frame + (-grow, -grow, grow, grow) + (*shift, *shift)
+    doc = _scanned_form_table(
+        "Full name", field, frame=frame, degrees=degrees, line=line, radius=radius,
+    )
+    around = frame + (-3, -5, 3, 5) if degrees else frame + (-2, -2, 2, 2)
+    before = _pixels(doc[0], around)
+    result, exported = _build(tmp_path, doc, [(
+        "table", (58, 94, 422, 154) if degrees else (60, 100, 420, 148),
+        TABLE_HTML.format("Full name", "Occupation", "Signature", "Comment"),
+        TABLE_HTML.format("성명", "직업", "서명", "의견"),
+    )])
+
+    assert (result.table_cells_replaced, result.kept) == (4, 0), result.report()
+    assert _pixels(exported[0], around) == before
+    starts = {span["text"].strip(): span["bbox"][0] for span in _korean_spans(exported[0])}
+    assert starts["직업"] == pytest.approx(246, abs=3)
+
+
+@pytest.mark.parametrize("box", [(66, 106, 78, 118), (68, 108, 76, 116)], ids=["same", "smaller"])
+def test_printed_check_box_beside_a_scanned_label_stays_whole(tmp_path, box):
+    printed = fitz.Rect(66, 106, 78, 118)
+    doc = _scanned_form_table(
+        "Yes", box, frame=printed, kind=fitz.PDF_WIDGET_TYPE_CHECKBOX, x=86,
+    )
+    around = printed + (-1.5, -1.5, 1.5, 1.5)
+    before = _pixels(doc[0], around)
+    result, exported = _build(tmp_path, doc, [_table_block("☐ Yes", "☐ 예")])
+
+    assert (result.table_cells_replaced, result.kept, result.warnings) == (4, 0, [])
+    assert _pixels(exported[0], around) == before
+    [label] = [span for span in _korean_spans(exported[0]) if "예" in span["text"]]
+    assert label["bbox"][0] < 90
+
+
+@pytest.mark.parametrize("degrees", [0.0, 2.0])
+@pytest.mark.parametrize(
+    "field, framed", [((64, 104, 160, 120), True), ((76, 107, 84, 116), False)], ids=["boxed", "stems"],
+)
+def test_label_strokes_under_a_field_are_not_the_sides_of_a_box(tmp_path, field, framed, degrees):
+    """입력란 안에 인쇄된 라벨이나, 필드만큼 높은 세로획('ll')을 입력란의 변으로 읽지 않는다."""
+    doc = _scanned_form_table(
+        "Full name", field, frame=field if framed else None, degrees=degrees,
+    )
+    before = _pixels(doc[0], field)
+    result, exported = _build(tmp_path, doc, [(
+        "table", (58, 94, 422, 154) if degrees else (60, 100, 420, 148),
+        TABLE_HTML.format("Full name", "Occupation", "Signature", "Comment"),
+        TABLE_HTML.format("성명", "직업", "서명", "의견"),
+    )])
+
+    assert (result.table_cells_replaced, result.kept_reasons) == (3, {"form_field": 1})
+    assert _pixels(exported[0], field) == before
 
 
 @pytest.mark.parametrize("line_font", ["helv", "cour"])

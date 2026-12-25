@@ -146,6 +146,7 @@ M1·M7은 mlx-vlm 업스트림에 알릴 만한 버그다. bf16 MLX 출력은 to
 │   │   │       ├── spans.py · text.py · tables.py · raster_tables.py · geometry.py · fonts.py  # raster_tables = 스캔 표 픽셀 격자
 │   │   │       ├── subset.py   # 임베드 CJK 폰트 서브셋(쓰는 글리프만, has_glyph 동치 검증)
 │   │   │       ├── active_content.py  # 능동 콘텐츠 제거(JavaScript·/AA·첨부·위험 동작) — 단일판·대조판 공용
+│   │   │       ├── layers.py   # 대조판의 레이어 기본 상태(/OCProperties·/OCMD)
 │   │   │       └── models.py · constants.py · report.py  # report.py = PDF_EXPORT_FORMAT_VERSION
 │   │   ├── translate/          # 번역 코어 (OCR 엔진·torch 무관) — §13
 │   │   │   ├── engine.py       # run_translation (2단 패스·래더·캐시·state.json)
@@ -1154,16 +1155,23 @@ layout/page_0001.jpg ...    # 레이아웃 박스 오버레이
   링크로 옮기고, 책갈피도 옮긴다(가는 곳은 왼쪽 면). 링크·책갈피는 중복 객체를 합치는 저장
   **뒤에** 단다 — 그 저장이 객체를 짝지어 비교해 링크 수의 제곱으로 느려지기 때문이다(300쪽·면마다
   링크 9,900개: 29.8 → 2.7초). 25쪽 논문의 대조판 단계는 0.07 → 0.24초, 1.31 → 1.37MB, 링크 0 → 334개.
-  알려진 한계: 기본으로 꺼진 레이어의 쪽 내용은 대조판에서 보이고, 회전된 쪽의 메모 아이콘은 쪽과 함께
-  돌아간다.
+  레이어는 기본 상태 그대로다(`pdf_export/layers.py`) — 꺼졌거나 인쇄 전용인 레이어의 쪽 내용은 그리지
+  않는다. 메모리의 사본에서 레이어 설정을 한 번 읽어 MuPDF와 같은 규칙으로 레이어의 상태를 정하고,
+  묶음(`/OCMD`의 `/P`·`/VE`)의 상태를 계산해 가려진 것을 꺼진 레이어 하나로 모은다. 레이어마다 MuPDF에
+  묻지 않는다 — 1KB 파일의 레이어 하나에 1초가 걸리는 조작된 입력이 있어, 여럿이 함께 쓰는 객체도 한
+  번만 셈해 문서 크기에 비례하는 시간에 끝낸다. 정할 수 없는 레이어는 보인다. 알려진 한계: 회전된 쪽의
+  메모 아이콘은 쪽과 함께 돌아간다.
+- **단일판 저장**: `garbage=2`와 객체 스트림(PDF 1.5 이상)으로 저장한다. `garbage=3`은 객체를 짝지어
+  비교해 링크 수의 제곱으로 느려졌고(4쪽·링크 20,000개의 빌드 전체 59 → 8초), 이름이 같은 레이어를 하나로
+  합쳐 보이던 내용이 사라지기도 했다. 25쪽 논문은 802 → 720KB.
 - **능동 콘텐츠 제거**(`pdf_export/active_content.py`): 단일판은 업로드 원본을 열어 고친 뒤
   저장하므로, 저장 전에 원본의 `/OpenAction`·모든 `/AA`(추가 동작)·`/Names`의 JavaScript·
   EmbeddedFiles·`/AcroForm`의 XFA·첨부 파일 주석의 파일과, JavaScript·Launch·SubmitForm·
   ImportData·GoToR·GoToE·Rendition·RichMediaExecute 동작(`/Next` 사슬 포함)과
   `javascript:`·`vbscript:`·`data:`·`file:` 주소의 URI 동작을 단 링크·목차 동작을 지운다 — 예전에는 그대로 실려 번역 PDF를 연 다른 사용자에게 원본 작성자의 스크립트·
   폼 전송 비컨·실행 유도가 동작했다. 내부 이동·URI 링크·목차·목적지
-  `/OpenAction`은 그대로다(포맷 버전 17). 연관 파일(`/AF`)과 파일 명세의 내용물(`/EF`·`/RF`)도
-  지운다. 모든 사전을 이름으로 훑으므로 리소스 이름(`/Font`의 `/AA` 등)과 겹치지 않게 값의 모양까지
+  `/OpenAction`은 그대로다(포맷 버전 17). 연관 파일(`/AF`)과 파일 명세의 내용물(`/EF`, 그리고 `/EF`가
+  없어도 `/RF`)도 지운다. 모든 사전을 이름으로 훑으므로 리소스 이름(`/Font`의 `/AA` 등)과 겹치지 않게 값의 모양까지
   본다 — `/AA`는 트리거 값에 동작이 있을 때 지우며, 뷰어(pdf.js)가 돌리는 배열과 `/Next`만 있는
   사전도 동작으로 친다. 대조판은 원본의 쪽 리소스와 링크를 옮겨 오므로, 옮기기 전에 메모리의 사본에 같은
   제거를 한다.

@@ -518,6 +518,25 @@ def _grown_by(mask, reach: int):
     return out
 
 
+@pytest.mark.parametrize(("degrees", "columns"), [(0.0, False), (1.5, True)])
+def test_input_boxes_in_every_row_do_not_enlarge_the_type(degrees, columns):
+    """입력란의 네모는 글자보다 높아, 줄 띠의 윗변에서 잰 글자 크기가 두 배였다."""
+    ys = tuple(200 + 24 * row for row in range(len(TILT_ROWS) + 1))
+    frames = [fitz.Rect(138, y + 4, 212, y + 20) for y in ys[:-1]]
+    doc = _draw_tilt_table(0.8, ys=ys, grid=columns)
+    for frame in frames:
+        doc[0].draw_rect(frame, width=0.7)
+    cells, rows, cols = _table_cells(_html(TILT_ROWS))
+    with _scan_of(doc, degrees, 200) as scan:
+        grid = raster_table_grid(
+            scan[0], fitz.Rect(_tilted_box(degrees, (TILT_XS[0], ys[0], TILT_XS[-1], ys[-1]))),
+            cells, rows, cols, fields=[(fitz.Rect(_tilted_box(degrees, f)), False) for f in frames],
+        )
+
+    assert grid is not None
+    assert grid.font_pt == pytest.approx(10, rel=0.12)
+
+
 def test_table_that_needs_too_many_cover_pieces_is_kept(tmp_path):
     """괘선에 붙은 글이 셀 폭을 채운 3도 기운 표 — 조각을 수만 개 지우느라 내보내기가 끝나지 않았다."""
     line = "The quick brown fox jumps over the lazy dog by the river bank while packing my jug quietly"

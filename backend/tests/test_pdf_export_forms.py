@@ -797,9 +797,13 @@ def test_box_printed_beside_a_scanned_label_need_not_match_its_field(
 
 
 @pytest.mark.parametrize("degrees", [0.0, 2.0, -1.3])
-@pytest.mark.parametrize("box", [(66, 106, 78, 118), (68, 108, 76, 116)], ids=["same", "smaller"])
+@pytest.mark.parametrize(
+    "box", [(66, 106, 78, 118), (69, 109, 75, 115), (65, 105, 79, 119)],
+    ids=["same", "smaller", "larger"],
+)
 def test_printed_check_box_beside_a_scanned_label_stays_whole(tmp_path, box, degrees):
-    """기운 표는 번역을 상자의 왼쪽 끝부터 앉히려다 자리가 없어 표 전체를 원문으로 남겼다."""
+    """기운 표는 번역을 상자의 왼쪽 끝부터 앉히려다 자리가 없어 표 전체를 원문으로 남겼고, 바른 표는
+    필드 옆에 앉혀 필드보다 큰 상자에 닿았다."""
     printed = fitz.Rect(66, 106, 78, 118)
     doc = _scanned_form_table(
         "Yes", box, frame=printed, degrees=degrees, kind=fitz.PDF_WIDGET_TYPE_CHECKBOX, x=86,
@@ -815,7 +819,7 @@ def test_printed_check_box_beside_a_scanned_label_stays_whole(tmp_path, box, deg
     assert (result.table_cells_replaced, result.kept, result.warnings) == (4, 0, [])
     assert _pixels(exported[0], around) == before
     [label] = [span for span in _korean_spans(exported[0]) if "예" in span["text"]]
-    assert printed.x1 < label["bbox"][0] < 90
+    assert label["bbox"][0] == pytest.approx(86, abs=2)            # 원문 라벨이 시작하던 자리
     assert abs((label["bbox"][1] + label["bbox"][3]) / 2 - 112) < 4        # 상자의 위나 아래가 아니다
 
 

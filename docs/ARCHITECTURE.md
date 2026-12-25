@@ -2,7 +2,9 @@
 
 > **현재 계약**은 [서비스 구조와 복구 절차](SERVICE_ARCHITECTURE.md), [Unlimited-OCR-2 운영 문서](UNLIMITED_OCR_2.md) 및 [검증 결과](DEVELOPMENT_REPORT.md)를 참조하세요.
 > 아래는 모델 단일화 전의 기록입니다. 이전 엔진 설치 명령, 서비스 목록, 파일명은 보관용입니다.
-> Apple Silicon 구현·기존 성능 비교와 버전 이력을 보존합니다.
+> Apple Silicon 구현·기존 성능 비교와 버전 이력을 보존합니다. MLX의 속도·메모리 수치 가운데 §6의 메모리·디코드
+> 속도·스레드 전환 간격과 §11의 테스트 시간은 v2에서 잰 값이고, 나머지는 v1 모델에서 잰 값입니다. 지금 모델의
+> 값은 [운영 문서](UNLIMITED_OCR_2.md#mlx-설정과-측정)에 있습니다.
 
 ## 1. 개요
 
@@ -11,7 +13,8 @@
 변환해 주는 셀프호스팅 애플리케이션.
 
 - 디바이스 백엔드: **CPU**, **CUDA**, Apple Silicon — **MLX**(in-process MLX 포팅, 기본)와
-  **Metal**(torch MPS, 폴백). `OCR_DEVICE=auto`(미설정 기본)가 쓸 수 있는 가장 빠른 것을 고른다(§6)
+  **Metal**(torch MPS, 폴백). `OCR_DEVICE=auto`(미설정 기본)는
+  mlx → cuda → metal → cpu 중 처음 쓸 수 있는 것을 고른다(§6)
 - 배포: `docker compose up` 한 번으로 실행 (CPU 기본, GPU는 `docker compose up ocr-cuda`).
   Apple Silicon GPU(MLX·Metal)는 컨테이너 GPU 패스스루가 없어 **로컬(uv) 실행 전용**
 - 신뢰할 수 없는 PDF를 다루는 PyMuPDF 작업은 서버 밖 워커 프로세스에서 시간 상한과 함께 돈다(§18)
@@ -1230,7 +1233,7 @@ auto·cpu·cuda·metal·mlx) 후 엔진 생성. CUDA/MPS/MLX 가용성 검증은
   디바이스가 필요하면 `engine.device`를 본다). torch로 넘어가면(Linux, mlx 없는 Mac) 판정을
   위해 기동 때 torch를 동기로 임포트한다(약 1–2초).
 - fake·textlayer·sidecar 엔진은 하드웨어를 조사하지 않는다(fake는 `cpu`로 표기).
-- unlimited 엔진을 Apple Silicon에서 **명시적으로 `cpu`**로 두면 MLX보다 수십 배 느리다는
+- unlimited 엔진을 Apple Silicon에서 **명시적으로 `cpu`**로 두면 MLX보다 훨씬 느리다는
   WARNING을 기동 로그에 남긴다.
 - **명시적 `mlx`**를 Apple Silicon 밖이나 mlx 없이 쓰면 엔진은 만들어지지만 `load()`가 한국어
   사유와 설치 안내(`cd backend && uv sync --extra metal --extra mlx (= make setup-mlx)`)를 담은
@@ -1252,11 +1255,12 @@ auto·cpu·cuda·metal·mlx) 후 엔진 생성. CUDA/MPS/MLX 가용성 검증은
   설정·인덱스의 샤드 전부) 그 디렉터리를 바로 쓰고(Hub 조회 0회), 아니면
   `huggingface_hub.snapshot_download`로 받는다(`HF_HOME`·`HF_HUB_CACHE`·`HF_HUB_OFFLINE` 존중,
   torch 경로와 같은 캐시) → strict 로드(키·모양이
-  정확히 같아야 한다) → `warmup()` 1회(약 0.45초 — 두 모드의 Metal 커널을 미리 JIT, 없으면 첫
-  실행 TTFT가 약 4배). 멱등·스레드 세이프.
+  정확히 같아야 한다) → `warmup()` 1회(약 0.5초 — 두 모드의 Metal 커널을 미리 JIT하고 모델이
+  도는지 확인한다. v1에서는 없으면 첫 실행 TTFT가 약 4배였고, v2에서는 OS 셰이더 캐시가 있으면 0.04초
+  차이다). 멱등·스레드 세이프.
 - 스트리밍: HF `TextStreamer`와 같은 텍스트를 같은 단위로 낸다. 바이트 수준 토크나이저면
   접두 메모 디코더가 줄마다 통째로 다시 디코드하던 O(L²)를 없앤다(6,000토큰 한 줄 1.56 →
-  0.018초). EOS 문자열은 torch처럼 `\n`.
+  0.018초). EOS 문자열은 `\n`으로 바꿔 낸다(torch v2 루프는 EOS를 내지 않는다).
 - 취소·반복 감지는 토큰마다 확인한다(멈출 때 버리는 GPU 스텝 최대 1개). 취소는 부분 출력을
   돌려주고, 반복은 `RepetitiveOutputError`, `MAX_PAGE_OUTPUT_TOKENS`는 그 페이지의 경계를 강제하고
   멈춘 뒤 `PageOutputLimit`(판정은 torch와 같고, torch와 달리 뒤 페이지를 더 생성하지 않는다),
@@ -1337,7 +1341,7 @@ auto·cpu·cuda·metal·mlx) 후 엔진 생성. CUDA/MPS/MLX 가용성 검증은
 |---|---|---|
 | `OCR_DEVICE` | `auto` | `auto`\|`cpu`\|`cuda`\|`metal`\|`mlx` (`mps`는 `metal`의 별칭). 미설정·빈 값 = `auto` — unlimited 엔진이 mlx → cuda → metal → cpu 중 처음 쓸 수 있는 것(§6). `Settings()` 직접 생성 기본은 `cpu`. compose는 서비스마다 고정 |
 | `OCR_DTYPE` | `auto` | `auto`(cuda·mlx→bf16, metal→bf16 또는 fp32 폴백, cpu→fp32)\|`bfloat16`\|`float16`\|`float32` |
-| `OCR_MLX_QUANT_BITS` | `0` | (MLX 엔진) `0`=dtype 그대로 \| `8`=디코더만 인메모리 8비트(group 64 — health dtype `bfloat16+q8`). 그 밖의 값은 기동 실패(4비트는 숫자 오인식으로 미지원). 컨테이너에는 Metal이 없어 compose에 전달하지 않는다 |
+| `OCR_MLX_QUANT_BITS` | `0` | (MLX 엔진) `0`=dtype 그대로 \| `8`=디코더만 인메모리 8비트(group 64 — health dtype `bfloat16+q8`). 그 밖의 값은 기동 실패(4비트는 v2에서 검증하지 않아 미지원). 컨테이너에는 Metal이 없어 compose에 전달하지 않는다 |
 | `OCR_ENGINE` | `unlimited` | `unlimited`\|`fake`\|`textlayer`(§16)\|`ovisocr2`\|`paddleocr_vl` (sidecar 둘은 `OCR_SIDECAR_URL` 필수) |
 | `OCR_SIDECAR_URL` | (없음) | sidecar 엔진의 base URL — compose 프로필(ovis/paddle)이 자동 설정 |
 | `OCR_SIDECAR_CONNECT_TIMEOUT_S` | `10` | sidecar 연결 타임아웃(초) — 유한한 양수 |

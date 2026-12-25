@@ -27,8 +27,9 @@ from .config import ModelConfig
 from .model import Model, sanitize
 
 DTYPES = {"bfloat16": mx.bfloat16, "float16": mx.float16, "float32": mx.float32}
-# [local patch M5] 감사 스파이크(MLX-06): 8비트는 처리량 1.44배·품질 동등, 4비트는
-# arXiv 번호 2504 → 2304 같은 숫자 오인식 — 8비트만 허용한다.
+# [local patch M5] 8비트만 허용한다. v2 실측(M4 Max): 8쪽 청크의 시간이 24%, 최대 메모리가 2.7 GB 줄지만,
+# 49쪽 중 6쪽의 본문 일치도가 조금 낮아졌다(좋아진 쪽 없음). 4비트는 v1 모델에서 숫자를 잘못 읽었고
+# (2504 → 2304) v2에서는 재지 않았다.
 SUPPORTED_QUANT_BITS = (8,)
 DEFAULT_GROUP_SIZE = 64
 # MLX는 돌려받은 버퍼를 풀에 쌓아 두고 기본 상한은 사실상 없다(크기가 매번 다른 할당이 섞이면
@@ -105,7 +106,7 @@ def quantize_decoder(
     if bits not in SUPPORTED_QUANT_BITS:
         raise ValueError(
             f"OCR MLX 양자화는 {SUPPORTED_QUANT_BITS}비트만 지원합니다 (요청 {bits}) — "
-            "4비트는 숫자 오인식(2504→2304)이 측정됐다"
+            "4비트는 이 모델에서 검증하지 않았다"
         )
 
     def predicate(path: str, module: nn.Module) -> bool:

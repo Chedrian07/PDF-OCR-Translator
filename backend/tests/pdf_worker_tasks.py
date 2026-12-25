@@ -6,8 +6,10 @@ pytest가 tests/를 sys.path에 넣고, spawn 워커는 부모의 sys.path를 �
 
 from __future__ import annotations
 
+import contextlib
 import os
 import signal
+import stat
 import sys
 import time
 
@@ -29,10 +31,16 @@ def exit_now(code: int) -> None:
     os._exit(code)
 
 
-def close_pipe_then_exit(code: int) -> None:
-    """부모와의 파이프가 먼저 닫히고 프로세스는 조금 뒤에 끝난다(처리하지 못한 예외의 종료 순서)."""
-    os.closerange(3, 256)
-    time.sleep(0.3)
+def close_then_exit(what: str, code: int, seconds: float) -> None:
+    """부모가 지켜보는 연결("pipe")이나 종료 신호("sentinel")가 먼저 닫히고 프로세스는 뒤에 끝난다.
+
+    연결은 소켓 쌍, sentinel은 물려받은 파이프다 — 인터프리터가 내려갈 때 둘은 따로 닫힌다."""
+    is_kind = {"pipe": stat.S_ISSOCK, "sentinel": stat.S_ISFIFO}[what]
+    for fd in range(3, 256):
+        with contextlib.suppress(OSError):
+            if is_kind(os.fstat(fd).st_mode):
+                os.close(fd)
+    time.sleep(seconds)
     os._exit(code)
 
 

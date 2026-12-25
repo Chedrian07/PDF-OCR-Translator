@@ -660,7 +660,7 @@ DENSE_KO = tuple(
 
 
 def _export_dense(tmp_path, degrees: float, dpi: int, pitch: float, rule_pt: float, *,
-                  noisy=False, cut=False, order=range(6), **drawn):
+                  noisy=False, cut=False, order=range(6), left_level=120, **drawn):
     """행이 촘촘한 표를 모두 번역해 내보낸다.
 
     `(결과, 괘선 픽셀 수, 지워진 괘선 픽셀 수, 번역 밖에 남은 원문 글자 픽셀 수)`.
@@ -690,7 +690,7 @@ def _export_dense(tmp_path, degrees: float, dpi: int, pitch: float, rule_pt: flo
     # 괘선은 스캔 그대로거나(번역이 겹치면 더 짙다) 덮여서 밝아졌거나 둘 중 하나다.
     rules &= text > 250
     lost = (rules & (exported >= original + 12)).sum()
-    left = ((text < 120) & (exported < 120) & ~translation).sum()
+    left = ((text < left_level) & (exported < left_level) & ~translation).sum()
     return result, rules.sum(), lost, left
 
 
@@ -739,6 +739,54 @@ def test_faint_hairlines_survive_under_words_with_descenders(
     assert result.table_cells_replaced == 18, result.report()
     assert rules > 4000 and lost <= rules * 0.01, (rules, lost)
     assert left <= 10, left
+
+
+@pytest.mark.parametrize(
+    ("degrees", "dpi", "pitch", "rule_pt", "rule_gray"),
+    [
+        (-0.9, 200, 13.5, 0.6, 0.0),
+        (-0.9, 200, 13.5, 0.3, 0.5),
+        (1.3, 200, 13.5, 0.6, 0.0),
+        (-2.0, 200, 13.5, 0.6, 0.0),
+    ],
+)
+def test_descenders_touching_a_tilted_rule_leave_no_ticks_on_it(
+    tmp_path, degrees, dpi, pitch, rule_pt, rule_gray,
+):
+    """덮개는 괘선의 옅은 가장자리 앞에서 멈춘다 — 거기 섞인 디센더의 끝이 괘선 위에 검은 점으로
+    남았다. 획이 있는 곳만 더 덮으므로 괘선은 단어 폭만큼 가늘어지지 않는다."""
+    result, rules, lost, left = _export_dense(
+        tmp_path, degrees, dpi, pitch, rule_pt, rule_gray=rule_gray, left_level=180,
+    )
+
+    assert result.table_cells_replaced == 18, result.report()
+    assert left <= 10, left
+    assert rules > 4000 and lost <= rules * 0.02, (rules, lost)
+
+
+@pytest.mark.parametrize("degrees", [0.9, -1.3])
+def test_rule_that_ends_under_a_word_is_not_taken_for_its_descenders(tmp_path, degrees):
+    """글자 밑에서 끝나는 부분 괘선은 같은 행의 다른 곳보다 짙어 디센더의 획처럼 보인다."""
+    rows = (("Group jpqy", "Typing", "Party"), ("Quality gypsy", "Paraguay", "Tiny")) * 2
+    ys = tuple(200 + 13.5 * index for index in range(5))
+
+    def scan(**parts):
+        doc = _draw_tilt_table(0.6, rows=rows, ys=ys, rule_ys=(ys[0], ys[-1]), **parts)
+        for y, values in zip(ys[1:-1], rows):
+            for col, text in enumerate(values):
+                middle = TILT_XS[col] + 6 + fitz.get_text_length(text, fontsize=10) * 0.6
+                doc[0].draw_line((middle, y), (TILT_XS[col + 1] - 20, y), width=0.6)
+        return _scan_of(doc, degrees, 200, noisy=True)
+
+    _job_dir, result = _export_tilted(
+        tmp_path, scan(), degrees, ko=DENSE_KO[:4], rows=rows,
+        box=(TILT_XS[0], ys[0], TILT_XS[-1], ys[-1]),
+    )
+
+    assert result.table_cells_replaced == 12, result.report()
+    with scan(cells=()) as doc, fitz.open(result.path) as after:
+        rules, exported = _dark(doc[0]), _dark(after[0], 180)
+    assert rules.sum() > 2000 and (rules & ~exported).sum() <= 5, (rules & ~exported).sum()
 
 
 @pytest.mark.parametrize("degrees", [2.8, -2.8])
@@ -863,7 +911,10 @@ def test_cover_of_a_cell_on_noisy_paper_has_the_colour_of_that_paper(tmp_path):
     assert result.table_cells_replaced == 18, result.report()
     with fitz.open(job_dir / "source.pdf") as before, fitz.open(result.path) as after:
         original = _gray(before[0])
-        covers = [item for item in after[0].get_drawings() if item["fill"]]
+        # 디센더 끝만 덮는 낮은 조각은 괘선 바로 위라 그 자리에 견줄 종이가 없다.
+        covers = [
+            item for item in after[0].get_drawings() if item["fill"] and item["rect"].height > 3
+        ]
     assert len(covers) >= 18
     for cover in covers:
         x0, y0, x1, y1 = (round(value * 2) for value in cover["rect"])

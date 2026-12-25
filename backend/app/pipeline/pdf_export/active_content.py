@@ -66,7 +66,8 @@ def strip_active_content(fitz, doc) -> int:
             obj = mu.pdf_load_object(pdoc, num)
         except Exception:  # noqa: BLE001 — 빈·깨진 xref 항목은 저장에서도 버려진다
             continue
-        removed += _scrub(mu, obj, 0)
+        if not mu.pdf_is_indirect(obj):  # 참조만 든 객체 — 가리키는 객체는 제 차례에 훑는다
+            removed += _scrub(mu, obj, 0)
     return removed
 
 

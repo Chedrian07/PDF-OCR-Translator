@@ -6,11 +6,10 @@
 
 torch와 다른 점(의도):
 - 반환이 ``InferResult``다 — 엔진이 잘림(``generation.hit_max_length``)·중단 사유를 알아야
-  한다(torch는 마크다운 문자열만 돌려줘 MAX_LENGTH 잘림을 알 수 없었다).
-- 스트리머/StoppingCriteria/logits_processor 대신 ``on_token``·``should_stop`` 콜백과
-  ``no_repeat_ngram_size``/``ngram_window``를 받는다. 그리디 전용
-  (torch temperature 인자 없음 — 앱은 그리디만 쓴다).
-- 기본 TPS 출력 스트리머(stdout 출력)가 없다.
+  한다(torch는 ``return_dict=True``일 때 같은 정보를 dict로 준다).
+- 스트리머 대신 ``on_token`` 콜백을 받는다. 그리디 전용(temperature 인자 없음 — 앱은 그리디만 쓴다).
+- 기본값이 다르다: ``max_length``는 32768(torch v2는 131072), ``max_page_tokens``는 0, 곧 상한 없음(torch
+  v2는 20000)이다. 앱은 늘 두 값을 넘긴다.
 """
 
 from __future__ import annotations
@@ -33,10 +32,10 @@ from .processing import prepare_multi, prepare_single
 
 @dataclass
 class InferResult:
-    # infer_multi: save_results면 처리된 마크다운, 아니면 디코드 원문(torch 반환 1번째)
-    # infer: save_results면 처리된 마크다운, 아니면 None (torch와 동일)
+    # infer_multi: save_results면 처리된 마크다운, 아니면 디코드 원문
+    # infer: save_results면 처리된 마크다운, 아니면 None
     text: str | None
-    # infer_multi의 torch 반환 2번째(len(text_encode(outputs))) — infer는 None
+    # infer_multi: 디코드 원문을 다시 토큰화한 길이(torch v2는 len(token_ids)를 돌려준다) — infer는 None
     output_tokens: int | None
     raw_text: str  # 치환 전 디코드 원문 (EOS 문자열 제거·strip)
     generation: GenerationResult
@@ -66,7 +65,7 @@ def infer_multi(
     on_token: Callable[[int], None] | None = None,
     should_stop: Callable[[], bool] | None = None,
 ) -> InferResult:
-    """멀티페이지(무크롭) 추론 — torch infer_multi와 같은 인자 기본값."""
+    """멀티페이지(무크롭) 추론 — torch infer_multi 자리."""
     inputs = prepare_multi(tokenizer, prompt, image_files, image_size=image_size)
     os.makedirs(output_path, exist_ok=True)
     os.makedirs(f"{output_path}/images", exist_ok=True)
@@ -110,7 +109,7 @@ def infer(
     on_token: Callable[[int], None] | None = None,
     should_stop: Callable[[], bool] | None = None,
 ) -> InferResult:
-    """단일 이미지 추론(gundam: crop_mode=True) — torch infer와 같은 인자 기본값."""
+    """단일 이미지 추론(gundam: crop_mode=True) — torch infer 자리."""
     if not (prompt and image_file):
         raise ValueError("prompt와 image_file이 모두 필요합니다 (텍스트 전용 추론 미지원)")
     inputs = prepare_single(
@@ -139,8 +138,7 @@ def infer(
 def warmup(model: Model, tokenizer, *, max_new_tokens: int = 4) -> float:
     """Metal 커널 JIT를 미리 치른다 — 프리로드 직후 1회 (반환: 걸린 초).
 
-    첫 생성은 커널 컴파일로 TTFT가 수배 길다(실측 1쪽 0.61 s → 이후 0.14 s; 스파이크의
-    첫 프로세스 TTFT 1.2 s). 흰 합성 이미지로 두 모드(1024 전역 + 640 타일)를 짧게 돌린다.
+    M4 Max에서 0.5 s 걸린다. 흰 합성 이미지로 두 모드(1024 전역 + 640 타일)를 짧게 돌린다.
     파일은 임시 디렉터리에만 쓰고 지운다. 생성 결과는 버린다."""
     t0 = time.perf_counter()
     with tempfile.TemporaryDirectory(prefix="uocr-mlx-warmup-") as d:

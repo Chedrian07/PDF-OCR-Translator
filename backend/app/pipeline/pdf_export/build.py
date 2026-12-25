@@ -1976,6 +1976,8 @@ def _plan_table_cells(
                 base_pt = min(12.0, max(_MIN_FONT_PT, raster_grid.font_pt * 1.03))
         tilted_plan = None
         if tilted:
+            if cell_index in raster_grid.beside_marks:
+                new_text = _without_box_marks(new_text)
             cell_rect, tilted_plan = plan_tilted_cell(
                 ctx.page, raster_grid, cell_index, new_text, base_pt,
                 ctx.fonts.table_name, ctx.fonts.table_ff, align=cell_align, bold=cell_bold,

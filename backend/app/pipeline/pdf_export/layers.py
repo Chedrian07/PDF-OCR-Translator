@@ -25,14 +25,25 @@ def _once_per_object(compute):
 
     @functools.wraps(compute)
     def lookup(self, obj):
-        num = self._mu.pdf_to_num(obj)
-        if not num:  # 직접 객체 — 가리키는 곳이 하나뿐이다
-            return compute(self, obj)
-        key = compute.__name__, num
-        if key not in self._known:
-            self._known[key] = None  # 참조만 든 객체들이 서로를 가리키면 여기서 멈춘다
-            self._known[key] = lookup(self, self._mu.pdf_resolve_indirect(obj))
-        return self._known[key]
+        mu, known, passed = self._mu, self._known, []
+        try:
+            while num := mu.pdf_to_num(obj):  # 참조만 든 객체가 이어질 수 있다 — 재귀하지 않는다
+                key = compute.__name__, num
+                if key in known:
+                    value = known[key]
+                    break
+                known[key] = None  # 참조만 든 객체들이 서로를 가리키면 여기서 멈춘다
+                passed.append(key)
+                obj = mu.pdf_resolve_indirect(obj)
+            else:
+                value = compute(self, obj)
+        except BaseException:
+            for key in passed:  # 셈하지 못한 값을 기억하면 그 객체를 쓰는 다른 묶음까지 틀린다
+                del known[key]
+            raise
+        for key in passed:
+            known[key] = value
+        return value
 
     return lookup
 

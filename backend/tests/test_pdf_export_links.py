@@ -190,7 +190,7 @@ def test_restoring_links_keeps_inline_annotations_in_the_page_array(tmp_path):
 
 
 def _many_links(job_dir, count: int) -> None:
-    """웹 링크와 문서 안 이동을 번갈아 count개, 책갈피와 입력란 하나씩."""
+    """웹 링크와 문서 안 이동을 번갈아 count개, 책갈피와 입력란, 웹 주소를 여는 단추 하나씩."""
     src = job_dir / "source.pdf"
     with fitz.open(src) as doc:
         page = doc[0]
@@ -207,6 +207,11 @@ def _many_links(job_dir, count: int) -> None:
         widget.field_name, widget.field_type = "name", fitz.PDF_WIDGET_TYPE_TEXT
         widget.rect, widget.field_value = fitz.Rect(300, 600, 400, 620), "typed value"
         page.add_widget(widget)
+        button = fitz.Widget()
+        button.field_name, button.field_type = "open", fitz.PDF_WIDGET_TYPE_BUTTON
+        button.rect, button.button_caption = fitz.Rect(300, 640, 400, 660), "Open site"
+        page.add_widget(button)
+        doc.xref_set_key([w.xref for w in page.widgets()][-1], "A", "<</S/URI/URI(https://example.org/button)>>")
         doc.set_toc([[1, "Intro", 1], [2, "Detail", 1]])
         doc.saveIncr()
 
@@ -254,11 +259,20 @@ def test_links_outline_and_fields_survive_the_save(tmp_path):
 
         assert len(links(after)) == 40 and links(after) == links(before)
         assert after.get_toc() == [[1, "Intro", 1], [2, "Detail", 1]]
-        assert [(w.field_name, w.field_value) for w in after[0].widgets()] == [
-            ("name", "typed value")]
-        borders = [after.xref_get_key(link["xref"], "Border")[1]
-                   for link in after[0].get_links() if link["kind"] == fitz.LINK_URI]
-        assert borders == ["[0 0 0]"] * 20
+        fields = {w.field_name: w for w in after[0].widgets()}
+        assert sorted(fields) == ["name", "open"]
+        assert fields["name"].field_value == "typed value"
+        # 웹 주소를 여는 단추는 링크가 아니다 — 모양이 남아야 보인다
+        assert after.xref_get_key(fields["open"].xref, "AP/N")[0] == "xref"
+        assert "Open site" in after[0].get_text().replace("\xa0", " ")
+        borders = {
+            kind: {after.xref_get_key(link["xref"], "Border")[1]
+                   for link in after[0].get_links() if link["kind"] == kind}
+            for kind in (fitz.LINK_URI, fitz.LINK_GOTO)
+        }
+        assert borders == {fitz.LINK_URI: {"[0 0 0]"}, fitz.LINK_GOTO: {"[0 0 1]"}}
+    # 객체를 묶어 압축한다 — 같은 객체를 합치지 않아 커지는 만큼을 되찾는다
+    assert b"/ObjStm" in result.path.read_bytes()
 
 
 def test_layers_with_the_same_name_keep_their_own_state(tmp_path):

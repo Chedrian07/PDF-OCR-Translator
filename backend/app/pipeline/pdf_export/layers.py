@@ -127,10 +127,6 @@ class LayerStates:
         raise ValueError("알 수 없는 표시 조건식입니다")
 
 
-def layer_hidden(mu, pdoc, layer) -> bool:
-    return LayerStates(mu, pdoc).hidden(layer)
-
-
 def settle_layers(fitz, doc) -> None:
     """doc(메모리의 사본)의 레이어를 기본 상태로 굳힌다 — 가려진 것이 없으면 그대로 둔다."""
     mu = fitz.mupdf

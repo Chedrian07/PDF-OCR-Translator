@@ -5,10 +5,12 @@
 """
 from __future__ import annotations
 
+import io
 import random
 
 import pymupdf as fitz
 import pytest
+from PIL import Image
 
 from app.pipeline.pdf_export.fonts import _resolve_font
 from app.pipeline.pdf_export.spans import _page_fields, _source_span_records
@@ -679,6 +681,78 @@ def test_scanned_table_cell_with_several_check_boxes_keeps_only_that_cell(tmp_pa
 
     assert (result.table_cells_replaced, result.kept_reasons) == (3, {"form_field": 1})
     assert _pixels(exported[0], (62, 102, 160, 122)) == before
+
+
+def _scanned_form_table(label, field, *, frame=None, degrees=0.0, kind=fitz.PDF_WIDGET_TYPE_TEXT):
+    """첫 칸의 `label` 근처에 필드를 얹은, 텍스트 레이어 없는 표 스캔. `frame`은 인쇄된 테두리다."""
+    drawn, page = _form_table([(66, label)])
+    if frame is not None:
+        page.draw_rect(frame, width=0.7)
+    pixmap = page.get_pixmap(dpi=200, colorspace=fitz.csGRAY)
+    image = Image.frombytes("L", (pixmap.width, pixmap.height), pixmap.samples)
+    # 첫 칸을 축으로 돌려 필드 자리는 그대로 둔다.
+    pivot = (110 * 200 / 72, 112 * 200 / 72)
+    image = image.rotate(degrees, resample=Image.BICUBIC, center=pivot, fillcolor=255)
+    buffer = io.BytesIO()
+    image.save(buffer, "PNG")
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_image(page.rect, stream=buffer.getvalue())
+    _field(page, "field", field, kind)
+    return _reopened(doc)
+
+
+@pytest.mark.parametrize("degrees", [0.0, 2.0])
+@pytest.mark.parametrize(
+    "field",
+    [
+        (90, 104, 160, 120),         # 라벨의 뒤쪽 절반
+        (64, 116, 160, 122),         # 디센더 끝 2pt
+        (68, 107, 84, 118),          # 라벨 한가운데
+    ],
+    ids=["half", "descenders", "inside"],
+)
+def test_field_over_part_of_a_scanned_label_keeps_that_cell(tmp_path, field, degrees):
+    """필드 밑의 픽셀은 덮지 않으므로, 라벨을 번역하면 가려진 만큼 원문이 번역 옆에 남았다."""
+    doc = _scanned_form_table("Signing person", field, degrees=degrees)
+    cell = (62, 106, 150, 121)
+    before = _pixels(doc[0], cell)
+    label, *others = ("Signing person", "Occupation", "Signature", "Comment")
+    result, exported = _build(tmp_path, doc, [(
+        "table", (58, 94, 422, 154) if degrees else (60, 100, 420, 148),
+        TABLE_HTML.format(label, *others), TABLE_HTML.format("서명자", "직업", "서명", "의견"),
+    )])
+
+    assert (result.table_cells_replaced, result.kept_reasons) == (3, {"form_field": 1})
+    assert _warnings(result), result.warnings
+    text = exported[0].get_text()
+    assert "서명자" not in text and "직업" in text
+    assert _pixels(exported[0], cell) == before
+
+
+@pytest.mark.parametrize("degrees", [0.0, 2.0])
+@pytest.mark.parametrize(
+    "field, framed, kind",
+    [
+        ((100, 104, 200, 120), True, fitz.PDF_WIDGET_TYPE_TEXT),
+        ((100, 104, 200, 120), False, fitz.PDF_WIDGET_TYPE_TEXT),
+        ((100, 106, 111, 117), True, fitz.PDF_WIDGET_TYPE_CHECKBOX),
+    ],
+    ids=["framed", "bare", "check-box"],
+)
+def test_scanned_label_beside_a_field_is_translated(tmp_path, field, framed, kind, degrees):
+    """스캔에 인쇄된 입력란의 테두리는 필드가 덮은 글자가 아니다."""
+    doc = _scanned_form_table(
+        "Name", field, frame=field if framed else None, degrees=degrees, kind=kind,
+    )
+    result, exported = _build(tmp_path, doc, [(
+        "table", (58, 94, 422, 154) if degrees else (60, 100, 420, 148),
+        TABLE_HTML.format("Name", "Occupation", "Signature", "Comment"),
+        TABLE_HTML.format("성명", "직업", "서명", "의견"),
+    )])
+
+    assert (result.table_cells_replaced, result.kept) == (4, 0), result.report()
+    assert all(not _ink(span).intersects(field) for span in _korean_spans(exported[0]))
 
 
 @pytest.mark.parametrize("line_font", ["helv", "cour"])

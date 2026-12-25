@@ -163,8 +163,9 @@ def _draw_tilt_table(
     return doc
 
 
-def _scan_of(doc, degrees: float, dpi: int, *, noisy: bool = False):
-    """첫 쪽을 `degrees`만큼(반시계) 돌려 찍은 JPEG 스캔 쪽. `noisy`면 그늘진 누런 종이와 잡음."""
+def _scan_of(doc, degrees: float, dpi: int, *, noisy: bool = False, in_pixels: bool = False):
+    """첫 쪽을 `degrees`만큼(반시계) 돌려 찍은 JPEG 스캔 쪽. `noisy`면 그늘진 누런 종이와 잡음,
+    `in_pixels`면 스캔의 픽셀 하나가 1pt인 쪽."""
     pixmap = doc[0].get_pixmap(dpi=dpi, colorspace=fitz.csGRAY)
     doc.close()
     image = Image.frombytes("L", (pixmap.width, pixmap.height), pixmap.samples)
@@ -177,7 +178,8 @@ def _scan_of(doc, degrees: float, dpi: int, *, noisy: bool = False):
     buffer = io.BytesIO()
     image.save(buffer, "JPEG", quality=85)
     out = fitz.open()
-    page = out.new_page(width=PAGE_W, height=PAGE_H)
+    size = image.size if in_pixels else (PAGE_W, PAGE_H)
+    page = out.new_page(width=size[0], height=size[1])
     page.insert_image(page.rect, stream=buffer.getvalue(), keep_proportion=False)
     return out
 
@@ -437,6 +439,91 @@ def test_cover_pieces_do_not_multiply_on_a_page_measured_in_pixels():
         covered[round(piece.y0):round(piece.y1), round(piece.x0):round(piece.x1)] = True
     assert text.sum() > 5000 and (text & ~covered).sum() == 0
     assert rules.sum() > 5000 and (rules & covered).sum() == 0
+
+
+WORDS = (
+    "Voltage", "Current", "Gain", "Typography", "Supply", "Output", "Package", "jpqy range",
+    "Item A", "Total",
+)
+
+
+def _dense_table(rows: int, cols: int, pitch: float) -> dict:
+    """쪽을 채우는 격자 표 — `_draw_tilt_table`의 인자."""
+    return {
+        "rows": tuple(
+            tuple(f"{WORDS[(row * 3 + col) % len(WORDS)]} {row}{col}" for col in range(cols))
+            for row in range(rows)
+        ),
+        "xs": tuple(62 + 470 / cols * col for col in range(cols + 1)),
+        "ys": tuple(70 + pitch * row for row in range(rows + 1)),
+        "grid": True, "fontsize": 8,
+    }
+
+
+def _grid_in_pixels(table: dict, degrees: float, dpi: int, rule_pt: float = 0.5):
+    """픽셀로 잰 스캔 쪽의 격자와, 덮개가 덮은 (글자 픽셀, 괘선 픽셀, 덮인 픽셀) 마스크."""
+    box = _tilted_box(degrees, (table["xs"][0], table["ys"][0], table["xs"][-1], table["ys"][-1]))
+    box = fitz.Rect(*(                              # OCR bbox는 0–999 정수다
+        round(value / size * 999) / 999 * size for value, size in zip(box, (PAGE_W, PAGE_H) * 2)
+    ))
+    cells, rows, cols = _table_cells(_html(table["rows"]))
+    with _scan_of(_draw_tilt_table(rule_pt, **table), degrees, dpi, in_pixels=True) as doc:
+        page = doc[0]
+        scale = fitz.Matrix(page.rect.width / PAGE_W, page.rect.height / PAGE_H)
+        grid = raster_table_grid(page, box * scale, cells, rows, cols)
+    layers = []
+    for parts in ({"rules": False}, {"cells": ()}):
+        with _scan_of(
+            _draw_tilt_table(rule_pt, **{**table, **parts}), degrees, dpi, in_pixels=True,
+        ) as doc:
+            pixmap = doc[0].get_pixmap(colorspace=fitz.csGRAY)
+        layers.append(np.frombuffer(pixmap.samples, dtype=np.uint8).reshape(
+            pixmap.height, pixmap.stride,
+        )[:, :pixmap.width] < 120)
+    covered = np.zeros_like(layers[0])
+    for piece in (piece for pieces in (grid.cover_rects if grid else ()) for piece in pieces):
+        covered[round(piece.y0):round(piece.y1), round(piece.x0):round(piece.x1)] = True
+    return grid, *layers, covered
+
+
+@pytest.mark.parametrize(
+    ("rows", "cols", "degrees", "dpi", "most"),
+    [
+        (40, 6, 1.5, 300, 10),
+        (20, 4, -2.5, 200, 30),
+    ],
+)
+def test_dense_table_on_a_page_measured_in_pixels(rows, cols, degrees, dpi, most):
+    """분석이 스캔의 픽셀을 두 배로 늘려 보면 기운 괘선의 계단이 괘선 밖에 남았다. 그 토막이 줄마다
+    있어 행 전체가 한 줄의 글자로 이어졌고, 글자 크기가 세 배로 재지고 덮개는 셀마다 수백 조각이었다."""
+    table = _dense_table(rows, cols, 17.5)
+    grid, text, rules, covered = _grid_in_pixels(table, degrees, dpi)
+
+    assert grid is not None and grid.tilt is not None
+    assert grid.font_pt == pytest.approx(8 * dpi / 72, rel=0.15)
+    assert max(len(pieces) for pieces in grid.cover_rects) <= most
+    assert text.sum() > 5000 and (text & ~covered).sum() == 0
+    assert rules.sum() > 5000 and (rules & covered).sum() == 0
+
+
+def test_table_that_needs_too_many_cover_pieces_is_kept(tmp_path):
+    """괘선에 붙은 글이 셀 폭을 채운 3도 기운 표 — 조각을 수만 개 지우느라 내보내기가 끝나지 않았다."""
+    line = "The quick brown fox jumps over the lazy dog by the river bank while packing my jug quietly"
+    table = _dense_table(58, 1, 12)
+    table |= {"rows": tuple((line[:len(line) - row % 7],) for row in range(58)), "fontsize": 9}
+    grid, *_ = _grid_in_pixels(table, 3.0, 200)
+
+    assert grid is None
+    with _scan_of(_draw_tilt_table(0.5, **table), 3.0, 200, in_pixels=True) as doc:
+        before = _gray(doc[0])
+        _job, result = _export_tilted(
+            tmp_path, doc, 3.0, ko=(("번역",),) * 58, rows=table["rows"],
+            box=(table["xs"][0], table["ys"][0], table["xs"][-1], table["ys"][-1]),
+        )
+    assert result.table_cells_replaced == 0
+    assert any("픽셀에서 확정하지 못함" in warning for warning in result.warnings)
+    with fitz.open(result.path) as exported:
+        assert (_gray(exported[0]) == before).all()
 
 
 def _gray(page) -> np.ndarray:

@@ -20,6 +20,7 @@ require_mlx()
 import mlx.core as mx  # noqa: E402
 
 from app.vendor.unlimited_ocr_mlx.ngram import (  # noqa: E402
+    NgramIndex,
     NoRepeatNgramProcessor,
     banned_mask,
     banned_tokens,
@@ -92,6 +93,22 @@ def test_incremental_state_matches_reference_every_step():
             proc.append(mx.array([seq[k]], dtype=mx.int32))
             steps += 1
     assert steps >= 400
+
+
+def test_generated_token_index_matches_reference_every_step():
+    """생성 루프가 쓰는 호스트 색인: push한 토큰만 본다."""
+    rng = random.Random(11)
+    bans = 0
+    for _ in range(60):
+        n, w = rng.choice([1, 2, 3, 5, 35]), rng.choice([0, 1, 8, 35, 128, 1024])
+        seq = _low_entropy_seq(rng, 600, rng.choice([5, 50, 129280]))
+        index = NgramIndex(n, w)
+        for k, token in enumerate(seq):
+            index.push(token)
+            got = index.banned()
+            assert got == _ref(seq[: k + 1], n, w), (n, w, k)
+            bans += bool(got)
+    assert bans > 1000
 
 
 def test_mask_only_touches_banned_logits_and_keeps_dtype():

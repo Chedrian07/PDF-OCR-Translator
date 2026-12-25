@@ -782,6 +782,36 @@ def test_sink_errors_propagate_and_release_the_device_cache(monkeypatch, tmp_pat
 
 
 @needs_mlx
+def test_generation_shortens_the_thread_switch_interval_and_restores_it(monkeypatch, tmp_path, tok, request):
+    """프로세스 전체 설정이므로 겹친 실행이나 실패한 실행 뒤에도 원래 값으로 돌아와야 한다."""
+    request.addfinalizer(lambda interval=sys.getswitchinterval(): sys.setswitchinterval(interval))
+    sys.setswitchinterval(0.004)  # 앞 테스트가 되돌리지 않은 값과 헷갈리지 않는 기준값
+    before, during = sys.getswitchinterval(), []
+    eng = _engine(monkeypatch, ScriptedModel(), tok)
+    waiting = threading.Thread(
+        target=eng.run_multi, args=(_page_images(tmp_path), tmp_path / "second", RecSink(), threading.Event())
+    )
+
+    def on_first():
+        during.append(sys.getswitchinterval())
+        waiting.start()
+        waiting.join(0.2)  # 두 번째 실행은 실행 락에서 기다린다
+
+    sink = RecSink(on_first=on_first)
+    eng.run_multi(_page_images(tmp_path), tmp_path / "out", sink, threading.Event())
+    waiting.join(60)
+    assert during == [pytest.approx(um.SWITCH_INTERVAL_S)] and sys.getswitchinterval() == before
+
+    def boom(_text):
+        raise RuntimeError("sink failed")
+
+    sink.on_text = boom
+    with pytest.raises(RuntimeError, match="sink failed"):
+        eng.run_multi(_page_images(tmp_path), tmp_path / "bad", sink, threading.Event())
+    assert sys.getswitchinterval() == before
+
+
+@needs_mlx
 def test_failure_before_generation_propagates_without_stale_stats(monkeypatch, tmp_path, tok):
     eng = _engine(monkeypatch, ScriptedModel(), tok)
     eng.run_single(_page_images(tmp_path, 1)[0], tmp_path / "ok", RecSink(), threading.Event())

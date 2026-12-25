@@ -99,7 +99,9 @@ Upgrading from 0.1.0? Follow [0.1.0에서 업그레이드](README.md#010에서-�
 - Text drawn as outlines and pages with a `UserUnit` scale are kept in the source language and reported, and the report names characters that the font cannot draw.
 - Redaction removes a band per text line, so neighbouring lines survive; rotated pages, bullets, emphasis, formulas, large brackets and symbols such as ⟨ ⟩ come out correctly, and no stray formula bars remain.
 - Links over translated text are kept, and list items left untranslated keep their original typesetting.
-- The translated PDF no longer carries the upload's active content: automatic actions, document JavaScript, XFA forms, attachments, and links that run scripts, launch programs, submit forms or open other files are removed. Internal links, URI links and the outline stay.
+- The translated PDF no longer carries the upload's active content: automatic actions, document JavaScript, XFA forms, attachments (including associated files), and links that run scripts, launch programs, submit forms or open other files are removed. Internal links, web links and the outline stay.
+- The side-by-side PDF shows the annotations and form values of the source on both halves, keeps web links, internal links and bookmarks, and places cropped rotated pages correctly.
+- An export that runs out of memory says so and names `PDF_WORKER_MEM_LIMIT_MB` instead of reporting a damaged PDF, and large merged documents need less memory.
 - `GET /api/jobs/{id}/pdf/report` returns the build report, and the UI lists the reasons for preserved blocks and per-page warnings.
 - Builds run in separate worker processes without slowing OCR, and are faster. Export failures return a reason instead of 500, prebuilds that find no free slot wait their turn, and the PDFs of replaced translations are deleted.
 - `PDF_EXPORT_FORMAT_VERSION` is now 19 (cached translated PDFs are rebuilt once) and `ENRICH_VERSION` 6.

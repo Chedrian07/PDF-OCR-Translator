@@ -27,14 +27,14 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from statistics import median
 
 from ..pdf import quiet_fitz
 from .constants import _MIN_FONT_PT, _SINGLE_LINE_SCALES
 from .fitting import _plan_single_line
 from .fonts import _metrics_font
-from .geometry import _ink_collides
+from .geometry import _ink_collides, _subtract_rect
 from .models import _TableCell, _TextFitPlan
 from .text import _plain_text
 
@@ -112,6 +112,8 @@ _FAINT_RULE_HALF_PX = 8
 # 괘선은 끊기지 않는다: 3px 평균이 어디서도 그 선 농도의 이 비율 아래로 꺼지지 않는다. 실측한
 # 최솟값은 괘선이 0.9(잡음 낀 가장 흐린 선은 0.5), 여러 행에 겹쳐 선 글자 세로획은 0.05다.
 _RULE_SOLID = 0.4
+# 흐린 괘선은 이만큼(행)씩 나눠 찾는다.
+_RULE_CHUNK_ROWS = 512
 # 기운 띠를 똑바른 사각형으로 나눠 덮을 때 한 장이 띠 밖으로 나가도 되는 높이. 글자가
 # 괘선에 이보다 가까우면 그 틈만큼으로 줄인다(하한까지) — 덮개는 괘선에 닿지 않는다.
 _TILT_STEP_PT = 0.4
@@ -120,6 +122,16 @@ _TILT_MIN_STEP_PT = 0.15
 _TILT_LAP_PT = 0.5
 # 괘선 상자에서 가장 짙은 행의 이 비율에 못 미치는 행은 선이 아니라 상자의 여백이다.
 _RULE_CORE = 0.3
+# 괘선에 닿은 디센더의 끝은 이만큼(px)까지 덮개 밖에 남아도 된다.
+_MAX_TICK_PX = 4
+# 덮개나 필드 밑에서 이만큼(px)까지의 잉크는 글자의 번진 가장자리다.
+_MAX_LOST_INK_PX = 3
+# 스캔에 인쇄된 입력란의 선: 이보다 얇고, 가로줄은 이보다 길며, 옆변은 필드 높이의 이 비율을 넘는다.
+_FIELD_LINE_MAX_PT = 2.0
+_FIELD_LINE_MIN_PT = 12.0
+_FIELD_EDGE_SHARE = 0.8
+# 필드 밑의 이보다 작은 점은 점선이나 티끌이다.
+_SPECK_PT = 2.5
 
 
 @dataclass(frozen=True)
@@ -145,6 +157,10 @@ class RasterTableGrid:
     # 기운 표에서만: 바로 세운 좌표의 (x0, y0, x1, y1) 셀 상자와 그 좌표계.
     tilted_cells: tuple = ()
     tilt: "_Tilt | None" = None
+    # 가로 괘선이 글자를 가로질러, 덮개가 글자의 일부만 덮는 셀의 인덱스.
+    cut_cells: frozenset = frozenset()
+    # 셀 글자의 실제 픽셀 — 덮개가 잘리거나 양식 필드에 가린 글자를 가려낸다.
+    glyphs: "_CellGlyphs | None" = field(default=None, compare=False, repr=False)
 
     def place(self, index: int, width: float = math.inf):
         """폭 `width`pt인 글이 들어갈 셀 안 사각형(기본은 셀 전체 폭). 높이가 없으면 빈 사각형.
@@ -162,6 +178,139 @@ class RasterTableGrid:
         if base is None or self.tilt is None:
             return base
         return self.tilt.line_y(base, x)
+
+    def clear_of(self, pieces, keep_out, *, same_sheet: bool) -> list:
+        """덮개 조각들에서 남길 블록의 영역 `keep_out`을 뺀 것.
+
+        기운 블록을 감싼 똑바른 상자의 귀퉁이는 그 블록이 아니라 표의 자리일 수 있다.
+        `same_sheet`면 함께 기운 것이므로 상자 안의 기운 사각형만 뺀다.
+        """
+        if self.tilt is not None and same_sheet:
+            core = self.tilt.leaning_box(keep_out)
+            holes = [self.tilt.overlap(piece, core) for piece in pieces]
+        else:
+            holes = [keep_out] * len(pieces)
+        return [
+            part for piece, hole in zip(pieces, holes)
+            for part in ([piece] if hole is None else _subtract_rect(piece, hole))
+        ]
+
+    def loses_glyphs(self, index: int, before, after) -> bool:
+        """덮개 `before`가 `after`로 줄면 셀의 원문 글자가 덮이지 않고 남는가."""
+        if self.glyphs is None:
+            return False
+        xs, ys = self.glyphs.page_points(index)
+        lost = _inside_any(xs, ys, before) & ~_inside_any(xs, ys, after)
+        return int(lost.sum()) > _MAX_LOST_INK_PX
+
+    def under_field(self, page, index: int, field_rect, border: float, *, mark: bool) -> bool:
+        """양식 필드(테두리 폭 `border` 포함)가 셀의 원문 글자를 덮는가. `mark`는 체크 상자다."""
+        return self.glyphs is not None and self.glyphs.under_field(
+            page, index, field_rect, border, mark,
+        )
+
+
+def _inside_any(xs, ys, rects):
+    """점마다 `rects` 중 하나에 드는가."""
+    import numpy as np
+
+    out = np.zeros(xs.shape, dtype=bool)
+    for rect in rects:
+        out |= (xs >= rect.x0) & (xs <= rect.x1) & (ys >= rect.y0) & (ys <= rect.y1)
+    return out
+
+
+@dataclass(frozen=True)
+class _CellGlyphs:
+    """셀마다의 원문 잉크 픽셀(괘선은 빠져 있다)."""
+
+    ink: object
+    # 셀이 차지하는 px 상자 (x0, y0, x1, y1)
+    cells: tuple
+    # 분석 px → 페이지
+    frame: "_Tilt"
+
+    def _pixels(self, index: int):
+        """(셀의 잉크 마스크, 잉크 픽셀의 셀 안 행·열, 표시 공간 x·y)."""
+        import numpy as np
+
+        x0, y0, x1, y1 = self.cells[index]
+        ink = self.ink[y0:y1, x0:x1]
+        rows, cols = np.nonzero(ink)
+        return ink, rows, cols, self.frame.shown(cols + x0 + 0.5, rows + y0 + 0.5)
+
+    def page_points(self, index: int):
+        """셀 잉크 픽셀의 페이지 좌표 (x 배열, y 배열)."""
+        _ink, _rows, _cols, (xs, ys) = self._pixels(index)
+        to_page = self.frame.to_page
+        return (
+            xs * to_page.a + ys * to_page.c + to_page.e,
+            xs * to_page.b + ys * to_page.d + to_page.f,
+        )
+
+    def under_field(self, page, index: int, field_rect, border: float, mark: bool) -> bool:
+        """필드 자리의 잉크 중 스캔에 인쇄된 입력란(테두리·밑줄·체크 표시)과 티끌이 아닌 것이
+        있는가."""
+        import numpy as np
+
+        shown = field_rect * page.rotation_matrix
+        shown.normalize()
+        ink, rows, cols, (xs, ys) = self._pixels(index)
+        zone = shown + (-border, -border, border, border)
+        covered = _inside_any(xs, ys, [zone])
+        if int(covered.sum()) <= _MAX_LOST_INK_PX:
+            return False
+
+        # 입력란의 선: 어디에 있든 긴 가로줄과, 필드 높이만큼 이어진 필드 옆변의 세로줄.
+        thick = int(_FIELD_LINE_MAX_PT * _ZOOM) + 1
+        across = max(1, int(min(_FIELD_LINE_MIN_PT, shown.width * _FIELD_EDGE_SHARE) * _ZOOM))
+        down = max(1, int(shown.height * _FIELD_EDGE_SHARE * _ZOOM))
+        level = _long_runs(_grown(ink), across) & ~_long_runs(ink.T, thick).T
+        upright = _long_runs(_grown(ink.T), down).T & ~_long_runs(ink, thick)
+        side = np.zeros_like(ink)
+        edge = np.minimum(np.abs(xs - shown.x0), np.abs(xs - shown.x1)) <= border + 0.5
+        side[rows[edge], cols[edge]] = True
+        lines = level | (upright & side)
+        lines = _grown(_grown(lines).T).T
+
+        inside = np.zeros_like(ink)
+        inside[rows[covered], cols[covered]] = True
+        left = ink & ~lines
+        speck = _SPECK_PT * _ZOOM
+        for y, x in zip(*np.nonzero(left & inside)):
+            if not left[y, x]:
+                continue
+            blob_rows, blob_cols = _take_blob(left, int(y), int(x))
+            if (
+                blob_rows.max() - blob_rows.min() < speck
+                and blob_cols.max() - blob_cols.min() < speck
+            ):
+                continue
+            hidden = int(inside[blob_rows, blob_cols].sum())
+            if mark and hidden == len(blob_rows):
+                continue                     # 체크 상자 자리에 인쇄된 상자·동그라미·체크 표시
+            if hidden > _MAX_LOST_INK_PX:
+                return True
+        return False
+
+
+def _take_blob(mask, y: int, x: int):
+    """`mask`에서 (y, x)와 이어진(8방향) 덩어리를 지우고 그 픽셀의 (행 배열, 열 배열)을 낸다."""
+    import numpy as np
+
+    height, width = mask.shape
+    mask[y, x] = False
+    stack, rows, cols = [(y, x)], [], []
+    while stack:
+        y, x = stack.pop()
+        rows.append(y)
+        cols.append(x)
+        for near_y in range(max(0, y - 1), min(height, y + 2)):
+            for near_x in range(max(0, x - 1), min(width, x + 2)):
+                if mask[near_y, near_x]:
+                    mask[near_y, near_x] = False
+                    stack.append((near_y, near_x))
+    return np.array(rows), np.array(cols)
 
 
 @dataclass(frozen=True)
@@ -187,6 +336,44 @@ class _Tilt:
         rect = quiet_fitz().Rect(x0, y0, x1, y1) * self.to_page
         rect.normalize()
         return rect
+
+    def _upright(self, x: float, y: float) -> tuple[float, float]:
+        """표시 공간 pt → 바로 세운 px(`shown`의 역)."""
+        return (
+            (x * self.cos + y * self.sin) * _ZOOM - self.origin_x,
+            (y * self.cos - x * self.sin) * _ZOOM - self.origin_y,
+        )
+
+    def leaning_box(self, rect) -> tuple[float, float, float, float]:
+        """페이지 사각형 `rect`가 감싼, 표와 함께 기운 상자(바로 세운 px)."""
+        shown = rect * ~self.to_page
+        shown.normalize()
+        x0, y0, x1, y1 = self.unwrap(shown)
+        # 상자가 기운 내용을 다 감싸지 못했어도 그 가운데 줄은 그 블록의 자리다.
+        x, y, least = (x0 + x1) / 2, (y0 + y1) / 2, _ZOOM
+        return min(x0, x - least), min(y0, y - least), max(x1, x + least), max(y1, y + least)
+
+    def unwrap(self, shown) -> tuple[float, float, float, float]:
+        """기운 상자를 감싼 표시 공간의 `shown`에서 그 상자 자신(바로 세운 px)을 되찾는다."""
+        double = self.cos * self.cos - self.sin * self.sin
+        half_w = (shown.width * self.cos - shown.height * abs(self.sin)) / double * _ZOOM / 2
+        half_h = (shown.height * self.cos - shown.width * abs(self.sin)) / double * _ZOOM / 2
+        x, y = self._upright((shown.x0 + shown.x1) / 2, (shown.y0 + shown.y1) / 2)
+        return x - half_w, y - half_h, x + half_w, y + half_h
+
+    def overlap(self, piece, box):
+        """작은 페이지 사각형 `piece`와 기운 상자 `box`가 겹친 자리(페이지 좌표). 없으면 None."""
+        shown = piece * ~self.to_page
+        shown.normalize()
+        corners = [self._upright(x, y) for x in (shown.x0, shown.x1) for y in (shown.y0, shown.y1)]
+        xs, ys = [c[0] for c in corners], [c[1] for c in corners]
+        x0, y0 = max(min(xs), box[0]), max(min(ys), box[1])
+        x1, y1 = min(max(xs), box[2]), min(max(ys), box[3])
+        if x1 <= x0 or y1 <= y0:
+            return None
+        corners = [self.shown(x, y) for x in (x0, x1) for y in (y0, y1)]
+        xs, ys = [c[0] for c in corners], [c[1] for c in corners]
+        return self._page_rect(min(xs), min(ys), max(xs), max(ys))
 
     def inner_rect(self, box, align: int, width: float):
         """기운 상자 안에 완전히 드는, 정렬 쪽에 붙은 폭 `width`pt의 똑바른 사각형."""
@@ -535,9 +722,36 @@ def _rule_slope(shade) -> float:
 def _tilted_rules(dark, gray, background: int, length: int):
     """바로 세운 렌더에서 길이 `length`px 이상인 가로 괘선의 픽셀(위아래 1px 여백 포함).
 
-    바로 세운 괘선은 두세 행에 번져 있고, 0.2~0.4pt 괘선은 분석 배율에서 1px이 안 되어 잉크
-    문턱을 군데군데만 넘거나 아예 넘지 못한다. 놓친 토막은 글자로 섞이거나 덮개에 지워진다.
-    그래서 한 행이 아니라 세 행의 농도 합으로 두 단계에 걸쳐 찾는다.
+    바로 세운 괘선은 두세 행에 번져 있어, 위아래로 1px 키운 잉크에서 긴 런을 찾는다.
+    """
+    return _follow_rules(_long_runs(_grown(dark), length), dark, gray, background, length)
+
+
+def _straight_rules(dark, gray, background: int, length: int):
+    """바른 렌더에서 길이 `length`px 이상인 가로 괘선의 픽셀.
+
+    짙은 괘선은 잉크의 긴 런 그대로다. 그 런이 없는 자리에는 흐린 괘선이 실제로 그려진 행만
+    더한다 — 넓게 잡으면 촘촘한 표의 글자 자리가 준다.
+    """
+    rule = _long_runs(dark, length)
+    out = rule.copy()
+    near = _grown(_grown(rule))
+    found = _follow_rules(rule.copy(), dark, gray, background, length)
+    for x0, y0, x1, y1 in _rule_boxes(found, horizontal=True):
+        if near[y0:y1, x0:x1].any(axis=0).all():
+            continue
+        y0, y1 = _drawn_rows(gray, background, y0, y1, x0, x1)
+        for start, end in _runs(~near[y0:y1, x0:x1].any(axis=0)):
+            out[y0:y1, x0 + start:x0 + end] = True
+    return out
+
+
+def _follow_rules(rule, dark, gray, background: int, length: int):
+    """긴 런으로 찾은 괘선 `rule`에 흐린 가로 괘선(위아래 1px 여백 포함)을 더한 마스크.
+
+    0.2~0.4pt 괘선은 분석 배율에서 1px이 안 되어 잉크 문턱을 군데군데만 넘거나 아예 넘지
+    못한다. 놓친 토막은 글자로 섞이거나 덮개에 지워진다. 그래서 한 행이 아니라 세 행의 농도
+    합으로 두 단계에 걸쳐 찾는다. 행마다 가까운 행만 보므로 몇 행씩 나눠 메모리를 묶는다.
      1) 후보: 선을 따라 평균한 농도가 있고 위아래가 빈 곳 — 글자 획은 위아래가 비지 않는다.
      2) 후보에서 이어진 선 전체: 디센더 아래처럼 위아래가 비지 않은 곳도 농도가 끊기지 않는
         데까지는 같은 선이다. 끊기면 선이 아니다 — 여러 행에 겹쳐 선 'I'의 세로획은 평균하면
@@ -545,8 +759,24 @@ def _tilted_rules(dark, gray, background: int, length: int):
     """
     import numpy as np
 
+    height, reach = dark.shape[0], _FAINT_RULE_REACH_PX
+    out = np.zeros_like(rule)
+    for top in range(0, height, _RULE_CHUNK_ROWS):
+        low, high = max(0, top - reach), min(height, top + _RULE_CHUNK_ROWS + reach)
+        rows = slice(top, min(height, top + _RULE_CHUNK_ROWS))
+        part = _follow_rules_in(
+            rule[low:high], dark[low:high], gray[low:high], background, length,
+        )
+        out[rows] = part[top - low:top - low + rows.stop - rows.start]
+    return out
+
+
+def _follow_rules_in(rule, dark, gray, background: int, length: int):
+    """`_follow_rules`의 한 조각 — 조각 밖은 빈 종이로 본다."""
+    import numpy as np
+
     height, width = dark.shape
-    rule = _long_runs(_grown(dark), length)
+    rule = rule.copy()
     reach = _FAINT_RULE_REACH_PX
     xs = np.arange(width)
 
@@ -652,13 +882,7 @@ def _table_pixels(page, shown, slope: float = 0.0) -> _TablePixels | None:
         xs, ys = tilt.shown(np.arange(width)[None, :] + 0.5, np.arange(height)[:, None] + 0.5)
         inside = (xs >= clip.x0) & (xs < clip.x1) & (ys >= clip.y0) & (ys < clip.y1)
         # 기운 표를 감싼 상자에서 표 자신의 폭·높이를 되찾는다.
-        double = cos * cos - sin * sin
-        half_w = (shown.width * cos - shown.height * abs(sin)) / double * _ZOOM / 2
-        half_h = (shown.height * cos - shown.width * abs(sin)) / double * _ZOOM / 2
-        mid_x, mid_y = (shown.x0 + shown.x1) / 2, (shown.y0 + shown.y1) / 2
-        center_x = (mid_x * cos + mid_y * sin) * _ZOOM - origin_x
-        center_y = (mid_y * cos - mid_x * sin) * _ZOOM - origin_y
-        bounds = (center_x - half_w, center_y - half_h, center_x + half_w, center_y + half_h)
+        bounds = tilt.unwrap(shown)
     else:
         bounds = (
             shown.x0 * _ZOOM - origin_x, shown.y0 * _ZOOM - origin_y,
@@ -694,8 +918,8 @@ def _table_pixels(page, shown, slope: float = 0.0) -> _TablePixels | None:
         int(round((table_y1 - table_y0) * _VRULE_MIN_FRACTION)),
     )
     if tilt is None:
-        hrule = _long_runs(dark, h_length)
-        vrule = _long_runs(dark.T, v_length).T
+        hrule = _straight_rules(dark, gray, background, h_length)
+        vrule = _straight_rules(dark.T, gray.T, background, v_length).T
     else:
         # OCR 상자가 기운 표의 모서리를 자르면 괘선과 글자가 상자 밖으로 이어진다. 괘선은 상자
         # 밖까지 따라가고, 맨 위와 맨 아래 괘선 사이는 상자 밖이어도 표다.
@@ -914,6 +1138,7 @@ def _estimate_grid(page, table_rect, cells, rows: int, cols: int) -> RasterTable
     ink_rects = []
     cover_rects = []
     tilted_cells = []
+    cut_cells = set()
     for cell, box, align in zip(cells, boxes, aligns):
         x0, x1 = col_bounds[cell.col], col_bounds[cell.col + cell.colspan]
         y0, y1 = row_bounds[cell.row], row_bounds[cell.row + cell.rowspan]
@@ -1021,9 +1246,11 @@ def _estimate_grid(page, table_rect, cells, rows: int, cols: int) -> RasterTable
             else:
                 cover[2] = min(cover[2], float(rx0) - step)
         if cover[2] <= cover[0] or cover[3] <= cover[1]:
-            ink_rects.append(None)
-            cover_rects.append(())
-        elif tilt is None:
+            return None                      # 글자를 덮을 자리가 없으면 번역과 겹친다
+        # 세로 괘선 너머의 잉크는 옆 칸의 것(입력란 테두리 등)이라 세지 않는다.
+        if max(cover[1] - box[1], box[3] - cover[3]) > _MAX_TICK_PX + step:
+            cut_cells.add(len(ink_rects))
+        if tilt is None:
             ink_rects.append(to_rect(*cover))
         else:
             strips = tilt.strips(cover, step)
@@ -1053,13 +1280,25 @@ def _estimate_grid(page, table_rect, cells, rows: int, cols: int) -> RasterTable
             baselines.append(None)
             continue
         baselines.append((origin_y + baseline_px(band[0], band[1], box[0], box[2])) / _ZOOM)
+    glyphs = _CellGlyphs(
+        ink,
+        tuple(
+            (
+                col_bounds[cell.col], row_bounds[cell.row],
+                col_bounds[cell.col + cell.colspan], row_bounds[cell.row + cell.rowspan],
+            )
+            for cell in cells
+        ),
+        tilt or _Tilt(1.0, 0.0, origin_x, origin_y, page.derotation_matrix),
+    )
     if tilt is None:
         rules = tuple(to_rect(*box) for box in hrules + vrules)
         return RasterTableGrid(
             tuple(cell_rects), tuple(ink_rects), tuple(aligns), rules, font_pt,
-            tuple(baselines),
+            tuple(baselines), cut_cells=frozenset(cut_cells), glyphs=glyphs,
         )
     return RasterTableGrid(
         tuple(cell_rects), tuple(ink_rects), tuple(aligns), (), font_pt,
         tuple(baselines), tuple(cover_rects), tuple(tilted_cells), tilt,
+        frozenset(cut_cells), glyphs,
     )

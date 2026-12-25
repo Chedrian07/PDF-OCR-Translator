@@ -1,4 +1,4 @@
-"""baidu/Unlimited-OCR의 MLX 포팅 (Apple Silicon in-process 엔진용). 출처·패치: PROVENANCE.md
+"""baidu/Unlimited-OCR-2의 MLX 포팅 (Apple Silicon in-process 엔진용). 출처·패치: PROVENANCE.md
 
 mlx-vlm 0.7.4(MIT) 모델 코드를 벤더링했다 — mlx-vlm·torch에 의존하지 않는다
 (허용 의존: mlx, numpy, PIL, huggingface_hub, transformers 토크나이저).

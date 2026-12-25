@@ -28,6 +28,8 @@ _HATCH_MIN_LINES = 8
 _HATCH_LEVEL_GAP_PT = 8.0
 # 수평·수직에서 이만큼(도) 벗어난 선은 괘선이 아니라 사선이다.
 _HATCH_SLANT_DEG = 10.0
+# 사선도 글자 한 줄보다 성기면 도해나 등고선이다.
+_HATCH_SLANT_GAP_PT = 16.0
 # 블록의 글자를 이만큼의 선이 지나야 그 글자 밑의 빗금이다.
 _HATCH_MIN_CROSSINGS = 3
 
@@ -80,12 +82,9 @@ class FillRun:
         ]
         return (min(reached), max(reached)) if reached else None
 
-    def _bleeds(self, page) -> bool:
-        """띠의 양 끝이 쪽의 두 가장자리에 닿는가."""
-        return any(
-            self.rect[along] <= page[along] + 1 and self.rect[along + 2] >= page[along + 2] - 1
-            for along in ((0, 1) if self.axis is None else (1 - self.axis,))
-        )
+    def _fills(self, page) -> bool:
+        """쪽 전체를 덮는가 — 쪽의 바탕이지 표가 아니다."""
+        return (self.rect + (-1, -1, 1, 1)).contains(page)
 
     def _splits(self, spans, first: int, last: int) -> bool:
         """조각의 경계가 글자를 가르는가 — 조각마다 제 글자를 담았으면 거짓."""
@@ -109,9 +108,9 @@ class FillRun:
         shaded = any(low <= first and last <= high for low, high in around)
         if self.axis is None and not shaded:
             return None
-        if not self._splits(spans, first, last) and not (shaded and self._bleeds(page)):
+        if not self._splits(spans, first, last) and not (shaded and self._fills(page)):
             # 조각마다 제 글자를 담고 있으면 따로따로 상자다(표의 행·막대의 구간) — 이어진 색으로
-            # 칠한 표도 행을 넘나들면 옆 칸의 숫자와 어긋난다. 쪽 끝까지 닿은 바탕만 예외다.
+            # 칠한 표도 행을 넘나들면 옆 칸의 숫자와 어긋난다. 쪽 전체의 바탕만 예외다.
             return None
 
         def usable(index) -> bool:
@@ -357,8 +356,8 @@ def hatches(drawings: list) -> list[Hatch]:
 
 
 def _is_hatch_gap(angle: float, gap: float) -> bool:
-    slant = min(angle % 90, 90 - angle % 90)
-    return slant > _HATCH_SLANT_DEG or abs(gap) <= _HATCH_LEVEL_GAP_PT + 0.1
+    slanted = min(angle % 90, 90 - angle % 90) > _HATCH_SLANT_DEG
+    return abs(gap) <= (_HATCH_SLANT_GAP_PT if slanted else _HATCH_LEVEL_GAP_PT) + 0.1
 
 
 def _crosses(start, end, rect) -> bool:

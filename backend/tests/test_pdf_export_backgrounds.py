@@ -844,3 +844,414 @@ def test_fraction_bar_goes_but_the_page_fill_stays(tmp_path):
     assert (result.replaced, result.warnings) == (1, [])
     drawings = exported[0].get_drawings()
     assert [tuple(drawing["rect"]) for drawing in drawings] == [(0, 0, 960, 540)]
+
+
+# ── 여러 조각으로 칠한 바탕 ───────────────────────────────────────────────────
+
+DARK = (NAVY, (0.2, 0.3, 0.6))
+LIGHT = ((0.8, 0.9, 1), (1, 1, 1))
+
+
+def _step_fill(first, last, index, count):
+    share = index / max(1, count - 1)
+    return tuple(a + (b - a) * share for a, b in zip(first, last))
+
+
+def _bands(page, count, colors, box=None, *, overlap=0.0, across=False, kind="strips"):
+    """단계 그러데이션 — 맞닿은 띠, 끝을 맞춰 겹친 사각형, 안으로 줄어드는 사각형."""
+    box = fitz.Rect(box or page.rect)
+    for index in range(count):
+        start, end = index / count, (index + 1) / count
+        if kind == "nested":
+            inset = start * min(box.width, box.height) / 2
+            rect = box + (inset, inset, -inset, -inset)
+        elif kind == "stacked":
+            rect = fitz.Rect(box.x0, box.y0 + start * box.height, box.x1, box.y1)
+        elif across:
+            rect = fitz.Rect(
+                box.x0 + start * box.width, box.y0,
+                min(box.x1, box.x0 + end * box.width + overlap), box.y1,
+            )
+        else:
+            rect = fitz.Rect(
+                box.x0, box.y0 + start * box.height,
+                box.x1, min(box.y1, box.y0 + end * box.height + overlap),
+            )
+        page.draw_rect(rect, fill=_step_fill(*colors, index, count), color=None)
+
+
+def _banded_slide(paint, color):
+    doc = fitz.open()
+    page = doc.new_page(width=960, height=540)
+    paint(page)
+    page.insert_text((60, 80), "Evaluation of learning systems", fontsize=36, color=color)
+    page.insert_textbox((60, 140, 900, 260), EN, fontsize=22, color=color)
+    page.insert_textbox((60, 330, 900, 420), EN, fontsize=14, color=color)
+    return doc, [
+        ("title", (60, 44, 560, 92), "Evaluation of learning systems", "학습 시스템의 평가"),
+        ("text", (60, 142, 890, 202), EN, KO),
+        ("text", (60, 331, 890, 369), EN, KO),
+    ]
+
+
+def _placed(exported) -> list[tuple]:
+    return [
+        (span["text"], [round(value, 1) for value in span["bbox"]], round(span["size"], 1), span["color"])
+        for span in _korean_spans(exported[0])
+    ]
+
+
+def _placed_on(tmp_path, name, paint, color=(1, 1, 1)):
+    (tmp_path / name).mkdir()
+    result, exported = _build(tmp_path / name, *_banded_slide(paint, color))
+    return (result.replaced, result.kept, result.warnings), _placed(exported)
+
+
+@pytest.mark.parametrize("colors, color", [(DARK, (1, 1, 1)), (LIGHT, (0, 0, 0))])
+@pytest.mark.parametrize("count, shape", [
+    (54, {}),
+    (54, {"overlap": 0.5}),
+    (256, {}),
+    (16, {}),
+    (96, {"across": True}),
+    (60, {"kind": "stacked"}),
+    (60, {"kind": "nested"}),
+])
+def test_stepped_gradient_is_one_background(tmp_path, colors, color, count, shape):
+    """띠 하나하나는 제목도 문단도 담지 못한다 — 예전에는 제목이 원문으로 남고 본문이 11.8pt로 줄었다."""
+    outcome, placed = _placed_on(
+        tmp_path, "bands", lambda page: _bands(page, count, colors, **shape), color,
+    )
+    plain = _placed_on(
+        tmp_path, "fill", lambda page: page.draw_rect(page.rect, fill=colors[0], color=None), color,
+    )
+    assert outcome == (3, 0, [])
+    assert (outcome, placed) == plain
+
+
+def test_stepped_gradient_drawn_as_one_path_is_one_background(tmp_path):
+    def paint(page):
+        shape = page.new_shape()
+        for index in range(54):
+            shape.draw_rect((0, index * 10, 960, index * 10 + 10))
+        shape.finish(fill=NAVY, color=None)
+        shape.commit()
+
+    assert _placed_on(tmp_path, "bands", paint) == _placed_on(
+        tmp_path, "fill", lambda page: page.draw_rect(page.rect, fill=NAVY, color=None),
+    )
+
+
+@pytest.mark.parametrize("fill, color", [(NAVY, (1, 1, 1)), ((0.9, 0.95, 1), (0, 0, 0))])
+def test_title_across_the_edge_of_bands_of_one_colour(tmp_path, fill, color):
+    def bands(page):
+        for top in range(-24, 540, 90):
+            page.draw_rect((0, max(0, top), 960, min(540, top + 90)), fill=fill, color=None)
+
+    assert _placed_on(tmp_path, "bands", bands, color) == _placed_on(
+        tmp_path, "fill", lambda page: page.draw_rect(page.rect, fill=fill, color=None), color,
+    )
+
+
+def test_title_across_two_different_bands_stays_on_them(tmp_path):
+    """색이 뚝 끊기는 띠는 이어진 바탕이 아니다 — 원문이 걸친 띠만 연다."""
+    fills = [NAVY, (0.1, 0.35, 0.3), (0.35, 0.1, 0.3)]
+
+    def bands(page):
+        for index, fill in enumerate(fills):
+            page.draw_rect((0, index * 66, 960, index * 66 + 66), fill=fill, color=None)
+        page.draw_rect((0, 198, 960, 540), fill=NAVY, color=None)
+
+    doc, blocks = _banded_slide(bands, (1, 1, 1))
+    result, exported = _build(tmp_path, doc, blocks)
+
+    assert (result.replaced, result.kept, result.warnings) == (3, 0, [])
+    title = [span for span in _korean_spans(exported[0]) if "평가" in span["text"]][0]
+    assert title["size"] > 36
+    _assert_inside((0, 0, 960, 132), [title])
+
+
+def test_text_stays_where_its_colour_reads_on_the_gradient(tmp_path):
+    """남색에서 흰색으로 가는 바탕의 흰 글자는 흰 쪽으로 자라지 않는다."""
+    doc = fitz.open()
+    page = doc.new_page()
+    _bands(page, 60, ((0, 0, 0), (1, 1, 1)), (0, 100, 595, 400))
+    page.insert_textbox((60, 280, 535, 320), EN, fontsize=11, color=(1, 1, 1))
+    result, exported = _build(tmp_path, doc, [("text", (60, 280, 535, 310), EN, " ".join([KO] * 4))])
+
+    assert (result.replaced, result.kept) == (1, 0)
+    spans = _korean_spans(exported[0])
+    assert {span["color"] for span in spans} == {WHITE}
+    assert max(_ink(span).y1 for span in spans) <= 350
+
+
+def test_text_inside_one_band_does_not_grow_onto_the_pale_ones(tmp_path):
+    """먼저 그린 이웃 띠는 이 글자를 담은 띠에 가려진 것이 아니다."""
+    doc = fitz.open()
+    page = doc.new_page()
+    for index in range(12):                    # 아래에서 위로 갈수록 짙어진다
+        top = 720 - 60 * (index + 1)
+        page.draw_rect((0, top, 595, top + 60), fill=(0.93 - 0.04 * index,) * 3, color=None)
+    page.insert_textbox((60, 485, 535, 525), EN, fontsize=11, color=(1, 1, 1))
+    result, exported = _build(tmp_path, doc, [("text", (60, 485, 535, 515), EN, " ".join([KO] * 4))])
+
+    assert (result.replaced, result.kept) == (1, 0)
+    assert max(_ink(span).y1 for span in _korean_spans(exported[0])) <= 540
+
+
+@pytest.mark.parametrize("count", [20, 60])
+def test_gradient_card_holds_its_text_and_keeps_others_out(tmp_path, count):
+    box = fitz.Rect(55, 100, 540, 155)
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_textbox((60, 50, 535, 90), EN, fontsize=11)
+    _bands(page, count, LIGHT, box)
+    page.insert_textbox((60, 110, 535, 150), EN, fontsize=11)
+    page.insert_textbox((60, 170, 535, 210), EN, fontsize=11)
+    result, exported = _build(tmp_path, doc, [
+        ("text", (60, 50, 535, 80), EN, f"{KO} {KO}"),
+        ("text", (60, 110, 535, 140), EN, KO),
+        ("text", (60, 170, 535, 200), EN, KO),
+    ])
+
+    assert (result.replaced, result.kept, result.warnings) == (3, 0, [])
+    spans = _korean_spans(exported[0])
+    inside = [span for span in spans if _ink(span).intersects(box)]
+    _assert_inside(box, inside)
+    assert len(inside) == 2 and min(span["size"] for span in inside) > 11
+
+
+@pytest.mark.parametrize("paint", [
+    lambda page, box: _bands(page, 60, LIGHT, box),
+    lambda page, box: _hatch(page, box, gap=4.0, kind="level"),
+])
+def test_narrow_pattern_is_not_erased_with_the_source(tmp_path, paint):
+    """1pt 띠와 짧은 가로줄은 인라인 수식 선과 모양이 같다 — 문단이 소유하면 번역할 때 함께 지워졌다."""
+    box = fitz.Rect(100, 100, 250, 160)
+    english = "Latency of the held out data set in production"
+    doc = fitz.open()
+    page = doc.new_page()
+    paint(page, box)
+    drawn = len(page.get_drawings())
+    page.insert_textbox((105, 110, 245, 158), english, fontsize=11)
+    result, exported = _build(tmp_path, doc, [
+        ("text", (100, 110, 250, 142), english, "운영 환경 데이터 집합의 지연 시간"),
+    ])
+
+    assert (result.replaced, result.kept, result.warnings) == (1, 0, [])
+    assert len(exported[0].get_drawings()) == drawn
+
+
+def test_rule_drawn_in_pieces_goes_with_its_formula(tmp_path):
+    """분수선을 토막 내어 그려도 바탕이 아니다 — 문단을 번역하면 예전처럼 함께 지운다."""
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_textbox((60, 100, 535, 140), EN, fontsize=11)
+    for index in range(2):
+        page.draw_rect((200, 114 + 0.3 * index, 240, 114.3 + 0.3 * index), fill=(0, 0, 0), color=None)
+    result, exported = _build(tmp_path, doc, [("text", (60, 100, 535, 130), EN, KO)])
+
+    assert (result.replaced, result.warnings) == (1, [])
+    assert exported[0].get_drawings() == []
+
+
+def _card_slide(paint):
+    doc, blocks = _banded_slide(
+        lambda page: (paint(page), page.draw_rect((40, 212, 920, 480), fill=(1, 1, 0.8), color=None)),
+        (0, 0, 0),
+    )
+    blocks[1] = (*blocks[1][:3], f"{KO} {KO}")
+    return doc, blocks
+
+
+def test_card_on_a_gradient_is_still_an_obstacle(tmp_path):
+    placed = []
+    for name, paint in (
+        ("bands", lambda page: _bands(page, 54, LIGHT)),
+        ("fill", lambda page: page.draw_rect(page.rect, fill=LIGHT[0], color=None)),
+    ):
+        (tmp_path / name).mkdir()
+        result, exported = _build(tmp_path / name, *_card_slide(paint))
+        assert (result.replaced, result.kept, result.warnings) == (3, 0, [])
+        placed.append(_placed(exported))
+    assert placed[0] == placed[1]
+    body = [span for span in _korean_spans(exported[0]) if 92 < span["origin"][1] < 320]
+    assert body and all(_ink(span).y1 < 212 for span in body)
+
+
+def test_highlight_on_a_gradient_acts_as_on_a_plain_fill(tmp_path):
+    placed = []
+    for name, paint in (
+        ("bands", lambda page: _bands(page, 84, LIGHT)),
+        ("fill", lambda page: page.draw_rect(page.rect, fill=LIGHT[0], color=None)),
+    ):
+        doc = fitz.open()
+        page = doc.new_page()
+        paint(page)
+        page.draw_rect((120, 102, 260, 115), fill=(1, 1, 0), color=None)
+        page.insert_textbox((60, 100, 535, 140), EN, fontsize=11)
+        (tmp_path / name).mkdir()
+        _result, exported = _build(tmp_path / name, doc, [("text", (60, 100, 535, 130), EN, KO)])
+        placed.append(_placed(exported))
+    assert placed[0] == placed[1]
+
+
+def test_bands_painted_over_the_text_are_not_background(tmp_path):
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_textbox((60, 100, 535, 140), EN, fontsize=11)
+    for top in range(100, 132, 4):
+        page.draw_rect((55, top, 540, top + 4), fill=(1, 1, 0.5), color=None, fill_opacity=0.4)
+    result, exported = _build(tmp_path, doc, [("text", (60, 100, 535, 130), EN, KO)])
+
+    assert result.replaced == 1
+    assert not any(
+        _ink(span).intersects(fitz.Rect(55, 100, 540, 132)) for span in _korean_spans(exported[0])
+    )
+
+
+@pytest.mark.parametrize("fills", [
+    [(0.93, 0.95, 1), (1, 1, 1)] * 6,
+    [(0.97, 0.97, 0.97), (1, 1, 1)] * 6,
+    [(0.93, 0.95, 1)] * 12,
+    [_step_fill((1, 1, 1), (0.7, 0.8, 1), index, 12) for index in range(12)],
+])
+def test_shaded_rows_stay_separate(tmp_path, fills):
+    """행마다 칠한 바탕은 색이 이어져도 저마다 상자다 — 긴 번역은 제 행에서 줄어든다."""
+    doc = fitz.open()
+    page = doc.new_page()
+    blocks = []
+    for index in range(12):
+        top = 100 + 20 * index
+        page.draw_rect((55, top, 540, top + 20), fill=fills[index], color=None)
+    for index in range(12):
+        top = 100 + 20 * index
+        page.insert_text((60, top + 14), f"Row {index} accuracy and latency", fontsize=11)
+        blocks.append((
+            "text", (60, top + 3, 200, top + 18), f"Row {index} accuracy and latency",
+            f"{index}행의 정확도와 지연 시간을 측정한 결과",
+        ))
+    result, exported = _build(tmp_path, doc, blocks)
+
+    assert result.kept == 0
+    spans = _korean_spans(exported[0])
+    assert spans
+    for span in spans:
+        ink = _ink(span)
+        assert int((ink.y0 - 99.9) // 20) == int((ink.y1 - 100.1) // 20), ink
+
+
+# ── 빗금·줄무늬 ───────────────────────────────────────────────────────────────
+
+
+def _hatch(page, box=(50, 90, 545, 145), *, gap=8.0, kind="diagonal", one_path=False):
+    box = fitz.Rect(box)
+    lines = []
+    if kind in ("diagonal", "crossed"):
+        for step in range(int((box.width + box.height) / gap) + 1):
+            x = box.x0 - box.height + step * gap
+            low, high = max(0.0, box.x0 - x), min(box.height, box.x1 - x)
+            lines.append(((x + low, box.y1 - low), (x + high, box.y1 - high)))
+            if kind == "crossed":
+                lines.append(((x + low, box.y0 + low), (x + high, box.y0 + high)))
+    elif kind == "level":
+        lines = [
+            ((box.x0, box.y0 + step * gap), (box.x1, box.y0 + step * gap))
+            for step in range(int(box.height / gap) + 1)
+        ]
+    else:
+        lines = [
+            ((box.x0 + step * gap, box.y0), (box.x0 + step * gap, box.y1))
+            for step in range(int(box.width / gap) + 1)
+        ]
+    shape = page.new_shape()
+    for start, end in lines:
+        shape.draw_line(start, end)
+        if not one_path:
+            shape.finish(color=(0.8, 0.8, 0.8), width=0.5)
+    if one_path:
+        shape.finish(color=(0.8, 0.8, 0.8), width=0.5)
+    shape.commit()
+
+
+def _hatched_page(before, after=lambda page: None):
+    doc = fitz.open()
+    page = doc.new_page()
+    before(page)
+    page.insert_textbox((60, 100, 535, 140), EN, fontsize=11)
+    after(page)
+    page.insert_textbox((60, 300, 535, 340), EN, fontsize=11)
+    return doc, [
+        ("text", (60, 100, 535, 130), EN, KO),
+        ("text", (60, 300, 535, 330), EN, KO),
+    ]
+
+
+@pytest.mark.parametrize("pattern", [
+    {},
+    {"gap": 20.0},
+    {"one_path": True},
+    {"kind": "crossed"},
+    {"kind": "level", "gap": 5.0},
+    {"kind": "upright", "gap": 6.0},
+    {"box": (0, 0, 595, 842), "gap": 12.0},
+])
+@pytest.mark.parametrize("boxed", [False, True])
+def test_hatch_under_the_text_does_not_push_it_away(tmp_path, pattern, boxed):
+    """옅은 빗금 위 문단이 경고도 없이 빗금 아래(y 151)로 옮겨 갔다."""
+    def paint(page):
+        if boxed:
+            page.draw_rect((50, 90, 545, 145), fill=(0.95, 0.97, 1), color=None)
+        _hatch(page, **pattern)
+
+    result, exported = _build(tmp_path, *_hatched_page(paint))
+
+    assert (result.replaced, result.kept, result.warnings) == (2, 0, [])
+    first = [span for span in _korean_spans(exported[0]) if span["bbox"][1] < 200]
+    _assert_inside((60, 99, 535, 145), first)
+    assert min(span["bbox"][1] for span in first) < 105
+    assert min(span["size"] for span in first) > 11
+
+
+def test_hatch_painted_over_the_text_is_not_background(tmp_path):
+    _result, exported = _build(tmp_path, *_hatched_page(lambda page: None, _hatch))
+    assert not any(
+        _ink(span).intersects(fitz.Rect(50, 90, 545, 145)) for span in _korean_spans(exported[0])
+    )
+
+
+def test_hatch_is_an_obstacle_for_the_block_above_it(tmp_path):
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_textbox((60, 50, 535, 85), EN, fontsize=11)
+    _hatch(page)
+    page.insert_textbox((60, 100, 535, 140), EN, fontsize=11)
+    result, exported = _build(tmp_path, doc, [
+        ("text", (60, 50, 535, 80), EN, f"{KO} {KO}"),
+        ("text", (60, 100, 535, 130), EN, "신중한 평가"),
+    ])
+    assert result.kept == 0
+    above = [span for span in _korean_spans(exported[0]) if "신중한 평가" != span["text"].strip()]
+    assert above and all(_ink(span).y1 <= 90 for span in above)
+
+
+@pytest.mark.parametrize("lines", [
+    # 표의 가로 괘선, 눈금 격자
+    [((50, 85 + 18 * i), (545, 85 + 18 * i)) for i in range(12)],
+    [((50, 80 + 30 * i), (545, 80 + 30 * i)) for i in range(9)]
+    + [((50 + 45 * i, 80), (50 + 45 * i, 320)) for i in range(12)],
+])
+def test_rules_under_the_text_are_still_obstacles(tmp_path, lines):
+    doc = fitz.open()
+    page = doc.new_page()
+    for start, end in lines:
+        page.draw_line(start, end, color=(0.6, 0.6, 0.6), width=0.5)
+    page.insert_text((60, 116), "Latency of the held out data set", fontsize=11)
+    result, exported = _build(tmp_path, doc, [
+        ("text", (60, 105, 230, 119), "Latency of the held out data set", "지연 시간"),
+    ])
+    levels = [start[1] for start, end in lines if start[1] == end[1]]
+    for span in _korean_spans(exported[0]):
+        ink = _ink(span)
+        assert not any(ink.y0 < level < ink.y1 for level in levels), ink
+    assert result.replaced + result.kept == 1

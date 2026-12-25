@@ -85,7 +85,6 @@ transformers>=5.14를 요구해 backend의 transformers==4.57.1 고정과 해소
 | `sam.py` | `mlx_vlm/models/deepseekocr/sam.py` | `84325d5f831f6206e7a3249055c40b065a8e1293b410b8d94a91916d1f2ede97` |
 | `vision.py` | `mlx_vlm/models/deepseekocr/vision.py` | `d131727f0f6884e9ceb25df34f6cd191ec8dc71c3c8a30e91e2264ce26d54528` |
 | `language.py` | `mlx_vlm/models/deepseekocr/language.py` | `1c49d8dac0e02386a8fd86ef58276d4970b8cb95665069017a3fbbd7078a2b14` |
-| | `mlx_vlm/models/unlimited_ocr/language.py` | `656e03580fa0370d9fcee6d41b8e5b175a482b219a7c30d52c7e8be1c6e70241` |
 | | `mlx_vlm/models/mlp.py` (DeepseekMLP) | `e5413aa08a61ee26ab3bf70fac9aeef2ac9c13342e2a4507c2e7cc908a3273e7` |
 | `sparse.py` | `mlx_vlm/models/unlimited_ocr/dash.py` (커밋 `a1d02377`, 휠이 아니라 저장소) | `00e3634ed8fe93c2137925aa0281f9f507eaff510084a07aaa2f310f26d01186` |
 | | baidu/Unlimited-OCR-2 `modeling_deepseekv2.py` | `24a15dfd47578ab24a7a4d4e977dc5d7a23dfef0a2a4c4bf73fcf3e2ce7acaf2` |
@@ -93,8 +92,6 @@ transformers>=5.14를 요구해 backend의 transformers==4.57.1 고정과 해소
 | | baidu/Unlimited-OCR-2 `_sparse_base_impl.py` | `86da9c5638704bb9338575040568a97b3e10820bbeb426f51c07e866f3423ccd` |
 | `switch_layers.py` | `mlx_vlm/models/switch_layers.py` | `ace00152d1d004e52292d8265af640d8dd69ffa67b8906886b53a99eb21951de` |
 | | `mlx_vlm/models/activations.py` (swiglu) | `2ce04422f5670d8c3507f723d33253632e14121f45f2aa8070b08544ea92dfc9` |
-| `cache.py` | `mlx_vlm/models/unlimited_ocr/language.py` (RingSlidingKVCache) | `656e03580fa0370d9fcee6d41b8e5b175a482b219a7c30d52c7e8be1c6e70241` |
-| | `mlx_vlm/models/cache.py` (KVCache 슬라이스 갱신) | `b715008771817eb4fe05d8591e537bef30b827104950d65eea01a8abf0f2a3b0` |
 | `model.py` | `mlx_vlm/models/deepseekocr/deepseekocr.py` | `e2ff4215a55d82a4e8c540837ff1e92bb751b36df2a2561495fa5c3adc112f54` |
 | | `mlx_vlm/models/unlimited_ocr/unlimitedocr.py` | `2862f0c2f42c43876c5cc413bede25cb8cd4c3777b596fa00d8c485871b3ab64` |
 | `generation.py` | `mlx_vlm/generate/ar.py` (generate_step) | `6f60faefc70bc7dec60e8fdec8f11fe9609eee4966f8240617cbcaf101046e19` |
@@ -103,7 +100,7 @@ transformers>=5.14를 요구해 backend의 transformers==4.57.1 고정과 해소
 | `processing.py` | torch 벤더 `modeling_unlimitedocr.py` (infer/infer_multi 전처리) | `ed56bc28084da20c1306d92ce57ccc41bf78ae743ae4dc7d0e112f17a55f7b8f` |
 | `postprocess.py` | `app/engine/postprocess.py` 재수출. 원본은 같은 파일 1958c50 판 (re_match·_is_image_ref·extract_coordinates_and_label·_clamp_box·draw_bounding_boxes·_split_multi_pages·save_results) | `4facb67a63233191810ad30995524b0035a3dab52eacbfb3570fab384f4130da` |
 | `inference.py` | 같은 파일 (infer/infer_multi 흐름) + 로컬 `warmup()` | 〃 |
-| `ngram.py` | 로컬 (스파이크 `mlx_bench.py` NoRepeatNgramGPU 정리, 원본 `145fb8ee…873a`) | — |
+| `ngram.py` | 로컬 (`NgramIndex`) | — |
 | `resample.py` | 로컬 (M7) | — |
 
 업스트림 sha256은 설치된 휠 파일의 hex 다이제스트이며 휠 RECORD 해시와 일치함을 확인했다.
@@ -122,7 +119,7 @@ SwitchGLU 소배치 가속·오프로드 경로.
 | # | 내용 | 이유 | 측정 |
 |---|---|---|---|
 | M1 | (`vision.py`) CLIP MLP 활성함수 `nn.GELU` → `quick_gelu`(`x*sigmoid(1.702x)`), 층 LayerNorm eps 1e-6 → 1e-5 | torch `deepencoder.py` NoTPFeedForward·`layernorm_epsilon=1e-5`와 다름(MLX-02). 미수정 시 CLIP 출력 상대오차 0.309, 1쪽 det 블록 19 → 11 | 실가중치 fp32 1쪽(teacher-forced 74토큰): SAM 4.1e-5, CLIP 3.9e-5, projector 3.2e-5, 로짓 4.08e-6(KL 1.8e-6, top-4 동일) |
-| M2 | (`cache.py`, `generation.py`) 원샷 프리필 — 첫 update가 프롬프트 전체를 받아 `prefill_length = P`를 기록, 버퍼를 P+W로 선할당 | mlx-vlm 기본 chunked prefill은 마지막 프롬프트 토큰을 따로 넣어 P-1을 기록 → 그 토큰이 링에 들어갔다가 축출(8쪽 출력이 토큰 105에서 갈림, MLX-04). torch는 첫 q_len>1 forward 뒤 P를 기록 | 작은 무작위 모델(W=4, 프리필+12스텝, 링 3바퀴): torch 대비 로짓 상대오차 ≤2.5e-6. W를 5로 바꾸면 워밍업 뒤 갈라짐(음성 대조) |
+| M2 | (v1 링 캐시 — v2에서 제거, 원샷 프리필은 유지) 원샷 프리필 — 첫 update가 프롬프트 전체를 받아 `prefill_length = P`를 기록, 버퍼를 P+W로 선할당 | mlx-vlm 기본 chunked prefill은 마지막 프롬프트 토큰을 따로 넣어 P-1을 기록 → 그 토큰이 링에 들어갔다가 축출(8쪽 출력이 토큰 105에서 갈림, MLX-04). torch는 첫 q_len>1 forward 뒤 P를 기록 | 작은 무작위 모델(W=4, 프리필+12스텝, 링 3바퀴): torch 대비 로짓 상대오차 ≤2.5e-6. W를 5로 바꾸면 워밍업 뒤 갈라짐(음성 대조) |
 | M3 | (`generation.py`, `ngram.py`) 그리디 생성 모듈 — EOS 포함 종료, 총 길이 `max_length`(+`hit_max_length`), 토큰 콜백 `on_token`, 토큰마다 `should_stop`, no-repeat-ngram(v1은 GPU에서 프롬프트+생성 기준, v2는 호스트 색인 `NgramIndex`로 생성 토큰만), `mx.async_eval` 파이프라이닝(멈출 때 버리는 스텝 ≤1, 상한 스텝은 미예약) | mlx-vlm에는 ngram이 없고(반복 루프 방어 부재) 생성기는 잘림을 알리지 않는다. 엔진이 스트리밍·취소·반복 감지·OutputLimitError를 처리할 계약 필요 | ngram: 경계 18건 + 무작위 600건 + 생성 경로 증분 상태 20,557스텝이 레퍼런스와 일치. 작은 모델 그리디 40토큰(ngram 3/16 금지 발동 17스텝)이 torch fast_greedy_decode+앱 프로세서와 동일 |
 | M4 | (`postprocess.py`, `inference.py`) torch-free 후처리 이식: `re_match`·`extract_coordinates_and_label`(**ast.literal_eval만**, P9)·`draw_bounding_boxes`(+P13 boxes.json)·`_dump_raw_pages`(P14)·save_results 흐름 + torch 벤더 **P22**(`_clamp_box` 규칙 그대로: 픽셀 좌표 `int(v/999*size)`를 x∈[0,W]·y∈[0,H]로 자르고, 퇴화(`x2<=x1 or y2<=y1`)·숫자 아님(bool 포함)·비유한·4개가 아닌 상자는 크롭·boxes.json·오버레이를 건너뜀. 건너뛴 image 상자와 좌표를 못 읽은 image ref도 번호 `img_idx`를 소비. det 값은 비어 있지 않은 list/tuple일 때만 상자 목록으로 읽고(문자열·빈 목록·0은 좌표를 못 읽은 ref로 번호 1개), 중첩되지 않은 목록은 상자 하나로 감싼다. image 판정은 마크다운 치환과 같은 `_is_image_ref`(공백 라벨 포함)) + **P23**(`_split_multi_pages`: 첫 `<PAGE>` 앞이 공백뿐일 때만 버림 — 마커 0개면 출력 전체가 1쪽) | 후처리가 torch를 임포트하는 모듈에 묶여 있었다(MLX-07). 경계 밖 좌표는 업스트림이 검은 패딩 크롭·경계 밖 bbox를 남겼다. P22의 번호 소비·P23은 torch 벤더에 나중에 들어가 이 포팅에서 빠져 있었다 — 좌표를 못 읽은 image det 뒤 그림이 한 칸 앞 번호 파일로 저장돼 마크다운 앞 자리에 붙었고, 모델이 선행 마커를 생략하면 1쪽이 사라지고 뒤 페이지가 한 칸씩 밀렸다(audit mlx-1·mlx-2·torch-1·torch-2) | 모델 없는 torch infer/infer_multi와 파일·마크다운 동일(tests/test_mlx_postprocess.py — 선행 마커 생략·마커 0개·빈 출력, 쉼표 누락·좌표 3/5개·inf·거대 숫자·bool·비리터럴·문자열·빈 목록·0·기형 평평 목록 image 좌표, `_clamp_box`·`_split_multi_pages`·`draw_bounding_boxes` 무작위 대조). 실가중치 8쪽: MLX infer_multi 산출물(마크다운·figure 크롭 바이트·boxes.json·raw_pages.json)이 같은 토큰을 넣은 torch 흐름과 바이트 동일 |
 | M5 | (`loader.py`) 인메모리 8비트 양자화(affine, group 64) — 디코더만(embed_tokens·q/k/v/o·dense·shared·switch_mlp·lm_head). SAM·CLIP·projector·MoE 게이트 제외. 8 이외 비트 수는 거부 | 스파이크(MLX-06): 8비트 처리량 1.44배·품질 동등, 4비트는 arXiv 번호 2504 → 2304 오인식 | 8쪽 청크 21.5 s(2.69 s/쪽), 413 tok/s, 파라미터 3.92 GB·피크 5.52 GB, 텍스트층 재현율 0.9748(bf16과 같음), bf16 대비 문자 유사도 0.9995(MPS 대비 0.9992 — 스파이크 변환본 0.9970) |

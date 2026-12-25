@@ -41,6 +41,27 @@ def _holds_center(rect, inner) -> bool:
     )
 
 
+def _subtract_rect(rect, hole) -> list:
+    """`rect`에서 `hole`을 뺀 영역 — 겹치지 않으면 그대로, 겹치면 최대 네 조각."""
+    fitz = quiet_fitz()
+    overlap = fitz.Rect(
+        max(rect.x0, hole.x0), max(rect.y0, hole.y0),
+        min(rect.x1, hole.x1), min(rect.y1, hole.y1),
+    )
+    if overlap.x1 <= overlap.x0 or overlap.y1 <= overlap.y0:
+        return [rect]
+    pieces = []
+    if overlap.y0 > rect.y0:
+        pieces.append(fitz.Rect(rect.x0, rect.y0, rect.x1, overlap.y0))
+    if overlap.y1 < rect.y1:
+        pieces.append(fitz.Rect(rect.x0, overlap.y1, rect.x1, rect.y1))
+    if overlap.x0 > rect.x0:
+        pieces.append(fitz.Rect(rect.x0, overlap.y0, overlap.x0, overlap.y1))
+    if overlap.x1 < rect.x1:
+        pieces.append(fitz.Rect(overlap.x1, overlap.y0, rect.x1, overlap.y1))
+    return pieces
+
+
 def _free_growth_rect(page, rect, obstacles: list[object]) -> object:
     """현재 블록 바로 아래의 빈 세로 영역까지만 확장 가능한 Rect를 반환한다.
 

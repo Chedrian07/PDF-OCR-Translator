@@ -76,7 +76,7 @@ from .models import (
     _TextFitPlan,
     _TextPaint,
 )
-from .raster_tables import plan_tilted_cell, raster_table_grid
+from .raster_tables import plan_tilted_cell, raster_table_grid, raster_table_rules
 from .report import PdfExportError, PdfExportResult
 from .spans import (
     _assign_source_spans,
@@ -3422,6 +3422,9 @@ _RASTER_SAMPLE_DPI = 50
 _SAMPLE_REACH_PT = 4.0
 # OCR bbox는 0–999 정수 좌표라 글리프 가장자리를 1pt 안쪽에서 자르기도 한다.
 _RASTER_ERASE_PAD_PT = 0.8
+# 잡음 낀 종이는 이만큼의 밝기 단계(0–255)에 흩어진다. 한 색만 세면 한 줄이 고른 회색인 괘선이
+# 종이의 어느 색보다 흔할 수 있다.
+_PAPER_NOISE = 13
 # 바탕색이 이보다 어두우면(어두운 띠 위 흰 글자 등) 검은 번역 글자가 보이지 않으므로
 # 흰색으로 덮는다.
 _RASTER_DARK_LUMA = 0.5
@@ -3433,6 +3436,10 @@ _RASTER_DARK_LUMA = 0.5
 _RASTER_ERASE_MIN_PIECE_PT = 2 * _RASTER_ERASE_PAD_PT + 0.01
 # apply_redactions는 채움과 같은 색의 1pt 테두리도 그어, 덮개가 사방으로 이만큼 번진다.
 _REDACT_FILL_SPREAD_PT = 0.5
+# 텍스트 덮개가 스캔 표의 괘선에서 떨어지는 거리 — 채움이 번지는 폭과 괘선의 옅은 가장자리.
+_TABLE_RULE_GAP_PT = _REDACT_FILL_SPREAD_PT + 0.5
+# 기운 표의 괘선이 OCR 상자 밖으로 나가는 높이(표 폭의 비율).
+_TABLE_LEAN = 0.03
 # 스캔에 인쇄된 상자의 테두리가 그 위의 양식 필드보다 바깥에 놓이는 거리.
 _FIELD_BORDER_PT = 1.5
 
@@ -3505,6 +3512,31 @@ def _beside_glyphs(ctx: _PageContext, cover):
     return shown
 
 
+def _clear_of_table_rules(ctx: _PageContext, pieces: list, found: dict[int, object]) -> list:
+    """텍스트 블록의 덮개 `pieces`에서 스캔 표의 괘선이 지나는 자리를 뺀 조각들.
+
+    표 상자의 가장자리가 곧 바깥 괘선이라, 상자끼리 맞닿거나(여유만큼 들어간다) 표가 기울면(괘선
+    끝이 상자의 귀퉁이에 놓인다) 문단의 덮개가 괘선을 지운다. `found`는 표마다 찾은 괘선이다.
+    """
+    for index, block in enumerate(ctx.oblocks):
+        rect = ctx.block_rects[index]
+        if index not in ctx.raster_blocks or rect is None or block.get("type") != "table":
+            continue
+        # OCR 상자는 기운 표의 괘선 끝을 자르기도 한다.
+        reach = max(rect.width, rect.height) * _TABLE_LEAN + _REDACT_FILL_SPREAD_PT
+        area = rect + (-reach, -reach, reach, reach)
+        if not any(piece.intersects(area) for piece in pieces):
+            continue
+        if index not in found:
+            found[index] = raster_table_rules(ctx.page, rect)
+        if found[index] is not None:
+            pieces = [
+                part for piece in pieces
+                for part in found[index].clear_of(piece, _TABLE_RULE_GAP_PT)
+            ]
+    return pieces
+
+
 def _raster_erase_regions(ctx: _PageContext, targets) -> tuple[list, list, set[int]]:
     """원문이 래스터인 교체 대상마다 덮을 원래 영역(번역이 옮겨 가도 원래 자리).
 
@@ -3534,6 +3566,7 @@ def _raster_erase_regions(ctx: _PageContext, targets) -> tuple[list, list, set[i
     uncovered: set[int] = set()
     seen: set[tuple] = set()
     backdrop = _Backdrop(ctx.page)
+    table_rules: dict[int, object] = {}
     for target in targets:
         if target.block_index not in ctx.raster_blocks:
             continue
@@ -3554,8 +3587,9 @@ def _raster_erase_regions(ctx: _PageContext, targets) -> tuple[list, list, set[i
         pieces = [piece for piece in pieces if not piece.is_empty]
         if not pieces:
             continue
+        cover, split = pieces[0], False
         if target.kind != "table":
-            for keep_out in _rules_past_fields(ctx, backdrop, pieces[0]):
+            for keep_out in _rules_past_fields(ctx, backdrop, cover):
                 pieces = [part for piece in pieces for part in _subtract_rect(piece, keep_out)]
         for index, keep_out in protected:
             # 기운 표의 조각은 계획할 때 이웃 블록을 이미 비켰다(_erasable_targets).
@@ -3563,6 +3597,10 @@ def _raster_erase_regions(ctx: _PageContext, targets) -> tuple[list, list, set[i
                 pieces = [
                     part for piece in pieces for part in _subtract_rect(piece, keep_out)
                 ]
+        if target.kind != "table":
+            whole = pieces
+            pieces = _clear_of_table_rules(ctx, whole, table_rules)
+            split = pieces != whole
         pieces = [
             piece for piece in pieces
             if piece.width > _RASTER_ERASE_MIN_PIECE_PT
@@ -3580,6 +3618,8 @@ def _raster_erase_regions(ctx: _PageContext, targets) -> tuple[list, list, set[i
             regions.append(piece + (spread, spread, -spread, -spread))
             if sliced:
                 samples.append(target.source_rect)
+            elif split:
+                samples.append(cover)
             else:
                 samples.append(_beside_glyphs(ctx, piece) if target.kind == "table" else piece)
     return regions, samples, uncovered
@@ -3596,7 +3636,7 @@ def _sample_clip(fitz, page, region, zoom: float):
 
 
 def _raster_background_fills(fitz, page, regions) -> list:
-    """덮을 영역마다 스캔 바탕색(그 영역에서 가장 흔한 색). 알 수 없으면 흰색.
+    """덮을 영역마다 스캔 바탕색(가장 흔한 밝기대에서 가장 흔한 색). 알 수 없으면 흰색.
 
     누렇게 바랜 스캔을 흰색으로 덮으면 블록마다 흰 사각형이 도드라진다. 페이지를
     한 번만 낮은 해상도로 렌더하고(표시 공간), 영역별 최빈색을 고른다.
@@ -3618,12 +3658,22 @@ def _raster_background_fills(fitz, page, regions) -> list:
         if clip.is_empty:
             return white
         try:
-            _ratio, color = pixmap.color_topusage(clip=clip)
+            counts = pixmap.color_count(colors=True, clip=clip)
         except Exception:  # noqa: BLE001
             return white
-        red, green, blue = (component / 255.0 for component in color[:3])
-        luma = 0.299 * red + 0.587 * green + 0.114 * blue
-        return (red, green, blue) if luma >= _RASTER_DARK_LUMA else white
+        shades = [
+            (int(0.299 * red + 0.587 * green + 0.114 * blue), count, (red, green, blue))
+            for (red, green, blue), count in counts.items()
+        ]
+        histogram = [0] * 256
+        for luma, count, _color in shades:
+            histogram[luma] += count
+        low = max(range(256), key=lambda level: sum(histogram[level:level + _PAPER_NOISE]))
+        luma, _count, color = max(
+            (shade for shade in shades if low <= shade[0] < low + _PAPER_NOISE),
+            key=lambda shade: shade[1],
+        )
+        return tuple(part / 255.0 for part in color) if luma >= _RASTER_DARK_LUMA * 255 else white
 
     fills: dict[tuple, tuple] = {}           # 기운 셀의 조각들은 같은 자리에서 색을 고른다
     for region in regions:

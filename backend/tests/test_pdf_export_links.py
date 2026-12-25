@@ -187,3 +187,89 @@ def test_restoring_links_keeps_inline_annotations_in_the_page_array(tmp_path):
         assert "/Subtype/Text" in annots.replace(" ", ""), annots   # 인라인 메모가 남는다
         assert f"{page.xref} 0 R" not in annots.split("/P")[0], annots  # 쪽 자신이 끼지 않는다
         assert [link["kind"] for link in page.get_links()] == [fitz.LINK_GOTO]
+
+
+def _many_links(job_dir, count: int) -> None:
+    """웹 링크와 문서 안 이동을 번갈아 count개, 책갈피와 입력란 하나씩."""
+    src = job_dir / "source.pdf"
+    with fitz.open(src) as doc:
+        page = doc[0]
+        refs = []
+        for index in range(count):
+            action = (f"/URI/URI(https://example.org/{index})" if index % 2
+                      else f"/GoTo/D[{page.xref} 0 R/XYZ 0 {index} 0]")
+            xref = doc.get_new_xref()
+            doc.update_object(xref, f"<</Type/Annot/Subtype/Link/Border[0 0 1]/A<</S{action}>>"
+                                    f"/Rect[60 {100 + index} 160 {101 + index}]>>")
+            refs.append(f"{xref} 0 R")
+        doc.xref_set_key(page.xref, "Annots", f"[{' '.join(refs)}]")
+        widget = fitz.Widget()
+        widget.field_name, widget.field_type = "name", fitz.PDF_WIDGET_TYPE_TEXT
+        widget.rect, widget.field_value = fitz.Rect(300, 600, 400, 620), "typed value"
+        page.add_widget(widget)
+        doc.set_toc([[1, "Intro", 1], [2, "Detail", 1]])
+        doc.saveIncr()
+
+
+def test_work_does_not_grow_with_the_square_of_the_links(tmp_path, monkeypatch):
+    """링크마다 쪽의 annotation 전체를 다시 읽거나 저장이 객체를 짝지어 견주면(garbage 3 이상)
+    링크 2만 개에서 1분이 걸렸다."""
+    scans, saves = [], []
+    annot_xrefs, save = fitz.Page.annot_xrefs, fitz.Document.save
+
+    def _count_scan(self):
+        scans.append(self.number)
+        return annot_xrefs(self)
+
+    def _record_save(self, filename, garbage=0, **options):
+        saves.append(garbage)
+        return save(self, filename, garbage=garbage, **options)
+
+    monkeypatch.setattr(fitz.Page, "annot_xrefs", _count_scan)
+    counts = []
+    for count in (4, 40):
+        (tmp_path / str(count)).mkdir()
+        job_dir = _unit_job(tmp_path / str(count))
+        _many_links(job_dir, count)
+        scans.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(fitz.Document, "save", _record_save)
+            build_translated_pdf(job_dir, "ko")
+        counts.append(len(scans))
+    assert counts[0] == counts[1]
+    assert saves and all(0 < garbage < 3 for garbage in saves)
+
+
+def test_links_outline_and_fields_survive_the_save(tmp_path):
+    job_dir = _unit_job(tmp_path)
+    _many_links(job_dir, 40)
+    result = build_translated_pdf(job_dir, "ko")
+    with fitz.open(job_dir / "source.pdf") as before, fitz.open(result.path) as after:
+        def links(doc):
+            return sorted(
+                (tuple(round(v) for v in link["from"]), link["kind"], link.get("uri"),
+                 link.get("page"), str(link.get("to")))
+                for link in doc[0].get_links()
+            )
+
+        assert len(links(after)) == 40 and links(after) == links(before)
+        assert after.get_toc() == [[1, "Intro", 1], [2, "Detail", 1]]
+        assert [(w.field_name, w.field_value) for w in after[0].widgets()] == [
+            ("name", "typed value")]
+        borders = [after.xref_get_key(link["xref"], "Border")[1]
+                   for link in after[0].get_links() if link["kind"] == fitz.LINK_URI]
+        assert borders == ["[0 0 0]"] * 20
+
+
+def test_layers_with_the_same_name_keep_their_own_state(tmp_path):
+    """내용이 같은 레이어 사전 둘을 저장이 하나로 합치면 켜진 레이어의 글까지 숨는다."""
+    job_dir = _unit_job(tmp_path)
+    src = job_dir / "source.pdf"
+    with fitz.open(src) as doc:
+        for y, text, on in ((600, "Shown layer", True), (640, "Hidden layer", False)):
+            doc[0].insert_text((60, y), text, fontsize=12, oc=doc.add_ocg("Layer 1", on=on))
+        doc.saveIncr()
+    result = build_translated_pdf(job_dir, "ko")
+    with fitz.open(result.path) as doc:
+        text = doc[0].get_text()
+        assert "Shown layer" in text and "Hidden layer" not in text

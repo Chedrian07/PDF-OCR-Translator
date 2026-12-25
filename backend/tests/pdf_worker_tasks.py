@@ -42,6 +42,11 @@ def segfault() -> None:
     time.sleep(5)
 
 
+def abort() -> None:
+    """잡히지 않은 C++ 예외(std::bad_alloc)와 같은 종료(SIGABRT)."""
+    os.abort()
+
+
 def kill_hard() -> None:
     """커널의 OOM-kill과 같은 종료(SIGKILL)."""
     os.kill(os.getpid(), signal.SIGKILL)

@@ -210,8 +210,8 @@ def _key_behind_uvicorn(peer: str, *xff: str) -> tuple[tuple, str]:
 
 
 def test_uvicorn_wraps_the_app_and_rewrites_loopback_peers_by_default(monkeypatch):
-    """아래 테스트들의 전제 — `uvicorn app.main:app`(Dockerfile·make dev)은 --no-proxy-headers
-    없이 뜨고, 그 기본 구성은 앱을 127.0.0.1 피어를 믿는 ProxyHeadersMiddleware로 감싼다."""
+    """아래 테스트들의 전제 — Dockerfile·make dev는 --no-proxy-headers로 띄우지만, 손으로 띄운
+    `uvicorn app.main:app`의 기본 구성은 앱을 127.0.0.1 피어를 믿는 ProxyHeadersMiddleware로 감싼다."""
     from uvicorn.config import Config
     from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 

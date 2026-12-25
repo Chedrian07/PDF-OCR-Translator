@@ -1583,8 +1583,7 @@ def test_paragraph_on_widely_spaced_rules_does_not_grow_over_the_next_ones(tmp_p
     """글자 한 줄보다 넓게 놓인 가로줄은 여러 줄을 지나도 빗금이 아니라 괘선이다."""
     doc = fitz.open()
     page = doc.new_page()
-    levels = [85 + 18 * i for i in range(12)]
-    for y in levels:
+    for y in range(85, 300, 18):
         page.draw_line((50, y), (545, y), color=(0.6, 0.6, 0.6), width=0.5)
     page.insert_textbox((60, 100, 535, 180), f"{EN} {EN}", fontsize=11)
     result, exported = _build(tmp_path, doc, [
@@ -1592,8 +1591,7 @@ def test_paragraph_on_widely_spaced_rules_does_not_grow_over_the_next_ones(tmp_p
     ])
 
     assert result.replaced + result.kept == 1
-    for span in _korean_spans(exported[0]):
-        assert not any(_ink(span).y0 < y < _ink(span).y1 for y in levels if y > 160), _ink(span)
+    assert all(_ink(span).y1 < 175 for span in _korean_spans(exported[0]))   # 원문 바로 아래의 괘선
 
 
 @pytest.mark.parametrize("lines", [

@@ -41,7 +41,6 @@ _LAZY = {
     "Model": ".model",
     "generate": ".generation",
     "GenerationResult": ".generation",
-    "NoRepeatNgramProcessor": ".ngram",
     "infer": ".inference",
     "infer_multi": ".inference",
     "InferResult": ".inference",

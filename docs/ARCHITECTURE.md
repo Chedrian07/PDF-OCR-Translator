@@ -1279,8 +1279,9 @@ auto·cpu·cuda·metal·mlx) 후 엔진 생성. CUDA/MPS/MLX 가용성 검증은
   않는다(§4 — 실측상 누적 없음). 속도 실측(v2, M4 Max 128 GB, bf16, 2026-12-25): 디코드 약
   4.7 ms/토큰으로 문맥 길이와 거의 무관하고, 25쪽 잡은 5.1 s/쪽이다. OCR_BENCHMARK.md의 MLX
   수치는 v1 모델이다.
-- 디코드 스텝은 한 토큰 앞서 띄운다(look-ahead) — 콜백·스트리밍이 GPU를 세우지 않는다. 같은
-  프로세스의 다른 파이썬 스레드가 GIL을 오래 쥐면 여전히 느려진다.
+- 디코드 스텝은 한 토큰 앞서 띄운다(look-ahead) — 콜백·스트리밍이 GPU를 세우지 않는다. 다만 토큰마다
+  이 스레드가 GIL을 잡아야 하므로, 생성하는 동안만 파이썬 스레드 전환 간격을 5 ms에서 0.5 ms로 낮춘다
+  (`SWITCH_INTERVAL_S` — 바쁜 파이썬 스레드가 하나 있을 때 12.9 → 5.4 ms/토큰, 한가할 때는 차이 없음).
 - `mlx==0.32.3` 고정. `mx.compile`·`scaled_dot_product_attention`·`gather_mm`/`gather_qmm`·
   `nn.quantize`에 기대므로, 올릴 때는 `make test-mlx`와 `make test-mlx-real`을 다시 돌린다(§11).
 

@@ -1,7 +1,6 @@
 # Vendored from mlx-vlm 0.7.4 (MIT): mlx_vlm/models/deepseekocr/language.py
-# (LlamaAttention·MoEGate·DeepseekV2MoE·디코더) + mlx_vlm/models/unlimited_ocr/language.py
-# (링 캐시 모델) + mlx_vlm/models/mlp.py (DeepseekMLP). MLA·YaRN 분기는 이 모델이 쓰지
-# 않아 뺐다(config가 거부). MoE 라우팅과 가중합은 v2 torch 레퍼런스처럼 fp32다.
+# (MoEGate·DeepseekV2MoE·디코더) + mlx_vlm/models/mlp.py (DeepseekMLP). 어텐션과 캐시는
+# sparse.py에 있다. MLA·YaRN 분기는 이 모델이 쓰지 않아 뺐다(config가 거부). MoE 라우팅과 가중합은 v2 torch 레퍼런스처럼 fp32다.
 # 출처·패치 내역: PROVENANCE.md
 """DeepseekV2 MoE 디코더 (Unlimited-OCR: 12층, MHA 10헤드, 64 routed top-6 + shared 2)."""
 
@@ -10,7 +9,6 @@ from __future__ import annotations
 import mlx.core as mx
 import mlx.nn as nn
 
-from .cache import RingSlidingKVCache
 from .sparse import SparseAttention, SparseCache
 from .config import TextConfig
 from .switch_layers import SwitchGLU, swiglu
@@ -29,49 +27,6 @@ class DeepseekV2MLP(nn.Module):
 
     def __call__(self, x: mx.array) -> mx.array:
         return self.down_proj(swiglu(self.gate_proj(x), self.up_proj(x)))
-
-
-class LlamaAttention(nn.Module):
-    """torch SlidingWindowLlamaAttention의 연산 경로 (RoPE = rotate_half, base 1e4)."""
-
-    def __init__(self, config: TextConfig):
-        super().__init__()
-        dim = config.hidden_size
-        self.n_heads = n_heads = config.num_attention_heads
-        self.n_kv_heads = n_kv_heads = config.num_key_value_heads
-        self.head_dim = head_dim = config.head_dim
-        self.scale = head_dim**-0.5
-        bias = bool(config.attention_bias)
-        self.q_proj = nn.Linear(dim, n_heads * head_dim, bias=bias)
-        self.k_proj = nn.Linear(dim, n_kv_heads * head_dim, bias=bias)
-        self.v_proj = nn.Linear(dim, n_kv_heads * head_dim, bias=bias)
-        self.o_proj = nn.Linear(n_heads * head_dim, dim, bias=bias)
-        # transformers LlamaRotaryEmbedding(default) == 비-traditional(rotate_half) RoPE
-        self.rope = nn.RoPE(head_dim, traditional=False, base=config.rope_theta)
-
-    def __call__(
-        self, x: mx.array, mask=None, cache: RingSlidingKVCache | None = None
-    ) -> mx.array:
-        B, L, _ = x.shape
-        queries, keys, values = self.q_proj(x), self.k_proj(x), self.v_proj(x)
-        queries = queries.reshape(B, L, self.n_heads, -1).transpose(0, 2, 1, 3)
-        keys = keys.reshape(B, L, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
-        values = values.reshape(B, L, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
-
-        if cache is not None:
-            # 캐시에 넣기 전에 절대 위치(offset)로 RoPE — 링 덮어쓰기와 무관하게 위치 증가
-            queries = self.rope(queries, offset=cache.offset)
-            keys = self.rope(keys, offset=cache.offset)
-            keys, values = cache.update_and_fetch(keys, values)
-        else:
-            queries = self.rope(queries)
-            keys = self.rope(keys)
-
-        output = mx.fast.scaled_dot_product_attention(
-            queries, keys, values, scale=self.scale, mask=mask
-        )
-        output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
-        return self.o_proj(output)
 
 
 class MoEGate(nn.Module):
@@ -210,11 +165,6 @@ class LanguageModel(nn.Module):
     def make_cache(self) -> list[SparseCache]:
         """요청 상태 하나 — 모든 층이 공유한다."""
         return [SparseCache(self.config.sparse_attention_config, len(self.layers), self.config.head_dim)]
-
-        window = self.config.sliding_window
-        if not window:
-            raise ValueError("sliding_window_size가 없는 설정은 지원하지 않습니다 (R-SWA 전제)")
-        return [RingSlidingKVCache(window) for _ in self.layers]
 
     @property
     def layers(self):

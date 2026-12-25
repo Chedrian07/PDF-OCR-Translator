@@ -8,6 +8,7 @@ JavaScript·페이지 /AA(this.submitForm 비컨)·첨부 파일·Launch 링크�
 from __future__ import annotations
 
 import fitz
+import pytest
 
 from app.pipeline.pdf_export import build_dual_pdf, build_translated_pdf
 
@@ -125,6 +126,46 @@ def test_dual_view_stays_free_of_active_content(tmp_path):
         assert marker not in exported, marker
 
 
+@pytest.mark.parametrize("value", [
+    f"[{_JS}]",
+    f"<</Next {_JS}>>",
+    f"<</Next [{_JS}]>>",
+    f"[[null {_JS}]]",
+    "[{action} 0 R]",
+    "{array} 0 R",
+], ids=["array", "next", "next-array", "nested-array", "array-of-refs", "ref-to-array"])
+def test_triggers_that_wrap_their_script_are_removed(tmp_path, value):
+    """뷰어(pdf.js)는 트리거 값이 배열이거나 /S 없이 /Next만 있어도 그 안의 스크립트를 돌린다."""
+    job_dir = _unit_job(tmp_path)
+    src = job_dir / "source.pdf"
+    doc = fitz.open(src)
+    action, array = doc.get_new_xref(), doc.get_new_xref()
+    doc.update_object(action, _JS)
+    doc.update_object(array, f"[{action} 0 R]")
+    value = value.format(action=action, array=array) if "0 R" in value else value
+    page = doc[0]
+    widget = fitz.Widget()
+    widget.field_name, widget.field_type = "field", fitz.PDF_WIDGET_TYPE_TEXT
+    widget.rect, widget.field_value = fitz.Rect(80, 480, 260, 504), "kept value"
+    page.add_widget(widget)
+    field = next(page.widgets()).xref
+    doc.xref_set_key(page.xref, "AA", f"<</O {value}>>")
+    doc.xref_set_key(doc.pdf_catalog(), "AA", f"<</WC {value}>>")
+    doc.xref_set_key(field, "AA", f"<</K {value}/F {value}>>")
+    doc.saveIncr()
+    doc.close()
+    assert _all_objects(src).count("/AA") == 3                  # 픽스처가 실제로 심었다
+
+    result = build_translated_pdf(job_dir, "ko")
+    dual = build_dual_pdf(src, result.path, job_dir / "export.ko.dual.pdf")
+    for path in (result.path, dual):
+        exported = _all_objects(path)
+        for marker in ("/AA", "JavaScript", "app.alert"):
+            assert marker not in exported, (path.name, marker)
+    with fitz.open(result.path) as doc:
+        assert [item.field_value for item in doc[0].widgets()] == ["kept value"]
+
+
 _PAYLOAD = b"associated payload bytes " * 40
 
 
@@ -196,6 +237,12 @@ def test_fonts_named_like_removed_keys_keep_their_text(tmp_path):
     for index, name in enumerate(("AA", "AF", "EF")):
         doc[0].insert_font(fontname=name, fontbuffer=font)
         doc[0].insert_text((60, 600 + 30 * index), f"Kept {name} line", fontname=name, fontsize=14)
+    # 트리거와 이름이 같은 키(/D — 점선 배열)를 든 그래픽 상태
+    kind, value = doc.xref_get_key(doc[0].xref, "Resources")
+    owner, path = (int(value.split()[0]), "") if kind == "xref" else (doc[0].xref, "Resources/")
+    doc.xref_set_key(owner, f"{path}ExtGState", "<</AA <</Type/ExtGState/D[[3 2] 0]>>>>")
+    stream = doc[0].get_contents()[-1]
+    doc.update_stream(stream, doc.xref_stream(stream) + b"\nq /AA gs 60 40 m 200 40 l S Q")
     doc.saveIncr()
     doc.close()
 
@@ -207,5 +254,7 @@ def test_fonts_named_like_removed_keys_keep_their_text(tmp_path):
             text = doc[0].get_text().replace("\xa0", " ")
             for name in ("AA", "AF", "EF"):
                 assert text.count(f"Kept {name} line") == copies, (path.name, name)
+            dashes = [drawing["dashes"] for drawing in doc[0].get_drawings()]
+            assert dashes.count("[ 3 2 ] 0") == copies, (path.name, dashes)
         finally:
             doc.close()

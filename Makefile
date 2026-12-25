@@ -5,7 +5,7 @@
 #   CUDA:          docker compose up -d --build ocr-cuda                               → :8001
 #                  (`--profile … down`은 프로필 없는 ocr-cpu까지 지우므로 전체 정리용으로만)
 
-.PHONY: setup setup-mlx setup-metal setup-native dev dev-metal test test-mps \
+.PHONY: setup setup-mlx setup-metal setup-native dev dev-metal test test-mlx test-mps \
 	test-mlx-real coverage audit e2e e2e-mock verify-e2e \
 	docker-up docker-down docker-up-ollama docker-pull-model docker-down-ollama
 
@@ -51,6 +51,14 @@ test:             ## 핵심 로컬 3종 — backend pytest · ruff · frontend (
 # 이유). -rs: 조건이 안 맞아 건너뛴 테스트는 사유를 보인다 — 조용한 skip을 통과로 읽지 않게.
 test-mps:         ## Apple Silicon torch MPS 계약 테스트 — torch·macOS 업그레이드 전후에 돌린다
 	cd backend && OCR_MPS_TESTS=1 .venv/bin/python -m pytest -rs tests/test_mps_contract.py tests/test_objc_pool.py
+
+# make test는 mlx가 없으면 MLX 테스트를 조용히 건너뛴다 — 여기서는 먼저 단언해 빨갛게 멈춘다.
+# 가중치는 필요 없다. 목록은 이름 규칙이라 새 test_mlx_*.py가 자동으로 들어온다(그 밖의 이름은
+# tests/test_makefile_targets.py가 잡는다). OCR_MLX_CPU_TESTS=1 make test-mlx는 CPU에서 돈다.
+test-mlx:         ## MLX 연산 테스트(가중치 불필요) — MLX 디코더·생성 루프 수정과 mlx 업그레이드 전후에 돌린다
+	cd backend && PYTHONPATH=tests .venv/bin/python -c \
+		"from _mlx_gate import MLX_OK, MLX_WHY; assert MLX_OK, MLX_WHY; print(MLX_WHY)"
+	cd backend && .venv/bin/python -m pytest -rs tests/test_mlx_*.py tests/test_unlimited2_sparse.py
 
 # 코드 기본 고정 스냅샷(baidu/Unlimited-OCR-2@기본 MODEL_REVISION — .env의 MODEL_ID·MODEL_REVISION은
 # 보지 않는다)을 로컬 HF 캐시에서만 읽는다(local_files_only). make dev를 한 번 띄우면(기본

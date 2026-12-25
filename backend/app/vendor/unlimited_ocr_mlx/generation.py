@@ -3,10 +3,10 @@
 # [local patch M3] ngram·콜백·총 길이 상한. 출처·패치 내역: PROVENANCE.md
 # 모듈 이름은 generation — 패키지가 내보내는 generate 함수와 같은 이름의 하위 모듈이
 # 임포트되면 패키지 속성이 모듈로 덮여 ``from ... import generate``가 모듈을 돌려준다.
-"""그리디 생성 루프 — torch infer/infer_multi의 generate(...)·fast_decode 자리.
+"""그리디 생성 루프 — torch v2 ``_uocr_generate`` 자리.
 
 계약 (torch 경로와 같은 의미):
-- 그리디 argmax, EOS(tokenizer eos=1)를 만나면 그 토큰까지 포함해 끝낸다(HF와 동일).
+- 그리디 argmax, EOS(tokenizer eos=1)를 만나면 그 토큰까지 포함해 끝낸다(torch 루프는 EOS를 뺀다).
 - ``max_length``는 프롬프트 + 생성 **총 길이** 상한(HF max_length). 상한에서 EOS 없이
   끊기면 ``finish_reason == "length"`` / ``hit_max_length`` — 출력이 잘린 것이다
   (엔진은 OutputLimitError로 올려 runner의 페이지 단위 복구를 태운다).
@@ -46,7 +46,7 @@ PAGE_TOKEN_ID = 128827
 
 @dataclass
 class GenerationResult:
-    # 생성 토큰 — EOS로 끝났으면 EOS 포함 (torch output_ids[0, P:]와 같은 내용)
+    # 생성 토큰 — EOS로 끝났으면 EOS 포함 (torch token_ids에는 EOS가 없다)
     token_ids: list[int] = field(default_factory=list)
     prompt_length: int = 0
     finish_reason: str = FINISH_LENGTH  # "eos" | "length" | "stop"
@@ -112,7 +112,7 @@ def generate(
     prompt_len = inputs.prompt_length
     result = GenerationResult(prompt_length=prompt_len)
     if prompt_len >= max_length:
-        # torch fast_decode와 같이 생성 없이 반환 — 프롬프트만으로 상한 소진(잘림)
+        # 생성 없이 반환 — 프롬프트만으로 상한 소진(잘림)
         result.finish_reason = FINISH_LENGTH
         return result
 

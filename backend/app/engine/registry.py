@@ -13,7 +13,7 @@ from .base import OCREngine
 
 logger = logging.getLogger(__name__)
 
-# auto = unlimited 엔진이 쓸 수 있는 가장 빠른 디바이스(resolve_auto_device). mps는 config가
+# auto = mlx → cuda → metal → cpu 중 처음 쓸 수 있는 디바이스(resolve_auto_device). mps는 config가
 # metal로 바꾼다. mlx = Apple Silicon in-process MLX 엔진(unlimited_mlx.py) — metal(torch MPS)은 폴백.
 VALID_DEVICES = ("auto", "cpu", "cuda", "metal", "mlx")
 VALID_ENGINES = ("unlimited2", "fake")
@@ -43,11 +43,11 @@ def _torch_accelerators() -> tuple[bool, bool, str]:
 def resolve_auto_device() -> str:
     """OCR_DEVICE=auto(unlimited 엔진) → mlx → cuda → metal → cpu 중 처음 쓸 수 있는 것.
 
-    Apple Silicon의 기본은 MLX다(감사 MLX-01: 8쪽 청크 MPS 34 s/쪽 → MLX 3.9 s/쪽, 재현율
-    동일). mlx 판정은 플랫폼을 먼저 봐서 Linux·Docker에서는 mlx를 임포트하지 않고, 그다음
-    torch로 CUDA·MPS를 본다 — CPU 이미지(torch CPU 휠)는 둘 다 없어 cpu가 된다. compose는
-    서비스마다 OCR_DEVICE를 명시하므로 auto를 거치지 않는다. 결정과 사유는 INFO로 남긴다 —
-    Apple Silicon에서 MLX를 못 쓰면 훨씬 느린 폴백이므로 WARNING이다.
+    Apple Silicon의 기본은 MLX다(v2 실측, M4 Max: MLX는 8쪽 청크에서 5.1 s/쪽, 1쪽만 돌린 torch
+    CPU는 22 s, torch MPS는 78 s). mlx 판정은 플랫폼을 먼저 봐서 Linux·Docker에서는 mlx를
+    임포트하지 않고, 그다음 torch로 CUDA·MPS를 본다 — CPU 이미지(torch CPU 휠)는 둘 다 없어
+    cpu가 된다. compose는 서비스마다 OCR_DEVICE를 명시하므로 auto를 거치지 않는다. 결정과 사유는
+    INFO로 남긴다 — Apple Silicon에서 MLX를 못 쓰면 훨씬 느린 폴백이므로 WARNING이다.
     """
     from .unlimited_mlx import mlx_unavailable_reason
 
@@ -91,8 +91,9 @@ def build_engine(settings: Settings) -> OCREngine:
     if device == "cpu" and _on_apple_silicon():
         # 명시 선택이어도 알린다 (감사 api-jobs-5) — .env.example 줄을 그대로 풀면 cpu가 된다
         logger.warning(
-            "Apple Silicon에서 OCR_DEVICE=cpu — Unlimited-OCR를 CPU(fp32)로 돌려 MLX보다 수십 배 "
-            "느립니다. OCR_DEVICE를 비우면(auto) MLX를, 없으면 torch MPS를 씁니다"
+            "Apple Silicon에서 OCR_DEVICE=cpu — Unlimited-OCR-2를 CPU(fp32)로 돌려 MLX보다 훨씬 "
+            "느립니다. `make setup-mlx`로 mlx를 설치하고 OCR_DEVICE를 비우면(auto) MLX를 씁니다. "
+            "mlx 없이 비우면 CPU보다 더 느린 torch MPS로 돕니다"
         )
     auto = device == "auto"
     if auto:

@@ -76,6 +76,8 @@ Upgrading from 0.1.0? Follow [0.1.0에서 업그레이드](README.md#010에서-�
 - Dates or numbers that open a list item or quote, comparison signs (`p>0.05`), punctuation after a URL, DOI or e-mail address, and documents with lone carriage returns are no longer damaged.
 - Leftovers of small local models (dollar signs around formulas or numbers, a formula typed twice, stray `>` or `"`, invented heading marks) are cleaned, also from cached translations.
 - Retrying a translation no longer stops with a model error when usable translations are already cached, and documents with only references or addresses no longer end with that error.
+- Body text below a References or Acknowledgments heading is translated; bibliographies keep their source text.
+- One paragraph that times out no longer fails the whole translation at `TRANSLATE_CONCURRENCY` 1 or 2, and "translate missing parts again" sends only those parts, also after a failed glossary request.
 - Responses API requests send `store: false`, and the response size cap is enforced while reading.
 - Connection errors no longer show the base URL or its query string, `TRANSLATE_EXTRA_BODY` values are no longer written to `state.json`, and a key echoed by the provider is replaced with `<redacted>`.
 - The warnings of the last translation appear under the result, `report.json` records requests, retries and tokens, and the "참고문헌 규칙 불일치" warning only appears when there is a real difference.
@@ -105,10 +107,13 @@ Upgrading from 0.1.0? Follow [0.1.0에서 업그레이드](README.md#010에서-�
 ### API and UI
 
 - Failed or canceled conversions can be retried and continue after the last finished part; finished conversions with unreadable pages can read just those pages again (`POST /api/jobs/{id}/retry`; job JSON adds `failed_pages` and `retryable`). Existing translations are withdrawn when re-read pages change the source text. Jobs stopped before this release start again from page 1, and jobs finished before it have no record of failed pages.
+- While unreadable pages are read again, the finished result stays available (reader, downloads, Q&A), other tabs follow, and the new pages appear at once when they are ready.
 - Failed and canceled jobs show the pages converted so far in the Markdown tab and offer them as partial downloads.
 - The history shows dates, loads older jobs with "더 보기" and can be searched by file name (`GET /api/jobs` adds `limit`, `before`, `q`, `has_more` and `total`).
 - Uploading several files waits and retries when the server is busy, and stops with the server's explanation when storage is low. Uploads and downloads time out only when they stall, and a slow first PDF build is waited for.
 - The header warns about low storage, unreadable jobs, model load failures and a stopped worker. `/api/health` adds `storage`, `quarantined_jobs`, `skipped_jobs`, `config_warnings`, worker progress and PDF worker counters.
+- Files left by a killed server are cleaned up at the next start, a confirmed delete is finished, and a full disk during a ZIP download gives a clear 507 instead of a 500.
+- The outline follows the heading levels of the document, long file names no longer widen the page on phones, page links in warnings stay on their page, and the keyboard focus is kept after stop, retry and questions.
 - A reader search ("본문에서 찾기") finds text in the whole document in the current language, except formulas.
 - Highlights, citations and answers are saved per job in the browser, with Markdown export (titled "— 메모"). Up to 200 notes per document and no limit on the number of documents; every removal is announced, and tabs stay in sync.
 - On screens 900 px wide or narrower, an opened job scrolls into view and "목록으로" returns to the list. Text selected with touch handles or the keyboard can be highlighted and cited.
@@ -129,6 +134,8 @@ Upgrading from 0.1.0? Follow [0.1.0에서 업그레이드](README.md#010에서-�
 - HTML downloads keep the page images of long scans by shrinking large pages to JPEG; anything that still has to be left out is named at the top of the file and marked with `X-Html-Fallback: 1`. Many simultaneous export requests no longer stop the site from answering.
 - Translation requests to local servers no longer go through `HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`, so document text and the API key do not reach a proxy. `REQUESTS_CA_BUNDLE` still applies.
 - `TRUSTED_PROXY_IPS` limits which peers may set `X-Forwarded-For`, proxy hops are counted correctly, rate limits are checked atomically, and live-preview renders and event-stream subscribers are capped.
+- The Docker image and `make dev` start uvicorn with `--no-proxy-headers`: only `TRUSTED_PROXY_HOPS` and `TRUSTED_PROXY_IPS` decide whether `X-Forwarded-For` is trusted. If a proxy runs on the same host as a `make dev` server, set `TRUSTED_PROXY_HOPS=1`.
+- A wildcard in `TRUSTED_ORIGINS` stops the start with a clear message, a refused cross-site upload always gets its explanation, and Q&A errors no longer repeat the configured API key.
 - Stopping or reloading the server no longer cancels jobs in the user's name: waiting jobs stay queued and run after the restart, and running jobs and translations are recorded as interrupted by the restart. `docker stop` during OCR exits with code 0, and canceling a translation or shutting down no longer waits for a model server that has not answered.
 - Deleting a job and the automatic cleanup (`JOB_TTL_DAYS`) work on a completely full disk.
 - A temporary read or permission error at startup no longer moves healthy documents to `jobs/.recovery`; they are skipped for that start. Only jobs with missing or invalid metadata are moved there.

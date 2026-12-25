@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import io
+import itertools
 import json
 import math
 import sys
@@ -504,6 +505,17 @@ def test_dense_table_on_a_page_measured_in_pixels(rows, cols, degrees, dpi, most
     assert max(len(pieces) for pieces in grid.cover_rects) <= most
     assert text.sum() > 5000 and (text & ~covered).sum() == 0
     assert rules.sum() > 5000 and (rules & covered).sum() == 0
+    # 이런 쪽은 줄여서 본다 — 덮개의 여유가 한 픽셀뿐이면 글자 끝이 덮개 밖으로 번져 점선처럼 보인다.
+    around = _grown_by(text, dpi // 150) & ~_grown_by(rules, 8)
+    assert (around & ~covered).sum() == 0
+
+
+def _grown_by(mask, reach: int):
+    """사방으로 `reach`픽셀 키운 마스크."""
+    out = mask.copy()
+    for axis, step in itertools.product((0, 1), range(-reach, reach + 1)):
+        out |= np.roll(mask, step, axis=axis)
+    return out
 
 
 def test_table_that_needs_too_many_cover_pieces_is_kept(tmp_path):

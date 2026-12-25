@@ -40,7 +40,7 @@
 | 레이아웃 시각화 | 페이지별 `result_with_boxes_{i}.jpg` 저장 |
 | 고정 의존성 (웹) | torch==2.10.0, torchvision==0.25.0, transformers==4.57.1. 벤더 모델 코드가 이 API에 묶여 고정하며, 남은 pip-audit 권고는 수용한 잔여 위험이다(근거는 `backend/pyproject.toml` 고정 옆 주석). CUDA 모델 서비스의 의존성은 [UNLIMITED_OCR_2.md](UNLIMITED_OCR_2.md)에 있다 |
 | 보안 고정 | pymupdf==1.28.2(동봉 MuPDF의 CVE-2026-3308 수정), pillow==13.0.0(native storage·JPEG 디코더 보안 수정). 전이 의존 certifi≥2026.10.18·filelock≥4.3.0·opentelemetry-api≥1.45.2·setuptools≥84.1.0·urllib3≥2.8.0·anyio≥4.14.2와 함께 `backend/tests/test_dependency_floor.py`가 하한을 지킨다 |
-| MLX extra | `mlx==0.32.3`(darwin-arm64 마커, macOS 14+ 휠) — in-process MLX OCR 엔진(§6)의 런타임. torch와 겹치지 않아 `uv sync --extra metal --extra mlx`(= `make setup-mlx`)로 함께 설치한다. metal 단독·mlx 단독 sync는 서로를(그리고 `uv pip`로 넣은 C++ 모듈을) 지운다 |
+| MLX extra | `mlx==0.32.5`(darwin-arm64 마커, macOS 14+ 휠) — in-process MLX OCR 엔진(§6)의 런타임. torch와 겹치지 않아 `uv sync --extra metal --extra mlx`(= `make setup-mlx`)로 함께 설치한다. metal 단독·mlx 단독 sync는 서로를(그리고 `uv pip`로 넣은 C++ 모듈을) 지운다 |
 | MLX 포팅 | `backend/app/vendor/unlimited_ocr_mlx/` — mlx-vlm **0.7.4**의 비전 인코더·MoE 코드(MIT)에 이 모델의 디코더를 옮겨 붙였다. mlx-vlm·torch에 의존하지 않고 transformers 4.57.1은 토크나이저에만 쓴다. torch 경로와 **같은 스냅샷**을 변환 없이 strict 로드한다 |
 
 ### 벤더링 패치 (backend/app/vendor/unlimited_ocr2/)
@@ -1385,7 +1385,7 @@ auto·cpu·cuda·metal·mlx)과 엔진 이름(`unlimited2`, 테스트 전용 `fa
   직렬화한다. 실행마다 INFO 한 줄(프롬프트·생성 토큰·TTFT·tok/s·종료 사유).
 - 공유 노브: `MAX_LENGTH`, `MAX_PAGE_OUTPUT_*`, `PAGES_PER_CHUNK`, `OCR_FIDELITY_*`, `OCR_DTYPE`.
   `OCR_CPU_THREADS`는 무시한다.
-- `mlx==0.32.3` 고정. `mx.fast.rope`·`scaled_dot_product_attention`·`gather_mm`/`gather_qmm`·
+- `mlx==0.32.5` 고정. `mx.fast.rope`·`scaled_dot_product_attention`·`gather_mm`/`gather_qmm`·
   `nn.quantize`에 기대므로, 올릴 때는 패리티 테스트와 `make test-mlx-real`을 다시 돌린다.
 - Apple GPU에서의 속도·메모리는 이 모델로 아직 재지 않았다. OCR_BENCHMARK.md의 MLX·Metal 수치는
   예전 모델의 것이다.
@@ -1619,7 +1619,7 @@ auto·cpu·cuda·metal·mlx)과 엔진 이름(`unlimited2`, 테스트 전용 `fa
   OpenAI 호환 서버에 접근할 수 있게 한다. `backend/Dockerfile`: digest 고정 베이스 + `apt-get upgrade`,
   앱 코드는 **root 소유·읽기 전용**, 바이트코드 미리 컴파일, uvicorn `--timeout-graceful-shutdown 5`(열린
   SSE가 `docker stop`을 10초 SIGKILL로 끌고 가지 않게). `compose.ollama.yaml`의 Ollama는
-  `0.35.0@digest`로 고정한다(root로 돌며 캡은 건드리지 않았다).
+  `0.40.24@digest`로 고정한다(root로 돌며 캡은 건드리지 않았다).
 - **로그 로테이션·리소스 상한**: 전 서비스가 YAML 앵커 `x-logging`으로 json-file
   `max-size 10m × max-file 3`(서비스당 최대 30MB)을 쓴다 — `restart: unless-stopped`와
   겹쳐 장기 구동 호스트의 디스크를 조용히 채우던 문제 차단. 메모리 상한은
@@ -1939,7 +1939,7 @@ def banned_ngram_tokens_ref(sequence: list[int], ngram_size: int, window: int) -
 |---|---|
 | `backend` | `uv sync --locked --extra cpu` → 패키지·모델 고정값 확인(`verify_release.py`) → Noto CJK 설치 → `pytest --cov`(term+xml), coverage.xml 아티팩트 업로드 → 기록된 출력 재생(`replay_unlimited2.py --check`). **네이티브 미설치 = 순수 파이썬 폴백 경로** |
 | `backend-native` | 선택 모듈을 `uv pip install ../native`로 설치하고 `HAVE_NATIVE=True`를 확인한 뒤 `.venv/bin/python -m pytest`로 전체 스위트를 다시 실행한다. |
-| `backend-mlx` | Linux에서 `mlx[cpu]==0.32.3`을 넣고 `tests/test_mlx_*.py`를 실제 MLX 연산으로 돌린다. Apple GPU 확인은 아니다 |
+| `backend-mlx` | Linux에서 `mlx[cpu]==0.32.5`을 넣고 `tests/test_mlx_*.py`를 실제 MLX 연산으로 돌린다. Apple GPU 확인은 아니다 |
 | `lint` | `ruff check . ../services` — backend uv.lock에 고정된 ruff |
 | `dependency-audit` | backend `uv.lock`(배포 이미지와 같은 cpu extra)을 `uv export`로 풀어 `pip-audit==2.10.1 --strict`로 검사(torch `+cpu` 같은 로컬 버전 표기는 떼고 감사 — 안 떼면 조용히 빠진다). 수용 권고 11건(torch 2·transformers 8·pillow 1)은 이유 주석과 함께 `--ignore-vuln`, **2027-04-01**이 지나면 잡이 실패한다. backend 감사가 실패해도 SGLang 서비스의 `requirements.lock` 감사는 따로 돌며, 그쪽 수용 권고 2건은 `services/unlimited_ocr2/audit-policy.json`에 버전·이유·기한과 함께 있다. `make audit`(`scripts/dependency_audit.sh`)이 같은 검사를 로컬에서 돌린다(수용 목록·기한·pip-audit 버전이 같은지 계약 테스트가 본다) |
 | `frontend` | `node --test` 단위 테스트 |
@@ -1966,7 +1966,7 @@ def banned_ngram_tokens_ref(sequence: list[int], ngram_size: int, window: int) -
   의존성을 빠뜨린 채 빌드해 컨테이너 기동 시 ImportError로 드러난다.
 - 커버리지는 게이트가 아니라 관측용이다 — `pytest-cov`는 lock을 건드리지 않도록
   `uv run --with`로 임시 설치한다(`make coverage`도 동일).
-- **추적 중 — starlette TestClient의 httpx**: 지금 잠긴 starlette 1.3.1의 `TestClient`는 `httpx`로 돌면 `StarletteDeprecationWarning`
+- **추적 중 — starlette TestClient의 httpx**: 지금 잠긴 starlette 1.11.2의 `TestClient`는 `httpx`로 돌면 `StarletteDeprecationWarning`
   ("install `httpx2` instead")을 낸다. 지금은 경고뿐이지만, httpx 지원을 뺀 starlette로 올리는 갱신(Dependabot의 backend uv 묶음
   포함)은 TestClient를 쓰는 테스트를 한꺼번에 깨뜨린다. 그 갱신 때 backend dev 그룹에
   `httpx2`를 더하고 lock을 함께 다시 만든다(새 패키지라 공급망 검토 대상).

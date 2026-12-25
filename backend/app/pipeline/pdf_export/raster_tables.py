@@ -645,12 +645,10 @@ def _long_runs(mask, length: int):
     prefix = np.zeros((height, width + 1), dtype=np.int32)
     np.cumsum(mask, axis=1, out=prefix[:, 1:])
     full = (prefix[:, length:] - prefix[:, :-length]) == length   # 시작점 s: [s, s+length)
-    starts = np.zeros((height, full.shape[1] + 1), dtype=np.int32)
-    np.cumsum(full, axis=1, out=starts[:, 1:])
-    xs = np.arange(width)
-    low = np.clip(xs - length + 1, 0, None)
-    high = np.clip(xs, None, width - length) + 1
-    return (starts[:, high] - starts[:, low]) > 0
+    starts = np.zeros((height, width + length), dtype=np.int32)   # 양끝을 늘려 조각의 차로 센다
+    np.cumsum(full, axis=1, out=starts[:, length:width + 1])
+    starts[:, width + 1:] = starts[:, width:width + 1]
+    return starts[:, length:] > starts[:, :-length]
 
 
 def _rule_boxes(mask, horizontal: bool) -> list[tuple[int, int, int, int]]:
@@ -958,11 +956,13 @@ def _follow_rules_in(rule, dark, gray, background: int, length: int):
 
     def mean(values, half: int):
         """행마다 앞뒤 `half`px을 평균한 값. 렌더 밖(위아래 `reach`행)은 0이다."""
-        low, high = np.clip(xs - half, 0, None), np.clip(xs + half + 1, None, width)
-        total = np.zeros((height + 2 * reach, width + 1), dtype=np.int32)
-        np.cumsum(values, axis=1, out=total[reach:-reach, 1:])
-        out = (total[:, high] - total[:, low]).astype(np.float32)
-        out /= (high - low).astype(np.float32)
+        size = 2 * half + 1
+        total = np.zeros((height + 2 * reach, width + size), dtype=np.int32)     # 양끝을 늘렸다
+        rows = total[reach:-reach]
+        np.cumsum(values, axis=1, out=rows[:, half + 1:half + 1 + width])
+        rows[:, half + 1 + width:] = rows[:, half + width:half + 1 + width]
+        out = (total[:, size:] - total[:, :-size]).astype(np.float32)
+        out /= (np.minimum(xs + half + 1, width) - np.maximum(xs - half, 0)).astype(np.float32)
         return out
 
     shade = background - gray.astype(np.int32)

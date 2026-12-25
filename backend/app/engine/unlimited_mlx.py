@@ -1,7 +1,7 @@
 """baidu/Unlimited-OCR의 Apple Silicon in-process MLX 엔진 (OCR_DEVICE=mlx · auto의 1순위).
 
-계약은 torch 엔진(unlimited.py)과 같다 — 같은 프롬프트·해상도·no-repeat-ngram(35, 창
-1024/128)·MAX_LENGTH, 같은 산출물(result.md·raw_pages.json·boxes.json·images/·
+계약은 torch 엔진(unlimited.py)과 같다 — 같은 프롬프트(단일·멀티 공통 문구)·해상도·
+no-repeat-ngram(35, 창 1024/128)·MAX_LENGTH, 같은 산출물(result.md·raw_pages.json·boxes.json·images/·
 result_with_boxes*.jpg 이름 규약), 같은 capability(멀티페이지 문맥·토큰 스트리밍·full
 layout·figure). 모델 코드는 app/vendor/unlimited_ocr_mlx이고, torch 벤더와의 수치·파일
 패리티는 그 PROVENANCE.md와 tests/test_mlx_*.py가 고정한다.
@@ -9,9 +9,12 @@ layout·figure). 모델 코드는 app/vendor/unlimited_ocr_mlx이고, torch 벤�
 - 스트리밍: HF TextStreamer(skip_special_tokens=False)와 같은 텍스트를 같은 단위로
   sink.on_text에 낸다(EOS 문자열은 '\\n' — torch와 동일). TextStreamer가 줄 단위 캐시를
   토큰마다 통째로 다시 디코드하는 O(L²)만 접두 메모(_PrefixMemoDecoder)로 없앤다.
-- 반복 감지: SemanticRepetitionDetector에 torch와 같은 순서(텍스트 먼저, 토큰 수 다음)로
-  공급하고, 감지되면 생성을 멈춰 RepetitiveOutputError를 던진다.
-- 취소·반복 감지는 토큰마다 확인한다 — 멈출 때 버리는 GPU 스텝은 최대 1개(약 3 ms).
+- 반복 감지: SemanticRepetitionDetector에 스트림 텍스트를 공급하고, 감지되면 생성을 멈춰
+  RepetitiveOutputError를 던진다.
+- 페이지 토큰 상한(MAX_PAGE_OUTPUT_TOKENS)은 감지기가 아니라 생성 루프가 센다 — 처음 닿은
+  페이지에서 경계를 강제하고 멈추며, 엔진은 torch와 똑같이 PageOutputLimit(multi는 그
+  페이지까지의 출력 포함)을 던져 runner가 앞 페이지를 살린다.
+- 취소·반복 감지는 토큰마다 확인한다 — 멈출 때 버리는 GPU 스텝은 최대 1개다.
 - MAX_LENGTH에서 EOS 없이 끊기면 torch와 똑같이 OutputLimitError를 던진다. 잘린 출력은
   마지막 페이지(들)가 조용히 빠진 상태라 그대로 채택하지 않는다 — multi는 잘린 출력을
   partial_output으로 실어 runner가 끝까지 생성된 앞 페이지를 살리고 잘린 페이지부터
@@ -42,13 +45,13 @@ from .base import (
     StreamSink,
 )
 from .hf_snapshot import complete_local_snapshot
+from .page_budget import PageOutputLimit
 from .repetition import SemanticRepetitionDetector
 from .unlimited import (
     MULTI_NGRAM_WINDOW,
     MULTI_PROMPT,
     NGRAM_SIZE,
     SINGLE_NGRAM_WINDOW,
-    SINGLE_PROMPT,
     _apple_chip_name,
 )
 
@@ -155,12 +158,6 @@ def make_sink_streamer(
     from transformers import TextStreamer  # torch 없이도 임포트된다 (토크나이저와 같은 패키지)
 
     class _SinkStreamer(TextStreamer):
-        def put(self, value) -> None:
-            # 먼저 디코딩해야 이 토큰 안의 <PAGE>가 감지기의 페이지 상태를 초기화한다 —
-            # 그 뒤 새 페이지에 토큰 수를 센다 (torch _SinkStreamer와 같은 순서).
-            super().put(value)
-            repetition.feed_tokens(len(value))
-
         def on_finalized_text(self, text: str, stream_end: bool = False) -> None:
             text = text.replace(eos_text, "\n")
             repeated = repetition.feed(text, stream_end=stream_end)
@@ -270,8 +267,11 @@ class UnlimitedMLXEngine(OCREngine):
 
         try:
             seconds = warmup(model, tokenizer)
-        except Exception:  # noqa: BLE001 — 최적화일 뿐: 실패해도 로드된 모델은 유효하다
-            logger.warning("MLX 워밍업 실패 — 첫 잡의 첫 토큰이 느릴 수 있습니다", exc_info=True)
+        except Exception as e:  # noqa: BLE001 — 로드된 모델은 두고 잡이 다시 시도하게 한다
+            logger.warning("MLX 워밍업 실패 — 변환도 실패할 수 있습니다", exc_info=True)
+            self.config_warnings += (
+                f"MLX 워밍업 실패({type(e).__name__}) — 변환도 실패할 수 있습니다. 서버 로그를 확인하세요",
+            )
             return
         logger.info("MLX 워밍업 완료: %.2f s", seconds)
 
@@ -302,7 +302,7 @@ class UnlimitedMLXEngine(OCREngine):
     ):
         """vendor infer 호출 1회 + 스트리밍·취소·반복 감지·잘림 판정 (run_multi/run_single 공통).
 
-        multi=True(run_multi)면 MAX_LENGTH 잘림의 OutputLimitError에 잘린 출력(run_multi
+        multi=True(run_multi)면 페이지 상한·MAX_LENGTH 잘림의 OutputLimitError에 잘린 출력(run_multi
         형식, 산출물은 out_dir에 이미 저장됨)을 partial_output으로 싣는다 — runner가 끝까지
         생성된 앞 페이지를 살린다. single은 페이지가 하나라 살릴 앞 페이지가 없다."""
         self.last_generation = None  # 생성 전에 실패해도 이전 실행의 통계가 남지 않게
@@ -342,12 +342,15 @@ class UnlimitedMLXEngine(OCREngine):
             return result
         if repetition.detected:
             raise RepetitiveOutputError(repetition.message)
+        if result.capped_page:
+            raise PageOutputLimit(result.capped_page, output=(result.text or "") if multi else None)
         if gen.hit_max_length:
             raise OutputLimitError(
                 f"생성이 MAX_LENGTH={self._settings.max_length} 토큰(프롬프트 "
                 f"{gen.prompt_length} + 생성 {len(gen.token_ids)})에 닿아 출력이 잘렸습니다",
                 partial_output=(result.text or "") if multi else None,
             )
+        self.config_warnings = ()  # 변환이 됐으니 워밍업 실패 안내는 더 맞지 않는다
         return result
 
     # ── OCREngine 구현 ─────────────────────────────────────────
@@ -364,7 +367,7 @@ class UnlimitedMLXEngine(OCREngine):
         s = self._settings
         repetition = SemanticRepetitionDetector(
             max_page_chars=s.max_page_output_chars,
-            max_page_tokens=s.max_page_output_tokens,
+            max_page_tokens=None,  # 생성 루프가 토큰 id로 센다 (torch와 동일)
             expected_pages=len(image_paths),
         )
         from ..vendor.unlimited_ocr_mlx import infer_multi
@@ -381,6 +384,7 @@ class UnlimitedMLXEngine(OCREngine):
                 max_length=s.max_length,
                 no_repeat_ngram_size=NGRAM_SIZE,
                 ngram_window=MULTI_NGRAM_WINDOW,
+                max_page_tokens=s.max_page_output_tokens or 20000,
                 on_token=on_token,
                 should_stop=should_stop,
             )
@@ -402,7 +406,7 @@ class UnlimitedMLXEngine(OCREngine):
         s = self._settings
         repetition = SemanticRepetitionDetector(
             max_page_chars=s.max_page_output_chars,
-            max_page_tokens=s.max_page_output_tokens,
+            max_page_tokens=None,  # 생성 루프가 토큰 id로 센다 (torch와 동일)
             expected_pages=1,
         )
         from ..vendor.unlimited_ocr_mlx import infer
@@ -411,7 +415,7 @@ class UnlimitedMLXEngine(OCREngine):
             return infer(
                 self._model,
                 self._tokenizer,
-                prompt=SINGLE_PROMPT,
+                prompt=MULTI_PROMPT,
                 image_file=str(image_path),
                 output_path=str(out_dir),
                 base_size=1024,
@@ -421,6 +425,7 @@ class UnlimitedMLXEngine(OCREngine):
                 max_length=s.max_length,
                 no_repeat_ngram_size=NGRAM_SIZE,
                 ngram_window=SINGLE_NGRAM_WINDOW,
+                max_page_tokens=s.max_page_output_tokens or 20000,
                 on_token=on_token,
                 should_stop=should_stop,
             )

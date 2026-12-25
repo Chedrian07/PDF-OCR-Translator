@@ -3593,21 +3593,24 @@ def _raster_background_fills(fitz, page, regions) -> list:
     except Exception:  # noqa: BLE001 — 렌더 실패는 흰색 덮기로 폴백
         return [white] * len(regions)
     bounds = fitz.IRect(0, 0, pixmap.width, pixmap.height)
-    fills = []
-    for region in regions:
+
+    def fill_of(region) -> tuple:
         clip = _sample_clip(fitz, page, region, zoom) & bounds
         if clip.is_empty:
-            fills.append(white)
-            continue
+            return white
         try:
             _ratio, color = pixmap.color_topusage(clip=clip)
         except Exception:  # noqa: BLE001
-            fills.append(white)
-            continue
+            return white
         red, green, blue = (component / 255.0 for component in color[:3])
         luma = 0.299 * red + 0.587 * green + 0.114 * blue
-        fills.append((red, green, blue) if luma >= _RASTER_DARK_LUMA else white)
-    return fills
+        return (red, green, blue) if luma >= _RASTER_DARK_LUMA else white
+
+    fills: dict[tuple, tuple] = {}           # 기운 셀의 조각들은 같은 자리에서 색을 고른다
+    for region in regions:
+        if tuple(region) not in fills:
+            fills[tuple(region)] = fill_of(region)
+    return [fills[tuple(region)] for region in regions]
 
 
 def _warn_unerased_raster_sources(ctx: _PageContext, targets, visuals, result) -> None:

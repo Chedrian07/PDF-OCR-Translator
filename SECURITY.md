@@ -180,8 +180,8 @@ Uploaded PDFs, and the text an OCR model produces from them, are treated as host
 - **Translated PDFs** do not carry the upload's active content. The single-view export
   edits the uploaded file, so before saving it drops `/OpenAction` scripts, every `/AA`
   (additional actions), document-level JavaScript, XFA forms, embedded files, file
-  attachments, associated files (`/AF`) and the payloads of file specifications, and
-  link or outline actions that run JavaScript, launch programs, submit or import form
+  attachments, associated files (`/AF`) and the payloads of file specifications
+  (embedded and related files), and link or outline actions that run JavaScript, launch programs, submit or import form
   data, open other files (`GoToR`/`GoToE`) or play rich media. URI links to
   `javascript:`, `vbscript:`, `data:` and `file:` addresses are dropped too. Internal
   links, all other URI links and the outline stay. Links over translated text are removed by the

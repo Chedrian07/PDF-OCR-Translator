@@ -71,7 +71,8 @@ _MIN_CELL_INK_PX = 3
 # 셀 잉크 폭/글자 수가 표의 중앙값보다 이 배수 넘게 크면 이웃 칸 글자를 품은 것이다.
 _WIDTH_PER_CHAR_RATIO = 3.0
 _WIDTH_CHECK_MIN_CHARS = 3
-# 덮개 여유 — 안티앨리어싱 가장자리와 임계값 아래의 옅은 획 끝까지 덮는다.
+# 덮개 여유 — 안티앨리어싱 가장자리와 임계값 아래의 옅은 획 끝까지 덮는다. 글자가 큰 쪽은 작게 줄여
+# 보므로 여유도 글자만큼 키운다 — 그대로면 줄여 볼 때 글자 끝이 덮개 밖으로 번진다.
 _INK_PAD_PT = 1.0
 # 번역 글자와 괘선·열 경계 사이에 남길 간격. 조판 충돌 판정이 글자 상자를 위아래로
 # 0.5pt 넓혀 보므로 그보다 커야 괘선 바로 아래 셀이 늘 '충돌'로 떨어지지 않는다.
@@ -1456,7 +1457,6 @@ def _estimate_grid(
     # 9) 조판 사각형과 덮개. 괘선은 셀 안쪽으로 들어온 것만 잘라 낸다.
     rule_gap = (_RULE_TEXT_GAP_PT if tilt is None else _TILT_RULE_TEXT_GAP_PT) * _ZOOM
     edge = _CELL_EDGE_PAD_PT * _ZOOM
-    pad = _INK_PAD_PT * _ZOOM
     cell_rects = []
     ink_rects = []
     cover_rects = []
@@ -1465,6 +1465,7 @@ def _estimate_grid(
     cut_cells = set()
     strip_count = 0
     enlarged = max(1.0, (font_pt or 0.0) * zoom / (_TILT_STEP_FONT_PT * _ZOOM))
+    pad = _INK_PAD_PT * _ZOOM * enlarged
     tick = max(_MAX_TICK_PX, _MAX_TICK_EM * (font_pt or 0.0) * zoom)
     for cell, spot, box, align in zip(cells, spots, boxes, aligns):
         x0, x1 = col_bounds[cell.col], col_bounds[cell.col + cell.colspan]

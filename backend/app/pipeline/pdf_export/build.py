@@ -68,7 +68,7 @@ from .geometry import (
     _rect_overlap_area,
     _subtract_rect,
 )
-from .layers import declare_hidden_layers, layer_hidden, settle_layers
+from .layers import LayerStates, declare_hidden_layers, settle_layers
 from .models import (
     _FlowCandidate,
     _Replacement,
@@ -4423,13 +4423,14 @@ def _settle_annots(fitz, doc) -> None:
     pdoc = mu.pdf_document_from_fz_document(doc.this)
     form = mu.pdf_dict_gets(mu.pdf_dict_gets(mu.pdf_trailer(pdoc), "Root"), "AcroForm")
     redraw = mu.pdf_to_bool(mu.pdf_dict_gets(form, "NeedAppearances"))
+    states = LayerStates(mu, pdoc)
     for index in range(doc.page_count):
         annots = mu.pdf_dict_gets(mu.pdf_lookup_page_obj(pdoc, index), "Annots")
         for i in reversed(range(mu.pdf_array_len(annots))):
             annot = mu.pdf_array_get(annots, i)
             flags = mu.pdf_to_int(mu.pdf_dict_gets(annot, "F"))
             layer = mu.pdf_dict_gets(annot, "OC")
-            if flags & _UNSEEN_ANNOT_FLAGS or layer_hidden(mu, pdoc, layer):
+            if flags & _UNSEEN_ANNOT_FLAGS or states.hidden(layer):
                 mu.pdf_array_delete(annots, i)
                 continue
             mu.pdf_dict_dels(annot, "OC")  # 보이는 것으로 정했다 — 굳힐 때 다시 따지지 않게 한다

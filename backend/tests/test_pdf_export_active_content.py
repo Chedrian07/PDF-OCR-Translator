@@ -166,6 +166,37 @@ def test_triggers_that_wrap_their_script_are_removed(tmp_path, value):
         assert [item.field_value for item in doc[0].widgets()] == ["kept value"]
 
 
+@pytest.mark.parametrize(("address", "kept"), [
+    ("javascript:app.alert(1)", False),
+    (" Java\tScript:app.alert(1)", False),
+    ("vbscript:x", False),
+    ("data:text/html,x", False),
+    ("FILE://server/share/x.exe", False),
+    ("https://example.com/javascript:guide", True),
+    ("mailto:a@example.com", True),
+])
+def test_links_that_run_scripts_or_open_files_lose_their_address(tmp_path, address, kept):
+    job_dir = _unit_job(tmp_path)
+    src = job_dir / "source.pdf"
+    doc = fitz.open(src)
+    page = doc[0]
+    page.insert_link({"kind": fitz.LINK_URI, "from": fitz.Rect(80, 600, 200, 620),
+                      "uri": "https://placeholder.example"})
+    page = doc.reload_page(page)
+    link = page.get_links()[-1]["xref"]
+    encoded = address.encode().hex()
+    doc.xref_set_key(link, "A", f"<</S/URI/URI<{encoded}>>>")
+    doc.xref_set_key(doc.pdf_catalog(), "OpenAction", f"<</S/GoTo/D[{page.xref} 0 R /Fit]"
+                     f"/Next<</S/URI/URI<{encoded}>>>>>")
+    doc.saveIncr()
+    doc.close()
+
+    result = build_translated_pdf(job_dir, "ko")
+    with fitz.open(result.path) as doc:
+        assert len(doc[0].get_links()) == int(kept)
+        assert (doc.xref_get_key(doc.pdf_catalog(), "OpenAction")[0] != "null") is kept
+
+
 _PAYLOAD = b"associated payload bytes " * 40
 
 

@@ -8,12 +8,13 @@ show_pdf_page는 쪽 내용만 옮긴다 — 주석·양식 값·링크·책갈�
 from __future__ import annotations
 
 import hashlib
+import re
 
 import fitz
 import numpy as np
 import pytest
 
-from app.pipeline.pdf_export import build_dual_pdf, build_translated_pdf
+from app.pipeline.pdf_export import PdfExportError, build_dual_pdf, build_translated_pdf
 
 from tests.test_pdf_export import _unit_job
 
@@ -353,6 +354,7 @@ _LAYER_CASES = [
     ("<</Type/OCMD/VE[/Not {on}]>>", False),
     ("<</Type/OCMD/VE[/And {on} [/Not {off}]]/OCGs {off}>>", True),
     ("<</Type/OCMD/VE[/Or {off} [/And {on} {print}]]>>", False),
+    ("<</Type/OCMD/VE[/Or {off} {on}]>>", True),
     # 값을 정할 수 없으면 보인다
     ("<</Type/OCMD/VE[/Xor {on} {off}]>>", True),
     ("<</Type/OCMD/VE[/Not {on} {on}]>>", True),
@@ -453,6 +455,108 @@ def test_annotations_follow_layer_memberships(tmp_path):
     with fitz.open(out) as dual:
         text = dual[0].get_text().replace("\xa0", " ")
     assert text.count(_NOTE) == 2 and _UNSEEN not in text
+
+
+def test_layers_with_a_generation_number_stay_hidden(tmp_path):
+    """객체 번호를 다시 쓴 파일의 레이어는 세대 번호가 0이 아니다."""
+    source = tmp_path / "source.pdf"
+    with fitz.open() as doc:
+        page = doc.new_page(width=200, height=60)
+        layer = doc.add_ocg("layer", on=False)
+        page.draw_rect(fitz.Rect(40, 20, 60, 40), fill=(0, 0, 0), oc=layer)
+        data = doc.tobytes()
+    data = re.sub(rb"\b%d 0 (obj|R)\b" % layer, rb"%d 1 \1" % layer, data)
+    entry = b"%010d 0000%%d n" % data.index(b"%d 1 obj" % layer)
+    assert data.count(entry % 0) == 1
+    source.write_bytes(data.replace(entry % 0, entry % 1))
+    with fitz.open(source) as doc:
+        assert not doc.is_repaired and _render(doc)[30, 50, 0] == 255
+    out = build_dual_pdf(source, source, tmp_path / "export.ko.dual.pdf")
+    with fitz.open(out) as dual:
+        pixels = _render(dual)
+    assert pixels[30, 50, 0] == 255 and pixels[30, 250, 0] == 255
+
+
+@pytest.mark.parametrize("with_hidden", [False, True], ids=["alone", "beside-hidden"])
+def test_a_visible_layer_may_have_the_name_of_the_hidden_one(tmp_path, with_hidden):
+    source = tmp_path / "source.pdf"
+    with fitz.open() as doc:
+        page = doc.new_page(width=200, height=60)
+        page.draw_rect(fitz.Rect(40, 20, 60, 40), fill=(0, 0, 0),
+                       oc=doc.add_ocg("Hidden in the original", on=True))
+        if with_hidden:
+            page.draw_rect(fitz.Rect(80, 20, 100, 40), fill=(0, 0, 0),
+                           oc=doc.add_ocg("draft", on=False))
+        doc.save(source)
+    out = build_dual_pdf(source, source, tmp_path / "export.ko.dual.pdf")
+    with fitz.open(out) as dual:
+        pixels = _render(dual)
+    for x in (0, 200):
+        assert pixels[30, x + 50, 0] == 0 and pixels[30, x + 90, 0] == 255
+
+
+@pytest.mark.parametrize("way", ["groups", "expression", "annotations"])
+def test_work_does_not_grow_with_layers_times_memberships(tmp_path, monkeypatch, way):
+    """묶음마다 레이어 목록을 다시 훑으면 1MB가 안 되는 파일이 내보내기 제한 시간을 넘긴다. 정해 둔
+    계산량을 넘긴 묶음은 보이는 것으로 두고, 그래도 레이어 자체의 상태는 지킨다."""
+    count = 40
+    source = tmp_path / "source.pdf"
+    with fitz.open() as doc:
+        page = doc.new_page(width=200, height=60)
+        layers = [doc.add_ocg("layer", on=False) for _ in range(count)]
+        shared = doc.get_new_xref()
+        refs = " ".join(f"{layer} 0 R" for layer in layers)
+        doc.update_object(shared, f"[/Or {refs}]" if way == "expression" else f"[{refs}]")
+        key = "VE" if way == "expression" else "OCGs"
+        memberships = [doc.get_new_xref() for _ in range(count)]
+        for number, membership in enumerate(memberships):
+            doc.update_object(membership, f"<</Type/OCMD/{key} {shared} 0 R/Number {number}>>")
+        for x, layer in ((0, layers[-1]), (40, memberships[0]), (80, memberships[-1])):
+            if way != "annotations" or x == 0:
+                page.draw_rect(fitz.Rect(x, 20, x + 20, 40), fill=(0, 0, 0), oc=layer)
+        if way == "annotations":  # 뒤의 것부터 정한다
+            for number, membership in enumerate(reversed(memberships)):
+                x = 80 if number == 0 else 40
+                annot = page.add_rect_annot(fitz.Rect(x, 20, x + 20, 40))
+                annot.set_colors(fill=(0, 0, 0))
+                annot.update()
+                annot.set_oc(membership)
+        doc.save(source)
+
+    reads = []
+    array_get = fitz.mupdf.pdf_array_get
+
+    def _count(array, index):
+        item = array_get(array, index)
+        if fitz.mupdf.pdf_to_num(item) in layers:
+            reads.append(index)
+        return item
+
+    monkeypatch.setattr("app.pipeline.pdf_export.layers._MAX_WORK", 5 * count, raising=False)
+    monkeypatch.setattr(fitz.mupdf, "pdf_array_get", _count)
+    out = build_dual_pdf(source, source, tmp_path / "export.ko.dual.pdf")
+    monkeypatch.undo()
+    assert len(reads) < count * count  # 짝마다 따지면 두 면에서 2 × count × count
+    with fitz.open(out) as dual:
+        pixels = _render(dual)
+    for x in (0, 200):
+        assert pixels[30, x + 10, 0] == 255 and pixels[30, x + 90, 0] < 128
+        if way != "annotations":  # 상한 안에서 정한 묶음은 가려진다
+            assert pixels[30, x + 50, 0] == 255
+
+
+def test_memory_exhaustion_while_reading_layers_is_reported(tmp_path, monkeypatch):
+    source = tmp_path / "source.pdf"
+    with fitz.open() as doc:
+        _layered_page(doc, _GROUPS, "page")
+        doc.save(source)
+
+    def _boom(*_args):
+        raise MemoryError
+
+    monkeypatch.setattr(fitz.mupdf, "pdf_is_ocg_hidden", _boom)
+    with pytest.raises(PdfExportError, match="메모리"):
+        build_dual_pdf(source, source, tmp_path / "export.ko.dual.pdf")
 
 
 @pytest.mark.parametrize("step", ["settle_layers", "declare_hidden_layers"])

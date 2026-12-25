@@ -19,11 +19,9 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from app.vendor.unlimited_ocr_mlx import mlx_status
+from _mlx_gate import require_mlx
 
-_OK, _WHY = mlx_status()
-if not _OK:
-    pytest.skip(_WHY, allow_module_level=True)
+require_mlx()
 
 BACKEND = Path(__file__).resolve().parents[1]
 
@@ -64,9 +62,11 @@ SCRIPT = textwrap.dedent(
     import sys
     sys.modules["torch"] = None          # import torch → ImportError
     sys.modules["mlx_vlm"] = None
-    import json, tempfile
+    import json, os, tempfile
     from pathlib import Path
     import mlx.core as mx
+    if os.environ.get("OCR_MLX_CPU_TESTS") == "1":
+        mx.set_default_device(mx.cpu)    # 자식 프로세스도 _mlx_gate와 같은 장치
     import numpy as np
     from PIL import Image
     from app.vendor.unlimited_ocr_mlx import Model, ModelConfig, generate, prepare_multi

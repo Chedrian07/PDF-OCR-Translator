@@ -796,20 +796,27 @@ def test_box_printed_beside_a_scanned_label_need_not_match_its_field(
     assert starts["직업"] == pytest.approx(246, abs=3)
 
 
+@pytest.mark.parametrize("degrees", [0.0, 2.0, -1.3])
 @pytest.mark.parametrize("box", [(66, 106, 78, 118), (68, 108, 76, 116)], ids=["same", "smaller"])
-def test_printed_check_box_beside_a_scanned_label_stays_whole(tmp_path, box):
+def test_printed_check_box_beside_a_scanned_label_stays_whole(tmp_path, box, degrees):
+    """기운 표는 번역을 상자의 왼쪽 끝부터 앉히려다 자리가 없어 표 전체를 원문으로 남겼다."""
     printed = fitz.Rect(66, 106, 78, 118)
     doc = _scanned_form_table(
-        "Yes", box, frame=printed, kind=fitz.PDF_WIDGET_TYPE_CHECKBOX, x=86,
+        "Yes", box, frame=printed, degrees=degrees, kind=fitz.PDF_WIDGET_TYPE_CHECKBOX, x=86,
     )
     around = printed + (-1.5, -1.5, 1.5, 1.5)
     before = _pixels(doc[0], around)
-    result, exported = _build(tmp_path, doc, [_table_block("☐ Yes", "☐ 예")])
+    result, exported = _build(tmp_path, doc, [(
+        "table", (58, 94, 422, 154) if degrees else (60, 100, 420, 148),
+        TABLE_HTML.format("☐ Yes", "Occupation", "Signature", "Comment"),
+        TABLE_HTML.format("☐ 예", "직업", "서명", "의견"),
+    )])
 
     assert (result.table_cells_replaced, result.kept, result.warnings) == (4, 0, [])
     assert _pixels(exported[0], around) == before
     [label] = [span for span in _korean_spans(exported[0]) if "예" in span["text"]]
-    assert label["bbox"][0] < 90
+    assert printed.x1 < label["bbox"][0] < 90
+    assert abs((label["bbox"][1] + label["bbox"][3]) / 2 - 112) < 4        # 상자의 위나 아래가 아니다
 
 
 @pytest.mark.parametrize("degrees", [0.0, 2.0])

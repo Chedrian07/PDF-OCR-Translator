@@ -709,6 +709,24 @@ def test_translation_stays_right_of_a_grey_vertical_hairline(tmp_path):
             assert ys[row] < (y0 + y1) / 2 < ys[row + 1], (text, y0, y1)
 
 
+@pytest.mark.parametrize("pitch", [13, 15])
+def test_cover_of_a_cell_has_the_paper_colour_not_that_of_its_rules(tmp_path, pitch):
+    """작은 덮개에서는 낮은 해상도로 본 괘선의 고른 회색이 가장 흔해, 흰 종이에 회색 상자가 남았다."""
+    ys = tuple(200 + pitch * index for index in range(7))
+    drawn = _draw_tilt_table(
+        0.4, rows=DENSE_ROWS, ys=ys, rule_gray=0.5, grid=True, fontsize=9,
+    )
+    _job_dir, result = _export_tilted(
+        tmp_path, _scan_of(drawn, 0.0, 150), 0.0, ko=DENSE_KO, rows=DENSE_ROWS,
+        box=(TILT_XS[0], ys[0], TILT_XS[-1], ys[-1]),
+    )
+
+    assert result.table_cells_replaced == 18, result.report()
+    with fitz.open(result.path) as after:
+        fills = [drawing["fill"] for drawing in after[0].get_drawings() if drawing["fill"]]
+    assert len(fills) >= 18 and min(min(fill) for fill in fills) >= 0.97, sorted(fills)[:3]
+
+
 def _draw_table_and_figure(figure, *, table=True):
     """표와 회색 그림 상자를 함께 그린 쪽."""
     doc = _draw_tilt_table(0.8, cells=None if table else (), rules=table)

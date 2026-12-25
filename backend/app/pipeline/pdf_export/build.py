@@ -61,7 +61,13 @@ from .fonts import (
     _resolve_font,
     _unique_font_resource_name,
 )
-from .geometry import _holds_center, _ink_collides, _page_bounds, _rect_overlap_area
+from .geometry import (
+    _holds_center,
+    _ink_collides,
+    _page_bounds,
+    _rect_overlap_area,
+    _subtract_rect,
+)
 from .models import (
     _FlowCandidate,
     _Replacement,
@@ -1727,7 +1733,69 @@ def _plan_table_block(
             "번역 생략(공간/가독성 부족) — 표 전체 원문 보존"
         )
         return []
-    return plan.targets
+    if raster_grid is None:
+        return plan.targets
+    targets = _erasable_targets(
+        ctx, block_index, raster_grid,
+        [index for index in changed if index not in plan.in_field], plan.targets,
+    )
+    if targets is None:
+        result.keep("table_grid_untrusted")
+        result.specialist_kept["table"] = result.specialist_kept.get("table", 0) + 1
+        result.warnings.append(
+            f"p{ctx.pno}: 스캔 표의 글자가 이웃 블록이나 괘선과 겹쳐 지우지 못함 — 원문 표 보존"
+        )
+        return []
+    return targets
+
+
+def _erasable_targets(
+    ctx: _PageContext, block_index: int, grid, cells: list[int], targets: list[_Replacement],
+) -> list[_Replacement] | None:
+    """스캔 표의 덮개에서 남는 이웃 블록의 자리를 뺀 교체 계획. 원문 글자가 덮이지 않고
+    남는 셀이 있으면 None.
+
+    기운 표는 이웃을 감싼 상자의 귀퉁이까지 빼면 제 글자가 남으므로 여기서 조각을 잘라 두고,
+    바른 표의 덮개는 `_raster_erase_regions`가 같은 자리를 뺀다. 괘선이 글자를 가로지르는 셀도
+    다 덮을 수 없다.
+    """
+    if not grid.cut_cells.isdisjoint(cells):
+        return None
+
+    def shares_sheet(rect) -> bool:
+        """이 블록과 표가 같은 스캔 이미지에 있는가 — 그러면 같은 만큼 기울었다."""
+        return any(
+            all(
+                _rect_overlap_area(sheet, area) >= 0.9 * area.width * area.height
+                for area in (rect, ctx.block_rects[block_index])
+            )
+            for sheet in ctx.analysis["sheets"]
+        )
+
+    neighbours = [
+        (rect, shares_sheet(rect))
+        for index, rect in _kept_areas(ctx, ctx.cleared_indices) if index != block_index
+    ]
+    out = []
+    for index, target in zip(cells, targets):
+        before = target.redact_rects or (
+            (target.source_rect,) if target.source_rect is not None else ()
+        )
+        after = list(before)
+        for rect, same_sheet in neighbours:
+            if before and _rect_overlap_area(rect, target.source_rect) > 0:
+                after = grid.clear_of(after, rect, same_sheet=same_sheet)
+        if after != list(before):
+            after = [
+                piece for piece in after
+                if min(piece.width, piece.height) > _RASTER_ERASE_MIN_PIECE_PT
+            ]
+            if grid.loses_glyphs(index, before, after):
+                return None
+            if target.redact_rects:
+                target = replace(target, redact_rects=tuple(after))
+        out.append(target)
+    return out
 
 
 @dataclass(frozen=True)
@@ -1844,7 +1912,14 @@ def _plan_table_cells(
         boxes = [
             box for box in ctx.check_boxes if cell_rect.contains((box.tl + box.br) / 2)
         ]
-        if any(span.field for span in in_cell) or _fields_on_text(ctx, block_index, in_cell) or (
+        if raster_grid is not None and any(
+            raster_grid.under_field(
+                ctx.page, index, field_rect, _FIELD_BORDER_PT, mark=field_rect in ctx.check_boxes,
+            )
+            for field_rect in ctx.fields
+        ):
+            in_field.add(index)              # 필드 밑은 덮지 않으므로 원문이 반쯤 남는다
+        elif any(span.field for span in in_cell) or _fields_on_text(ctx, block_index, in_cell) or (
             _fields_split_text(ctx, cell_rect, in_cell, ctx.field_obstacles(block_index))
             if in_cell else len(boxes) > 1
         ):
@@ -3350,26 +3425,6 @@ _RASTER_ERASE_PAD_PT = 0.8
 _RASTER_DARK_LUMA = 0.5
 
 
-def _subtract_rect(fitz, rect, hole) -> list:
-    """`rect`에서 `hole`을 뺀 영역 — 겹치지 않으면 그대로, 겹치면 최대 네 조각."""
-    overlap = fitz.Rect(
-        max(rect.x0, hole.x0), max(rect.y0, hole.y0),
-        min(rect.x1, hole.x1), min(rect.y1, hole.y1),
-    )
-    if overlap.x1 <= overlap.x0 or overlap.y1 <= overlap.y0:
-        return [rect]
-    pieces = []
-    if overlap.y0 > rect.y0:
-        pieces.append(fitz.Rect(rect.x0, rect.y0, rect.x1, overlap.y0))
-    if overlap.y1 < rect.y1:
-        pieces.append(fitz.Rect(rect.x0, overlap.y1, rect.x1, rect.y1))
-    if overlap.x0 > rect.x0:
-        pieces.append(fitz.Rect(rect.x0, overlap.y0, overlap.x0, overlap.y1))
-    if overlap.x1 < rect.x1:
-        pieces.append(fitz.Rect(overlap.x1, overlap.y0, rect.x1, overlap.y1))
-    return pieces
-
-
 # 이 두께 이하로 남은 덮개 조각은 버린다 — 덮개의 여유와 남는 블록 쪽 여유가 겹친
 # 자리(예: 캡션 덮개가 그림 bbox 옆으로 삐져나온 1.6pt 띠)라 블록 자신의 글자가 아니라
 # 이웃의 가장자리 픽셀(눈금 라벨 끝 등)만 지운다.
@@ -3410,25 +3465,9 @@ def _rules_past_fields(ctx: _PageContext, backdrop: _Backdrop, region) -> list:
     return kept
 
 
-def _raster_erase_regions(ctx: _PageContext, targets) -> tuple[list, list, set[int]]:
-    """원문이 래스터인 교체 대상마다 덮을 원래 영역(번역이 옮겨 가도 원래 자리).
-
-    `(덮을 영역 목록, 영역마다 바탕색을 고를 자리, 덮을 곳이 남지 않은 블록 인덱스)`를 낸다.
-    바탕색은 덮을 영역에서 고르되, 기운 표의 셀은 잘게 나뉜 조각마다 글자색이 골라지거나
-    조각끼리 색이 달라지지 않게 셀 전체에서 하나를 고른다. 표 셀의 `source_rect`는
-    셀 사각형이 아니라 그 셀 글자 잉크의 상자다(raster_tables) — 괘선과 이웃 셀 글자를
-    덮지 않으므로 여유를 더하지 않는다. 괘선 바로 앞에서 멈추도록 잰 상자라, 그려질 때
-    번지는 만큼 줄여 낸다. 줄이지 않으면 디센더 아래의 가는 괘선이 지워진다.
-
-    OCR bbox는 0–999 격자라 캡션과 그림, 문단과 수식 상자가 몇 pt씩 겹친다. 덮개가 그
-    겹침까지 덮으면 이웃 그림의 축 라벨·남는 수식·참고문헌 줄 픽셀이 지워졌다(감사
-    pdf-3). 그래서 남아야 하는 영역 — 레이아웃 그림·표 블록과 교체되지 않는 블록 —
-    을 덮개에서 뺀다. 경계가 맞닿은 정상 레이아웃이 예전과 같게, 이웃 쪽으로 여유
-    (`_RASTER_ERASE_PAD_PT`)만큼은 들어가도 된다.
-    """
-    fitz = ctx.fitz
-    replaced = {target.block_index for target in targets if target.block_index >= 0}
-    protected: list[tuple[int, object]] = []
+def _kept_areas(ctx: _PageContext, replaced) -> list[tuple[int, object]]:
+    """스캔 덮개가 지우면 안 되는 블록의 `(인덱스, 영역)` — 레이아웃 그림·표와 교체되지 않는 블록."""
+    areas: list[tuple[int, object]] = []
     for index, (rect, block) in enumerate(zip(ctx.block_rects, ctx.oblocks)):
         if rect is None or not isinstance(block, dict):
             continue
@@ -3446,7 +3485,29 @@ def _raster_erase_regions(ctx: _PageContext, targets) -> tuple[list, list, set[i
                 -_RASTER_ERASE_PAD_PT, -_RASTER_ERASE_PAD_PT,
             )
             if keep_out.x1 > keep_out.x0 and keep_out.y1 > keep_out.y0:
-                protected.append((index, keep_out))
+                areas.append((index, keep_out))
+    return areas
+
+
+def _raster_erase_regions(ctx: _PageContext, targets) -> tuple[list, list, set[int]]:
+    """원문이 래스터인 교체 대상마다 덮을 원래 영역(번역이 옮겨 가도 원래 자리).
+
+    `(덮을 영역 목록, 영역마다 바탕색을 고를 자리, 덮을 곳이 남지 않은 블록 인덱스)`를 낸다.
+    바탕색은 덮을 영역에서 고르되, 기운 표의 셀은 잘게 나뉜 조각마다 글자색이 골라지거나
+    조각끼리 색이 달라지지 않게 셀 전체에서 하나를 고른다. 표 셀의 `source_rect`는
+    셀 사각형이 아니라 그 셀 글자 잉크의 상자다(raster_tables) — 괘선과 이웃 셀 글자를
+    덮지 않으므로 여유를 더하지 않는다. 괘선 바로 앞에서 멈추도록 잰 상자라, 그려질 때
+    번지는 만큼 줄여 낸다. 줄이지 않으면 디센더 아래의 가는 괘선이 지워진다.
+
+    OCR bbox는 0–999 격자라 캡션과 그림, 문단과 수식 상자가 몇 pt씩 겹친다. 덮개가 그
+    겹침까지 덮으면 이웃 그림의 축 라벨·남는 수식·참고문헌 줄 픽셀이 지워졌다(감사
+    pdf-3). 그래서 남아야 하는 영역 — 레이아웃 그림·표 블록과 교체되지 않는 블록 —
+    을 덮개에서 뺀다. 경계가 맞닿은 정상 레이아웃이 예전과 같게, 이웃 쪽으로 여유
+    (`_RASTER_ERASE_PAD_PT`)만큼은 들어가도 된다.
+    """
+    protected = _kept_areas(
+        ctx, {target.block_index for target in targets if target.block_index >= 0},
+    )
     # 필드의 테두리는 흔히 스캔에 인쇄된 상자다 — 필드보다 조금 크다.
     protected.extend(
         (-1, field_rect + (-_FIELD_BORDER_PT, -_FIELD_BORDER_PT, _FIELD_BORDER_PT, _FIELD_BORDER_PT))
@@ -3479,11 +3540,12 @@ def _raster_erase_regions(ctx: _PageContext, targets) -> tuple[list, list, set[i
             continue
         if target.kind != "table":
             for keep_out in _rules_past_fields(ctx, backdrop, pieces[0]):
-                pieces = [part for piece in pieces for part in _subtract_rect(fitz, piece, keep_out)]
+                pieces = [part for piece in pieces for part in _subtract_rect(piece, keep_out)]
         for index, keep_out in protected:
-            if index != target.block_index:
+            # 기운 표의 조각은 계획할 때 이웃 블록을 이미 비켰다(_erasable_targets).
+            if index != target.block_index and not (sliced and index >= 0):
                 pieces = [
-                    part for piece in pieces for part in _subtract_rect(fitz, piece, keep_out)
+                    part for piece in pieces for part in _subtract_rect(piece, keep_out)
                 ]
         pieces = [
             piece for piece in pieces
@@ -3926,6 +3988,7 @@ def _process_page(
             "horizontal_segments": visuals.horizontal_segments,
             "rule_segments": visuals.rule_segments,
             "raster_rects": visuals.raster_rects,
+            "sheets": [*visuals.scan_rasters, *visuals.raster_rects],
             "backdrop": backdrop,
         },
         owned_rules=visuals.inline_rules,

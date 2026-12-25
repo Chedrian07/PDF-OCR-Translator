@@ -28,7 +28,7 @@
 |---|---|
 | 모델 | `baidu/Unlimited-OCR`, revision `ee63731b6461c8afcdcc7b15352e7d2ffecc2ead` 고정 |
 | 로딩 | 벤더링된 모델 코드(`backend/app/vendor/unlimited_ocr/`)의 `UnlimitedOCRForCausalLM.from_pretrained()` — `trust_remote_code` 불필요. 커밋 해시로 고정한 리비전은 `local_files_only`로 HF 캐시에서 먼저 읽고, 캐시에 없거나 불완전할 때만 Hub에 묻는다(`app/engine/hf_snapshot.py` — 예전에는 캐시가 완전해도 로드마다 선택 파일 HEAD 6회·API 1회로 huggingface.co에 접속했다). 캐시만 보는 시도가 **어떤 예외로든** 실패하면 Hub 호출로 한 번 다시 한다 — 중단된 첫 다운로드(tokenizer.json 누락)는 OSError가 아니라 ImportError(protobuf)·ValueError(trust_remote_code)로 끝나기 때문이다. MLX 경로가 캐시 디렉터리를 바로 쓰는 완전성 판정은 config.json·tokenizer_config.json·토크나이저 본체(tokenizer.json 또는 tokenizer.model)·인덱스의 샤드 전부다. 브랜치·태그 리비전은 갱신을 받도록 예전처럼 Hub에 묻는다 |
-| 단일 이미지 | `model.infer(tokenizer, prompt='<image>document parsing.', ...)` — gundam(1024/640/crop) 또는 base(1024/1024) |
+| 단일 이미지 | `model.infer(tokenizer, prompt='<image>Multi page parsing.', ...)` — gundam(1024/640/crop) 또는 base(1024/1024) |
 | PDF/멀티페이지 | `model.infer_multi(tokenizer, prompt='<image>Multi page parsing.', image_files=[...], image_size=1024, max_length=32768, no_repeat_ngram_size=35, ngram_window=1024, save_results=True)` |
 | 페이지 구분 | 출력 텍스트에 `<PAGE>` 마커 |
 | 이미지(figure) 추출 | 모델이 `<\|ref\|>image<\|/ref\|><\|det\|>[[x1,y1,x2,y2]]<\|/det\|>` (0–999 정규화 좌표) 출력 → 원본 페이지에서 크롭하여 `{out}/images/page_{i}_{k}.jpg` 저장, 마크다운에는 `![](images/page_{i}_{k}.jpg)` 치환 |
@@ -655,7 +655,9 @@ layout/page_0001.jpg ...    # 레이아웃 박스 오버레이
                                     //  이름 조회 10초가 health를 붙잡지 않게)
   "config_warnings": []             // 앱이 직접 읽은 .env(로컬 uv 실행)에서 이 앱이 읽지 않는
                                     //  키의 짧은 안내(키 이름·오타 후보만, 값 없음 — §7).
-                                    //  컨테이너에는 .env가 없어 Docker에서는 늘 빈 목록
+                                    //  컨테이너에는 .env가 없어 Docker에서는 늘 빈 목록.
+                                    //  Apple Silicon에서 auto가 MLX를 못 써 torch로 떨어졌거나
+                                    //  MLX 워밍업이 실패하면 그 안내도 여기 붙는다
 }
 ```
 
@@ -1222,7 +1224,8 @@ auto·cpu·cuda·metal·mlx) 후 엔진 생성. CUDA/MPS/MLX 가용성 검증은
 - auto는 **unlimited 엔진에만** 적용된다: `resolve_auto_device()`가 mlx(macOS arm64 + mlx 임포트
   가능 + Metal 사용 가능 — 플랫폼을 먼저 봐서 Linux·Docker는 mlx를 임포트하지 않는다) → cuda
   (`torch.cuda.is_available()`) → metal(torch MPS) → cpu 순으로 처음 쓸 수 있는 것을 고르고
-  INFO로 남긴다(`OCR_DEVICE=auto → mlx (…)`). 엔진은 디바이스를 푼 설정 사본을 받으므로
+  INFO로 남긴다(`OCR_DEVICE=auto → mlx (…)`). Apple Silicon에서 mlx를 못 써 torch로 넘어가면
+  WARNING이고 health의 `config_warnings`에도 싣는다. 엔진은 디바이스를 푼 설정 사본을 받으므로
   health의 `device`·`dtype`은 실제 값이다(`app.state.settings.device`는 `auto` 그대로 —
   디바이스가 필요하면 `engine.device`를 본다). torch로 넘어가면(Linux, mlx 없는 Mac) 판정을
   위해 기동 때 torch를 동기로 임포트한다(약 1–2초).
@@ -1240,7 +1243,7 @@ auto·cpu·cuda·metal·mlx) 후 엔진 생성. CUDA/MPS/MLX 가용성 검증은
 ### MLX 엔진 (`engine/unlimited_mlx.py`)
 
 - 계약은 torch 엔진과 같다 — 이름 `unlimited`, 같은 프롬프트·해상도·no-repeat-ngram(35, 창
-  1024/128)·`MAX_LENGTH`, 같은 산출물 이름 규약, 같은 capability(멀티페이지 문맥·토큰
+  1024/128, 이력은 쪽마다 새로 시작)·`MAX_LENGTH`, 같은 산출물 이름 규약, 같은 capability(멀티페이지 문맥·토큰
   스트리밍·full layout·figure — 테스트가 고정). 충실도 게이트·청크 복구도 그대로 탄다.
 - dtype: `OCR_DTYPE=auto` → bfloat16(float16·float32도 가능), `OCR_MLX_QUANT_BITS=8`이면
   디코더만 인메모리 8비트(group 64, affine — SAM·CLIP·projector·MoE 게이트는 그대로)로
@@ -1255,8 +1258,9 @@ auto·cpu·cuda·metal·mlx) 후 엔진 생성. CUDA/MPS/MLX 가용성 검증은
   접두 메모 디코더가 줄마다 통째로 다시 디코드하던 O(L²)를 없앤다(6,000토큰 한 줄 1.56 →
   0.018초). EOS 문자열은 torch처럼 `\n`.
 - 취소·반복 감지는 토큰마다 확인한다(멈출 때 버리는 GPU 스텝 최대 1개). 취소는 부분 출력을
-  돌려주고, 반복은 `RepetitiveOutputError`, `MAX_LENGTH`는 `OutputLimitError`(multi는
-  `partial_output` 포함)다. 실행이 끝나면(예외 포함) `mx.clear_cache()`, 실행 락이 GPU 사용을
+  돌려주고, 반복은 `RepetitiveOutputError`, `MAX_PAGE_OUTPUT_TOKENS`는 그 페이지의 경계를 강제하고
+  멈춘 뒤 `PageOutputLimit`(판정은 torch와 같고, torch와 달리 뒤 페이지를 더 생성하지 않는다),
+  `MAX_LENGTH`는 `OutputLimitError`(multi는 `partial_output` 포함)다. 실행이 끝나면(예외 포함) `mx.clear_cache()`, 실행 락이 GPU 사용을
   직렬화한다. 실행마다 INFO 한 줄(프롬프트·생성 토큰·TTFT·tok/s·종료 사유).
 - 공유 노브: `MAX_LENGTH`, `MAX_PAGE_OUTPUT_*`, `PAGES_PER_CHUNK`, `MODEL_ID`/`MODEL_REVISION`,
   `OCR_FIDELITY_*`, `OCR_DTYPE`. **무시하는 torch 전용 노브**: `OCR_FAST_DECODE`,
@@ -1347,7 +1351,7 @@ auto·cpu·cuda·metal·mlx) 후 엔진 생성. CUDA/MPS/MLX 가용성 검증은
 | `MAX_UPLOAD_MB` | `100` | 업로드 상한 (1 이상) |
 | `MAX_LENGTH` | `32768` | 생성 총 길이 상한 (1 이상) |
 | `MAX_PAGE_OUTPUT_CHARS` | `16384` | `<PAGE>` 기준 페이지별 출력 **내용** 문자 hard limit — 레이아웃 태그(`<\|ref\|>`/`<\|det\|>` 블록)·HTML 표 태그는 세지 않는다(태그가 델타 사이에 걸치면 닫힐 때까지 최대 512자 보류). single에도 동일 적용, unlimited 엔진 전용, 0 이하=비활성 |
-| `MAX_PAGE_OUTPUT_TOKENS` | `6144` | 페이지별 생성 토큰 hard limit (fast decode는 최대 한 block만큼 정지 지연, 0 이하=비활성). 마크업만 반복하는 폭주는 이 상한이 멈춘다 |
+| `MAX_PAGE_OUTPUT_TOKENS` | `6144` | 페이지별 생성 토큰 hard limit (0 이하면 엔진 기본값 20000). 마크업만 반복하는 폭주는 이 상한이 멈춘다 |
 | `PAGE_SEPARATOR` | `\n\n---\n\n` | 병합 시 페이지 구분자. 백슬래시 이스케이프(`\n`·`\t`·`\uXXXX`)를 해석하고 한글 등 비ASCII는 그대로 보존 |
 | `OCR_CPU_THREADS` | `0` | CPU 백엔드 torch 스레드 수 (0=torch 기본) |
 | `OCR_FAST_DECODE` | `1` | 커스텀 그리디 디코드 루프(cpu/cuda/mps 공용, 호스트 동기화 블록 배칭). `0`이면 HF generate 폴백 |
@@ -2337,8 +2341,8 @@ load_existing)과 같은 사상 — 좀비 running을 사용자에게 보이지 
   `tests/test_dependency_floor.py`가 MuPDF/PyMuPDF·Pillow·urllib3·anyio 보안 하한을 지킨다.
   수용한 잔여 권고(torch 2.10.0·transformers 4.57.1 — 모델 카드 고정)는 이유와 2027-04-01 기한을
   달고 있다(SECURITY.md).
-- **설정 노출**: `/api/health`의 `config_warnings`는 이 앱이 읽지 않는 `.env` 키의 **이름**만
-  싣는다(값은 로그에도 남기지 않는다).
+- **설정 노출**: `/api/health`의 `config_warnings`는 이 앱이 읽지 않는 `.env` 키의 **이름**과
+  엔진 안내(MLX 폴백·워밍업 실패의 예외 이름)만 싣는다(값은 로그에도 남기지 않는다).
 - **자격증명 분리**: Q&A는 `LLM_OPENAI_API_KEY`만 읽고 번역용 `OPENAI_API_KEY`로
   폴백하지 않는다 (§17.3·§17.4) — 제3자 게이트웨이 키가 `api.openai.com`으로
   전송되던 유출 경로를 막는다.

@@ -664,6 +664,8 @@ make docker-down-ollama  # overlay 스택 정리
 overlay 없이 기본 compose로 충분합니다 — 컨테이너는 `OLLAMA_BASE_URL` 기본값
 `http://host.docker.internal:11434`로 호스트 Ollama에 접근합니다.
 컨테이너 Ollama의 포트(11434)는 호스트에 공개되지 않습니다.
+Ollama 0.40부터는 예전 버전으로 받은 모델을 처음 쓸 때 새 형식으로 바꾸고 원본을 백업으로 남기므로,
+이전 overlay를 쓰던 볼륨(`ollama_models`)에는 모델 크기만큼 디스크 여유가 더 필요합니다.
 
 ## 개발 및 검증
 

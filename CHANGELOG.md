@@ -2,21 +2,26 @@
 
 ## Unreleased
 
-Performance figures below were measured on an Apple M4 Max on a quiet machine on 2026-10-02, with nothing else running but the desktop (see `docs/OCR_BENCHMARK.md`).
+Performance figures below were measured on an Apple M4 Max on a quiet machine on 2026-10-02, with nothing else running but the desktop (see `docs/OCR_BENCHMARK.md`). They describe the previous model, `baidu/Unlimited-OCR`, unless an entry names Unlimited-OCR-2; those were measured on 2026-12-25 (the current MLX figures are in `docs/UNLIMITED_OCR_2.md`).
 
 ### Apple Silicon / MLX
 
+- The MLX engine runs `baidu/Unlimited-OCR-2` with a decoder written for its sparse attention. On an M4 Max a 25-page paper takes 127 s (5.1 s per page) and the process peaks at 9.7 GB. The first port of this model needed 375 s and 45 GB.
+- Page-by-page OCR works again on MLX. It sent the prompt of the previous model, so Unlimited-OCR-2 repeated itself and most pages failed, including the recovery of failed chunks.
+- Pages that share a header or a table layout with earlier pages no longer lose text on MLX, torch MPS and CPU: the repetition filter starts over on every page.
+- A page that reaches `MAX_PAGE_OUTPUT_TOKENS` on MLX stops there, and the finished pages before it are kept.
+- When `OCR_DEVICE=auto` cannot use MLX on Apple Silicon, or the MLX warm-up fails, the server logs the reason as a warning and `/api/health` reports the problem in `config_warnings`. `make setup` keeps MLX installed.
 - New in-process MLX OCR engine for Apple Silicon (`OCR_DEVICE=mlx`), the default on Macs through `OCR_DEVICE=auto`. It ports the Unlimited-OCR model code from mlx-vlm 0.7.4 without depending on mlx-vlm or torch, and reads the same pinned weights. About 3.8 s per page on 8-page chunks (a whole 25-page job takes 96 s, 3.85 s per page), versus 34 s per page on the previous torch MPS default, with the same text-layer recall.
 - Optional 8-bit decoder quantization with `OCR_MLX_QUANT_BITS=8` (about 2.6 s per page, same recall).
 - `make setup-mlx` installs the MLX engine, the torch MPS fallback and the C++ module together; `make setup-metal` now does the same, and `make dev-metal` runs the torch MPS fallback.
-- Faster, leaner torch MPS fallback: fused MoE decode, host-side ring slots and a fixed-size n-gram window take an 8-page chunk from 34 to 9.1 s per page, and Objective-C autorelease pools stop memory from growing over long sessions.
+- Faster, leaner torch MPS fallback for the previous model: fused MoE decode, host-side ring slots and a fixed-size n-gram window took an 8-page chunk from 34 to 9.1 s per page. These patches are not in the Unlimited-OCR-2 code, where one page takes 78 s on torch MPS. Objective-C autorelease pools still stop memory from growing over long sessions.
 - The device badge shows MLX with the chip name.
 
 ### OCR pipeline
 
 - `OCR_DEVICE=auto` picks MLX, then CUDA, then torch MPS, then CPU, and logs the choice; Compose services keep their pinned devices.
 - Loading the pinned model no longer contacts huggingface.co when the snapshot is already in the cache (the torch path used to probe missing optional files and the MLX path the revision API on every load), so offline and air-gapped hosts start without network timeouts. Branch or tag revisions still check the Hub.
-- A chunk that hits `MAX_LENGTH` keeps its completed leading pages and reprocesses only from the truncated page. With a text layer, the kept pages are first checked against the source, so a page the model split or skipped before the cut is not lost; scans still trust the model's page markers. Failed multi-page chunks are recovered page by page (single page, then PDF text layer, then placeholder) instead of becoming placeholders, after the failed attempt's memory is released.
+- A chunk that hits `MAX_LENGTH` keeps its completed leading pages and reprocesses only from the truncated page. With a text layer, the kept pages are first checked against the source, so a page the model split or skipped before the cut is not lost; scans still trust the model's page markers. Failed multi-page chunks are recovered page by page (single page, then a region-by-region retry on CUDA, then placeholder) instead of becoming placeholders, after the failed attempt's memory is released.
 - Cancelling during page-by-page recovery or a fidelity retry stops cleanly; a partially generated page is merged with a warning instead of looking complete.
 - Job messages are split into `warnings` (real quality loss) and `notices` (informational). The viewer reports a degraded result only for warnings. Jobs record `started_at` and `finished_at`.
 - The fidelity gate compares letters and digits only, skips untrustworthy text layers and the deterministic textlayer engine, retries lost pages first and stops after three unaccepted retries.

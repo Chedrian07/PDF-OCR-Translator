@@ -10,7 +10,8 @@ top-16 entmax / 12 remote blocks plus a 128-token local window. KV, router keys,
 counters and per-page token offsets belong to each request. Remote/local overlap is
 removed before attention. Learned indexer parameters are unused by the official DASH
 inference path and are explicitly excluded from MLX loading; all active weights load strictly.
-Generation uses per-page prompt markers and generated-token-only ngram suppression.
+Generation uses per-page prompt markers and generated-token-only ngram suppression whose
+history restarts after each `<PAGE>` (same local rule as the torch loop).
 No quantization is enabled by default. Linux MLX CPU arithmetic parity is covered by
 `tests/test_unlimited2_sparse.py`; Apple GPU validation is delegated to the user.
 Model-input views share the native path's conservative washed-paper contrast recovery

@@ -167,7 +167,7 @@ OUT_OF_MEMORY_ADVICE = (
 # MuPDF·동적 링커·C++ 런타임은 할당 실패를 MemoryError가 아니라 자기 오류의 문구로 알린다
 _OUT_OF_MEMORY_TEXT = re.compile(
     r"\b(?:m|c|re)alloc\b.* failed|MemoryError|bad_alloc|failed to map segment"
-    r"|cannot allocate memory", re.IGNORECASE,
+    r"|cannot allocate memory|(?:de|in)flateInit failed: -4", re.IGNORECASE,
 )
 
 
@@ -226,8 +226,9 @@ class PdfWorkerCrashed(PdfWorkerError):
     def __init__(self, exitcode: int | None) -> None:
         self.exitcode = exitcode
         # SIGKILL은 커널의 OOM-kill이다(부모는 SIGTERM으로 끝낸다). 상한을 건 워커의 exit 1은
-        # 메모리를 못 얻은 OpenBLAS가 스스로 끝낸 것이다 — 파서 크래시는 시그널로 죽는다.
-        self.out_of_memory = exitcode == -9 or (exitcode == 1 and worker_mem_limit_mb() > 0)
+        # 메모리를 못 얻은 OpenBLAS가, SIGABRT(-6)는 잡히지 않은 std::bad_alloc이 스스로 끝낸
+        # 것이다 — 파서 크래시는 대개 SIGSEGV로 죽는다.
+        self.out_of_memory = exitcode == -9 or (exitcode in (1, -6) and worker_mem_limit_mb() > 0)
         reason = (
             f"메모리가 부족했던 것 같습니다. {OUT_OF_MEMORY_ADVICE}" if self.out_of_memory
             else "손상됐거나 처리할 수 없는 PDF일 수 있습니다"

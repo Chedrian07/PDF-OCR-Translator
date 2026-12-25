@@ -125,6 +125,8 @@ _TILT_STEP_FONT_PT = 14.0
 _TILT_LAP_PT = 0.5
 # 괘선 상자에서 가장 짙은 행의 이 비율에 못 미치는 행은 선이 아니라 상자의 여백이다.
 _RULE_CORE = 0.3
+# 바른 괘선 바로 옆 행에서 이 비율(괘선의 짙기, 글자는 바탕의 밝기)을 넘어야 비치는 것으로 본다.
+_RULE_FADE = 0.1
 # 괘선에 닿은 디센더의 끝은 이만큼(px, 큰 글자는 em 비율)까지 덮개 밖에 남아도 된다.
 _MAX_TICK_PX = 4
 _MAX_TICK_EM = 0.2
@@ -852,6 +854,29 @@ def _drawn_rows(gray, background: int, y0: int, y1: int, x0: float, x1: float) -
     return y0 + int(drawn[0]), y0 + int(drawn[-1]) + 1
 
 
+def _with_edge_rows(gray, background: int, y0: int, y1: int, x0: float, x1: float,
+                    ink_top: int, ink_bottom: int) -> tuple[int, int]:
+    """바른 괘선의 행 [y0, y1)을 셀 덮개가 비킬 범위로 — 글자(행 [ink_top, ink_bottom))가 닿지 않은
+    쪽은 옆 행까지 넓힌다. 가는 괘선은 확대에 따라 그 행에 걸쳐, 덮으면 반쯤 옅어진다.
+
+    글자의 옅은 가장자리가 남은 행은 괘선이 비칠 때만 비킨다."""
+    import numpy as np
+
+    top = max(0, y0 - 1)
+    part = gray[top:y1 + 1, max(0, int(x0)):max(1, math.ceil(x1))]
+    middle = np.median(part, axis=1)
+    depth = background - middle
+    free = (
+        (depth >= max(1.0, float(depth.max()) * _RULE_FADE))
+        | (part.min(axis=1) >= middle - background * _RULE_FADE)
+    )
+    if top < y0 and ink_bottom < y0 and free[0]:
+        y0 = top
+    if len(free) > y1 - top and ink_top > y1 and free[-1]:
+        y1 += 1
+    return y0, y1
+
+
 def _rule_lengths(table) -> tuple[int, int]:
     """px 표 상자에서 (가로, 세로) 선분이 괘선이려면 넘어야 할 길이(px)."""
     x0, y0, x1, y1 = table
@@ -1252,10 +1277,11 @@ def _estimate_grid(page, table_rect, cells, rows: int, cols: int) -> RasterTable
                 for gap in (box[1] - ry1, ry0 - box[3])
                 if gap > -(ry1 - ry0)
             ])
+        near = step if tilt is not None else 1.0
         for rx0, ry0, rx1, ry1 in hrules:
             if (
                 rx1 <= cover[0] or rx0 >= cover[2]
-                or ry1 + step <= cover[1] or ry0 - step >= cover[3]
+                or ry1 + near <= cover[1] or ry0 - near >= cover[3]
             ):
                 continue
             if tilt is not None:
@@ -1263,13 +1289,18 @@ def _estimate_grid(page, table_rect, cells, rows: int, cols: int) -> RasterTable
                     pixels.gray, pixels.background, ry0, ry1,
                     max(rx0, cover[0]), min(rx1, cover[2]),
                 )
+            else:
+                ry0, ry1 = _with_edge_rows(
+                    pixels.gray, pixels.background, ry0, ry1,
+                    max(rx0, cover[0]), min(rx1, cover[2]), box[1], box[3],
+                )
             if (ry0 + ry1) / 2 < center_y:
                 cover[1] = max(cover[1], float(ry1) + step)
             else:
                 cover[3] = min(cover[3], float(ry0) - step)
         for rx0, ry0, rx1, ry1 in vrules:
             if (
-                rx1 + step <= cover[0] or rx0 - step >= cover[2]
+                rx1 + near <= cover[0] or rx0 - near >= cover[2]
                 or ry1 <= cover[1] or ry0 >= cover[3]
             ):
                 continue
@@ -1277,6 +1308,11 @@ def _estimate_grid(page, table_rect, cells, rows: int, cols: int) -> RasterTable
                 rx0, rx1 = _drawn_rows(
                     pixels.gray.T, pixels.background, rx0, rx1,
                     max(ry0, cover[1]), min(ry1, cover[3]),
+                )
+            else:
+                rx0, rx1 = _with_edge_rows(
+                    pixels.gray.T, pixels.background, rx0, rx1,
+                    max(ry0, cover[1]), min(ry1, cover[3]), box[0], box[2],
                 )
             if (rx0 + rx1) / 2 < center_x:
                 cover[0] = max(cover[0], float(rx1) + step)

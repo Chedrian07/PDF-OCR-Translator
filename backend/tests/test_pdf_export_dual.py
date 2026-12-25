@@ -8,13 +8,16 @@ show_pdf_page는 쪽 내용만 옮긴다 — 주석·양식 값·링크·책갈�
 from __future__ import annotations
 
 import hashlib
+import inspect
 import re
+import sys
 
 import fitz
 import numpy as np
 import pytest
 
 from app.pipeline.pdf_export import PdfExportError, build_dual_pdf, build_translated_pdf
+from app.pipeline.pdf_export.layers import LayerStates
 
 from tests.test_pdf_export import _unit_job
 
@@ -707,6 +710,46 @@ def test_objects_that_only_point_at_others_do_not_uncover_a_layer(tmp_path):
     out = build_dual_pdf(source, source, tmp_path / "export.ko.dual.pdf")
     with fitz.open(out) as dual:
         assert _drawn(dual, 2) == _drawn(dual, 2, 200) == [False, False]
+
+
+def test_long_chains_of_references_do_not_change_the_state_of_their_layer():
+    """참조만 든 객체를 따라가다 재귀 상한에 걸리면, 끝의 레이어가 레이어 아닌 것으로 남았다."""
+    with fitz.open() as doc:
+        doc.new_page()
+        layer = doc.add_ocg("layer", on=False)
+        plain = int(_add_object(doc, f"<</Type/OCMD/OCGs {layer} 0 R>>").split()[0])
+        chain = [layer]
+        for _ in range(150):
+            chain.append(int(_add_reference(doc, chain[-1]).split()[0]))
+        mu = fitz.mupdf
+        pdoc = mu.pdf_document_from_fz_document(doc.this)
+        limit = sys.getrecursionlimit()
+        sys.setrecursionlimit(len(inspect.stack(0)) + 100)
+        try:
+            for start in chain:
+                states = LayerStates(mu, pdoc)
+                hidden = [states.hidden(mu.pdf_new_indirect(pdoc, num, 0)) for num in (start, plain)]
+                assert hidden == [True, True], chain.index(start)
+        finally:
+            sys.setrecursionlimit(limit)
+
+
+def test_a_layer_that_fails_once_is_read_again(monkeypatch):
+    with fitz.open() as doc:
+        doc.new_page()
+        layer = doc.add_ocg("layer", on=False)
+        mu = fitz.mupdf
+        pdoc = mu.pdf_document_from_fz_document(doc.this)
+        states = LayerStates(mu, pdoc)
+        reference = mu.pdf_new_indirect(pdoc, layer, 0)
+        with monkeypatch.context() as patch:
+            patch.setattr("app.pipeline.pdf_export.layers._type_of", _raise_value_error)
+            assert states.hidden(reference) is False
+        assert states.hidden(reference) is True
+
+
+def _raise_value_error(*_args):
+    raise ValueError("damaged")
 
 
 def test_memory_exhaustion_while_reading_layers_is_reported(tmp_path, monkeypatch):

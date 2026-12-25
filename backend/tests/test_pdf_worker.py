@@ -131,7 +131,9 @@ def test_timeout_kills_the_worker_and_the_next_call_respawns(pdf_worker_processe
     ("target", "args", "exitcode"),
     [
         ("pdf_worker_tasks:exit_now", (3,), 3), ("pdf_worker_tasks:segfault", (), -11),
-        ("pdf_worker_tasks:close_pipe_then_exit", (3,), 3),
+        # 바쁜 장비에서는 신호가 온 뒤에도 늦게 끝난다
+        ("pdf_worker_tasks:close_then_exit", ("pipe", 3, 1.5), 3),
+        ("pdf_worker_tasks:close_then_exit", ("sentinel", 3, 0.3), 3),
     ],
 )
 def test_crash_is_isolated_to_the_worker(pdf_worker_processes, target, args, exitcode):
@@ -141,6 +143,16 @@ def test_crash_is_isolated_to_the_worker(pdf_worker_processes, target, args, exi
     # 서버(이 프로세스)는 멀쩡하고 다음 작업은 새 워커가 처리한다
     assert pdf_worker.run("pdf_worker_tasks:echo", ("ok",), timeout=30) == "ok"
     assert pdf_worker.pool_stats()["pools"]["ocr"]["crashes"] == 1
+
+
+@pytest.mark.parametrize("what", ["pipe", "sentinel"])
+def test_a_worker_that_starts_to_exit_but_hangs_is_killed(pdf_worker_processes, monkeypatch, what):
+    monkeypatch.setattr(pdf_worker, "_EXIT_GRACE_S", 0.3)
+    started = time.monotonic()
+    with pytest.raises(PdfWorkerCrashed) as info:
+        pdf_worker.run("pdf_worker_tasks:close_then_exit", (what, 3, 60), timeout=30)
+    assert info.value.exitcode == -15 and time.monotonic() - started < 10
+    assert pdf_worker.run("pdf_worker_tasks:echo", ("ok",), timeout=30) == "ok"
 
 
 def test_cancel_stops_a_running_task_promptly(pdf_worker_processes):

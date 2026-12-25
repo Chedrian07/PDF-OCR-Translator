@@ -11,6 +11,8 @@ Local changes in `modeling_unlimitedocr.py`:
 - Device-aware boolean image embedding assignment (preserves the prior MPS broadcast-mask fix).
 - Image tensors follow model dtype; CPU defaults to fp32 and Metal to bf16 when supported.
 - Report forced page transitions and EOS as `page_limit` with one-based `capped_pages`.
+- Restart the no-repeat-ngram history after each `<PAGE>`. Running headers and form text repeat on
+  every page; with a history that crosses pages the ban changed them and could drop a page body.
 - Streamer and cancellation callbacks in the official DASH generation loop.
 - Generation state restored in upstream `finally`; the application serializes model use.
 - Remove output-driven eval/cropping functions; use `app.engine.postprocess`, which uses

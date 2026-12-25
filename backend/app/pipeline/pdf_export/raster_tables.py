@@ -186,7 +186,7 @@ class RasterTableGrid:
     tilt: "_Tilt | None" = None
     # 가로 괘선이 글자를 가로질러, 덮개가 글자의 일부만 덮는 셀의 인덱스.
     cut_cells: frozenset = frozenset()
-    # 기운 표에서만: 글자 옆에 인쇄된 체크 상자가 하나 있어, 셀 사각형이 그 상자를 뺀 자리인 셀의 인덱스.
+    # 글자 옆에 인쇄된 체크 상자가 하나 있어, 셀 사각형이 상자가 아니라 글자에서 시작하는 셀의 인덱스.
     beside_marks: frozenset = frozenset()
     # 셀 글자의 실제 픽셀 — 덮개가 잘리거나 양식 필드에 가린 글자를 가려낸다.
     glyphs: "_CellGlyphs | None" = field(default=None, compare=False, repr=False)
@@ -1364,17 +1364,16 @@ def _estimate_grid(
     # 인쇄된 입력란의 네모는 열·행의 자리는 알려 주지만 셀의 글자가 아니다 — 글자로 세면 덮개가
     # 네모를 지우고, 네모를 가로지른 열 경계 너머의 변이 옆 칸 글자가 된다.
     with_frames, marks = ink, []
+    fields = [((rect * page.rotation_matrix).normalize(), mark) for rect, mark in fields]
     if fields:
-        frame_px, marks = _field_frames(pixels.shade > 0, dark, vrule, frame, [
-            ((rect * page.rotation_matrix).normalize(), mark) for rect, mark in fields
-        ])
+        frame_px, marks = _field_frames(pixels.shade > 0, dark, vrule, frame, fields)
         ink = ink & ~frame_px
+    check_boxes = [frame._upright(*((rect.tl + rect.br) / 2)) for rect, mark in fields if mark]
 
     # 7) 셀마다 잉크 상자 — 글자가 있는 셀에 잉크가 없으면 격자가 HTML과 다르다. 셀
     #    잉크 폭이 글자 수에 비해 지나치게 넓으면 이웃 칸 글자를 품은 것이다.
     boxes: list[tuple[int, int, int, int] | None] = []
-    # 셀 안의 체크 상자까지 품은 상자 — 번역 자리는 이것으로, 덮개는 글자만으로 잡는다. 기운 표의
-    # 번역은 상자를 나중에 비킬 수 없으므로 글자 자리에서 시작한다.
+    # 셀 안의 체크 상자까지 품은 상자 — 번역 자리는 이것으로, 덮개는 글자만으로 잡는다.
     spots: list[tuple[int, int, int, int] | None] = []
     beside_marks = set()
     widths_per_char: list[float] = []
@@ -1400,9 +1399,12 @@ def _estimate_grid(
             area for area in marks
             if x0 <= (area[0] + area[2]) / 2 < x1 and y0 <= (area[1] + area[3]) / 2 < y1
         ]
-        if tilt is not None and len(spot) == 2 and (spot[1][2] <= box[0] or box[2] <= spot[1][0]):
+        # 상자가 하나뿐이면 번역은 원문 글자 자리에서 시작한다. 기운 표는 상자를 나중에 비킬 수 없다.
+        if (
+            len(spot) == 2 and sum(x0 <= x < x1 and y0 <= y < y1 for x, y in check_boxes) == 1
+            and (spot[1][2] <= box[0] or tilt is not None and box[2] <= spot[1][0])
+        ):
             beside_marks.add(len(spots))
-            spot = [box]
         spots.append((
             min(area[0] for area in spot), min(area[1] for area in spot),
             max(area[2] for area in spot), max(area[3] for area in spot),
@@ -1424,8 +1426,8 @@ def _estimate_grid(
         column_extent[cell.col] = (min(low, box[0]), max(high, box[2]))
     slack = 2.0 * _ZOOM
     aligns = []
-    for cell, box in zip(cells, spots):
-        if box is None:
+    for index, (cell, box) in enumerate(zip(cells, spots)):
+        if box is None or index in beside_marks:
             aligns.append(0)
             continue
         spans = [column_extent[c] for c in range(cell.col, cell.col + cell.colspan) if c in column_extent]
@@ -1438,6 +1440,7 @@ def _estimate_grid(
             aligns.append(2)
         else:
             aligns.append(0)
+    spots = [boxes[index] if index in beside_marks else spot for index, spot in enumerate(spots)]
 
     def baseline_px(y0: int, y1: int, x0: int, x1: int) -> int:
         """줄 띠 [y0, y1)·열 [x0, x1)에서 투영이 짙은 마지막 픽셀 줄의 아랫변."""
@@ -1620,7 +1623,8 @@ def _estimate_grid(
         rules = tuple(to_rect(*box) for box in hrules + vrules)
         return RasterTableGrid(
             tuple(cell_rects), tuple(ink_rects), tuple(aligns), rules, font_pt,
-            tuple(baselines), cut_cells=frozenset(cut_cells), glyphs=glyphs,
+            tuple(baselines), cut_cells=frozenset(cut_cells),
+            beside_marks=frozenset(beside_marks), glyphs=glyphs,
         )
     return RasterTableGrid(
         tuple(cell_rects), tuple(ink_rects), tuple(aligns), (), font_pt,

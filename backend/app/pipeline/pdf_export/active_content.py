@@ -37,7 +37,7 @@ _TRIGGERS = (
     "E", "X", "D", "U", "Fo", "Bl", "PO", "PC", "PV", "PI", "O", "C", "K", "F", "V",
     "WC", "WS", "DS", "WP", "DP",
 )
-# 파일 명세의 /EF(내장 파일 스트림)가 쓰는 키
+# 파일 명세의 /EF(내장 파일 스트림)·/RF(관련 파일)가 쓰는 키
 _EMBEDDED_KEYS = ("F", "UF", "DOS", "Mac", "Unix")
 # 직접(인라인) 객체를 따라 내려가는 깊이·동작 /Next 사슬 길이 상한 — 넘으면 위험한 것으로 본다
 _MAX_DEPTH = 32
@@ -106,6 +106,9 @@ def _scrub(mu, obj, depth: int) -> int:
             mu.pdf_dict_dels(obj, "EF")
             mu.pdf_dict_dels(obj, "RF")  # 관련 파일 — /EF와 같은 내장 스트림 목록이다
             removed += 1
+        elif _holds_related_files(mu, _get(mu, obj, "RF")):
+            mu.pdf_dict_dels(obj, "RF")
+            removed += 1
         subtype = _get(mu, obj, "Subtype")
         if (
             subtype is not None and mu.pdf_is_name(subtype)
@@ -166,6 +169,17 @@ def _is_associated_files(mu, value) -> bool:
             for i in range(mu.pdf_array_len(value))
         ]
     return any(_has_any(mu, item, ("EF", "F", "UF", "AFRelationship")) for item in items)
+
+
+def _holds_related_files(mu, value) -> bool:
+    """/RF의 값이 관련 파일 사전인가 — /EF와 같은 키 아래에 [이름 스트림 …] 배열이 있다."""
+    for key in _EMBEDDED_KEYS:
+        files = _get(mu, value, key)
+        if files is not None and mu.pdf_is_array(files) and any(
+            mu.pdf_is_stream(mu.pdf_array_get(files, i)) for i in range(mu.pdf_array_len(files))
+        ):
+            return True
+    return False
 
 
 def _unsafe_address(mu, value) -> bool:

@@ -11,6 +11,8 @@ show_pdf_page는 쪽 내용과 리소스만 옮기고 문서의 레이어 설정
 
 from __future__ import annotations
 
+from .. import pdf_worker
+
 _HIDDEN_NAME = "Hidden in the original"
 # 직접(인라인) 객체를 따라 내려가는 깊이와 표시 조건식(/VE)의 깊이·항 수 상한
 _MAX_DEPTH = 32
@@ -26,7 +28,9 @@ def layer_hidden(mu, pdoc, layer) -> bool:
         if _type_of(mu, layer) == "OCMD":
             return not _membership_shown(mu, pdoc, layer)
         return bool(mu.pdf_is_ocg_hidden(pdoc, mu.PdfResourceStack(), "View", layer))
-    except Exception:  # noqa: BLE001 — 손상된 레이어(MuPDF 예외 타입이 다양함)
+    except Exception as error:  # noqa: BLE001 — 손상된 레이어(MuPDF 예외 타입이 다양함)
+        if pdf_worker.out_of_memory(error):
+            raise
         return False
 
 

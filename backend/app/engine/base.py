@@ -120,6 +120,8 @@ class OCREngine(abc.ABC):
     # 반복 생성으로 실패한 페이지를 영역 단위로 다시 읽는 run_single_rescue를 지원하는가.
     # runner는 페이지별 single까지 반복·출력 상한으로 실패한 페이지에만 이를 부른다.
     supports_region_rescue: bool = False
+    # 엔진 선택·준비에서 나온 운영자 안내 — /api/health의 config_warnings에 이어 붙인다.
+    config_warnings: tuple[str, ...] = ()
 
     @property
     @abc.abstractmethod

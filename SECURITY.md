@@ -179,12 +179,17 @@ Uploaded PDFs, and the text an OCR model produces from them, are treated as host
   normally but cannot fetch anything.
 - **Translated PDFs** do not carry the upload's active content. The single-view export
   edits the uploaded file, so before saving it drops `/OpenAction` scripts, every `/AA`
-  (additional actions), document-level JavaScript, XFA forms, embedded files and file
-  attachments, and link or outline actions that run JavaScript, launch programs, submit
-  or import form data, open other files (`GoToR`/`GoToE`) or play rich media. Internal
-  links, URI links and the outline stay. Links over translated text are removed by the
+  (additional actions), document-level JavaScript, XFA forms, embedded files, file
+  attachments, associated files (`/AF`) and the payloads of file specifications, and
+  link or outline actions that run JavaScript, launch programs, submit or import form
+  data, open other files (`GoToR`/`GoToE`) or play rich media. URI links to
+  `javascript:`, `vbscript:`, `data:` and `file:` addresses are dropped too. Internal
+  links, all other URI links and the outline stay. Links over translated text are removed by the
   text redaction and then re-attached as the same annotation objects, so they go through
-  the same action filtering. The side-by-side export is a new document and never had any.
+  the same action filtering. The side-by-side export applies the same removal to
+  in-memory copies of both files, turns annotations and form values into page content,
+  and copies only bookmarks, links inside the document and links to `http`, `https`,
+  `mailto` and `tel` addresses (including addresses that start with `www.`).
 - **External images are never loaded automatically.** The server renderer only turns
   `images/<file>` and `data:image/(png|jpeg|gif|webp)` into `<img>`; any other source
   (remote URLs, LAN addresses, absolute paths) becomes a click-only link. The SPA also

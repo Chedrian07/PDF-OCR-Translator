@@ -49,8 +49,6 @@ class TextConfig:
     rope_theta: float = 10000.0
     attention_bias: bool = False
     hidden_act: str = "silu"
-    # R-SWA 링 창 — torch: sliding_window_size or sliding_window (infer/infer_multi)
-    sliding_window: int | None = 128
     bos_token_id: int = BOS_ID
     eos_token_id: int = 1
     sparse_attention_config: dict = field(default_factory=dict)
@@ -99,7 +97,6 @@ class TextConfig:
             out["num_key_value_heads"] = out["num_attention_heads"]
         out["rms_norm_eps"] = float(out["rms_norm_eps"])
         out["rope_theta"] = float(out["rope_theta"])
-        out["sliding_window"] = cfg.get("sliding_window_size") or cfg.get("sliding_window")
         out["sparse_attention_config"] = sp
         return cls(**out)
 

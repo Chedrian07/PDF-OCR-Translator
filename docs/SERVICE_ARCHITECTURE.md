@@ -44,11 +44,12 @@ MLX → CUDA → Metal → CPU다. `fake`는 `OCR_TEST_MODE=1`인 자동화 테�
 |---|---|
 | CUDA | `sglang.py`가 고정된 런타임·체크포인트를 확인하고, 페이지 이미지와 프롬프트를 보낸다. 최종 토큰 ID, 종료 사유, 스트림 종결을 검사한다. 반복·잘림은 페이지 단독 추론과 필요 시 영역 재처리로 넘긴다. |
 | CPU·Metal | `unlimited.py`가 공통 torch 생성 루프를 직렬화한다. 강제 페이지 전환과 강제 EOS는 `capped_pages`에 기록한다. |
-| Apple Silicon MLX | `unlimited_mlx.py`와 `vendor/unlimited_ocr_mlx/`가 모델 로딩·양자화·캐시·어텐션·생성을 소유한다. 기존 설치 절차와 프롬프트 상수를 보존한다. |
+| Apple Silicon MLX | `unlimited_mlx.py`와 `vendor/unlimited_ocr_mlx/`가 모델 로딩·양자화·캐시·어텐션·생성을 소유한다. 프롬프트는 CPU·Metal과 같다. 페이지 토큰 상한에 닿으면 그 쪽에서 멈추고 끝난 앞쪽을 넘긴다. |
 | 공통 파이프라인 | `runner.py`가 청크·취소·복구를, `merge.py`가 페이지 정합·그림 번호·품질 경고·본문 조립을 맡는다. `pdf_worker.py`가 업로드 검사, 페이지 렌더, 텍스트 정합, 폰트 측정과 PDF 빌드를 격리한다. |
 
 `run_multi`는 `<PAGE>`로 나뉜 Markdown, `run_single`은 한 페이지의 Markdown을 반환한다.
 `StreamSink.on_text`에 델타를 보낸다. `JobCanceled`와 `OutputLimitError`를 구분한다.
+MLX는 취소되면 `JobCanceled` 대신 그때까지의 출력을 돌려주고 취소 처리는 `runner.py`가 한다.
 잘린 청크는 최초로 잘린 페이지까지의 `partial_output`만 넘긴다. 확인된 앞 페이지를 남기고
 잘린 페이지부터 다시 읽을 수 있도록 그림과 `raw_pages.json`도 같은 위치에 저장한다.
 그림 파일명과 태그 수가 다를 때는 최종 병합에서 상자별 번호와 실제 파일을 대조한다.

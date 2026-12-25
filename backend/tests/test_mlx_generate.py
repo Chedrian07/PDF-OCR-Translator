@@ -30,7 +30,8 @@ V = 16
 class ScriptedLM:
     """호출 k번째(0 = 프리필)에 script[k]가 최댓값인 로짓을 낸다 (지연 mx 배열)."""
 
-    def __init__(self, script=None, preference=None):
+    def __init__(self, script=None, preference=None, vocab=V):
+        self.vocab = vocab
         self.script = list(script or [])
         self.preference = preference  # 고정 선호 순서 (ngram 테스트용)
         self.calls = 0
@@ -46,7 +47,7 @@ class ScriptedLM:
             ranks[self.preference] = np.arange(len(self.preference), 0, -1, dtype=np.float32)
             return mx.array(ranks)[None, None, :]
         tok = self.script[k] if k < len(self.script) else 15
-        return (mx.arange(V) == tok).astype(mx.float32)[None, None, :] * 10.0
+        return (mx.arange(self.vocab) == tok).astype(mx.float32)[None, None, :] * 10.0
 
 
 class FakeModel:
@@ -160,6 +161,22 @@ def test_ngram_bans_follow_reference_over_generated_tokens_only(n, w):
 
 
 PAGE, EOS, VOCAB = 128827, 1, 129280
+
+
+@pytest.mark.parametrize("window", [0, 5, 1024])
+def test_ngram_history_restarts_on_every_page(window):
+    """쪽마다 같은 머리말·서식은 반복 루프가 아니다. 한 쪽 안의 반복은 그대로 막는다."""
+
+    def run(script, pages):
+        return generate(
+            FakeModel(ScriptedLM(script, vocab=VOCAB)), _inputs([0] + [PAGE] * pages), max_length=100,
+            eos_token_id=EOS, no_repeat_ngram_size=3, ngram_window=window,
+        ).token_ids
+
+    repeated = [PAGE, 5, 6, 7, 8] * 3 + [EOS]
+    assert run(repeated, pages=3) == repeated
+    loop = run([PAGE, 5, 6, 7, 5, 6, 7, EOS], pages=1)
+    assert loop[:6] == [PAGE, 5, 6, 7, 5, 6] and loop[6] != 7
 
 
 def _random_logits(seed: int, step: int, bias: float) -> np.ndarray:

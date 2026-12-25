@@ -3418,6 +3418,8 @@ def _apply_page_redactions(
 # 덮을 영역의 바탕색을 고를 때 쓰는 렌더 해상도. 50dpi면 A4가 413x585px라 페이지당
 # 한 번 렌더하는 비용이 작고, 글자 획은 흐려져도 가장 흔한 색은 종이색이다.
 _RASTER_SAMPLE_DPI = 50
+# 표 셀은 글자 양옆으로 이만큼 더 본다.
+_SAMPLE_REACH_PT = 4.0
 # OCR bbox는 0–999 정수 좌표라 글리프 가장자리를 1pt 안쪽에서 자르기도 한다.
 _RASTER_ERASE_PAD_PT = 0.8
 # 바탕색이 이보다 어두우면(어두운 띠 위 흰 글자 등) 검은 번역 글자가 보이지 않으므로
@@ -3487,6 +3489,20 @@ def _kept_areas(ctx: _PageContext, replaced) -> list[tuple[int, object]]:
             if keep_out.x1 > keep_out.x0 and keep_out.y1 > keep_out.y0:
                 areas.append((index, keep_out))
     return areas
+
+
+def _beside_glyphs(ctx: _PageContext, cover):
+    """셀 덮개의 바탕색을 고를 자리 — 화면에서 위아래 괘선을 피하고 글자 양옆의 바탕을 넣는다.
+
+    낮은 해상도에서 가는 괘선은 한 줄이 같은 회색이라, 작은 덮개에서는 그 색이 가장 흔했다.
+    """
+    shown = cover * ctx.page.rotation_matrix
+    shown.normalize()
+    edge = min(72.0 / _RASTER_SAMPLE_DPI, shown.height / 4)
+    shown += (-_SAMPLE_REACH_PT, edge, _SAMPLE_REACH_PT, -edge)
+    shown *= ctx.page.derotation_matrix
+    shown.normalize()
+    return shown
 
 
 def _raster_erase_regions(ctx: _PageContext, targets) -> tuple[list, list, set[int]]:
@@ -3562,7 +3578,10 @@ def _raster_erase_regions(ctx: _PageContext, targets) -> tuple[list, list, set[i
             seen.add(key)
             spread = _REDACT_FILL_SPREAD_PT if target.kind == "table" else 0.0
             regions.append(piece + (spread, spread, -spread, -spread))
-            samples.append(target.source_rect if sliced else piece)
+            if sliced:
+                samples.append(target.source_rect)
+            else:
+                samples.append(_beside_glyphs(ctx, piece) if target.kind == "table" else piece)
     return regions, samples, uncovered
 
 

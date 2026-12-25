@@ -1669,6 +1669,7 @@ def _plan_table_block(
         raster_grid = raster_table_grid(
             ctx.page, table_rect, old_cells, row_count, col_count,
             cache=ctx.analysis, key=block_index,
+            fields=[(rect, rect in ctx.check_boxes) for rect in ctx.fields],
         )
         if raster_grid is None:
             result.keep("table_grid_untrusted")

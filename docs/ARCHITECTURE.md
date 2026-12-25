@@ -1276,7 +1276,7 @@ auto·cpu·cuda·metal·mlx) 후 엔진 생성. CUDA/MPS/MLX 가용성 검증은
   이 경로를 돈다. 잡 단위 ObjC 풀은 쓰지 않는다(§4 — 실측상 누적 없음). 속도 실측은
   OCR_BENCHMARK.md(M4 Max, 조용한 머신, 2026-10-02: bf16 8쪽 청크 3.8 s/쪽, 25쪽 잡 3.85 s/쪽).
 - `mlx==0.32.3` 고정. `mx.fast.rope`·`scaled_dot_product_attention`·`gather_mm`/`gather_qmm`·
-  `nn.quantize`에 기대므로, 올릴 때는 패리티 테스트와 `make test-mlx-real`을 다시 돌린다.
+  `nn.quantize`에 기대므로, 올릴 때는 `make test-mlx`와 `make test-mlx-real`을 다시 돌린다(§11).
 
 ### Metal(MPS) 구현 노트
 
@@ -1468,7 +1468,8 @@ auto·cpu·cuda·metal·mlx) 후 엔진 생성. CUDA/MPS/MLX 가용성 검증은
   들여쓴 설명 줄 — 인라인 주석 금지)과 compose backend 4개 스레딩, 또는 `SERVICE_SCOPED`·
   `NOT_OPERATOR_KNOBS` 등록(이유와 함께)이 필요하다.
 - **테스트·하네스 전용 스위치**(운영 노브 아님 — `.env.example`에 없다): `OCR_MPS_TESTS`
-  (`make test-mps`), `OCR_MLX_REAL_TESTS`(`make test-mlx-real`), `E2E_MOCK_PORT`·
+  (`make test-mps`), `OCR_MLX_REAL_TESTS`(`make test-mlx-real`), `OCR_MLX_CPU_TESTS`(MLX 연산
+  테스트를 CPU에서 — CI `backend-mlx-cpu`), `E2E_MOCK_PORT`·
   `E2E_BACKEND_PORT`(mock 브라우저 E2E 포트), `E2E_BASE_URL`·`E2E_PDF`·`E2E_TIMEOUT_S`·
   `E2E_VERIFY_MOCK_LLM`(`ui.e2e.mjs`), `MOCK_STREAM_DELAY_S`·`MOCK_STREAM_CHUNK`·`MOCK_FINISH`·
   `MOCK_REASONING_CHARS`·`MOCK_TRANSLATE_RATIO`·`FAULT`(`scripts/mock_llm.py`), `DISABLE_DOTENV`,
@@ -1752,26 +1753,31 @@ def banned_ngram_tokens_ref(sequence: list[int], ngram_size: int, window: int) -
     `pdf_worker_processes` 픽스처(그 테스트만 process 모드, 앞뒤로 풀 종료)와
     `test_pdf_worker.py`·`test_pdf_complexity_gate.py`·`test_pdf_isolation.py`가 검증한다.
     테스트는 `create_app()`을 인자 없이 부르지 않는다(`Settings(data_dir=tmp_path/…)`).
-  - MLX 테스트(`test_mlx_*.py`)는 mlx가 없으면 건너뛰고, 전처리·후처리 패리티는 Linux CI에서도
-    돈다. 문서·계약 드리프트 검사: `test_ci_ops_contracts.py`(env 키·compose·Dockerfile·워크플로·
+  - MLX 연산 테스트(`test_mlx_*.py`·`test_unlimited2_sparse.py`)는 가중치 없이 돈다. 실행 여부는
+    `tests/_mlx_gate.py` 한 곳이 정한다 — 기본은 제품과 같은 `mlx_status()`라 mlx·Metal이 없으면
+    사유를 남기고 건너뛰고, `OCR_MLX_CPU_TESTS=1`이면 CPU 장치로 돌며 mlx가 없으면 실패한다.
+    수치의 기준은 torch fp32 대조다: 어텐션 한 층(`test_unlimited2_sparse.py` — 헤드 1·2개, 타일
+    페이지, 블록 경계)과 비전 인코더(`test_mlx_vision_parity.py` — 1024·640). 실제 속도는 재지
+    않는다. 전처리·후처리 패리티는 mlx 없는 잡에서도 돈다.
+  - 문서·계약 드리프트 검사: `test_ci_ops_contracts.py`(env 키·compose·Dockerfile·워크플로·
     SECURITY.md), `test_config_env_registry.py`(키 레지스트리), `test_dependency_floor.py`
     (보안 하한·레거시 `import fitz` 금지), `test_security_headers.py`(CSP 두 층 동기화).
 - **기기 의존 opt-in 테스트**(기본 스위트에서는 건너뛴다 — `-rs`로 사유가 보인다):
+  - `make test-mlx` = 위 MLX 연산 테스트 전부. mlx를 쓸 수 없으면 건너뛰지 않고 실패한다. MLX
+    디코더·생성 루프를 고치거나 mlx를 올릴 때 Apple Silicon에서 반드시 돌린다.
   - `make test-mps` = `OCR_MPS_TESTS=1` `tests/test_mps_contract.py`·`test_objc_pool.py` — 실제
     MPS에서 P11·정적 ngram·P18·P17 뷰·ObjC 풀 회수를 확인한다. torch·macOS 업그레이드 전후에
     돌린다(M4 Max 약 4초).
-  - `make test-mlx-real` = `OCR_MLX_REAL_TESTS=1` `tests/test_mlx_model_parity.py` — 실가중치
-    bf16 그리디 첫 64토큰 고정과 torch CPU fp32 로짓 비교. 고정 스냅샷이 로컬 HF 캐시
+  - `make test-mlx-real` = `OCR_MLX_REAL_TESTS=1` `tests/test_mlx_model_parity.py` — 실가중치로
+    합성 한 쪽을 끝까지 읽는 스모크 테스트다(출력에 "OCR"이 있는지만 본다). 수치 게이트는
+    `make test-mlx`다. 고정 스냅샷이 로컬 HF 캐시
     (`HF_HOME`, 기본 `~/.cache/huggingface`)에 있어야 한다(`local_files_only` — `make dev`를 한
     번 띄우면 받아진다). 테스트는 `.env`를 읽지 않으므로(`DISABLE_DOTENV=1`) 앞단
     `scripts/require_hf_snapshot.py`가 `make dev`와 같은 `.env`(cwd → 저장소 루트)에서 HF 캐시 위치
     키(`HF_HOME`·`HF_HUB_CACHE`·`HUGGINGFACE_HUB_CACHE`·`XDG_CACHE_HOME`, 셸 값 우선)만 넘기고,
     코드 기본 스냅샷의 가중치(`*.safetensors`)가 없으면 pytest를 돌리지 않고 종료코드 2로 멈춘다.
-    mlx 업그레이드·MLX 포팅 수정·스냅샷 갱신 전후에 돌린다. fp32 비교는 MLX 로짓을 먼저 구하고
-    MLX 모델·버퍼 캐시를 내린 뒤 torch 모델을 올려, 파일 전체 최고 메모리가 약 23GiB다(M4 Max
-    `/usr/bin/time -l` 실측 — 두 fp32 사본을 함께 들던 예전에는 44GiB, 16–36GB Mac에서 스왑·종료).
-    32GB 이상 Mac에서 돌린다(약 15초).
-  - 두 타깃은 `uv run` 대신 `backend/.venv/bin/python`을 직접 부른다(extra·C++ 모듈이 기본
+    mlx 업그레이드·MLX 포팅 수정·스냅샷 갱신 전후에 돌린다.
+  - 세 타깃은 `uv run` 대신 `backend/.venv/bin/python`을 직접 부른다(extra·C++ 모듈이 기본
     동기화 밖이라).
 - `services/{ovisocr2,paddleocr_vl}/tests/`: sidecar 파서·어댑터·수명주기(로드 재시도·엔진 사망
   재시작) (stdlib만 — 모델·CUDA 불필요) + HTTP 계층(`test_api.py` — CI는 서비스
@@ -1854,6 +1860,7 @@ def banned_ngram_tokens_ref(sequence: list[int], ngram_size: int, window: int) -
 |---|---|
 | `backend` | `uv sync --locked --extra cpu` → Noto CJK 설치 → `pytest --cov`(term+xml), coverage.xml 아티팩트 업로드. **네이티브 미설치 = 순수 파이썬 폴백 경로** |
 | `backend-native` | 선택 모듈을 `uv pip install ../native`로 설치하고 `HAVE_NATIVE=True`를 확인한 뒤 `.venv/bin/python -m pytest`로 전체 스위트를 다시 실행한다. |
+| `backend-mlx-cpu` | pyproject `mlx` extra와 같은 버전의 Linux CPU 휠(`mlx[cpu]`)을 넣고 import·연산을 단언한 뒤 `OCR_MLX_CPU_TESTS=1`로 MLX 연산 테스트(§11 `make test-mlx`와 같은 파일)를 돌린다. 다른 잡에는 mlx가 없어 이 테스트들이 건너뛰어진다. Metal에서만 나는 결함은 Mac에서 `make test-mlx`로 보고, 속도는 `scripts/benchmark_mlx.py`로 잰다 |
 | `lint` | `ruff check . ../services` — sidecar는 backend uv.lock에 고정된 ruff를 재사용 |
 | `dependency-audit` | backend `uv.lock`(배포 이미지와 같은 cpu extra)을 `uv export`로 풀어 `pip-audit==2.10.1 --strict`로 검사(torch `+cpu` 같은 로컬 버전 표기는 떼고 감사 — 안 떼면 조용히 빠진다). 수용 권고 9건(torch 2·transformers 7)은 이유 주석과 함께 `--ignore-vuln`, **2027-04-01**이 지나면 잡이 실패한다. 두 sidecar의 `requirements.lock`도 감사하고 `paddlepaddle==3.3.1`은 OSV로 본다. `make audit`(`scripts/dependency_audit.sh`)이 같은 검사를 로컬에서 돌린다(수용 목록·기한·pip-audit 버전이 같은지 계약 테스트가 본다) |
 | `frontend` | `node --test` 단위 테스트 |
@@ -1883,11 +1890,11 @@ def banned_ngram_tokens_ref(sequence: list[int], ngram_size: int, window: int) -
   경고뿐이지만, httpx 지원을 뺀 starlette로 올리는 갱신(Dependabot의 backend uv 묶음 포함)은
   TestClient를 쓰는 백엔드·sidecar 테스트를 한꺼번에 깨뜨린다. 그 갱신 때 backend dev 그룹과
   sidecar 테스트 설치에 `httpx2`를 더하고 lock을 함께 다시 만든다(새 패키지라 공급망 검토 대상).
-- **`backend-native`·`verify-e2e`에서는 `uv run`을 쓰지 않는다**: `uv run`은 환경을
-  `uv.lock`에 맞춰 재동기화한다. `uocr-native`는 lock 밖 패키지라 정리 대상이 될지가
-  uv 버전·설정에 달려 있어, 의존하지 않고 `uv sync` 뒤 `.venv/bin/python`을 직접
+- **`backend-native`·`backend-mlx-cpu`·`verify-e2e`에서는 `uv run`을 쓰지 않는다**: `uv run`은 환경을
+  `uv.lock`에 맞춰 재동기화한다. `uocr-native`와 Linux의 `mlx`는 lock 밖 패키지라 정리
+  대상이 될지가 uv 버전·설정에 달려 있어, 의존하지 않고 `uv sync` 뒤 `.venv/bin/python`을 직접
   부른다(하네스가 `_python()`으로 고르는 인터프리터와 같다). 진짜 가드는
-  pytest 앞의 `HAVE_NATIVE` 단언 스텝이다 — 설치가 되돌려지면 거기서 붉어진다.
+  pytest 앞의 `HAVE_NATIVE`·mlx 연산 단언 스텝이다 — 설치가 되돌려지면 거기서 붉어진다.
 
 ## 12. 로드맵
 

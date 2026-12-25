@@ -1449,8 +1449,10 @@ def _estimate_grid(
         dense = np.flatnonzero(counts >= max(1, counts.max() * _BASELINE_DENSITY))
         return y0 + int(dense[-1]) + 1 if len(dense) else y1
 
+    # 줄 띠는 입력란의 네모까지 품는다 — 크기는 글자의 윗변에서 잰다.
     ascents = [
-        (baseline_px(y0, y1, 0, width) - y0) / zoom for y0, y1 in bands
+        (baseline_px(y0, y1, 0, width) - y0 - int(inked.argmax())) / zoom
+        for y0, y1 in bands if (inked := ink[y0:y1].any(axis=1)).any()
     ]
     font_pt = median(ascents) / _ASCENT_EM if ascents else None
 

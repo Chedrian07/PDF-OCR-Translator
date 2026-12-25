@@ -688,6 +688,32 @@ def test_faint_hairlines_of_a_straight_table_survive_the_covers(
     assert left == 0, left
 
 
+@pytest.mark.parametrize(
+    ("degrees", "dpi", "rule_pt", "rule_gray"), [(0.02, 200, 0.3, 0.5), (0.02, 200, 0.2, 0.0)],
+)
+def test_covers_do_not_thin_the_hairline_beside_them(tmp_path, degrees, dpi, rule_pt, rule_gray):
+    """덮개가 괘선 바로 옆 행까지 닿으면, 두 행에 걸쳐 보이는 가는 괘선이 단어 폭만큼 옅어졌다."""
+    ys = tuple(200 + 15 * index for index in range(7))
+
+    def scan(**parts):
+        drawn = _draw_tilt_table(rule_pt, rows=DENSE_ROWS, ys=ys, rule_gray=rule_gray, **parts)
+        return _scan_of(drawn, degrees, dpi)
+
+    _job_dir, result = _export_tilted(
+        tmp_path, scan(), degrees, ko=DENSE_KO, rows=DENSE_ROWS,
+        box=(TILT_XS[0], ys[0], TILT_XS[-1], ys[-1]),
+    )
+
+    assert result.table_cells_replaced == 18, result.report()
+    with scan(cells=()) as doc, fitz.open(result.path) as after:
+        drawn, kept = (255.0 - _gray(page) for page in (doc[0], after[0]))
+    for y in ys:
+        rows = slice(round(y * 2) - 2, round(y * 2) + 3)
+        cols = slice(round(TILT_XS[0] * 2) + 8, round(TILT_XS[-1] * 2) - 8)
+        share = kept[rows, cols].sum(axis=0) / drawn[rows, cols].sum(axis=0)
+        assert share.min() > 0.75, (y, share.min())
+
+
 def test_translation_stays_right_of_a_grey_vertical_hairline(tmp_path):
     """흐린 세로 괘선을 모르면 가운데 정렬로 본 번역이 괘선을 가로질러 놓였다."""
     ys = tuple(200 + 16 * index for index in range(7))

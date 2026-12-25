@@ -7,11 +7,12 @@
 업로드 PDF는 적대적 입력이다(SECURITY.md). 나란히 보기 PDF는 새 문서지만 원본의 페이지 리소스와
 링크를 옮겨 오므로, 옮기기 전에 열린 사본에 같은 제거를 한다.
 
-조판과 무관한 것만 지운다 — 내부 이동(GoTo)·URI 링크·목차·주석 자체는 그대로 둔다.
+조판과 무관한 것만 지운다 — 내부 이동(GoTo)·웹 링크·목차·주석 자체는 그대로 둔다.
 
 - 모든 사전의 /AA(추가 동작 — 문서·페이지 열기/닫기, 필드 포커스·키 입력에 자동으로 도는 동작)
 - /A·/OpenAction이 위험한 동작이면(/Next 사슬 포함): JavaScript·Launch·SubmitForm·ImportData·
-  GoToR·GoToE·Rendition·RichMediaExecute, 또는 /JS 키를 단 동작
+  GoToR·GoToE·Rendition·RichMediaExecute, /JS 키를 단 동작, 또는 스크립트·로컬 파일을 여는
+  주소(javascript:·vbscript:·data:·file:)의 URI 동작
 - 카탈로그 /Names의 /JavaScript·/EmbeddedFiles, /AcroForm의 /XFA(폼 스크립트), 첨부 창을
   여는 /PageMode /UseAttachments
 - 첨부 파일 주석(FileAttachment)의 파일(/FS), 연관 파일(/AF — PDF 2.0·PDF/A-3), 파일 명세에
@@ -29,6 +30,8 @@ _UNSAFE_ACTIONS = frozenset({
     "JavaScript", "Launch", "SubmitForm", "ImportData", "GoToR", "GoToE",
     "Rendition", "RichMediaExecute",
 })
+# URI 동작이라도 스크립트를 돌리거나 로컬·공유 파일을 여는 주소 — 웹·메일 등 나머지는 둔다
+_UNSAFE_SCHEMES = ("javascript:", "vbscript:", "data:", "file:")
 # 추가 동작(/AA)의 트리거 — 주석·페이지·필드·문서
 _TRIGGERS = (
     "E", "X", "D", "U", "Fo", "Bl", "PO", "PC", "PV", "PI", "O", "C", "K", "F", "V",
@@ -165,6 +168,14 @@ def _is_associated_files(mu, value) -> bool:
     return any(_has_any(mu, item, ("EF", "F", "UF", "AFRelationship")) for item in items)
 
 
+def _unsafe_address(mu, value) -> bool:
+    """URI 동작의 주소가 위험한 스킴인가 — 브라우저처럼 공백·제어 문자와 대소문자를 무시한다."""
+    if not mu.pdf_is_string(value):
+        return False
+    address = "".join(c for c in mu.pdf_to_text_string(value) if c > " " and c != "\x7f")
+    return address.lower().startswith(_UNSAFE_SCHEMES)
+
+
 def _unsafe(mu, action, depth: int, seen: set[int]) -> bool:
     """동작(사전·배열·간접 참조)이나 그 /Next 사슬에 위험한 동작이 있는가.
 
@@ -188,6 +199,8 @@ def _unsafe(mu, action, depth: int, seen: set[int]) -> bool:
     if mu.pdf_is_name(kind) and mu.pdf_to_name(kind) in _UNSAFE_ACTIONS:
         return True
     if not mu.pdf_is_null(mu.pdf_dict_gets(action, "JS")):
+        return True
+    if _unsafe_address(mu, mu.pdf_dict_gets(action, "URI")):
         return True
     following = mu.pdf_dict_gets(action, "Next")
     return not mu.pdf_is_null(following) and _unsafe(mu, following, depth + 1, seen)

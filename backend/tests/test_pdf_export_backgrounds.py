@@ -894,6 +894,13 @@ def _bands(page, count, colors, box=None, *, overlap=0.0, across=False, kind="st
             page.draw_rect(rect, fill=fill, color=None)
 
 
+def _add_stream(doc, source, ops) -> int:
+    xref = doc.get_new_xref()
+    doc.update_object(xref, source)
+    doc.update_stream(xref, "\n".join(ops).encode())
+    return xref
+
+
 def _banded_slide(paint, color):
     doc = fitz.open()
     page = doc.new_page(width=960, height=540)
@@ -1070,11 +1077,15 @@ def test_separate_bands_keep_their_own_text(tmp_path, count, colors, gap, border
     _assert_inside((0, top + gap, 595, top + height), _korean_spans(exported[0]))
 
 
-@pytest.mark.parametrize("count", [20, 60])
-def test_gradient_card_holds_its_text_and_keeps_others_out(tmp_path, count):
+@pytest.mark.parametrize("count, before", [
+    (20, []), (60, []), (20, ["q 70 500 20 20 re W n 70 500 20 20 re f Q"]),   # 이미 끝난 클립
+])
+def test_gradient_card_holds_its_text_and_keeps_others_out(tmp_path, count, before):
     box = fitz.Rect(55, 100, 540, 155)
     doc = fitz.open()
     page = doc.new_page()
+    if before:
+        doc.xref_set_key(page.xref, "Contents", f"[{_add_stream(doc, '<<>>', before)} 0 R]")
     page.insert_textbox((60, 50, 535, 90), EN, fontsize=11)
     _bands(page, count, LIGHT, box)
     page.insert_textbox((60, 110, 535, 150), EN, fontsize=11)
@@ -1116,29 +1127,28 @@ def test_first_band_belongs_to_the_gradient_on_a_page_fill(tmp_path, card):
 def _clipped_bands(page, count, colors, box, outline, *, inner="", group=False):
     """`box`를 채운 띠를 `outline`(PDF 좌표의 path) 안에서만 보이게 그린다.
 
-    `inner`는 띠보다 먼저 그릴 연산자, `group`이면 띠를 투명 그룹(Form XObject)에 담는다.
+    `inner`는 띠보다 먼저 그릴 연산자, `group`이면 띠를 투명 그룹(Form XObject)에 담는다. 색이 하나면
+    모든 띠가 한 path다.
     """
     doc, box = page.parent, fitz.Rect(box)
-    ops = [inner]
+    step = box.height / count
+    fills, rects = [], []
     for index in range(count):
-        step = box.height / count
-        fill = " ".join(f"{value:.4f}" for value in _step_fill(*colors, index, count))
+        fills.append(" ".join(f"{value:.4f}" for value in _step_fill(*colors, index, count)))
         bottom = page.rect.height - box.y0 - (index + 1) * step
-        ops.append(f"{fill} rg {box.x0} {bottom:.3f} {box.width} {step:.3f} re f")
-    def stream(source, ops) -> int:
-        xref = doc.get_new_xref()
-        doc.update_object(xref, source)
-        doc.update_stream(xref, "\n".join(ops).encode())
-        return xref
-
+        rects.append(f"{box.x0} {bottom:.3f} {box.width} {step:.3f} re")
+    if colors[0] == colors[1]:
+        ops = [inner, f"{fills[0]} rg", *rects, "f"]
+    else:
+        ops = [inner, *(f"{fill} rg {rect} f" for fill, rect in zip(fills, rects))]
     if group:
-        form = stream(
-            "<</Type/XObject/Subtype/Form/Group<</S/Transparency>>"
+        form = _add_stream(
+            doc, "<</Type/XObject/Subtype/Form/Group<</S/Transparency>>"
             f"/BBox[0 0 {page.rect.width} {page.rect.height}]>>", ops,
         )
         doc.xref_set_key(page.xref, "Resources", f"<</XObject<</Bands {form} 0 R>>>>")
         ops = ["/Bands Do"]
-    contents = stream("<<>>", [f"q {outline} W n", *ops, "Q"])
+    contents = _add_stream(doc, "<<>>", [f"q {outline} W n", *ops, "Q"])
     doc.xref_set_key(page.xref, "Contents", f"[{contents} 0 R]")
 
 
@@ -1189,6 +1199,27 @@ def test_text_stays_in_the_visible_part_of_a_clipped_gradient(
     assert min(span["size"] for span in spans) > 8          # 띠를 비켜 가면 7.2pt다
 
 
+def test_cards_cut_out_of_touching_fills_keep_their_own_text(tmp_path):
+    """칠한 좌표는 맞닿아도 저마다의 클립 사이로 종이가 보인다."""
+    doc = fitz.open()
+    page = doc.new_page()
+    height = page.rect.height / 12
+    ops = ["0.8 0.9 1 rg"]
+    for index in range(12):
+        top, bottom = index * height, (index + 1) * height
+        card = (0, top + (1.5 if index else 0), 595, bottom)
+        ops.append(f"q {_box_path(page, card)} W n {_box_path(page, (0, top, 595, bottom))} f Q")
+    doc.xref_set_key(page.xref, "Contents", f"[{_add_stream(doc, '<<>>', ops)} 0 R]")
+    top = 2 * height
+    page.insert_textbox((60, top + 10, 535, top + 50), EN, fontsize=11)
+    result, exported = _build(tmp_path, doc, [
+        ("text", (60, top + 10, 535, top + 40), EN, " ".join([KO] * 4)),
+    ])
+
+    assert (result.replaced, result.kept) == (1, 0)
+    _assert_inside((0, top + 1.5, 595, top + height), _korean_spans(exported[0]))
+
+
 def test_label_does_not_leave_a_button_clipped_out_of_a_page_wide_gradient(tmp_path):
     button = (60, 100, 200, 122)
     doc = fitz.open()
@@ -1203,6 +1234,39 @@ def test_label_does_not_leave_a_button_clipped_out_of_a_page_wide_gradient(tmp_p
     if spans:                                               # 자리가 없으면 원문을 남긴다
         _assert_inside(button, spans)
         assert {span["color"] for span in spans} == {WHITE}
+
+
+@pytest.mark.parametrize("button, box, colors, below, korean", [
+    # 40단 가운데 여섯만 보인다. 잘려 나가 보이지 않는 띠는 아래 문단에도 장애물이 아니다.
+    ((60, 100, 260, 126), (60, 13, 260, 213), DARK, 150, "연구의 주요 결과"),
+    ((60, 100, 260, 126), (60, 13, 260, 213), (NAVY, NAVY), 230, "연구의 주요 결과"),
+    # 잘려 나간 띠가 단추 바로 옆에 있다.
+    ((60, 100, 210, 126), (59, 99, 211, 127), DARK, 150, "이 연구의 주요 결과의 요약"),
+])
+def test_button_clipped_out_of_a_gradient_acts_as_a_plain_one(
+    tmp_path, button, box, colors, below, korean,
+):
+    placed = []
+    for name in ("bands", "fill"):
+        doc = fitz.open()
+        page = doc.new_page()
+        if name == "bands":
+            _clipped_bands(page, 40, colors, box, _box_path(page, button))
+        else:
+            page.draw_rect(button, fill=NAVY, color=None)
+        page.insert_text((70, 118), "Key results of this study", fontsize=12, color=(1, 1, 1))
+        page.insert_textbox((60, below, 535, below + 40), EN, fontsize=11)
+        (tmp_path / name).mkdir()
+        result, exported = _build(tmp_path / name, doc, [
+            ("title", (70, 107, 208, 121), "Key results of this study", korean),
+            ("text", (60, below, 535, below + 30), EN, KO),
+        ])
+        assert (result.replaced, result.kept) == (2, 0)
+        placed.append(_placed(exported))
+        _assert_inside(button, [
+            span for span in _korean_spans(exported[0]) if span["origin"][1] < 150
+        ])
+    assert placed[0] == placed[1]
 
 
 def test_gradient_clipped_to_an_ellipse_does_not_offer_its_corners(tmp_path):

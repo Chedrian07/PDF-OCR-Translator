@@ -897,14 +897,24 @@ def test_cover_of_a_cell_has_the_paper_colour_not_that_of_its_rules(tmp_path, pi
     assert len(fills) >= 18 and min(min(fill) for fill in fills) >= 0.97, sorted(fills)[:3]
 
 
-def test_cover_of_a_cell_on_noisy_paper_has_the_colour_of_that_paper(tmp_path):
-    """잡음 낀 종이는 색이 흩어져, 회색 괘선 한 줄의 고른 색이 종이의 어느 색보다 흔했다."""
-    ys = tuple(200.5 + 13 * index for index in range(7))
+@pytest.mark.parametrize(
+    ("degrees", "top", "pitch", "fontsize", "rule_pt", "rule_gray"),
+    [
+        (0.04, 200.5, 13, 9, 0.4, 0.5),
+        (0.4, 200, 11.5, 8, 0.6, 0.0),
+    ],
+)
+def test_cover_of_a_cell_on_noisy_paper_has_the_colour_of_that_paper(
+    tmp_path, degrees, top, pitch, fontsize, rule_pt, rule_gray,
+):
+    """잡음 낀 종이는 색이 흩어져, 회색 괘선 한 줄의 고른 색이나 빽빽한 글자의 회색이 종이의 어느
+    색보다 흔했다."""
+    ys = tuple(top + pitch * index for index in range(7))
     drawn = _draw_tilt_table(
-        0.4, rows=DENSE_ROWS, ys=ys, rule_gray=0.5, grid=True, fontsize=9,
+        rule_pt, rows=DENSE_ROWS, ys=ys, rule_gray=rule_gray, grid=True, fontsize=fontsize,
     )
     job_dir, result = _export_tilted(
-        tmp_path, _scan_of(drawn, 0.04, 300, noisy=True), 0.04, ko=DENSE_KO, rows=DENSE_ROWS,
+        tmp_path, _scan_of(drawn, degrees, 300, noisy=True), degrees, ko=DENSE_KO, rows=DENSE_ROWS,
         box=(TILT_XS[0], ys[0], TILT_XS[-1], ys[-1]),
     )
 

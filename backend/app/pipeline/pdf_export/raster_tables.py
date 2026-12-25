@@ -40,6 +40,11 @@ from .text import _plain_text
 
 # 분석 렌더 배율. 144dpi면 8pt 글자도 획이 2px 이상이라 빈 띠와 잉크가 갈린다.
 _ZOOM = 2.0
+# 스캔의 픽셀을 두 배 이상 키우는 렌더는 MuPDF가 보간 없이 네모로 늘린다. 돌린 렌더에서는 괘선의
+# 계단이 2px가 되어 괘선 밖에 글자처럼 남으므로, 배율을 그 바로 아래로 낮춘다. 픽셀 하나를 1pt로
+# 적은 쪽이 그렇다. 스캔이 그보다 거칠면 낮춘 렌더에서 가는 괘선이 사라지므로 그대로 둔다.
+_MAX_ENLARGE = 1.99
+_MIN_TILTED_ZOOM = 1.8
 # OCR bbox는 0–999 정수 좌표라 가장자리 글리프를 1pt쯤 자르기도 한다 — 그만큼 더 본다.
 _CLIP_PAD_PT = 1.5
 # 이보다 적은 어두운 픽셀만 있는 줄·열은 비어 있다고 본다(스캔 티끌).
@@ -123,6 +128,9 @@ _TILT_MIN_STEP_PT = 0.15
 _TILT_STEP_FONT_PT = 14.0
 # 이웃한 덮개 조각이 겹치는 폭 — 딱 맞대면 안티앨리어싱된 이음매로 원문이 비친다.
 _TILT_LAP_PT = 0.5
+# 덮개 조각이 표 하나에서 이보다 많으면 지우는 데 몇 분이 걸린다(3만 개에 40초쯤) — 표를 보존한다.
+# 글자가 괘선에 붙은 3도 기운 A4 표가 한 쪽을 다 채워도 넘지 않는다.
+_MAX_TABLE_STRIPS = 30_000
 # 괘선 상자에서 가장 짙은 행의 이 비율에 못 미치는 행은 선이 아니라 상자의 여백이다.
 _RULE_CORE = 0.3
 # 바른 괘선 바로 옆 행에서 이 비율(괘선의 짙기, 글자는 바탕의 밝기)을 넘어야 비치는 것으로 본다.
@@ -328,10 +336,11 @@ class _Tilt:
     origin_x: int
     origin_y: int
     to_page: object                     # page.derotation_matrix
+    zoom: float = _ZOOM                 # 바로 세운 px / 표시 공간 pt
 
     def shown(self, x: float, y: float) -> tuple[float, float]:
         """바로 세운 px → 표시 공간 pt."""
-        u, v = (self.origin_x + x) / _ZOOM, (self.origin_y + y) / _ZOOM
+        u, v = (self.origin_x + x) / self.zoom, (self.origin_y + y) / self.zoom
         return u * self.cos - v * self.sin, u * self.sin + v * self.cos
 
     def line_y(self, v: float, x: float) -> float:
@@ -346,8 +355,8 @@ class _Tilt:
     def _upright(self, x: float, y: float) -> tuple[float, float]:
         """표시 공간 pt → 바로 세운 px(`shown`의 역)."""
         return (
-            (x * self.cos + y * self.sin) * _ZOOM - self.origin_x,
-            (y * self.cos - x * self.sin) * _ZOOM - self.origin_y,
+            (x * self.cos + y * self.sin) * self.zoom - self.origin_x,
+            (y * self.cos - x * self.sin) * self.zoom - self.origin_y,
         )
 
     def leaning_box(self, rect) -> tuple[float, float, float, float]:
@@ -362,8 +371,8 @@ class _Tilt:
     def unwrap(self, shown) -> tuple[float, float, float, float]:
         """기운 상자를 감싼 표시 공간의 `shown`에서 그 상자 자신(바로 세운 px)을 되찾는다."""
         double = self.cos * self.cos - self.sin * self.sin
-        half_w = (shown.width * self.cos - shown.height * abs(self.sin)) / double * _ZOOM / 2
-        half_h = (shown.height * self.cos - shown.width * abs(self.sin)) / double * _ZOOM / 2
+        half_w = (shown.width * self.cos - shown.height * abs(self.sin)) / double * self.zoom / 2
+        half_h = (shown.height * self.cos - shown.width * abs(self.sin)) / double * self.zoom / 2
         x, y = self._upright((shown.x0 + shown.x1) / 2, (shown.y0 + shown.y1) / 2)
         return x - half_w, y - half_h, x + half_w, y + half_h
 
@@ -384,7 +393,7 @@ class _Tilt:
     def inner_rect(self, box, align: int, width: float):
         """기운 상자 안에 완전히 드는, 정렬 쪽에 붙은 폭 `width`pt의 똑바른 사각형."""
         x0, y0, x1, y1 = box
-        span = min(x1 - x0, max(1.0, width * _ZOOM / self.cos))
+        span = min(x1 - x0, max(1.0, width * self.zoom / self.cos))
         if align == 1:
             x0, x1 = (x0 + x1 - span) / 2, (x0 + x1 + span) / 2
         elif align == 2:
@@ -412,9 +421,16 @@ class _Tilt:
                 out.append(self._page_rect(min(xs), min(ys), max(xs), max(ys)))
         return tuple(out)
 
+    def strip_count(self, box, step: float) -> int:
+        """`strips`가 낼 사각형의 수."""
+        return self._slice_count(box[0], box[2], step) * self._slice_count(box[1], box[3], step)
+
+    def _slice_count(self, low: float, high: float, step: float) -> int:
+        return max(1, math.ceil((high - low) * abs(self.sin) / step))
+
     def _slices(self, low: float, high: float, step: float) -> list[tuple[float, float]]:
         """[low, high)를 기울기로 `step`px 안팎만 어긋나는, 조금씩 겹친 구간으로 나눈다."""
-        count = max(1, math.ceil((high - low) * abs(self.sin) / step))
+        count = self._slice_count(low, high, step)
         size, lap = (high - low) / count, _TILT_LAP_PT * _ZOOM / 2
         return [
             (
@@ -897,6 +913,20 @@ def _with_faint_rules(pixels: _TablePixels) -> _TablePixels:
     )
 
 
+def _tilted_zoom(page, shown) -> float:
+    """표 자리(표시 공간)를 돌려 렌더할 배율."""
+    finest = 0.0
+    for info in page.get_image_info():
+        a, b, c, d = info["transform"][:4]
+        area = abs(a * d - b * c)
+        rect = quiet_fitz().Rect(info["bbox"]) * page.rotation_matrix
+        rect.normalize()
+        if area and rect.intersects(shown):
+            finest = max(finest, math.sqrt(info["width"] * info["height"] / area))
+    zoom = finest * _MAX_ENLARGE
+    return zoom if _MIN_TILTED_ZOOM <= zoom < _ZOOM else _ZOOM
+
+
 def _table_pixels(page, shown, slope: float = 0.0) -> _TablePixels | None:
     """표 영역을 렌더해 잉크와 괘선을 가른다. `slope`가 있으면 그만큼 바로 세워 렌더한다."""
     import numpy as np
@@ -909,9 +939,10 @@ def _table_pixels(page, shown, slope: float = 0.0) -> _TablePixels | None:
         return None
     cos = 1.0 / math.hypot(1.0, slope)
     sin = slope * cos
+    zoom = _tilted_zoom(page, shown) if slope else _ZOOM
     pixmap = page.get_pixmap(
         matrix=(
-            fitz.Matrix(_ZOOM * cos, -_ZOOM * sin, _ZOOM * sin, _ZOOM * cos, 0, 0)
+            fitz.Matrix(zoom * cos, -zoom * sin, zoom * sin, zoom * cos, 0, 0)
             if slope else fitz.Matrix(_ZOOM, _ZOOM)
         ),
         clip=clip, colorspace=fitz.csGRAY, alpha=False,
@@ -927,7 +958,7 @@ def _table_pixels(page, shown, slope: float = 0.0) -> _TablePixels | None:
     inside = None
     if slope:
         # 돌린 렌더의 네 귀퉁이에는 표 상자 밖(위 캡션·아래 본문)이 들어온다 — 뺀다.
-        tilt = _Tilt(cos, sin, origin_x, origin_y, page.derotation_matrix)
+        tilt = _Tilt(cos, sin, origin_x, origin_y, page.derotation_matrix, zoom)
         inside = np.empty((height, width), dtype=bool)
         for top in range(0, height, _CHUNK_ROWS):
             rows = np.arange(top, min(height, top + _CHUNK_ROWS))
@@ -1015,6 +1046,7 @@ def _estimate_grid(page, table_rect, cells, rows: int, cols: int) -> RasterTable
     dark, hrule, vrule = pixels.dark, pixels.hrule, pixels.vrule
     table_x0, table_y0, table_x1, table_y1 = pixels.table
     origin_x, origin_y = pixels.origin_x, pixels.origin_y
+    zoom = _ZOOM if tilt is None else tilt.zoom
     height, width = dark.shape
 
     def to_rect(x0: float, y0: float, x1: float, y1: float):
@@ -1186,7 +1218,7 @@ def _estimate_grid(page, table_rect, cells, rows: int, cols: int) -> RasterTable
         return y0 + int(dense[-1]) + 1 if len(dense) else y1
 
     ascents = [
-        (baseline_px(y0, y1, 0, width) - y0) / _ZOOM for y0, y1 in bands
+        (baseline_px(y0, y1, 0, width) - y0) / zoom for y0, y1 in bands
     ]
     font_pt = median(ascents) / _ASCENT_EM if ascents else None
 
@@ -1199,8 +1231,9 @@ def _estimate_grid(page, table_rect, cells, rows: int, cols: int) -> RasterTable
     cover_rects = []
     tilted_cells = []
     cut_cells = set()
-    enlarged = max(1.0, (font_pt or 0.0) / _TILT_STEP_FONT_PT)
-    tick = max(_MAX_TICK_PX, _MAX_TICK_EM * (font_pt or 0.0) * _ZOOM)
+    strip_count = 0
+    enlarged = max(1.0, (font_pt or 0.0) * zoom / (_TILT_STEP_FONT_PT * _ZOOM))
+    tick = max(_MAX_TICK_PX, _MAX_TICK_EM * (font_pt or 0.0) * zoom)
     for cell, box, align in zip(cells, boxes, aligns):
         x0, x1 = col_bounds[cell.col], col_bounds[cell.col + cell.colspan]
         y0, y1 = row_bounds[cell.row], row_bounds[cell.row + cell.rowspan]
@@ -1258,7 +1291,7 @@ def _estimate_grid(page, table_rect, cells, rows: int, cols: int) -> RasterTable
             source_width = box[2] - box[0] if box else 0
             widest = (hi_y - lo_y) / 2 / abs(tilt.sin)
             tilted_cells.append(inner)
-            cell_rects.append(tilt.inner_rect(inner, align, min(source_width, widest) / _ZOOM))
+            cell_rects.append(tilt.inner_rect(inner, align, min(source_width, widest) / zoom))
         if box is None:
             ink_rects.append(None)
             cover_rects.append(())
@@ -1271,7 +1304,7 @@ def _estimate_grid(page, table_rect, cells, rows: int, cols: int) -> RasterTable
         step = 0.0
         if tilt is not None:
             step = min([_TILT_STEP_PT * _ZOOM * enlarged] + [
-                max(gap, _TILT_MIN_STEP_PT * _ZOOM)
+                max(gap, _TILT_MIN_STEP_PT * _ZOOM * enlarged)
                 for rx0, ry0, rx1, ry1 in hrules
                 if rx1 > cover[0] and rx0 < cover[2]
                 for gap in (box[1] - ry1, ry0 - box[3])
@@ -1326,12 +1359,15 @@ def _estimate_grid(page, table_rect, cells, rows: int, cols: int) -> RasterTable
         if tilt is None:
             ink_rects.append(to_rect(*cover))
         else:
+            if strip_count + tilt.strip_count(cover, step) > _MAX_TABLE_STRIPS:
+                return None
             strips = tilt.strips(cover, step)
             bounds = +strips[0]
             for strip in strips[1:]:
                 bounds.include_rect(strip)
             ink_rects.append(bounds)
             cover_rects.append(strips)
+            strip_count += len(strips)
 
     baselines = []
     for box in boxes:
@@ -1342,7 +1378,7 @@ def _estimate_grid(page, table_rect, cells, rows: int, cols: int) -> RasterTable
         if band is None:
             baselines.append(None)
             continue
-        baselines.append((origin_y + baseline_px(band[0], band[1], box[0], box[2])) / _ZOOM)
+        baselines.append((origin_y + baseline_px(band[0], band[1], box[0], box[2])) / zoom)
     glyphs = _CellGlyphs(
         ink,
         tuple(

@@ -26,6 +26,7 @@ from . import (
     text,
     fonts,
     geometry,
+    layers,
     spans,
     tables,
     raster_tables,
@@ -292,7 +293,7 @@ __all__ = [
 ]
 
 _SUBMODULES = (
-    active_content, constants, report, models, text, fonts, geometry, spans, tables,
+    active_content, constants, report, models, text, fonts, geometry, layers, spans, tables,
     raster_tables, fitting, subset, build,
 )
 

@@ -145,7 +145,7 @@ M1·M7은 mlx-vlm 업스트림에 알릴 만한 버그다. bf16 MLX 출력은 to
 │   │   │       ├── fitting.py  # 조판 dry-run(행간→축소 사다리) · 확장 공간 탐색
 │   │   │       ├── spans.py · text.py · tables.py · raster_tables.py · geometry.py · fonts.py  # raster_tables = 스캔 표 픽셀 격자
 │   │   │       ├── subset.py   # 임베드 CJK 폰트 서브셋(쓰는 글리프만, has_glyph 동치 검증)
-│   │   │       ├── active_content.py  # 단일판 능동 콘텐츠 제거(JavaScript·/AA·첨부·위험 동작)
+│   │   │       ├── active_content.py  # 능동 콘텐츠 제거(JavaScript·/AA·첨부·위험 동작) — 단일판·대조판 공용
 │   │   │       └── models.py · constants.py · report.py  # report.py = PDF_EXPORT_FORMAT_VERSION
 │   │   ├── translate/          # 번역 코어 (OCR 엔진·torch 무관) — §13
 │   │   │   ├── engine.py       # run_translation (2단 패스·래더·캐시·state.json)
@@ -1144,14 +1144,25 @@ layout/page_0001.jpg ...    # 레이아웃 박스 오버레이
 - `view=dual`은 UI의 기본 내보내기다. 같은 번호의 원본 페이지를 왼쪽, 위 단일
   번역 PDF 페이지를 오른쪽에 원래 크기로 붙이고 중앙에 1pt 선을 그린다. 따라서
   A4 세로 원본은 A3 가로 대조 페이지가 되며, 래스터화하지 않아 벡터·그림·텍스트
-  선택성을 유지한다.
+  선택성을 유지한다. 두 면은 각 문서를 화면에서 본 그대로다 — 주석과 양식 값은 메모리의 사본에서 쪽
+  내용으로 굳힌 뒤 놓고(업로드 파일은 고치지 않는다), 숨김·인쇄 전용·꺼진 레이어의 주석은 뺀다.
+  링크는 http·https·mailto·tel·`www.` 주소와 문서 안 이동(이름 붙은 목적지 포함)만 같은 면의 새
+  링크로 옮기고, 책갈피도 옮긴다(가는 곳은 왼쪽 면). 링크·책갈피는 중복 객체를 합치는 저장
+  **뒤에** 단다 — 그 저장이 객체를 짝지어 비교해 링크 수의 제곱으로 느려지기 때문이다(300쪽·면마다
+  링크 9,900개: 29.8 → 2.7초). 25쪽 논문의 대조판 단계는 0.07 → 0.24초, 1.31 → 1.37MB, 링크 0 → 334개.
+  알려진 한계: 기본으로 꺼진 레이어의 쪽 내용은 대조판에서 보이고, 회전된 쪽의 메모 아이콘은 쪽과 함께
+  돌아간다.
 - **능동 콘텐츠 제거**(`pdf_export/active_content.py`): 단일판은 업로드 원본을 열어 고친 뒤
   저장하므로, 저장 전에 원본의 `/OpenAction`·모든 `/AA`(추가 동작)·`/Names`의 JavaScript·
   EmbeddedFiles·`/AcroForm`의 XFA·첨부 파일 주석의 파일과, JavaScript·Launch·SubmitForm·
-  ImportData·GoToR·GoToE·Rendition·RichMediaExecute 동작(`/Next` 사슬 포함)을 단 링크·목차
-  동작을 지운다 — 예전에는 그대로 실려 번역 PDF를 연 다른 사용자에게 원본 작성자의 스크립트·
+  ImportData·GoToR·GoToE·Rendition·RichMediaExecute 동작(`/Next` 사슬 포함)과
+  `javascript:`·`vbscript:`·`data:`·`file:` 주소의 URI 동작을 단 링크·목차 동작을 지운다 — 예전에는 그대로 실려 번역 PDF를 연 다른 사용자에게 원본 작성자의 스크립트·
   폼 전송 비컨·실행 유도가 동작했다. 내부 이동·URI 링크·목차·목적지
-  `/OpenAction`은 그대로다. 대조판은 새 문서라 처음부터 없다(포맷 버전 17).
+  `/OpenAction`은 그대로다(포맷 버전 17). 연관 파일(`/AF`)과 파일 명세의 내용물(`/EF`·`/RF`)도
+  지운다. 모든 사전을 이름으로 훑으므로 리소스 이름(`/Font`의 `/AA` 등)과 겹치지 않게 값의 모양까지
+  본다 — `/AA`는 트리거 값에 동작이 있을 때 지우며, 뷰어(pdf.js)가 돌리는 배열과 `/Next`만 있는
+  사전도 동작으로 친다. 대조판은 원본의 쪽 리소스와 링크를 옮겨 오므로, 옮기기 전에 메모리의 사본에 같은
+  제거를 한다.
 - **링크 되살리기**(`build._restore_redacted_links`): MuPDF 리댁션은 지우는 영역과 겹친 링크
   annotation을 페이지 `/Annots`에서 뺀다(객체는 남는다) — 예전에는 번역한 블록 위의 인용·절·URL
   링크가 그래서 사라졌다(25쪽 논문: 원본 167개 중 17개만 남음). 리댁션 전에 링크와 그 아래 원문
@@ -2831,6 +2842,11 @@ spawn 방식 상주 워커 프로세스가 이름 붙은 작업(`'모듈:함수'
   `RLIMIT_AS`를 강제하지 않아 건너뛴다). x86_64 이미지를 에뮬레이션(Rosetta)으로 돌리면
   `RLIMIT_AS`가 에뮬레이터의 가상 메모리 예약(~1.5–1.8GB)까지 세어 워커가 기동 직후 죽으므로 이
   상한을 쓰지 않는다(Apple Silicon은 arm64 이미지).
+- **내보내기의 메모리 부족**: SIGKILL(커널 OOM-kill), `MemoryError`, MuPDF·zlib의 할당 실패, 그리고
+  상한을 건 워커의 exit 1(OpenBLAS)·SIGABRT(`std::bad_alloc`)는 409로 메모리 부족을 안내하고
+  `PDF_WORKER_MEM_LIMIT_MB`를 알려 준다. 그 밖의 비정상 종료는 손상·미지원 PDF 문구다. 번역 PDF
+  빌드는 쪽마다 MuPDF 저장소를 비운다 — 쪽마다 리소스를 따로 가진 200쪽 합본에서 201 → 171초, 최대
+  메모리 409 → 279MB, 출력 동일(한 번씩 측정).
 - **원인 가르기**: 업로드 검증 중 워커가 죽으면 같은 풀에서 빈 작업(`_selftest_task` — PyMuPDF
   임포트·빈 문서)을 한 번 돌려 본다. 그것까지 죽으면 입력이 아니라 환경 문제라
   `PdfWorkerUnavailable` → **500**(서버 설정 문제 안내, 오류 로그)이고, 통과하면 예전처럼 그 PDF를

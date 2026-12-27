@@ -1766,8 +1766,19 @@ def _estimate_grid(
             aligns.append(1)
         elif after <= slack < before:
             aligns.append(2)
+        elif before <= slack and after <= slack and cell.colspan == 1:
+            aligns.append(None)
         else:
             aligns.append(0)
+    # 열의 폭을 정한 가장 긴 글은 어느 쪽에 맞춰도 그 자리다 — 같은 열의 다른 칸을 따라야 그쪽 여백을 쓴다.
+    column_aligns: dict[int, set[int]] = {}
+    for cell, box, align in zip(cells, spots, aligns):
+        if box is not None and align is not None and cell.colspan == 1:
+            column_aligns.setdefault(cell.col, set()).add(align)
+    for index, cell in enumerate(cells):
+        if aligns[index] is None:
+            others = column_aligns.get(cell.col, ())
+            aligns[index] = min(others) if len(others) == 1 else 0
     spots = [boxes[index] if index in beside_marks else spot for index, spot in enumerate(spots)]
 
     # 9) 조판 사각형과 덮개. 괘선은 셀 안쪽으로 들어온 것만 잘라 낸다.

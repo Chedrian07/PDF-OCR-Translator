@@ -2098,16 +2098,17 @@ def _plan_in_rules(
 
 def _plan_table_cells(
     ctx: _PageContext, block_index: int, old_cells, new_cells, changed: list[int], cell_rects,
-    raster_grid=None, *, in_rules: bool = False, aligns=(),
+    raster_grid=None, *, in_rules: bool = False, aligns=(), no_room: frozenset = frozenset(),
 ) -> _TablePlan:
     """바뀐 셀마다 `cell_rects`의 제 사각형에 번역을 앉힌다.
 
     `in_rules`는 괘선에 맞춘 격자다 — 번역을 원문이 놓였던 자리에 맞춘다. 원문 자리에 이미
-    맞춘 사각형이면 `aligns`에 그 정렬이 있다.
+    맞춘 사각형이면 `aligns`에 그 정렬이 있다. `no_room`은 입력란 앞에 번역이 들어가지 않는 스캔
+    셀이다 — 표 전체가 아니라 그 칸만 원문을 둔다.
     """
     table_rect = ctx.block_rects[block_index]
     tilted = raster_grid is not None and raster_grid.tilt is not None
-    in_field = set()
+    in_field = set(no_room)
     beside_boxes: dict[int, tuple] = {}     # 체크 상자가 있는 셀 — (상자를 뺀 자리, 원문 span들)
     for index in changed if ctx.fields else ():
         cell_rect = cell_rects[index]
@@ -2129,7 +2130,7 @@ def _plan_table_cells(
             in_field.add(index)
         elif boxes and not tilted:
             beside_boxes[index] = _beside_fields(ctx, cell_rect, in_cell, boxes), in_cell
-    changed = [index for index in changed if index not in in_field]
+    wanted, changed = changed, [index for index in changed if index not in in_field]
     table_targets: list[_Replacement] = []
     changed_cell_specs = [
         (index, old_cells[index], new_cells[index], cell_rects[index]) for index in changed
@@ -2228,6 +2229,11 @@ def _plan_table_cells(
             min(source_size, source_size * 0.80),
         )
         if plan is None or plan.fontsize + 0.01 < readable_floor:
+            if raster_grid is not None and _field_in_row_of(ctx, raster_grid.area(ctx.page, cell_index)):
+                return _plan_table_cells(
+                    ctx, block_index, old_cells, new_cells, wanted, cell_rects, raster_grid,
+                    no_room=no_room | {cell_index},
+                )
             return _TablePlan([], frozenset(in_field), old_cell)
         if raster_grid is not None and raster_grid.baselines and not tilted:
             plan = _align_to_baseline(
@@ -2249,6 +2255,16 @@ def _plan_table_cells(
             redact_rects=raster_grid.cover_rects[cell_index] if raster_grid is not None else (),
         ))
     return _TablePlan(table_targets, frozenset(in_field))
+
+
+def _field_in_row_of(ctx: _PageContext, cell) -> bool:
+    """표시 공간의 셀 안이나 바로 오른쪽에 입력란이 있는가 — 스캔 셀의 자리는 인쇄된 입력란 앞에서 끝난다."""
+    fields = [field * ctx.page.rotation_matrix for field in ctx.fields]
+    return any(
+        cell.y0 < (field.y0 + field.y1) / 2 < cell.y1
+        and cell.x0 < field.x1 and field.x0 < cell.x1 + _FIELD_PAST_CELL_PT
+        for field in fields
+    )
 
 
 def _estimated_fs_cqw(ctx: _PageContext, block_type: str, ob: dict) -> float | None:
@@ -3663,6 +3679,8 @@ _TABLE_RULE_GAP_PT = _REDACT_FILL_SPREAD_PT + 0.5
 _TABLE_LEAN = 0.03
 # 스캔에 인쇄된 상자의 테두리가 그 위의 양식 필드보다 바깥에 놓이는 거리.
 _FIELD_BORDER_PT = 1.5
+# 스캔 셀의 자리가 끝나는 곳과 그 옆 입력란의 양식 필드 사이 — 인쇄된 칸은 필드와 이만큼 어긋난다.
+_FIELD_PAST_CELL_PT = 9.0
 
 
 def _rules_past_fields(ctx: _PageContext, backdrop: _Backdrop, region) -> list:

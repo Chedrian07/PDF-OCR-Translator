@@ -1,6 +1,6 @@
 import { ICON } from './constants.js';
 import {
-  HEALTH_POLL_FAST_MS, healthCapabilities, healthPollDelay, healthStatus, providerIssue,
+  HEALTH_POLL_FAST_MS, healthCapabilities, healthPollDelay, healthStatus, providerIssue, translateWarnings,
 } from './core.js';
 import { el, state } from './state.js';
 import { h } from './ui.js';
@@ -68,6 +68,7 @@ export function renderHealth(d) {
   state.providerIssue = providerIssue(d) || '';
   applyTranslateAvailability(); // 잡 뷰가 열려 있는 동안의 health 갱신도 버튼에 반영
   applyModelLoadingNotice();    // 모델 로딩 중(또는 로드 실패)이면 업로드 영역에 안내
+  renderConfigWarnings(translateWarnings({ warnings: d.config_warnings })); // 같은 형식의 문장 목록
 
   // 엔진 capability (신규 계약 — 필드 부재는 undefined = 기존 UI 그대로)
   const hc = healthCapabilities(d);
@@ -201,6 +202,21 @@ export function renderHealthError() {
     key: 'conn', cls: 'badge badge-error', lead: '', text: '서버 연결 실패',
     title: '서버 상태를 확인할 수 없습니다. 자동으로 재시도합니다.',
   }]);
+}
+
+// 서버 설정·엔진 안내 목록 — 없으면(필드 부재 포함) 숨긴다. 펼침 상태는 사용자가 정한다.
+// 목록이 바뀔 때만 쓴다 — 폴링마다 다시 만들면 읽던 위치와 글자 선택이 풀린다(frontend-2).
+// 조회 실패 때는 건드리지 않는다 — 읽는 중에 닫히지 않게 두고, 다음 성공한 조회가 맞춘다.
+function renderConfigWarnings(items) {
+  const box = el.configWarnings;
+  if (!box) return;
+  const shown = [...el.configWarningsList.children].map((li) => li.textContent);
+  if (shown.length === items.length && shown.every((text, i) => text === items[i])) return;
+  box.hidden = items.length === 0;
+  if (!items.length) box.open = false;
+  el.configWarningsSummary.textContent = `서버 안내 ${items.length}건`;
+  el.configWarningsList.textContent = '';
+  for (const text of items) el.configWarningsList.appendChild(h('li', { text }));
 }
 
 // 페이지 단위 스트리밍 엔진이면 라이브 뷰 요약에 안내 칩 표시

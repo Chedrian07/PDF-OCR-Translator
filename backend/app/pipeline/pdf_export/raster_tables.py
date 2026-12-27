@@ -33,7 +33,7 @@ from statistics import median
 from ..pdf import quiet_fitz
 from .constants import _MIN_FONT_PT, _SINGLE_LINE_SCALES
 from .fitting import _plan_single_line
-from .fonts import _metrics_font
+from .fonts import _metrics_font, _text_ink_bounds
 from .geometry import _ink_collides, _subtract_rect
 from .models import _TableCell, _TextFitPlan
 from .text import _plain_text
@@ -591,16 +591,17 @@ def plan_tilted_cell(
         plan = None if rect.is_empty else _plan_single_line(
             page, rect, text, base_pt, fontname, fontfile,
             max_rect=rect, align=align, bold=bold, scales=(scale,), avoid_rects=avoid_rects,
+            in_cell=True,
         )
         if plan is not None:
             return rect, _on_tilted_baseline(
-                page, grid, index, plan, rect, text, font, avoid_rects,
+                page, grid, index, plan, rect, text, font, fontfile, avoid_rects,
             )
     return grid.place(index), None
 
 
 def _on_tilted_baseline(
-    page, grid, index: int, plan, rect, text: str, font, avoid_rects,
+    page, grid, index: int, plan, rect, text: str, font, fontfile, avoid_rects,
 ) -> _TextFitPlan:
     """계획을 줄 가운데에서 원문 baseline에 맞춘다 — 글자 잉크가 `rect` 안에 남고 장애물에
     닿지 않는 만큼만."""
@@ -613,9 +614,9 @@ def _on_tilted_baseline(
     if wanted is None:
         return plan
     origin = fitz.Point(*plan.origin) * to_display
-    glyphs = [font.glyph_bbox(ord(char)) for char in set(text) if not char.isspace()]
-    highest = limit.y0 + max(box.y1 for box in glyphs) * plan.fontsize
-    lowest = limit.y1 + min(box.y0 for box in glyphs) * plan.fontsize
+    ascender, descender = _text_ink_bounds(fontfile, text) or (font.ascender, font.descender)
+    highest = limit.y0 + ascender * plan.fontsize
+    lowest = limit.y1 + descender * plan.fontsize
     if highest > lowest:
         return plan
     shift = min(max(wanted, highest), lowest) - origin.y

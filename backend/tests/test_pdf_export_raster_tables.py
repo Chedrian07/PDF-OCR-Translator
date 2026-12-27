@@ -139,23 +139,27 @@ NEIGHBOURS = (
 def _draw_tilt_table(
     rule_pt: float, *, cells=None, rules=True, neighbours=False, grid=False, rows=TILT_ROWS,
     xs=TILT_XS, ys=TILT_YS, header_fill=None, rule_gray=0.0, rule_ys=None, fontsize=10, right=(),
-    font="helv", rule_xs=None,
+    font="helv", rule_xs=None, tints=None, pad=6,
 ):
     """`cells`에 든 셀(없으면 전부)과 괘선(`rule_ys`·`rule_xs`가 없으면 모든 행·열 사이)을 벡터로 그린 쪽.
 
     글이 None인 자리까지 왼쪽 셀이 병합되어 있다 — 그 사이에는 세로 괘선이 없다. `right`열은 오른쪽에
-    맞춘다.
+    맞춘다. `tints`는 칠한 셀의 밝기, `pad`는 글자와 셀 옆변 사이다.
     """
     doc = fitz.open()
     page = doc.new_page(width=PAGE_W, height=PAGE_H)
+    for (row, col), level in (tints or {}).items():
+        page.draw_rect(
+            fitz.Rect(xs[col], ys[row], xs[col + 1], ys[row + 1]), color=None, fill=(level,) * 3,
+        )
     if header_fill is not None:
         page.draw_rect(fitz.Rect(xs[0], ys[0], xs[-1], ys[1]), color=None, fill=header_fill)
     for row, values in enumerate(rows):
         for col, text in enumerate(values):
             if text is not None and (cells is None or (row, col) in cells):
-                x = xs[col] + 6
+                x = xs[col] + pad
                 if col in right:
-                    x = xs[col + 1] - 6 - fitz.get_text_length(text, font, fontsize)
+                    x = xs[col + 1] - pad - fitz.get_text_length(text, font, fontsize)
                 page.insert_text(
                     (x, (ys[row] + ys[row + 1]) / 2 + 0.4 * fontsize), text, fontname=font,
                     fontsize=fontsize,
@@ -1079,6 +1083,48 @@ def test_cover_of_small_type_has_the_paper_colour_not_that_of_its_strokes(tmp_pa
     assert len(fills) >= 15 and min(min(fill) for fill in fills) >= 0.97, sorted(fills)[:3]
 
 
+@pytest.mark.parametrize("pad", [1.5, 3])
+@pytest.mark.parametrize(("degrees", "dpi"), [(0.0, 200), (0.0, 300), (0.8, 200), (-1.5, 150), (2.2, 300)])
+@pytest.mark.parametrize("font", ["helv", "hebo"])
+def test_cover_of_a_tinted_cell_has_its_tint_not_the_white_of_the_next_cell(
+    tmp_path, degrees, dpi, pad, font,
+):
+    """글자 양옆 4pt까지 본 바탕에는 여백이 좁은 칸의 옆 칸이 들어와, 칠한 칸에 흰 상자가 남았다."""
+    rows = (
+        ("Status 11", "Supply 12", "Output 13", "Item 14"),
+        ("Typo 15", "Output 16", "Supply 17", "Gain 18"),
+        ("Voltage 19", "Query 20", "Package 21", "Status 22"),
+        ("Gain 23", "Typo 24", "Status 25", "Voltage 26"),
+        ("Package 27", "Item 28", "Voltage 29", "Item 30"),
+    )
+    tints = {
+        (row, col): 0.85 for row in range(len(rows)) for col in range(4) if (row + col) % 2
+    }
+    width = max(fitz.get_text_length(text, font, 7) for row in rows for text in row) + 2 * pad + 1
+    xs, ys = tuple(72 + width * col for col in range(5)), tuple(200 + 12 * row for row in range(6))
+    drawn = dict(rows=rows, xs=xs, ys=ys, fontsize=7, font=font, tints=tints, pad=pad)
+    _job_dir, result = _export_tilted(
+        tmp_path, _scan_of(_draw_tilt_table(0.5, **drawn), degrees, dpi), degrees,
+        ko=_numbered(rows), rows=rows, box=(xs[0], ys[0], xs[-1], ys[-1]),
+    )
+
+    assert result.table_cells_replaced == 20, result.report()
+    with _scan_of(_draw_tilt_table(0.5, cells=(), **drawn), degrees, dpi) as doc:
+        empty = _gray(doc[0])
+    with fitz.open(result.path) as after:
+        # 디센더 끝만 덮는 작은 조각의 자리에는 괘선도 있다.
+        covers = [
+            item for item in after[0].get_drawings() if item["fill"] and item["rect"].height > 5
+        ]
+    tinted = 0
+    for cover in covers:
+        x0, y0, x1, y1 = (round(value * 2) for value in cover["rect"])
+        paper = np.median(empty[y0:y1, x0:x1])
+        tinted += paper < 235
+        assert cover["fill"][0] * 255 == pytest.approx(paper, abs=5), cover["rect"]
+    assert tinted >= 10 and len(covers) - tinted >= 10
+
+
 @pytest.mark.parametrize(
     ("degrees", "top", "pitch", "fontsize", "rule_pt", "rule_gray"),
     [
@@ -1146,7 +1192,8 @@ def test_translated_paragraph_beside_a_table_leaves_its_rules(
         lost = (rules & ~_dark(after[0], 180)).sum()
         fills = {item["fill"] for item in after[0].get_drawings() if item["fill"]}
     assert rules.sum() > 4000 and lost == 0, lost
-    assert len(fills) == 1, fills            # 토막마다 색이 달라지지 않는다
+    levels = [level for fill in fills for level in fill]     # 토막마다 색이 달라지지 않는다
+    assert max(levels) - min(levels) <= 2 / 255, fills
 
 
 def _export_beside_table(tmp_path, degrees, area, rotation=0, cut=False, box=TILT_BOX, rules=True):

@@ -942,7 +942,7 @@ def _clips_in_force(page, reach: dict) -> dict:
         kind = entry.get("type")
         if kind in ("clip", "group"):
             if kind == "clip":
-                boxy = clip is not None and _is_box_clip(fitz, entry)
+                boxy = clip is not None and _is_box_clip(fitz, entry["items"])
                 clip = fitz.Rect(entry["scissor"]) if boxy else None
             elif entry.get("isolated") and clip is not unclipped:
                 masks.append(level + lost)
@@ -963,13 +963,10 @@ def _clips_in_force(page, reach: dict) -> dict:
     return out
 
 
-def _is_box_clip(fitz, entry) -> bool:
+def _is_box_clip(fitz, items) -> bool:
     """클립 path가 상자(모서리가 둥글어도 된다) 하나인가. 같은 상자를 되풀이해 그린 것도 하나다."""
-    items = entry["items"]
     if len(items) == 1 and items[0][0] == "re":
         return True
-    if entry.get("even_odd") and len(items) > 1 and any(item[0] in ("re", "qu") for item in items):
-        return False                  # 짝수 번 겹친 자리는 보이지 않는다
     path, corners = [], []
     for kind, *points in items:
         if kind in ("re", "qu"):      # qu — 처음 점으로 돌아온 뒤에 닫은 상자

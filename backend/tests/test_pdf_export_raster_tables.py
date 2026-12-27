@@ -1211,3 +1211,103 @@ def test_tiles_of_a_finely_tiled_scan_are_not_taken_for_emoji(tmp_path):
     assert result.table_cells_replaced == len(TILT_CHANGED), result.report()
     with fitz.open(result.path) as after:
         assert len(after[0].get_image_info()) == before > 400
+
+
+# ── 바른 스캔의 격자 표 ──────────────────────────────────────────────────────
+@pytest.mark.parametrize(
+    ("dpi", "pitch", "rule_pt"),
+    [
+        (150, 18, 1.0), (150, 26, 0.6), (150, 23, 0.8),
+        (200, 20, 0.8), (200, 26, 0.8), (200, 30, 1.0),
+        (300, 20, 1.0), (300, 24, 0.8), (300, 28, 0.6),
+        (300, 21, 0.8),                            # 격자는 풀렸지만 칸의 정렬을 잘못 읽었다
+    ],
+)
+def test_straight_full_grid_is_translated_in_place(tmp_path, dpi, pitch, rule_pt):
+    """괘선 옆 1px은 밝기가 잉크 문턱에 걸쳐, 두 괘선이 만나는 곳만 점점이 글자로 남았다. 그 점들이
+    행·열의 빈 띠를 쪼개 표가 원문으로 남거나, 셀 상자를 괘선까지 늘려 번역이 옆으로 밀렸다."""
+    result, rules, lost, left = _export_dense(tmp_path, 0.0, dpi, pitch, rule_pt, grid=True)
+
+    assert result.table_cells_replaced == 18, result.report()
+    assert rules > 4000 and lost <= rules * 0.005, (rules, lost)
+    assert left == 0, left
+    with fitz.open(result.path) as after:
+        words = {word[4]: word[0] for word in after[0].get_text("words")}
+    for row in DENSE_KO:
+        for col, text in enumerate(row):
+            assert words[text] == pytest.approx(TILT_XS[col] + 6, abs=2.0), text
+
+
+def test_letter_tail_that_touches_a_straight_rule_is_covered_up_to_it():
+    """괘선 옆 1px의 점은 괘선의 번진 가장자리지만, 글자에서 내려온 획의 끝이면 글자다."""
+    rule_top = 240
+
+    def paint(draw):
+        draw.rectangle([120, rule_top - 1, 599, rule_top - 1], fill=215)           # 번진 행
+        draw.rectangle([140, ROW_TOPS[0], 142, rule_top - 1], fill=20)             # 디센더
+        draw.rectangle([400, rule_top - 1, 402, rule_top - 1], fill=20)            # 그 행의 짙은 점
+
+    doc, page = _page_with_table(rule_top, paint)
+    cells, rows, cols = _cells()
+    grid = raster_table_grid(page, TABLE, cells, rows, cols)
+    doc.close()
+
+    assert grid is not None
+    tail, plain = grid.ink_rects[0], grid.ink_rects[1]
+    assert tail.y1 == pytest.approx(rule_top / 2, abs=0.01), tail
+    assert plain.x0 > 210 and plain.y1 <= 114, plain
+
+
+def test_rule_fringe_on_a_page_measured_in_pixels_is_two_pixels_wide():
+    """픽셀 하나가 1pt인 쪽은 분석 렌더가 스캔 픽셀을 두 배로 키우므로, 번진 점도 2px이다."""
+    image = Image.new("L", (1240, 1754), 250)
+    draw = ImageDraw.Draw(image)
+    for top in (112, 162):
+        for left in (80, 400):
+            for letter in range(5):
+                x = left + letter * 9
+                draw.rectangle([x, top, x + 5, top + 15], fill=20)
+    draw.rectangle([380, 100, 381, 200], fill=0)
+    draw.rectangle([382, 118, 382, 122], fill=100)                                 # 번진 점
+    buffer = io.BytesIO()
+    image.save(buffer, "PNG")
+    doc = fitz.open()
+    page = doc.new_page(width=1240, height=1754)
+    page.insert_image(page.rect, stream=buffer.getvalue())
+    cells, rows, cols = _cells()
+    grid = raster_table_grid(page, fitz.Rect(60, 100, 660, 200), cells, rows, cols)
+    doc.close()
+
+    assert grid is not None
+    assert grid.ink_rects[1].x0 == pytest.approx(grid.ink_rects[3].x0, abs=0.01)
+    assert grid.aligns == (0, 0, 0, 0)
+
+
+def test_margins_around_large_type_grow_with_it():
+    """픽셀 하나가 1pt인 스캔 쪽은 글자도 번짐도 몇 배 크다 — 1pt만 넓힌 덮개 둘레에 원문의 가장자리가
+    비쳤고, 'T'와 '1'의 옆 여백 차이를 오른쪽 정렬로 읽어 번역이 칸 안에서 밀렸다."""
+    rows = (("Type", "Index", "Total"), ("Method", "120", "Baseline"), ("Bolt", "Jay", "12 May"))
+    ys = tuple(200 + 26 * index for index in range(4))
+
+    def page_in_pixels(**parts):
+        scan = _scan_of(_draw_tilt_table(0.8, rows=rows, ys=ys, grid=True, **parts), 0.0, 300)
+        info = scan[0].get_image_info()[0]
+        out = fitz.open()
+        page = out.new_page(width=info["width"], height=info["height"])
+        page.insert_image(page.rect, stream=scan.extract_image(scan[0].get_images()[0][0])["image"])
+        scan.close()
+        return out
+
+    with page_in_pixels() as doc, page_in_pixels(rules=False) as text:
+        page = doc[0]
+        scale = page.rect.width / PAGE_W
+        box = fitz.Rect(TILT_XS[0], ys[0], TILT_XS[-1], ys[-1]) * fitz.Matrix(scale, scale)
+        cells, count, cols = _table_cells(_html(rows))
+        grid = raster_table_grid(page, box, cells, count, cols)
+        glyphs = _gray(text[0]) < 235
+
+    assert grid is not None and set(grid.aligns) == {0}, grid and grid.aligns
+    for rect in grid.ink_rects:
+        x0, y0, x1, y1 = (round(value * 2) for value in rect)
+        glyphs[y0:y1, x0:x1] = False
+    assert not glyphs.any(), glyphs.sum()

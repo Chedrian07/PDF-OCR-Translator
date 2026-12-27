@@ -729,18 +729,21 @@ class RasterRules:
 
 
 def raster_table_rules(page, table_rect) -> RasterRules | None:
-    """래스터 표의 괘선. 없거나 분석하지 못하면 None."""
+    """래스터 표의 괘선. 분석하지 못하거나, 바른 표에 괘선이 없으면 None.
+
+    기운 표는 괘선이 없어도 낸다 — 옆 문단과의 경계(`edge_beside`)는 글자의 줄만으로도 잡힌다.
+    """
     shown = table_rect * page.rotation_matrix
     shown.normalize()
     try:
-        pixels = _ruled_pixels(page, shown)
+        pixels = _ruled_pixels(page, shown, bare=True)
     except Exception:  # noqa: BLE001 — 괘선을 모르면 없는 것과 같다
         return None
     if pixels is None:
         return None
     boxes = _rule_boxes(pixels.hrule, horizontal=True) + _rule_boxes(pixels.vrule, horizontal=False)
     ink = (pixels.gray < pixels.background * _DARK_RATIO) & ~pixels.hrule & ~pixels.vrule
-    return RasterRules(tuple(boxes), pixels.frame, ink) if boxes else None
+    return RasterRules(tuple(boxes), pixels.frame, ink) if boxes or pixels.tilt is not None else None
 
 
 def plan_tilted_cell(
@@ -1425,8 +1428,8 @@ def _tilted_zoom(page, shown) -> float:
     return zoom if _MIN_TILTED_ZOOM <= zoom < _ZOOM else _ZOOM
 
 
-def _ruled_pixels(page, shown) -> _TablePixels | None:
-    """표 영역의 잉크와, 기울었으면 바로 세워 가른 괘선."""
+def _ruled_pixels(page, shown, *, bare: bool = False) -> _TablePixels | None:
+    """표 영역의 잉크와, 기울었으면 바로 세워 가른 괘선. `bare`면 괘선이 없는 표도 바로 세운다."""
     pixels = _table_pixels(page, shown)
     if pixels is None:
         return None
@@ -1435,7 +1438,7 @@ def _ruled_pixels(page, shown) -> _TablePixels | None:
     if slope:
         upright = _table_pixels(page, shown, slope)
         # 바로 세워도 괘선이 없으면 기울기의 근거가 없다(괘선 없는 표는 기운 채로도 풀린다).
-        if upright is not None and (upright.hrule.any() or upright.vrule.any()):
+        if upright is not None and (bare or upright.hrule.any() or upright.vrule.any()):
             pixels = upright
     if pixels.tilt is None:
         pixels = _with_faint_rules(pixels)

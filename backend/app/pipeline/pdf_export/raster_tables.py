@@ -163,6 +163,8 @@ _TICK_RULE_SHARE = 0.1
 _TICK_MIN_PX = 4.0
 # 덮개나 필드 밑에서 이만큼(px)까지의 잉크는 글자의 번진 가장자리다.
 _MAX_LOST_INK_PX = 3
+# 필드가 글자의 가장자리를 이보다 많이 가리면 번역 옆에 비친다 — 픽셀마다 짙기와 걸친 넓이를 곱한 합이다.
+_MAX_LOST_EDGE = 1.2
 # 스캔에 인쇄된 입력란의 선: 이보다 얇고, 가로줄은 이보다 길며, 옆변은 필드 높이의 이 비율을 넘는다.
 _FIELD_LINE_MAX_PT = 2.0
 _FIELD_LINE_MIN_PT = 12.0
@@ -281,6 +283,8 @@ class _CellGlyphs:
     cells: tuple
     # 분석 px → 페이지
     frame: "_Tilt"
+    # 분석 렌더의 밝기
+    gray: object
 
     def _pixels(self, index: int):
         """(셀의 잉크 마스크, 잉크 픽셀의 셀 안 행·열, 표시 공간 x·y)."""
@@ -311,8 +315,6 @@ class _CellGlyphs:
         ink, rows, cols, (xs, ys) = self._pixels(index)
         zone = shown + (-border, -border, border, border)
         covered = _inside_any(xs, ys, [zone])
-        if int(covered.sum()) <= _MAX_LOST_INK_PX:
-            return False
 
         # 입력란의 선: 어디에 있든 긴 가로줄과, 필드 높이만큼 이어진 필드 옆변의 세로줄.
         thick = int(_FIELD_LINE_MAX_PT * zoom) + 1
@@ -329,6 +331,10 @@ class _CellGlyphs:
         inside = np.zeros_like(ink)
         inside[rows[covered], cols[covered]] = True
         left = ink & ~lines
+        if self._edge_under(index, zone, left & ~inside, lines):
+            return True
+        if int(covered.sum()) <= _MAX_LOST_INK_PX:
+            return False
         speck = _FIELD_SPECK_PT * zoom
         for y, x in zip(*np.nonzero(left & inside)):
             if not left[y, x]:
@@ -345,6 +351,31 @@ class _CellGlyphs:
             if hidden > _MAX_LOST_INK_PX:
                 return True
         return False
+
+    def _edge_under(self, index: int, zone, letters, lines) -> bool:
+        """표시 공간의 `zone`이, 그 밖에 있는 글자 `letters`의 가장자리를 눈에 띌 만큼 가리는가.
+
+        덮개는 `zone` 앞에서 잘리므로, 잉크 문턱보다 옅은 픽셀이나 반쯤 걸친 픽셀도 번역 옆에 비친다.
+        """
+        import numpy as np
+
+        x0, y0, x1, y1 = self.cells[index]
+        near = letters
+        for _ in range(2):
+            near = _grown(_grown(near).T).T
+        rows, cols = np.nonzero(near & ~lines)
+        xs, ys = self.frame.shown(cols + x0 + 0.5, rows + y0 + 0.5)
+        half = 0.5 / self.frame.zoom
+        share = (
+            np.clip(np.minimum(xs + half, zone.x1) - np.maximum(xs - half, zone.x0), 0, None)
+            * np.clip(np.minimum(ys + half, zone.y1) - np.maximum(ys - half, zone.y0), 0, None)
+        ) * self.frame.zoom ** 2
+        if not share.any():
+            return False
+        gray = self.gray[y0:y1, x0:x1]
+        paper = float(np.median(gray[~self.ink[y0:y1, x0:x1]]))
+        depth = np.clip(_PAPER_RATIO - gray[rows, cols] / paper, 0, None)
+        return float((share * depth).sum()) > _MAX_LOST_EDGE
 
 
 def _take_blob(mask, y: int, x: int):
@@ -1970,7 +2001,7 @@ def _estimate_grid(
             baselines.append(None)
             continue
         baselines.append((origin_y + baseline_px(band[0], band[1], box[0], box[2])) / zoom)
-    glyphs = _CellGlyphs(ink, tuple(covers), frame)
+    glyphs = _CellGlyphs(ink, tuple(covers), frame, pixels.gray)
     if tilt is None:
         rules = tuple(to_rect(*box) for box in hrules + vrules)
         return RasterTableGrid(

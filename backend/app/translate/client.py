@@ -304,7 +304,6 @@ class OpenAICompatClient:
         self._default_thinking_refused = False
         # chat으로 고정한 뒤 거부된 유닛을 responses로도 보내 볼까 — 그 API가 못 쓰는 것이면 False
         self._responses_rescue = self._chat_first
-        self._answered = False     # 완결된 답을 돌려준 적이 있다 — 무시된 off를 끊어도 되는 조건
         self._off_ignored = False  # 서버가 사용자의 off를 따르지 않는 것을 봤다
 
     def set_cancel_check(self, check: Callable[[], bool] | None) -> None:
@@ -507,8 +506,7 @@ class OpenAICompatClient:
         cap = self._cap_bytes()
         self._check_declared(hdrs)
         acc = _StreamAccumulator(self._credentials)
-        # 기본값(default_reasoning)은 보지 않는다 — thinking을 끌 수 없는 모델도 느릴 뿐 번역은 한다.
-        explicit_off = self.cfg.reasoning == "off"
+        explicit_off = self.cfg.reasoning == "off"  # 기본값(default_reasoning)은 알릴 것이 아니다
         guard = _RunawayGuard(prompt) if prompt is not None else None
         lines = _LineBuffer()
         received = 0
@@ -527,7 +525,7 @@ class OpenAICompatClient:
                         _drain_after_done(resp, chunks, abort)
                     return acc.body()
                 if explicit_off and not acc.content_chars:
-                    self._check_ignored_off(acc.reasoning_chars)
+                    self._note_ignored_off(acc.reasoning_chars)
             if guard is not None:
                 guard.check(acc)
         acc.feed(lines.rest())
@@ -538,23 +536,19 @@ class OpenAICompatClient:
             )
         return acc.body()
 
-    def _check_ignored_off(self, reasoning_chars: int) -> None:
-        """사용자가 끈 thinking을 서버가 계속한다 — 한 번 알리고, 끝없이 이어지면 스트림을 끊는다.
+    def _note_ignored_off(self, reasoning_chars: int) -> None:
+        """사용자가 끈 thinking을 서버가 계속한다 — 클라이언트마다 한 번 알리기만 한다.
 
-        끊는 것은 이 클라이언트가 답을 한 번이라도 돌려준 뒤다. 그 전의 잘림은 엔진이 잡 전체의
-        실패로 보므로(_may_degrade), off를 무시해도 결국 답하는 서버의 번역이 통째로 실패한다.
+        스트림을 끊거나 2배 재시도를 건너뛰지 않는다. off를 무시해도 결국 답하는 서버가 있고,
+        끊으면 나뉜 조각도 그만큼 생각해 지금 되는 번역이 원문으로 남는다.
         """
-        if reasoning_chars <= _IGNORED_OFF_CHARS:
+        if self._off_ignored or reasoning_chars <= _IGNORED_OFF_CHARS:
             return
-        if not self._off_ignored:
-            with self._mode_lock:
-                warn = not self._off_ignored
-                self._off_ignored = True
-            if warn:
-                logger.warning(_IGNORED_OFF_WARNING)
-        if self._answered and reasoning_chars > 2 * self.cfg.max_output_tokens:
-            logger.warning("번역 API가 본문 없이 사고만 %d자 보내 스트림을 끊음", reasoning_chars)
-            raise TranslateOutputTruncated(_exhausted_message(self.cfg))
+        with self._mode_lock:
+            if self._off_ignored:
+                return
+            self._off_ignored = True
+        logger.warning(_IGNORED_OFF_WARNING)
 
     # ── 공개 API ───────────────────────────────────────────────────
     def complete(self, system: str, user: str, *, max_tokens: int) -> str:
@@ -564,9 +558,7 @@ class OpenAICompatClient:
         오류 문구에서는 설정된 자격 증명 원문을 가린다(_credential_literals).
         """
         try:
-            text = self._complete(system, user, max_tokens)
-            self._answered = True
-            return text
+            return self._complete(system, user, max_tokens)
         except TranslateError as e:
             if self._credentials:
                 e.args = tuple(
@@ -588,11 +580,6 @@ class OpenAICompatClient:
                 " 잘렸고 재시도할 수 없습니다"
             )
             raise self._truncated(text, None, "max_tokens 미전송 — 서버 기본 상한")
-        if not text and self.cfg.reasoning == "off" and self._answered:
-            # 꺼 달라는 thinking이 예산을 다 썼다 — 2배 예산도 같은 사고에 쓰인다. 첫 답 전에는
-            # 끊지 않는 것과 같은 이유로 2배 재시도까지 해 본다(_check_ignored_off).
-            logger.warning("번역 API 출력 잘림 — off인데 thinking이 예산을 다 씀, 2배 재시도 생략")
-            raise self._truncated(text, max_tokens, "")
         hopeless = _hopeless_truncation(text, user)
         if hopeless:
             # 온도 0 greedy 루프는 2배 예산도 끝까지 태운다(실측 8192→16384 연속 루프).

@@ -896,9 +896,12 @@ def _field_frames(shaded, dark, vrule, frame: _Tilt, fields):
         x, y = (x0 + x1) / 2 - left, (y0 + y1) / 2 - top
         lines, sides, drawn = np.zeros_like(window), [], False
         for a, b, c, d in _rule_boxes(upright, horizontal=False):
-            if not b < y < d or a < x < c:
+            if not b < y < d:
                 continue
-            span = slice(max(0, a - 1), c + corner) if c <= x else slice(max(0, a - corner), c + 1)
+            divider = a < x < c              # 칸이 짝수 개인 입력란은 가운데에 칸막이가 있다
+            span = slice(
+                max(0, a - (corner if a >= x else 1)), c + (corner if c <= x else 1),
+            )
             above = past_line(window, level, b - 1, -1, span, corner)
             below = past_line(window, level, d, 1, span, corner)
             if above is None or below is None:
@@ -1050,6 +1053,8 @@ def _rule_slope(shade) -> float:
 
 def _tilted_rules(dark, gray, background: int, length: int):
     """바로 세운 렌더에서 길이 `length`px 이상인 가로 괘선의 픽셀(위아래 1px 여백 포함).
+            if divider:
+                continue
 
     바로 세운 괘선은 두세 행에 번져 있어, 위아래로 1px 키운 잉크에서 긴 런을 찾는다.
     """

@@ -5,6 +5,7 @@
 #   1) backend uv.lock — 배포 이미지와 같은 cpu extra 집합을 pip-audit --strict로
 #   2) sidecar 잠금(services/*/requirements.lock)
 #      커스텀 SGLang 휠은 SHA-256·METADATA를 검증하고 정확한 버전으로 OSV 조회
+#      (이쪽의 수용 권고는 scripts/audit_unlimited_ocr2.py의 ACCEPTED에 있다)
 #
 # 수용한 권고(IGNORES)와 재검토 기한(DEADLINE)은 CI 잡과 **같은 목록**이어야 한다 —
 # backend/tests/test_ci_ops_contracts.py가 두 곳의 일치를 강제한다. 바꿀 때는 ci.yml과

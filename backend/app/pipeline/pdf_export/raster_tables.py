@@ -177,6 +177,8 @@ _MARK_FRAME_REACH_PT = 6.0
 _FIELD_FRAME_SHARE = 0.4
 _FIELD_FRAME_THICK = 0.25
 _FIELD_FRAME_CORNER = 0.3
+# 필드보다 길게 이어진 줄에 붙은 눈금은 필드의 양옆 이만큼까지만 찾는다.
+_FIELD_LINE_MARGIN_PT = 1.5
 
 
 @dataclass(frozen=True)
@@ -994,8 +996,44 @@ def _grown(mask):
     return out
 
 
+def _field_lines(window, level, left: float, right: float, zoom: float):
+    """필드의 가로 범위 [left, right)를 지나는 긴 가로줄 `level`과, 그 줄에 한쪽 끝이 붙은 가는 세로 토막의
+    픽셀.
+
+    글자마다 칸을 나누는 눈금은 칸의 높이를 다 지나지 않기도 하고, 윗줄이나 옆변이 없는 칸도 있다. 줄에
+    닿은 글자는 획이 옆으로 퍼지고(h·n·p), 눈금은 다른 끝이 비어 있거나 다른 가로줄에 닿는다.
+    """
+    import numpy as np
+
+    thick, margin = int(_FIELD_LINE_MAX_PT * zoom) + 3, _FIELD_LINE_MARGIN_PT * zoom
+    out = np.zeros_like(window)
+    narrow = window & ~_long_runs(window, thick)
+    for step in (1, -1):                     # 줄 위에 선 눈금, 줄 아래로 매달린 눈금
+        ink, line, stroke, found = (mask[::step] for mask in (window, level, narrow, out))
+        for top, bottom in _runs(line.any(axis=1)):
+            if not top:
+                continue
+            gaps = _long_runs(~line[top:bottom].any(axis=0)[None], thick)[0]
+            for a, c in _runs(~gaps):        # 눈금이 선 자리에서는 줄이 끊겨 보인다
+                whole = slice(max(0, a - thick), c + thick)
+                found[top:bottom, whole] |= ink[top:bottom, whole]
+                # 옆 라벨까지 이어진 줄이면 라벨의 글자도 줄에 닿는다 — 눈금은 필드 자리에서만 찾는다.
+                a = whole.start if a else max(0, int(left - margin))
+                c = whole.stop if c < len(gaps) else int(right + margin)
+                for x0, x1 in _runs(stroke[top - 1, a:c]):
+                    side = slice(max(0, a + x0 - 1), a + x1 + 1)
+                    around = slice(max(0, a + x0 - 2), a + x1 + 2)
+                    breaks = np.flatnonzero(~stroke[:top, side].any(axis=1))
+                    end = int(breaks[-1]) + 1 if len(breaks) else 0
+                    if end and (line[end - 1, around].any() or not ink[end - 1, around].any()):
+                        found[end:top, side] |= stroke[end:top, side]
+    return out
+
+
 def _field_frames(shaded, dark, vrule, frame: _Tilt, fields):
-    """양식 필드(표시 공간) 자리에 인쇄된 입력란 네모의 `(픽셀 마스크, 체크 상자의 px 상자 목록)`.
+    """양식 필드(표시 공간) 자리에 인쇄된 입력란의 `(픽셀 마스크, 체크 상자의 px 상자 목록)`.
+
+    입력란은 네모이거나, 눈금이 붙기도 한 긴 가로줄(`_field_lines`)이다.
 
     네모는 필드의 가운데를 둘러싼 선이다: 가운데의 좌우에 세로줄이 있고, 그 위아래 끝이 긴
     가로줄까지 끊기지 않고 이어진다(둥근 모서리도 있다). 필드 밑에 깔린 글자의 세로획은 가로줄에
@@ -1040,6 +1078,9 @@ def _field_frames(shaded, dark, vrule, frame: _Tilt, fields):
         level &= window & ~_long_runs(window.T, thick).T
         upright = _long_runs(_grown(window.T), down).T & window & ~_long_runs(window, thick)
         x, y = (x0 + x1) / 2 - left, (y0 + y1) / 2 - top
+        if not mark:
+            edges = x0 + reach * zoom - left, x1 - reach * zoom - left
+            out[place] |= _grown(_grown(_field_lines(window, level, *edges, zoom)).T).T
         lines, sides, drawn = np.zeros_like(window), [], False
         for a, b, c, d in _rule_boxes(upright, horizontal=False):
             if not b < y < d:

@@ -41,7 +41,16 @@ Outlines 기반의 문법 제약 생성은 지원하지 않는다.
 
 `make audit`와 CI는 같은 원본으로 휠을 다시 빌드하고 설치용 해시와 대조한다.
 SGLang의 정확한 버전은 OSV에서 검사하고 나머지 200개 패키지는 해시가 포함된 잠금
-파일로 PyPI에서 검사한다. CUDA 감사는 두 단계 모두 `--strict`이며 예외가 없다.
+파일로 PyPI에서 검사한다. CUDA 감사는 두 단계 모두 `--strict`이고, 수용한 권고는 아래 두 건뿐이다.
+
+- CVE-2026-137940: Pillow 13.0.0의 `ImageMath` 정수 나눗셈 크래시. 수정판이 아직 없다.
+- CVE-2026-145808: Transformers 5.12.1의 `transformers serve` 명령 결함. SGLang 휠이 이 버전을
+  요구해 올릴 수 없다.
+
+서비스는 두 기능을 쓰지 않는다. 수용은 [감사 스크립트](../scripts/audit_unlimited_ocr2.py)에 적은
+버전에만 적용되며, 잠금의 버전이 바뀌거나 2027년 4월 1일이 되면 감사가 실패한다. 그때 다시 판단한다.
+감사에만 해당하는 설정이라 서비스 이미지는 바뀌지 않는다.
+
 휠 원본이나 어댑터를 갱신할 때는 저장소 루트에서
 `python3 services/unlimited_ocr2/ocr_wheel.py --relock`으로 후보 잠금을 만든다.
 변경 내용과 실제 OCR 결과를 검토하고 `audit-policy.json`에 새 빌드 해시를 반영한다.

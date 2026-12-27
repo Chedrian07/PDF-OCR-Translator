@@ -2046,7 +2046,7 @@ def _plan_table_cells(
             cover,
             block_index,
             paint=ctx.paint_of(block_index, _spans_in(cell_rect, ctx.source_records)),
-            redact_rects=raster_grid.cover_rects[cell_index] if tilted else (),
+            redact_rects=raster_grid.cover_rects[cell_index] if raster_grid is not None else (),
         ))
     return _TablePlan(table_targets, frozenset(in_field))
 
@@ -3520,7 +3520,8 @@ def _beside_glyphs(ctx: _PageContext, cover):
     """
     shown = cover * ctx.page.rotation_matrix
     shown.normalize()
-    edge = min(72.0 / _RASTER_SAMPLE_DPI, shown.height / 4)
+    # `_sample_clip`이 더하는 위아래 1px과 괘선이 번진 행까지 비킨다.
+    edge = min(2.5 * 72.0 / _RASTER_SAMPLE_DPI, shown.height * 0.45)
     shown += (-_SAMPLE_REACH_PT, edge, _SAMPLE_REACH_PT, -edge)
     shown *= ctx.page.derotation_matrix
     shown.normalize()

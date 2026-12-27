@@ -3668,7 +3668,7 @@ def _raster_background_fills(fitz, page, samples) -> list:
     """
     white = (1.0, 1.0, 1.0)
     pixmaps: dict[int, tuple] = {}
-    for dpi in {dpi for dpi, _rects in samples}:
+    for dpi in {dpi for dpi, _rects in samples} | {_RASTER_SAMPLE_DPI}:
         zoom = dpi / 72.0
         area = page.rect.width * page.rect.height
         if dpi > _RASTER_SAMPLE_DPI and area > _SHAPE_MAX_AREA:
@@ -3708,6 +3708,13 @@ def _raster_background_fills(fitz, page, samples) -> list:
         low = max(range(256), key=lambda level: sum(histogram[level:level + _PAPER_NOISE]))
         paper = [shade for shade in shades if low <= shade[0] < low + _PAPER_NOISE]
         if low + _PAPER_NOISE / 2 < _RASTER_DARK_LUMA * 255:
+            if dpi == _CELL_SAMPLE_DPI:
+                # 굵은 글자의 고른 검정이, 잡음에 흩어진 종이의 어느 밝기대보다 흔할 수 있다 —
+                # 어두운 칸으로 여기기 전에 글자 둘레까지 넣어 다시 본다.
+                around = +fitz.Rect(rects[0])
+                for rect in rects:
+                    around |= rect
+                return fill_of(_RASTER_SAMPLE_DPI, (around + (-4, -1, 4, 1),))
             return white
         total = sum(count for _luma, count, _color in paper)
         _luma, most, common = max(paper, key=lambda shade: shade[1])

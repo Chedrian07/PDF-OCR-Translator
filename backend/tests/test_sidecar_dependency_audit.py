@@ -1,4 +1,4 @@
-"""The pinned OCR wheel and every index dependency must be audited without exemptions."""
+"""The pinned OCR wheel and every index dependency must be audited; only reviewed advisories are skipped."""
 
 import ast
 import base64
@@ -8,6 +8,7 @@ import importlib.util
 import io
 import json
 import zipfile
+from datetime import date, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -136,6 +137,7 @@ def test_custom_and_index_audits_are_strict_and_no_blanket_ignores_are_used(
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(audit.subprocess, "run", run)
+    monkeypatch.setattr(audit, "REVIEW_BY", date.max)
     assert audit.main() == 0
     assert len(builds) == 1 and len(calls) == 2
     for command, _ in calls:
@@ -149,7 +151,9 @@ def test_custom_and_index_audits_are_strict_and_no_blanket_ignores_are_used(
     assert " @ " not in index[1] and "--hash=sha256:" in index[1]
     assert custom[1] == "sglang==0.5.20.dev13+g75b9b06b02\n"
     assert custom[0][custom[0].index("--vulnerability-service") + 1] == "osv"
-    assert all("--ignore-vuln" not in command for command, _ in calls)
+    ignored = [index[0][i + 1] for i, arg in enumerate(index[0]) if arg == "--ignore-vuln"]
+    assert ignored == ["CVE-2026-137940", "CVE-2026-145808"]
+    assert "--ignore-vuln" not in custom[0]
     expected = builder.requirements((SERVICE / "requirements.lock").read_text())
     assert index[1].splitlines() == [req for req in expected if not req.startswith("sglang==")]
     assert "msgspec==" in index[1]
@@ -158,6 +162,25 @@ def test_custom_and_index_audits_are_strict_and_no_blanket_ignores_are_used(
         "PYSEC-2026-2447" not in backend_script
         and "CVE-2025-69872" not in backend_script
     )
+
+
+def test_advisories_are_accepted_only_for_the_reviewed_pins_and_until_the_review_date():
+    locked = builder.requirements((SERVICE / "requirements.lock").read_text())
+    before = audit.REVIEW_BY - timedelta(days=1)
+    assert audit.accepted_advisories(locked, before) == ["CVE-2026-137940", "CVE-2026-145808"]
+    with pytest.raises(ValueError, match="expired"):
+        audit.accepted_advisories(locked, audit.REVIEW_BY)
+    for pin in audit.ACCEPTED.values():
+        upgraded = [line.replace(pin + " ", pin + ".1 ") for line in locked]
+        assert upgraded != locked
+        with pytest.raises(ValueError, match="review the new version"):
+            audit.accepted_advisories(upgraded, before)
+
+
+def test_backend_accepts_the_same_advisories_until_the_same_date():
+    backend_script = (REPO / "scripts/dependency_audit.sh").read_text()
+    assert f'DEADLINE="{audit.REVIEW_BY}"' in backend_script
+    assert all(advisory in backend_script for advisory in audit.ACCEPTED)
 
 
 def test_ocr_build_is_reproducible_and_preserves_the_model_and_license(tmp_path):

@@ -960,27 +960,25 @@ def _column_rules(vrule, rows, zoom: float) -> list[tuple[int, int]]:
     return lines
 
 
-def _ruled_columns(lines, column_ink, filled: list[bool]) -> list[int] | None:
-    """세로 괘선 `lines`가 표를 `filled`의 열로 나눌 때 그 경계의 x. 열 수가 맞지 않으면 None.
+def _ruled_columns(lines, column_ink, filled: list[bool]) -> list[list[int]]:
+    """세로 괘선 `lines`가 표를 `filled`의 열로 나누는 배치마다 그 경계의 x. 열 수가 맞지 않으면 비어 있다.
 
-    통째로 빈 열은 글자 사이의 빈 띠로 찾을 수 없다. 바깥 괘선은 있을 수도 없을 수도 있으므로, 글자가
-    있는 열(`filled`, HTML)에 잉크가 있고 빈 열에 되도록 잉크가 없는 쪽을 고른다.
+    바깥 괘선은 왼쪽이나 오른쪽에만 있기도 하므로, 글자가 있는 열(`filled`, HTML)마다 잉크가 있는 배치를
+    모두 낸다.
     """
-    best = None
+    found = []
     for left, right in ((1, 1), (1, 0), (0, 1), (0, 0)):
+        if len(lines) - left - right != len(filled) - 1:
+            continue
         inner = [(x0 + x1) // 2 for x0, x1 in lines[left:len(lines) - right]]
-        if len(inner) != len(filled) - 1 or len(lines) < left + right:
-            continue
-        if left and column_ink[:lines[0][0]].any() or right and column_ink[lines[-1][1]:].any():
-            continue
         edges = [0, *inner, len(column_ink)]
-        inked = [bool(column_ink[a:b].any()) for a, b in zip(edges, edges[1:])]
-        if any(text and not ink for text, ink in zip(filled, inked)):
-            continue
-        strays = sum(ink and not text for text, ink in zip(filled, inked))
-        if best is None or strays < best[0]:
-            best = strays, inner
-    return best and best[1]
+        if (
+            not (left and column_ink[:lines[0][0]].any())
+            and not (right and column_ink[lines[-1][1]:].any())
+            and all(column_ink[a:b].any() for a, b, text in zip(edges, edges[1:], filled) if text)
+        ):
+            found.append(inner)
+    return found
 
 
 def _grown(mask):
@@ -1650,15 +1648,16 @@ def _estimate_grid(
     column_gaps = [(x0 + first, x1 + first) for x0, x1 in _runs(~column_ink[first:last])]
     for row in simple_rows:
         use[row_bounds[row]:row_bounds[row + 1]] = True
+    lines = _column_rules(vrule, use, zoom)
     beside = round(_CROSSING_GAP_PT * zoom)
-    lines = [
-        (x0, x1) for x0, x1 in _column_rules(vrule, use, zoom)
-        if not any(
+    crossed = {
+        (x0, x1) for x0, x1 in lines
+        if any(
             ink[slice(*groups[row]), max(0, x0 - beside):x0].any()
             and ink[slice(*groups[row]), x1:x1 + beside].any()
             for row in simple_rows
         )
-    ]
+    }
     filled = [
         any(
             cell.col <= col < cell.col + cell.colspan and _plain_text(cell.text).strip()
@@ -1667,20 +1666,25 @@ def _estimate_grid(
         )
         for col in range(cols)
     ]
-    inner = None if all(filled) else _ruled_columns(lines, column_ink, filled)
-    if inner is None:
+    layouts = []
+    if not all(filled):
+        # 통째로 빈 열은 글자 사이의 빈 띠로 찾을 수 없다. 빈 칸으로 넘어간 글은 괘선에서 잘려 반만 지워진다.
+        layouts = _ruled_columns(lines, column_ink, filled)
+        if crossed or len(layouts) > 1:
+            return None
+    if layouts:
+        [inner] = layouts
+    else:
         ruled = {
             index for index, (x0, x1) in enumerate(column_gaps)
-            if any(x0 <= (a + b) / 2 <= x1 for a, b in lines)
+            if any(x0 <= sum(line) / 2 <= x1 for line in lines if line not in crossed)
         }
-        # 괘선이 HTML의 열보다 많으면(입력란, OCR이 합친 열) 어느 것이 경계인지 알려 주지 않는다.
         chosen = _choose_gaps(
-            [(index, x1 - x0) for index, (x0, x1) in enumerate(column_gaps)], cols - 1,
-            ruled if len(ruled) < cols else frozenset(),
+            [(index, x1 - x0) for index, (x0, x1) in enumerate(column_gaps)], cols - 1, ruled,
         )
         if chosen is None:
             return None
-        # 빈 열은 글자 사이의 틈을 열 경계로 보이게 한다 — 틈이 글자의 높이보다는 넓어야 열이다.
+        # 빈 열이 있으면 단어 사이의 틈이 열 경계로 뽑힌다 — 틈이 글자의 높이보다는 넓어야 열이다.
         letter = median(y1 - y0 for y0, y1 in bands)
         if not all(filled) and any(
             index not in ruled and column_gaps[index][1] - column_gaps[index][0] < letter
@@ -1965,9 +1969,9 @@ def _estimate_grid(
                 cover[2] = min(cover[2], float(rx0) - step)
         if cover[2] <= cover[0] or cover[3] <= cover[1]:
             return None                      # 글자를 덮을 자리가 없으면 번역과 겹친다
-        # 세로 괘선 너머의 잉크는 병합 셀이 아니면 옆 칸의 것(입력란 테두리 등)이라 세지 않는다.
+        # 세로 괘선 너머의 잉크는 병합 셀이나 괘선을 넘어간 글이 아니면 옆 칸의 것(입력란 테두리 등)이다.
         beyond = [cover[1] - box[1], box[3] - cover[3]]
-        if cell.colspan > 1:
+        if cell.colspan > 1 or any(box[0] < left and right < box[2] for left, right in crossed):
             beyond += [cover[0] - box[0], box[2] - cover[2]]
         if max(beyond) > tick + step:
             cut_cells.add(len(ink_rects))

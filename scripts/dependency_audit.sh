@@ -26,6 +26,9 @@ IGNORES=(
   PYSEC-2026-2290  # CVE-2026-5241 LightGlue trust_remote_code 우회: LightGlue를 로드하지 않는다
   PYSEC-2026-3929  # CVE-2026-9856 save_pretrained chat_template 경로 탈출: 저장하지 않는다
   CVE-2026-80047   # load_custom_generate 신뢰 확인 전 원격 파일 기록: custom_generate 미사용
+  CVE-2026-145808  # transformers serve의 /load_model이 모델 고정을 무시: serve 명령을 쓰지 않는다
+  # pillow 13.0.0 — 수정판이 아직 없다. 나오면 올리고 아래 줄을 지운다
+  CVE-2026-137940  # ImageMath 정수 나눗셈(INT32_MIN / -1) 크래시: ImageMath를 쓰지 않는다
 )
 
 command -v uv >/dev/null || { echo "uv가 필요합니다 — https://docs.astral.sh/uv/" >&2; exit 2; }

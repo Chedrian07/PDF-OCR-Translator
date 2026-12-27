@@ -58,6 +58,9 @@ _HRULE_MIN_PT = 18.0
 _HRULE_MIN_FRACTION = 0.15
 _VRULE_MIN_PT = 16.0
 _VRULE_MIN_FRACTION = 0.45
+# 위아래 가로 괘선을 잇는 세로 토막은 짧아도 괘선이다. 이 굵기와 토막 길이의 이 비율을 모두 넘으면 칠한 칸이다.
+_LINK_MAX_PT = 3.0
+_LINK_MAX_ASPECT = 0.25
 # i·j의 점, 악센트처럼 같은 줄인데 몇 px 떨어진 잉크를 한 줄 띠로 합치는 간격.
 _BAND_MERGE_PT = 1.0
 # 표 옆 문단의 글자·단어 사이처럼, 세로 투영에서 한 덩어리로 보는 간격.
@@ -120,6 +123,8 @@ _FAINT_RULE_HALF_PX = 8
 # 괘선은 끊기지 않는다: 3px 평균이 어디서도 그 선 농도의 이 비율 아래로 꺼지지 않는다. 실측한
 # 최솟값은 괘선이 0.9(잡음 낀 가장 흐린 선은 0.5), 여러 행에 겹쳐 선 글자 세로획은 0.05다.
 _RULE_SOLID = 0.4
+# 두 가로 괘선 사이가 이보다 낮으면(px) 그 사이의 흐린 세로선은 찾지 않는다.
+_FAINT_LINK_MIN_PX = 12
 # 쪽 전체를 여러 배열로 계산하는 단계는 이만큼(행)씩 나눠 메모리를 묶는다.
 _CHUNK_ROWS = 512
 # 기운 띠를 똑바른 사각형으로 나눠 덮을 때 한 장이 띠 밖으로 나가도 되는 높이. 글자가
@@ -495,6 +500,8 @@ class _TablePixels:
     table: tuple[int, int, int, int]
     # 픽셀 → 페이지. 바른 표는 기울기가 0이다.
     frame: _Tilt
+    # `vrule` 가운데 두 가로 괘선 사이만 잇는 토막 — 병합 셀이 끊은 열 괘선이거나 입력란의 옆변이다.
+    links: object = None
 
     @property
     def tilt(self) -> _Tilt | None:
@@ -804,6 +811,66 @@ def _without_rule_fringe(ink, hrule, vrule, reach: int):
     for _ in range(reach):
         ends = _grown(_grown(ends).T).T
     return ink & ends
+
+
+def _linking_rules(pixels: _TablePixels):
+    """위아래의 가로 괘선을 끊김 없이 잇는 세로 선분의 픽셀.
+
+    표 폭을 다 쓰는 소제목 행이나 병합 셀은 세로 괘선을 몇 행짜리 토막으로 나눈다. 표의 높이로만 재면
+    그 토막이 글자로 섞여 덮개에 지워진다. 글자의 세로획은 위아래 괘선에 함께 닿지 않는다.
+    """
+    import numpy as np
+
+    dark, hrule, zoom = pixels.dark, pixels.hrule, pixels.frame.zoom
+    tilted = pixels.tilt is not None
+    out = np.zeros_like(hrule)
+    start = np.full(hrule.shape[1], -1)          # 열마다 이어져 온 토막의 윗변. 끊겼으면 -1
+    above = 0
+    for top, bottom in _runs(hrule.any(axis=1)):
+        solid = dark[above:top].all(axis=0)
+        if tilted:                               # 바로 세운 괘선은 두세 열에 번져 있다
+            solid = _grown(dark[above:top].T).all(axis=1)
+        solid |= _faint_lines(pixels.gray[above:top], pixels.background, margin=tilted)
+        start[~solid] = -1
+        crossed = hrule[top:bottom].any(axis=0)
+        linked = crossed & (start >= 0)
+        for y in np.unique(start[linked]).tolist():
+            most = max(_LINK_MAX_PT * zoom, _LINK_MAX_ASPECT * (top - y))
+            for x0, x1 in _runs(linked & (start == y)):
+                if x1 - x0 <= most:
+                    out[y:top, x0:x1] = True
+        start[~crossed & ~dark[top:bottom].all(axis=0)] = -1
+        start[crossed] = above = bottom
+    return out
+
+
+def _faint_lines(gray, background: int, *, margin: bool):
+    """두 가로 괘선 사이의 렌더 `gray`에서 위부터 아래까지 끊기지 않는 흐린 세로선이 지나는 열.
+
+    기준은 `_follow_rules`와 같다. 세 행씩 모아 잡음을 누르되, 촘촘한 행의 글자와 괘선 사이는 1px뿐이기도
+    하므로 위아래 끝은 한 행씩 본다. `margin`이면 선의 양옆 1px도 든다.
+    """
+    import numpy as np
+
+    (height, width), reach = gray.shape, _FAINT_RULE_REACH_PX
+    if height < _FAINT_LINK_MIN_PX or width <= 2 * reach:
+        return np.zeros(width, dtype=bool)
+    ends = _FAINT_LINK_MIN_PX // 3
+    step = max(3, height // _CHUNK_ROWS)                          # 쪽 전체를 봐도 메모리를 묶는다
+    starts = np.r_[:ends, ends:height - ends:step, height - ends:height]
+    counts = np.diff(np.append(starts, height))[:, None]
+    shade = np.zeros((len(starts), width + 2 * reach), dtype=np.float32)
+    shade[:, reach:-reach] = 1.0 - np.add.reduceat(gray, starts, dtype=np.int32) / (counts * background)
+    left, right = shade[:, :-2 * reach], shade[:, 2 * reach:]
+    near = [shade[:, reach + shift:width + reach + shift] for shift in (-1, 0, 1)]
+    line = near[0] + near[1] + near[2] - 3 * np.minimum(left, right)
+    level = line.mean(axis=0)
+    core = np.max([part.mean(axis=0) for part in near], axis=0)
+    found = (
+        (level >= _FAINT_RULE_LEVEL) & (line.min(axis=0) >= _RULE_SOLID * level)
+        & (core >= np.maximum(left.mean(axis=0), right.mean(axis=0)) + _FAINT_RULE_PEAK)
+    )
+    return found if margin else found & (near[1].mean(axis=0) >= _RULE_CORE * core)
 
 
 def _rule_boxes(mask, horizontal: bool) -> list[tuple[int, int, int, int]]:
@@ -1298,7 +1365,8 @@ def _ruled_pixels(page, shown) -> _TablePixels | None:
             pixels = upright
     if pixels.tilt is None:
         pixels = _with_faint_rules(pixels)
-    return pixels
+    links = _linking_rules(pixels) & ~pixels.vrule
+    return replace(pixels, vrule=pixels.vrule | links, links=links)
 
 
 def _table_pixels(page, shown, slope: float = 0.0) -> _TablePixels | None:
@@ -1534,7 +1602,9 @@ def _estimate_grid(
     with_frames, marks = ink, []
     fields = [((rect * page.rotation_matrix).normalize(), mark) for rect, mark in fields]
     if fields:
-        frame_px, marks = _field_frames(pixels.shade > 0, dark, vrule, frame, fields)
+        frame_px, marks = _field_frames(
+            pixels.shade > 0, dark, vrule & ~pixels.links, frame, fields,
+        )
         ink = ink & ~frame_px
     check_boxes = [frame._upright(*((rect.tl + rect.br) / 2)) for rect, mark in fields if mark]
 

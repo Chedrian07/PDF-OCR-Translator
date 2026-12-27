@@ -88,6 +88,7 @@ Performance figures below were measured on an Apple M4 Max on a quiet machine on
 - Job list paging (`limit`, `before`, `has_more`, `total`) with a "더 보기" button.
 - Cancelling a queued job takes effect immediately; deleting a job sends `deleted: true` and closes it in open tabs.
 - `/api/health` adds `config_warnings`, OCR worker progress (`worker_job_id`, `worker_last_progress_at`, `worker_progress_age_s`) and PDF worker pool counters.
+- The upload panel lists the server's `config_warnings` (ignored `.env` keys, a Mac that fell back from MLX to torch, a failed MLX warm-up) under a collapsed '서버 안내' heading. Until now they were only in the log and `/api/health`.
 - A 503 with `Retry-After` consistently means "retry later" for exports, event streams, uploads and translation starts; the Korean view and PDF downloads wait and retry instead of falling back.
 - Live preview backs off on 429, and event streams fall back to polling as soon as the first connection fails.
 - Reader highlights and citations are saved per job in the browser, with Markdown export. Notes merge with what other tabs saved instead of overwriting it, stay in sync across tabs, free space from the oldest other documents when browser storage is full (the save message says so), and keep keyboard focus after a delete. A language switch clears a stale selection, so citations keep the right language.

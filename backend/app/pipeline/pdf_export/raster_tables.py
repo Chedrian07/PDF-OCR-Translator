@@ -979,6 +979,13 @@ def _ruled_columns(lines, column_ink, filled: list[bool]) -> list[list[int]]:
     return found
 
 
+def _set_against_right(low: int, high: int, lines, least: float) -> bool:
+    """글자가 [low, high)에만 있는 열이 왼쪽 괘선에서는 멀고 오른쪽 괘선에는 붙어 있는가."""
+    before = [low - x1 for _x0, x1 in lines if x1 <= low]
+    after = [x0 - high for x0, _x1 in lines if x0 >= high]
+    return bool(before and after) and min(before) > max(2 * min(after), min(after) + least)
+
+
 def _grown(mask):
     """위아래로 1px 키운 마스크."""
     out = mask.copy()
@@ -1814,7 +1821,10 @@ def _estimate_grid(
             column_aligns.setdefault(cell.col, set()).add(align)
     for index, cell in enumerate(cells):
         if aligns[index] is None:
-            others = column_aligns.get(cell.col, ())
+            others = column_aligns.get(cell.col)
+            if others is None:               # 모두 같은 폭이면 양옆 괘선까지의 여백으로 본다
+                right = _set_against_right(*column_extent[cell.col], lines, 2 * slack)
+                others = {2 if right else 0}
             aligns[index] = min(others) if len(others) == 1 else 0
     spots = [boxes[index] if index in beside_marks else spot for index, spot in enumerate(spots)]
 

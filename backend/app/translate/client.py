@@ -93,6 +93,8 @@ _MAX_TIMEOUT_RETRIES = 1
 _CANCEL_POLL_S = 0.1
 # 본문 수신 조각 크기 — 비스트리밍·SSE 공통. 상한 검사가 이 단위로 점진적으로 걸린다.
 _BODY_CHUNK = 64 * 1024
+# 사용자가 off를 적었는데 본문 없이 사고가 이만큼(문자) 오면 서버가 따르지 않는 것으로 보고 알린다
+_IGNORED_OFF_CHARS = 2000
 # [DONE] 뒤 본문 끝(청크 종료 표시) 소진 상한 — keep-alive 연결을 풀에 돌려주려고 짧게만
 # 읽는다. [DONE] 뒤에도 스트림을 열어 두는 서버에 막히지 않게 시간·바이트를 묶는다.
 _DRAIN_TIMEOUT_S = 1.0
@@ -116,6 +118,10 @@ _RESPONSES_INPUT_LIST_WARNING = (
 _DEFAULT_THINKING_WARNING = (
     "번역 API가 기본으로 붙인 thinking 끄기 요청(chat_template_kwargs)을 받지 않습니다 — "
     "이 클라이언트는 빼고 보냅니다"
+)
+_IGNORED_OFF_WARNING = (
+    "번역 서버가 TRANSLATE_REASONING=off를 따르지 않고 계속 생각(thinking)합니다 — 시간과 토큰이 "
+    "더 듭니다. 서버에서 thinking을 끄거나 다른 모델을 쓰세요"
 )
 
 
@@ -191,7 +197,7 @@ class _EndpointMissing(TranslateAPIError):
 
 
 class _AuthFailed(TranslateAPIError):
-    """401·403 — 다른 API로 보내도 같은 키다."""
+    """401 — 다른 API로 보내도 같은 키다. 403은 이 경로만 막힌 것일 수 있어 넣지 않는다."""
 
 
 class _Unreachable(TranslateAPIError):
@@ -204,6 +210,10 @@ class _RequestCancelled(TranslateCancelled):
 
 class _StreamErrorEvent(requests.exceptions.RequestException):
     """내부용 — 스트림 중간의 일시 장애 이벤트. 전송 오류와 같은 백오프로 재시도한다."""
+
+
+class _StreamBusy(_StreamErrorEvent):
+    """내부용 — 과부하·모델 언로드처럼 요청 내용과 무관한 장애. 우리가 덧붙인 필드를 의심하지 않는다."""
 
 
 class _ResponseTooLarge(TranslateAPIError):
@@ -292,6 +302,10 @@ class OpenAICompatClient:
         )
         self._default_thinking_ok = False
         self._default_thinking_refused = False
+        # chat으로 고정한 뒤 거부된 유닛을 responses로도 보내 볼까 — 그 API가 못 쓰는 것이면 False
+        self._responses_rescue = self._chat_first
+        self._answered = False     # 완결된 답을 돌려준 적이 있다 — 무시된 off를 끊어도 되는 조건
+        self._off_ignored = False  # 서버가 사용자의 off를 따르지 않는 것을 봤다
 
     def set_cancel_check(self, check: Callable[[], bool] | None) -> None:
         """엔진의 cancel+abort predicate를 주입한다 (사용자 제공 client와 호환용 선택 API)."""
@@ -311,6 +325,8 @@ class OpenAICompatClient:
                 warnings.append(_TEMPERATURE_OMISSION_WARNING)
             if self._responses_input_list:
                 warnings.append(_RESPONSES_INPUT_LIST_WARNING)
+            if self._off_ignored:
+                warnings.append(_IGNORED_OFF_WARNING)
             return tuple(warnings)
 
     @property
@@ -491,10 +507,8 @@ class OpenAICompatClient:
         cap = self._cap_bytes()
         self._check_declared(hdrs)
         acc = _StreamAccumulator(self._credentials)
-        # 사용자가 끈 thinking을 서버가 계속하면 예산을 다 쓸 때까지 본문이 오지 않는다. 영어로
-        # 예산의 절반쯤에서 끊는다. 기본값(default_reasoning)에는 걸지 않는다 — gpt-oss처럼
-        # thinking을 끌 수 없는 모델도 느릴 뿐 번역은 한다.
-        thinking_limit = 2 * self.cfg.max_output_tokens if self.cfg.reasoning == "off" else None
+        # 기본값(default_reasoning)은 보지 않는다 — thinking을 끌 수 없는 모델도 느릴 뿐 번역은 한다.
+        explicit_off = self.cfg.reasoning == "off"
         guard = _RunawayGuard(prompt) if prompt is not None else None
         lines = _LineBuffer()
         received = 0
@@ -512,15 +526,8 @@ class OpenAICompatClient:
                     if acc.error is None:
                         _drain_after_done(resp, chunks, abort)
                     return acc.body()
-            if (
-                thinking_limit is not None and not acc.content_chars
-                and acc.reasoning_chars > thinking_limit
-            ):
-                logger.warning(
-                    "번역 API가 TRANSLATE_REASONING=off를 따르지 않습니다 — 본문 없이 사고만 %d자라 "
-                    "스트림을 끊음", acc.reasoning_chars,
-                )
-                raise TranslateOutputTruncated(_exhausted_message(self.cfg))
+                if explicit_off and not acc.content_chars:
+                    self._check_ignored_off(acc.reasoning_chars)
             if guard is not None:
                 guard.check(acc)
         acc.feed(lines.rest())
@@ -531,6 +538,24 @@ class OpenAICompatClient:
             )
         return acc.body()
 
+    def _check_ignored_off(self, reasoning_chars: int) -> None:
+        """사용자가 끈 thinking을 서버가 계속한다 — 한 번 알리고, 끝없이 이어지면 스트림을 끊는다.
+
+        끊는 것은 이 클라이언트가 답을 한 번이라도 돌려준 뒤다. 그 전의 잘림은 엔진이 잡 전체의
+        실패로 보므로(_may_degrade), off를 무시해도 결국 답하는 서버의 번역이 통째로 실패한다.
+        """
+        if reasoning_chars <= _IGNORED_OFF_CHARS:
+            return
+        if not self._off_ignored:
+            with self._mode_lock:
+                warn = not self._off_ignored
+                self._off_ignored = True
+            if warn:
+                logger.warning(_IGNORED_OFF_WARNING)
+        if self._answered and reasoning_chars > 2 * self.cfg.max_output_tokens:
+            logger.warning("번역 API가 본문 없이 사고만 %d자 보내 스트림을 끊음", reasoning_chars)
+            raise TranslateOutputTruncated(_exhausted_message(self.cfg))
+
     # ── 공개 API ───────────────────────────────────────────────────
     def complete(self, system: str, user: str, *, max_tokens: int) -> str:
         """번역문을 반환한다. 잘림이 남으면 TranslateOutputTruncated(유닛 단위 거부).
@@ -539,7 +564,9 @@ class OpenAICompatClient:
         오류 문구에서는 설정된 자격 증명 원문을 가린다(_credential_literals).
         """
         try:
-            return self._complete(system, user, max_tokens)
+            text = self._complete(system, user, max_tokens)
+            self._answered = True
+            return text
         except TranslateError as e:
             if self._credentials:
                 e.args = tuple(
@@ -561,8 +588,9 @@ class OpenAICompatClient:
                 " 잘렸고 재시도할 수 없습니다"
             )
             raise self._truncated(text, None, "max_tokens 미전송 — 서버 기본 상한")
-        if not text and self.cfg.reasoning == "off":
-            # 꺼 달라는 thinking이 예산을 다 썼다 — 2배 예산도 같은 사고에 쓰인다.
+        if not text and self.cfg.reasoning == "off" and self._answered:
+            # 꺼 달라는 thinking이 예산을 다 썼다 — 2배 예산도 같은 사고에 쓰인다. 첫 답 전에는
+            # 끊지 않는 것과 같은 이유로 2배 재시도까지 해 본다(_check_ignored_off).
             logger.warning("번역 API 출력 잘림 — off인데 thinking이 예산을 다 씀, 2배 재시도 생략")
             raise self._truncated(text, max_tokens, "")
         hopeless = _hopeless_truncation(text, user)
@@ -633,10 +661,10 @@ class OpenAICompatClient:
                 # 결과가 없으니 이 유닛의 요청으로 직접(병렬로) 협상한다. 그 오류를 복제하면
                 # 요청을 보내지도 않은 유닛이 같은 사유로 거부·강등됐다.
                 return self._negotiate(system, user, max_tokens)
-            return self._send(mode, system, user, max_tokens, allow_fallback=False)
+            return self._send_latched(mode, system, user, max_tokens)
 
         if mode is not None:
-            return self._send(mode, system, user, max_tokens, allow_fallback=False)
+            return self._send_latched(mode, system, user, max_tokens)
 
         try:
             return self._negotiate(system, user, max_tokens)
@@ -654,6 +682,29 @@ class OpenAICompatClient:
                 with self._mode_lock:
                     if self._mode_flight is flight:
                         self._mode_flight = None
+
+    def _send_latched(self, mode: str, system: str, user: str, max_tokens: int) -> tuple[str, bool]:
+        """고정된 API로 보낸다. 로컬 chat이 유닛을 거부하면(400·413·422) responses로 한 번 보내 본다.
+
+        vLLM(0.16까지)의 chat은 입력 + max_tokens가 컨텍스트를 넘으면 400이지만 responses는 출력
+        상한을 남은 만큼 줄여 받는다 — chat이 먼저가 되면서 큰 유닛만 원문으로 남지 않게 한다.
+        """
+        try:
+            return self._send(mode, system, user, max_tokens, allow_fallback=False)
+        except TranslateUnitRejected as exc:
+            # 잘림·빈 출력·시간 초과·정책 거부(하위형)는 API를 바꿔도 같다
+            if type(exc) is not TranslateUnitRejected or mode != "chat" or not self._responses_rescue:
+                raise
+            error = exc
+        try:
+            return self._send("responses", system, user, max_tokens, allow_fallback=True)
+        except (TranslateCancelled, TranslateContentRejected):
+            raise
+        except TranslateUnitRejected:
+            pass  # 이 유닛은 responses도 받지 않는다
+        except (_NeedsFallback, TranslateAPIError):
+            self._responses_rescue = False
+        raise error  # except 밖에서 — _negotiate_local과 같은 이유
 
     def _negotiate(self, system: str, user: str, max_tokens: int) -> tuple[str, bool]:
         """auto 협상 1회 — responses를 보내고 404/405/501이면 chat으로 래치한다.
@@ -701,7 +752,8 @@ class OpenAICompatClient:
                 error = exc  # chat이 없는 서버다 — 실제로 답한 쪽의 오류가 원인이다
         else:
             with self._mode_lock:
-                self._latched = self.api_mode_used = "responses"
+                if self._latched is None:  # 함께 협상한 다른 유닛이 chat으로 성공했으면 그쪽을 둔다
+                    self._latched = self.api_mode_used = "responses"
             return result
         raise error  # except 밖에서 올린다 — 자격 증명을 가리기 전의 오류가 원인 사슬에 붙지 않게
 
@@ -853,7 +905,7 @@ class OpenAICompatClient:
                     attempt += 1
                     continue
                 unreachable = not stream_error and _is_unreachable(e)
-                if not unreachable:
+                if not unreachable and not isinstance(e, _StreamBusy):
                     # 이름을 대지 않는 500이나 끊김으로 거부하는 서버도 있다 — 포기하기 전에
                     # 우리가 덧붙인 필드를 빼고 한 번만 더 보낸다.
                     plain = self._without_default_thinking(payload, "", rejected=True)
@@ -878,8 +930,20 @@ class OpenAICompatClient:
                 ) from None
 
             if status == 200:
-                result = self._parse(mode, body)
-                if self._carries_default_thinking(payload):
+                try:
+                    result = self._parse(mode, body)
+                except TranslateEmptyOutput:
+                    # 끄기를 받고도 답을 reasoning 필드에 넣는 서버가 있다(vLLM의 Qwen3 +
+                    # deepseek_r1 파서) — 이 필드로 답을 받은 적이 없으면 빼고 한 번 더 보낸다.
+                    plain = self._without_default_thinking(payload, "", rejected=True)
+                    if plain is None:
+                        raise
+                    payload = plain
+                    default_probe = True
+                    continue
+                if not result[0]:
+                    pass  # 본문 없이 잘렸다 — 이 필드가 통하는지 알 수 없다
+                elif self._carries_default_thinking(payload):
                     self._default_thinking_ok = True
                 elif default_probe and not self._default_thinking_ok:
                     self._refuse_default_thinking()
@@ -982,7 +1046,9 @@ class OpenAICompatClient:
             if allow_fallback and status in _FALLBACK:
                 raise _NeedsFallback()
             if status in (401, 403):
-                raise _AuthFailed("번역 API 인증 실패 — OPENAI_API_KEY를 확인하세요")
+                raise (_AuthFailed if status == 401 else TranslateAPIError)(
+                    "번역 API 인증 실패 — OPENAI_API_KEY를 확인하세요"
+                )
             if status == 404 and mode == "chat":
                 raise _EndpointMissing(_not_found_message(self.cfg.model, body, self._credentials))
             if status in _RETRYABLE and attempt < self.cfg.max_retries:
@@ -1179,9 +1245,11 @@ class _StreamAccumulator:
                     piece = _content_text(content)
                     self.parts.append(piece)
                     self.content_chars += len(piece)
-                for key in ("reasoning_content", "reasoning"):
-                    if isinstance(delta.get(key), str):
-                        self.reasoning_chars += len(delta[key])
+                # vLLM 0.11–0.15는 같은 사고를 두 필드에 함께 싣는다 — 한 번만 센다
+                self.reasoning_chars += max(
+                    len(delta[key]) if isinstance(delta.get(key), str) else 0
+                    for key in ("reasoning_content", "reasoning")
+                )
             if choice.get("finish_reason"):
                 self.finish_reason = choice["finish_reason"]
         if self.finish_reason == "error":
@@ -1280,14 +1348,17 @@ _STREAM_UNIT_ERROR_KINDS = ("invalid_request", "context_length", "prefill_memory
 def _is_error_body(mode: str, body: dict | str) -> bool:
     """HTTP 200인데 오류인 본문인가 — oMLX는 헤더를 먼저 보내 이후의 실패가 200으로 온다.
 
-    error를 함께 실어도 정상 종료(finish_reason=stop)한 답이 있으면 종전처럼 답으로 쓴다.
+    error를 함께 실어도 끝까지 온 답(stop)은 종전처럼 답으로, 예산에서 잘린 답(length)은 잘림으로
+    다룬다. finish_reason이 없으면 오류 앞의 부분 출력일 수 있어 오류로 본다.
     """
     if not isinstance(body, dict) or not body.get("error"):
         return False
     if mode == "chat":
         try:
             choice = body["choices"][0]
-            return not (choice["finish_reason"] == "stop" and _postprocess(choice["message"]["content"]))
+            return not (
+                choice["finish_reason"] in ("stop", "length") and _postprocess(choice["message"]["content"])
+            )
         except (KeyError, IndexError, TypeError):
             pass
     return True
@@ -1315,7 +1386,7 @@ def _stream_error(
     kind = ""
     if isinstance(err, dict):
         if not err.get("code") and str(err.get("message") or "").lower().startswith("request aborted"):
-            return _StreamErrorEvent(f"번역 API {where}: {detail}")
+            return _StreamBusy(f"번역 API {where}: {detail}")
         status = _status_code(err.get("code"))
         if status is None:
             status = _status_code(err.get("status"))
@@ -1323,10 +1394,13 @@ def _stream_error(
     if status in _UNIT_REJECTED or any(k in kind for k in _STREAM_UNIT_ERROR_KINDS):
         return TranslateUnitRejected(f"번역 API {where}: {detail}")
     if status in (401, 403):
-        return _AuthFailed("번역 API 인증 실패 — OPENAI_API_KEY를 확인하세요")
+        return (_AuthFailed if status == 401 else TranslateAPIError)(
+            "번역 API 인증 실패 — OPENAI_API_KEY를 확인하세요"
+        )
     if status is not None and 400 <= status < 500 and status not in _RETRYABLE:
         return TranslateAPIError(f"번역 API {where}: {detail}")
-    return _StreamErrorEvent(f"번역 API {where}: {detail}")
+    busy = status in _RETRYABLE and status != 500
+    return (_StreamBusy if busy else _StreamErrorEvent)(f"번역 API {where}: {detail}")
 
 
 def _error_detail(body: dict | str, credentials: tuple[str, ...] = ()) -> str:

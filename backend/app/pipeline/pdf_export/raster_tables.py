@@ -151,8 +151,6 @@ _MAX_TABLE_STRIPS = 30_000
 _RULE_CORE = 0.3
 # 바른 괘선 바로 옆 행에서 이 비율(괘선의 짙기, 글자는 바탕의 밝기)을 넘어야 비치는 것으로 본다.
 _RULE_FADE = 0.1
-# 가로 괘선에 닿은 세로 괘선의 상자는 끝이 이만큼(px)까지 그 괘선 너머로 나온다.
-_RULE_END_PX = 2
 # 괘선에 닿은 디센더의 끝은 이만큼(px, 큰 글자는 em 비율)까지 덮개 밖에 남아도 된다.
 _MAX_TICK_PX = 4
 _MAX_TICK_EM = 0.2
@@ -1946,12 +1944,11 @@ def _estimate_grid(
                 rx0 >= box[0] and rx1 <= box[2]
                 and min(ry1, box[3]) - max(ry0, box[1]) < (box[3] - box[1]) * 0.5
             ):
-                # 병합 셀의 글자 위나 아래에서 시작하는 괘선이다. 옆에서 자르면 그 너머의 글자가 남는다.
-                if min(ry1, cover[3]) - max(ry0, cover[1]) > _RULE_END_PX:
-                    if (ry0 + ry1) / 2 < center_y:
-                        cover[1] = float(ry1) + step
-                    else:
-                        cover[3] = float(ry0) - step
+                # 병합 셀의 글자 위나 아래에서 끝나는 괘선이다. 옆에서 자르면 그 너머의 글자가 남는다.
+                if (ry0 + ry1) / 2 < center_y:
+                    cover[1] = max(cover[1], float(ry1) + step)
+                else:
+                    cover[3] = min(cover[3], float(ry0) - step)
                 continue
             if tilt is not None:
                 rx0, rx1 = _drawn_rows(

@@ -22,6 +22,7 @@ from app.translate.types import (
     TranslateCancelled,
     TranslateConfig,
     TranslateContentRejected,
+    TranslateEmptyOutput,
     TranslateOutputTruncated,
     TranslateTimeout,
     TranslateUnitRejected,
@@ -31,6 +32,8 @@ OFF = {"enable_thinking": False}
 CHAT = "chat/completions"
 NOT_FOUND = (404, {"detail": "Not Found"})
 CONTEXT_400 = (400, {"error": {"message": "context length exceeded"}})
+UNLOADED = {"message": "Request aborted because model 'm' is being unloaded",
+            "type": "invalid_request_error", "param": None, "code": None}
 
 
 def chat_ok(text="번역", finish="stop"):
@@ -197,12 +200,27 @@ def test_chat_error_is_shown_when_both_fail():
     assert caught.value.__context__ is None     # 다른 쪽 오류의 원문이 로그 traceback에 붙지 않게
 
 
-@pytest.mark.parametrize("status", [401, 403])
-def test_auth_failure_is_not_repeated_on_responses(status):
-    with serve(lambda path, body: (status, "denied")) as (url, sent):
+@pytest.mark.parametrize("reply", [(401, "denied"), (200, {"error": {"message": "denied", "code": 401}})],
+                         ids=["http", "200-body"])
+def test_auth_failure_is_not_repeated_on_responses(reply):
+    with serve(lambda path, body: reply) as (url, sent):
         with pytest.raises(TranslateAPIError, match="인증 실패"):
             ask(client(url))
     assert paths(sent) == [CHAT]
+
+
+@pytest.mark.parametrize("reply", [(403, "denied"), (200, {"error": {"message": "denied", "code": 403}})],
+                         ids=["http", "200-body"])
+def test_forbidden_chat_route_still_tries_responses(reply):
+    """키가 일부 경로만 쓸 수 있는 게이트웨이 — 둘 다 막혔으면 인증 오류를 보여 준다."""
+    with serve(lambda path, body: reply if path == CHAT else responses_ok()) as (url, sent):
+        engine = client(url)
+        assert ask(engine) == "응답 번역" and ask(engine) == "응답 번역"
+    assert paths(sent) == [CHAT, "responses", "responses"]
+    with serve(lambda path, body: reply) as (url, sent):
+        with pytest.raises(TranslateAPIError, match="인증 실패"):
+            ask(client(url))
+    assert paths(sent) == [CHAT, "responses"]
 
 
 def test_policy_rejection_is_not_repeated_on_responses():
@@ -317,6 +335,65 @@ def test_unit_rejection_is_not_published_to_waiters():
         assert [waiter.result(5) for waiter in waiters] == ["번역", "번역"]
         with pytest.raises(TranslateUnitRejected):
             owner.result(5)
+
+
+def test_slower_responses_success_does_not_replace_a_chat_latch():
+    """함께 협상하던 유닛이 chat으로 성공한 뒤 다른 유닛이 responses로 답을 받는다."""
+    def reply(path, body):
+        if path == CHAT:
+            return chat_ok("" if body["messages"][-1]["content"] == "slow" else "번역")
+        assert engine._negotiate("s", "fast", 100) == ("번역", False)
+        return responses_ok()
+
+    with serve(reply) as (url, sent):
+        engine = client(url)
+        assert engine._negotiate("s", "slow", 100) == ("응답 번역", False)
+        assert engine.api_mode_used == "chat"
+        assert ask(engine) == "번역" and paths(sent)[-1] == CHAT
+
+
+def _tight_context(path, body):
+    """vLLM(0.16까지) — chat은 입력 + max_tokens가 컨텍스트를 넘으면 400, responses는 줄여서 받는다."""
+    if path != CHAT:
+        return responses_ok()
+    return chat_ok() if body["messages"][-1]["content"] != "BIG" else (
+        400, {"error": {"message": "'max_tokens' or 'max_completion_tokens' is too large"}})
+
+
+def test_unit_refused_by_latched_chat_is_tried_on_responses():
+    with serve(_tight_context) as (url, sent):
+        engine = client(url)
+        assert [ask(engine, text) for text in ("a", "BIG", "b")] == ["번역", "응답 번역", "번역"]
+    assert paths(sent) == [CHAT, CHAT, "responses", CHAT]
+    assert engine.api_mode_used == "chat"
+
+
+@pytest.mark.parametrize(("other", "probes"), [(NOT_FOUND, 1), ((500, "down"), 1), (CONTEXT_400, 2)],
+                         ids=["missing", "broken", "refused"])
+def test_responses_is_not_asked_again_once_it_proved_unusable(other, probes):
+    with serve(lambda path, body: _tight_context(path, body) if path == CHAT else other) as (url, sent):
+        engine = client(url)
+        ask(engine)
+        for _ in range(2):
+            with pytest.raises(TranslateUnitRejected, match="is too large") as caught:
+                ask(engine, "BIG")
+            assert caught.value.__context__ is None
+    assert paths(sent).count("responses") == probes
+
+
+@pytest.mark.parametrize(("base_url", "mode"), [("https://gateway.example.com/v1", "auto"), ("", "chat")],
+                         ids=["public", "fixed-chat"])
+def test_only_local_auto_tries_responses_after_chat_is_latched(base_url, mode):
+    replies = {"responses": NOT_FOUND, CHAT: chat_ok()}
+    engine = client(base_url or "http://127.0.0.1:8080/v1", TRANSLATE_API_MODE=mode)
+    seen = []
+    engine._post = lambda path, body: (seen.append(path), (*replies[path], {}))[1]
+    ask(engine)
+    seen.clear()
+    replies.update({"responses": responses_ok(), CHAT: CONTEXT_400})
+    with pytest.raises(TranslateUnitRejected):
+        ask(engine)
+    assert set(seen) == {CHAT}
 
 
 # ── 기본 thinking 끄기 ────────────────────────────────────────────────────────
@@ -452,7 +529,7 @@ def test_unrelated_rejection_keeps_the_default_for_later_units():
         sent.clear()                             # 한 번 통한 뒤에는 무관한 400을 필드 탓으로 보지 않는다
         with pytest.raises(TranslateUnitRejected):
             ask(engine, "HUGE")
-        assert thinking(sent) == [OFF]
+        assert thinking(sent) == [OFF, OFF] and paths(sent) == [CHAT, "responses"]
 
 
 def test_a_named_error_removes_the_default_even_after_it_worked():
@@ -481,6 +558,80 @@ def test_server_refusing_both_streaming_and_the_default_still_translates():
     assert "stream" not in sent[-1][1] and thinking(sent)[-2:] == [None, None]
 
 
+def test_answer_put_in_the_reasoning_field_makes_the_default_give_way():
+    """vLLM의 Qwen3 + deepseek_r1 파서 — 끄기를 받으면 답 전체를 reasoning_content로 보낸다."""
+    def reply(path, body):
+        if path != CHAT:
+            return NOT_FOUND
+        if "chat_template_kwargs" in body:
+            return event(reasoning_content="번역") + end()
+        return event(reasoning_content="생각") + event(content="번역") + end()
+
+    with serve(reply) as (url, sent):
+        engine = client(url)
+        assert ask(engine) == "번역" and ask(engine) == "번역"
+    assert paths(sent) == [CHAT] * 3 and thinking(sent) == [OFF, None, None]
+
+
+def test_empty_answer_is_not_blamed_on_a_default_that_worked():
+    with serve(lambda path, body: chat_ok("" if body["messages"][-1]["content"] == "EMPTY" else "번역")
+               ) as (url, sent):
+        engine = client(url)
+        ask(engine)
+        with pytest.raises(TranslateEmptyOutput):
+            ask(engine, "EMPTY")
+    assert thinking(sent) == [OFF, OFF]
+
+
+def test_truncated_empty_answer_does_not_prove_the_default_works():
+    """본문 없는 잘림 뒤에도 빈 답이면 기본값을 의심할 수 있어야 한다."""
+    def reply(path, body):
+        if "chat_template_kwargs" not in body:
+            return chat_ok()
+        return chat_ok("", "length" if body["max_tokens"] == 100 else "stop")
+
+    with serve(reply) as (url, sent):
+        assert ask(client(url)) == "번역"
+    assert thinking(sent) == [OFF, OFF, None]
+
+
+def test_late_success_without_the_default_does_not_remove_one_that_worked():
+    """기본값을 뺀 재시도가 오가는 사이 다른 요청이 기본값으로 성공했다."""
+    def reply(path, body):
+        if body["messages"][-1]["content"] != "slow":
+            return chat_ok()
+        if "chat_template_kwargs" in body:
+            return 400, "Bad Request"
+        assert ask(engine, "fast") == "번역"
+        return chat_ok()
+
+    with serve(reply) as (url, sent):
+        engine = client(url, TRANSLATE_API_MODE="chat")
+        assert ask(engine, "slow") == "번역" and ask(engine) == "번역"
+    assert thinking(sent) == [OFF, None, OFF, OFF]
+
+
+def test_store_refusal_is_not_blamed_on_the_default():
+    with serve(lambda path, body: (400, "unknown field: store") if "store" in body
+               else responses_ok()) as (url, sent):
+        engine = client(url, TRANSLATE_API_MODE="responses")
+        assert ask(engine) == "응답 번역" and ask(engine) == "응답 번역"
+    assert thinking(sent)[-1] == OFF and "store" not in sent[-1][1]
+
+
+@pytest.mark.parametrize("busy", [
+    UNLOADED, {"message": "busy", "code": 503}, {"message": "slow down", "code": "429"},
+], ids=["unloaded", "503", "429"])
+@pytest.mark.parametrize("streamed", [False, True])
+def test_overload_in_a_200_answer_is_not_blamed_on_the_default(busy, streamed):
+    failure = {"error": busy}
+    reply = b"data: " + json.dumps(failure).encode() + b"\n\n" if streamed else (200, failure)
+    with serve(lambda path, body: reply) as (url, sent):
+        with pytest.raises(TranslateAPIError):
+            ask(client(url, TRANSLATE_API_MODE="chat", TRANSLATE_MAX_RETRIES="2"))
+    assert thinking(sent) == [OFF] * 3
+
+
 @pytest.mark.parametrize("status", [429, 503])
 def test_overload_is_not_blamed_on_the_default(status):
     with serve(lambda path, body: (status, "busy") if path == CHAT else NOT_FOUND) as (url, sent):
@@ -498,52 +649,124 @@ def test_exhausted_message_does_not_suggest_what_is_already_sent():
 # ── 서버가 무시한 off ─────────────────────────────────────────────────────────
 
 
-def _thinks(chars, then=b""):
-    """reasoning을 chars자 보낸다."""
-    return b"".join(event(reasoning_content="t" * 100) for _ in range(chars // 100)) + then
+LIMIT = 2 * 8192     # off의 max_tokens 예산 × 2
+IGNORED = "TRANSLATE_REASONING=off를 따르지"
 
 
-def test_ignored_explicit_off_is_cut_and_not_repeated():
-    # 클라이언트는 64KB씩 읽고 검사한다 — 본문이 한도와 같은 조각에 실려 오지 않을 만큼 길게
-    answer = _thinks(60_000, event(content="늦은 번역") + end())
-    with serve(lambda path, body: answer) as (url, sent):
-        with pytest.raises(TranslateOutputTruncated, match="thinking"):
-            ask(client(url, TRANSLATE_REASONING="off"))
+def _thinks(chars, then=b"", keys=("reasoning_content",)):
+    """reasoning을 정확히 chars자 보낸다."""
+    return b"".join(
+        event(**dict.fromkeys(keys, "t" * min(100, chars - at))) for at in range(0, chars, 100)
+    ) + then
+
+
+def _off_client(url, *, warm, **env):
+    """off를 적은 클라이언트 — warm이면 이미 답을 하나 돌려줬다."""
+    engine = client(url, TRANSLATE_REASONING="off", **env)
+    if warm:
+        assert ask(engine, "short") == "번역"
+    return engine
+
+
+def _slow_or_short(answer):
+    return lambda path, body: chat_ok() if body["messages"][-1]["content"] == "short" else answer
+
+
+def test_ignored_off_is_neither_cut_nor_kept_from_doubling_before_the_first_answer():
+    """그때 유닛을 거부하면 엔진이 잡 전체를 실패시킨다 — off를 무시해도 답은 하는 서버가 있다."""
+    late = _thinks(60_000, event(content="늦은 번역") + end())
+    with serve(lambda path, body: late) as (url, sent):
+        assert ask(_off_client(url, warm=False)) == "늦은 번역"
     assert len(sent) == 1
+    with serve(lambda path, body: chat_ok("", "length") if body["max_tokens"] == 100
+               else chat_ok()) as (url, sent):
+        assert ask(_off_client(url, warm=False)) == "번역"
+    assert [body["max_tokens"] for _, body in sent] == [100, 200]
 
 
-def test_explicit_off_allows_short_thinking():
-    answer = _thinks(16_000, event(content="번역") + end())
+def test_ignored_off_is_cut_and_not_repeated_after_an_answer():
+    with serve(_slow_or_short(_thinks(LIMIT + 1, event(content="늦은 번역") + end()))) as (url, sent):
+        engine = _off_client(url, warm=True)
+        with pytest.raises(TranslateOutputTruncated, match="thinking"):
+            ask(engine)
+    assert len(sent) == 2
+
+
+@pytest.mark.parametrize("answer", [
+    _thinks(LIMIT, event(content="번역") + end()),
+    event(content="번역") + _thinks(60_000, end()),
+    _thinks(LIMIT, event(content="번역") + end(), keys=("reasoning", "reasoning_content")),
+], ids=["at-the-limit", "content-first", "both-fields"])
+def test_ignored_off_is_not_cut_within_the_limit(answer):
+    """마지막은 vLLM 0.11–0.15 — 같은 사고를 두 필드에 함께 싣는다."""
+    with serve(_slow_or_short(answer)) as (url, _sent):
+        assert ask(_off_client(url, warm=True)) == "번역"
+
+
+def test_ignored_off_is_reported_once(caplog):
+    answer = _thinks(2_001, event(content="번역") + end())
+    with serve(lambda path, body: answer) as (url, _sent), caplog.at_level(logging.WARNING, "app.translate.client"):
+        engine = _off_client(url, warm=False)
+        assert engine.compatibility_warnings == ()
+        ask(engine), ask(engine)
+    assert sum(IGNORED in record.message for record in caplog.records) == 1
+    assert len(engine.compatibility_warnings) == 1 and IGNORED in engine.compatibility_warnings[0]
+
+
+@pytest.mark.parametrize(("env", "chars"), [
+    ({"TRANSLATE_REASONING": "off"}, 2_000), ({}, 9_000), ({"TRANSLATE_REASONING": "low"}, 9_000),
+], ids=["short", "default", "low"])
+def test_thinking_is_reported_only_when_an_explicit_off_is_ignored(env, chars):
+    with serve(lambda path, body: _thinks(chars, event(content="번역") + end())) as (url, _sent):
+        engine = client(url, **env)
+        assert ask(engine) == "번역" and engine.compatibility_warnings == ()
+
+
+def test_job_finishes_when_the_first_unit_outthinks_an_ignored_off(tmp_path):
+    """캐시가 없는 첫 실행 — 여기서 끊으면 잡 전체가 실패한다. 알림은 report·state에 남는다."""
+    from app.translate.engine import run_translation
+
+    (tmp_path / "result.md").write_text("This document explains the model in detail.\n", encoding="utf-8")
+    answer = _thinks(60_000, event(content="이 문서는 모델을 자세히 설명합니다.") + end())
     with serve(lambda path, body: answer) as (url, _sent):
-        assert ask(client(url, TRANSLATE_REASONING="off")) == "번역"
+        result = run_translation(tmp_path, "ko", env_cfg(url, TRANSLATE_REASONING="off"))
+    assert result.status == "done" and result.translated == 1 and not result.kept_original
+    for name in ("state.json", "report.json"):
+        saved = json.loads((tmp_path / "translations/ko" / name).read_text())
+        assert sum(IGNORED in warning for warning in saved["warnings"]) == 1
 
 
 @pytest.mark.parametrize("env", [{}, {"TRANSLATE_REASONING": "low"},
                                  {"TRANSLATE_REASONING_STYLE": "none"}])
 def test_thinking_is_never_cut_without_an_explicit_off(env):
     answer = _thinks(60_000, event(content="늦은 번역") + end())
-    with serve(lambda path, body: answer) as (url, _sent):
-        assert ask(client(url, **env)) == "늦은 번역"
+    with serve(_slow_or_short(answer)) as (url, _sent):
+        engine = client(url, **env)
+        assert ask(engine, "short") == "번역" and ask(engine) == "늦은 번역"
 
 
 @pytest.mark.parametrize(("reasoning", "budgets"), [("off", [100]), ("", [100, 200]), ("low", [100, 200])])
 def test_empty_truncation_is_doubled_unless_thinking_was_turned_off(reasoning, budgets):
-    with serve(lambda path, body: chat_ok("", "length")) as (url, sent):
+    with serve(_slow_or_short(chat_ok("", "length"))) as (url, sent):
+        engine = client(url, TRANSLATE_REASONING=reasoning)
+        ask(engine, "short")
+        sent.clear()
         with pytest.raises(TranslateOutputTruncated, match="thinking"):
-            ask(client(url, TRANSLATE_REASONING=reasoning))
+            ask(engine)
     assert [body["max_tokens"] for _, body in sent] == budgets
 
 
 def test_partial_truncation_with_explicit_off_is_still_doubled():
-    with serve(lambda path, body: chat_ok("앞부분", "length") if body["max_tokens"] == 100
-               else chat_ok("전체 번역")) as (url, _sent):
-        assert ask(client(url, TRANSLATE_REASONING="off")) == "전체 번역"
+    def reply(path, body):
+        if body["messages"][-1]["content"] == "short":
+            return chat_ok()
+        return chat_ok("앞부분", "length") if body["max_tokens"] == 100 else chat_ok("전체 번역")
+
+    with serve(reply) as (url, _sent):
+        assert ask(_off_client(url, warm=True)) == "전체 번역"
 
 
 # ── HTTP 200 오류 본문 ────────────────────────────────────────────────────────
-
-UNLOADED = {"message": "Request aborted because model 'm' is being unloaded",
-            "type": "invalid_request_error", "param": None, "code": None}
 
 
 @pytest.mark.parametrize("error", [
@@ -584,6 +807,13 @@ def test_finished_answer_next_to_an_error_field_is_still_an_answer():
     status, body = chat_ok()
     with serve(lambda path, _body: (status, {**body, "error": {"code": 0, "message": "ok"}})) as (url, _sent):
         assert ask(client(url)) == "번역"
+
+
+def test_truncated_answer_next_to_an_error_field_is_still_a_truncation():
+    filler = {"error": {"code": 0, "message": "ok"}}
+    with serve(lambda path, body: (200, {**chat_ok(*(("앞", "length") if body["max_tokens"] == 100
+                                                     else ("전체 번역",)))[1], **filler})) as (url, _sent):
+        assert ask(client(url)) == "전체 번역"
 
 
 # ── 프록시 ───────────────────────────────────────────────────────────────────

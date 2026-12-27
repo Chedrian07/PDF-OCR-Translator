@@ -698,12 +698,17 @@ def test_scanned_table_cell_with_several_check_boxes_keeps_only_that_cell(tmp_pa
 
 def _scanned_form_table(
     label, field, *, frame=None, degrees=0.0, kind=fitz.PDF_WIDGET_TYPE_TEXT, line=0.7, radius=None,
-    x=66,
+    x=66, boxes=1,
 ):
-    """첫 칸의 `label` 근처에 필드를 얹은, 텍스트 레이어 없는 표 스캔. `frame`은 인쇄된 테두리다."""
+    """첫 칸의 `label` 근처에 필드를 얹은, 텍스트 레이어 없는 표 스캔. `frame`은 인쇄된 테두리이고
+    글자 하나씩 적는 `boxes`칸으로 나뉘어 있다."""
     drawn, page = _form_table([(x, label)])
     if frame is not None:
         page.draw_rect(frame, width=line, radius=radius)
+        x0, y0, x1, y1 = frame
+        for index in range(1, boxes):
+            divider = x0 + (x1 - x0) * index / boxes
+            page.draw_line((divider, y0), (divider, y1), width=line)
     pixmap = page.get_pixmap(dpi=200, colorspace=fitz.csGRAY)
     image = Image.frombytes("L", (pixmap.width, pixmap.height), pixmap.samples)
     # 첫 칸을 축으로 돌려 필드 자리는 그대로 둔다.
@@ -807,6 +812,49 @@ def test_box_printed_beside_a_scanned_label_need_not_match_its_field(
     assert _pixels(exported[0], around) == before
     starts = {span["text"].strip(): span["bbox"][0] for span in _korean_spans(exported[0])}
     assert starts["직업"] == pytest.approx(246, abs=3)
+
+
+@pytest.mark.parametrize("degrees", [0.0, 2.0])
+@pytest.mark.parametrize("boxes", [2, 5, 8])
+def test_scanned_label_beside_a_row_of_character_boxes_is_translated(tmp_path, boxes, degrees):
+    """칸이 짝수 개면 칸막이 하나가 필드 한가운데에 놓인다 — 그 선을 필드에 가린 글자로 읽어 라벨을
+    원문으로 남겼다."""
+    frame = fitz.Rect(130, 105, 130 + 12 * boxes, 119)
+    doc = _scanned_form_table("Birth date", frame, frame=frame, degrees=degrees, boxes=boxes)
+    around = frame + (-3, -4, 3, 4) if degrees else frame + (-2, -2, 2, 2)
+    before = _pixels(doc[0], around)
+    result, exported = _build(tmp_path, doc, [(
+        "table", (58, 94, 422, 154) if degrees else (60, 100, 420, 148),
+        TABLE_HTML.format("Birth date", "Occupation", "Signature", "Comment"),
+        TABLE_HTML.format("생일", "직업", "서명", "의견"),
+    )])
+
+    assert (result.table_cells_replaced, result.kept) == (4, 0), result.report()
+    assert _pixels(exported[0], around) == before
+
+
+@pytest.mark.parametrize("degrees", [0.0, 0.7])
+@pytest.mark.parametrize("reach, kept", [(-1.0, 0), (0.1, 1)])
+def test_field_that_reaches_the_first_letter_of_a_scanned_label(tmp_path, reach, kept, degrees):
+    """필드 둘레까지 비우는 덮개가 첫 글자의 가장자리를 남겨, 번역 앞에 'H'의 왼쪽 끝이 비쳤다."""
+    label = "Home"
+    stem = 86 + 11 * fitz.Font("helv").glyph_bbox(ord("H")).x0
+    # 라벨의 덮개는 필드에서 1.5pt 떨어진다 — 그 자리가 글자에 `reach`만큼 걸친다.
+    field = fitz.Rect(62, 102, stem - 1.5 + reach, 122)
+    doc = _scanned_form_table(
+        label, field, frame=(66, 106, 78, 118), degrees=degrees, kind=fitz.PDF_WIDGET_TYPE_CHECKBOX, x=86,
+    )
+    cell = (81, 105, 130, 121)
+    before = _pixels(doc[0], cell)
+    result, exported = _build(tmp_path, doc, [(
+        "table", (58, 94, 422, 154) if degrees else (60, 100, 420, 148),
+        TABLE_HTML.format(label, "Occupation", "Signature", "Comment"),
+        TABLE_HTML.format("주소", "직업", "서명", "의견"),
+    )])
+
+    assert result.table_cells_replaced == 4 - kept, result.report()
+    assert result.kept_reasons == ({"form_field": 1} if kept else {}), result.report()
+    assert (_pixels(exported[0], cell) == before) == bool(kept)
 
 
 @pytest.mark.parametrize("degrees", [0.0, 2.0, -1.3])

@@ -184,10 +184,7 @@ def fill_runs(drawings: list, clips: dict | None = None) -> list[FillRun]:
         for piece in _fill_pieces(number, drawing, clips or {}):
             step = None
             if chain:
-                before, after = chain[-1], piece
-                if before.clip != after.clip:
-                    before, after = before.cut(), after.cut()
-                step = _continues(before.rect, after.rect)
+                step = _continues(*_comparable(chain[-1], piece))
             if step is None or kind not in (None, step):
                 close()
                 # 앞의 큰 바탕에 이어진 첫 띠도 이 띠들의 조각이다.
@@ -252,6 +249,13 @@ def _color_gap(first, second) -> float:
     return max(abs(a - b) for a, b in zip(first, second))
 
 
+def _comparable(before: _Piece, after: _Piece) -> tuple:
+    """이웃한 두 조각을 견줄 사각형 — 클립이 다르면 저마다 보이는 만큼만 이어지고 덮는다."""
+    if before.clip == after.clip:
+        return before.rect, after.rect
+    return before.cut().rect, after.cut().rect
+
+
 def _continues(before, after) -> tuple[int | None, int] | None:
     """`after`가 `before`에 이어진 조각이면 (쌓이는 축, 방향), 안으로 줄어들었으면 (None, 1)."""
     sides = (
@@ -286,11 +290,12 @@ def _fill_run(chain: list[_Piece], kind: tuple[int | None, int]) -> FillRun | No
         return None               # 카드 속의 카드
     parts = [+piece.rect for piece in chain]
     if axis is not None:
-        for part, following in zip(parts, chain[1:]):
+        for part, piece, following in zip(parts, chain, chain[1:]):
+            _rect, cover = _comparable(piece, following)
             if way > 0:
-                part[axis + 2] = following.rect[axis]
+                part[axis + 2] = cover[axis]
             else:
-                part[axis] = following.rect[axis + 2]
+                part[axis] = cover[axis + 2]
     # 단의 수는 잘려 나간 조각까지 센다 — 작은 카드에는 긴 그러데이션의 몇 단만 보인다.
     shades, hidden = list(_shades(chain, axis is None)), frozenset()
     if any(piece.clip is not None for piece in chain):

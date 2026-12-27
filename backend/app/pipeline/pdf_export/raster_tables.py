@@ -8,7 +8,8 @@
 
 그래서 표 영역을 렌더해(표시 공간)
  1) 표 폭·높이의 상당 부분을 잇는 긴 어두운 선분을 괘선으로 떼어 내고,
- 2) 남은 글자 잉크의 가로 투영으로 줄 띠(→ 행)를, 세로 투영의 빈 띠로 열 경계를 찾고,
+ 2) 남은 글자 잉크의 가로 투영으로 줄 띠(→ 행)를, 세로 투영의 빈 띠로 열 경계를 찾고
+    (괘선이 지나가는 빈 띠는 무조건 경계이고, 통째로 빈 열은 세로 괘선으로만 찾는다),
  3) HTML 셀 구조와 맞는지 검증한다 — 글자가 있는 셀마다 잉크가 있고, 서로 다른 셀
     사이 경계를 가로지르는 잉크가 없고, 고른 경계가 단어 사이 간격(여러 줄 셀이면
     행간)보다 뚜렷이 넓어야 하며, 셀의 잉크 폭이 글자 수에 비해 터무니없이 넓지
@@ -71,6 +72,12 @@ _MIN_BAND_INK_PX = 6
 # 이만큼 넓어야 한다 — 그렇지 않으면 어느 쪽이 경계인지 픽셀만으로는 모른다.
 _GAP_MARGIN = 1.25
 _GAP_MARGIN_PX = 2
+# 열을 나누는 세로 괘선은 (가로 병합이 없는) 행 높이의 이 비율을 넘게 지난다 — 입력란의 옆변은 그러지
+# 않는다. 이만큼 가까운 두 줄은 이중선이다.
+_COLUMN_RULE_SHARE = 0.7
+_DOUBLE_RULE_PT = 3.0
+# 한 줄의 글자가 괘선의 양옆에 이만큼 바짝 붙어 있으면 괘선을 넘어간 글이다.
+_CROSSING_GAP_PT = 1.5
 # 글자가 있는 셀이 가져야 할 최소 잉크(마침표 하나 남짓).
 _MIN_CELL_INK_PX = 3
 # 셀 잉크 폭/글자 수가 표의 중앙값보다 이 배수 넘게 크면 이웃 칸 글자를 품은 것이다.
@@ -907,6 +914,40 @@ def _choose_gaps(
     return sorted(list(forced) + [index for _width, index in picked])
 
 
+def _column_rules(vrule, rows, zoom: float) -> list[tuple[int, int]]:
+    """행 `rows`(px 마스크)를 위에서 아래까지 지나는 세로 괘선의 (왼변, 오른변). 이중선은 하나로 센다."""
+    share = _grown(vrule[rows].T).mean(axis=1)
+    lines: list[tuple[int, int]] = []
+    for x0, x1 in _runs(share >= _COLUMN_RULE_SHARE):
+        if lines and x0 - lines[-1][1] <= _DOUBLE_RULE_PT * zoom:
+            x0 = lines.pop()[0]
+        lines.append((x0, x1))
+    return lines
+
+
+def _ruled_columns(lines, column_ink, filled: list[bool]) -> list[int] | None:
+    """세로 괘선 `lines`가 표를 `filled`의 열로 나눌 때 그 경계의 x. 열 수가 맞지 않으면 None.
+
+    통째로 빈 열은 글자 사이의 빈 띠로 찾을 수 없다. 바깥 괘선은 있을 수도 없을 수도 있으므로, 글자가
+    있는 열(`filled`, HTML)에 잉크가 있고 빈 열에 되도록 잉크가 없는 쪽을 고른다.
+    """
+    best = None
+    for left, right in ((1, 1), (1, 0), (0, 1), (0, 0)):
+        inner = [(x0 + x1) // 2 for x0, x1 in lines[left:len(lines) - right]]
+        if len(inner) != len(filled) - 1 or len(lines) < left + right:
+            continue
+        if left and column_ink[:lines[0][0]].any() or right and column_ink[lines[-1][1]:].any():
+            continue
+        edges = [0, *inner, len(column_ink)]
+        inked = [bool(column_ink[a:b].any()) for a, b in zip(edges, edges[1:])]
+        if any(text and not ink for text, ink in zip(filled, inked)):
+            continue
+        strays = sum(ink and not text for text, ink in zip(filled, inked))
+        if best is None or strays < best[0]:
+            best = strays, inner
+    return best and best[1]
+
+
 def _grown(mask):
     """위아래로 1px 키운 마스크."""
     out = mask.copy()
@@ -1572,14 +1613,47 @@ def _estimate_grid(
     column_ink[:first] = False
     column_ink[last:] = False
     column_gaps = [(x0 + first, x1 + first) for x0, x1 in _runs(~column_ink[first:last])]
-    chosen = _choose_gaps(
-        [(index, x1 - x0) for index, (x0, x1) in enumerate(column_gaps)], cols - 1,
-    )
-    if chosen is None:
-        return None
-    col_bounds = [left_edge]
-    col_bounds += [(column_gaps[index][0] + column_gaps[index][1]) // 2 for index in chosen]
-    col_bounds.append(right_edge)
+    for row in simple_rows:
+        use[row_bounds[row]:row_bounds[row + 1]] = True
+    beside = round(_CROSSING_GAP_PT * zoom)
+    lines = [
+        (x0, x1) for x0, x1 in _column_rules(vrule, use, zoom)
+        if not any(
+            ink[slice(*groups[row]), max(0, x0 - beside):x0].any()
+            and ink[slice(*groups[row]), x1:x1 + beside].any()
+            for row in simple_rows
+        )
+    ]
+    filled = [
+        any(
+            cell.col <= col < cell.col + cell.colspan and _plain_text(cell.text).strip()
+            and any(cell.row <= row < cell.row + cell.rowspan for row in simple_rows)
+            for cell in cells
+        )
+        for col in range(cols)
+    ]
+    inner = None if all(filled) else _ruled_columns(lines, column_ink, filled)
+    if inner is None:
+        ruled = {
+            index for index, (x0, x1) in enumerate(column_gaps)
+            if any(x0 <= (a + b) / 2 <= x1 for a, b in lines)
+        }
+        # 괘선이 HTML의 열보다 많으면(입력란, OCR이 합친 열) 어느 것이 경계인지 알려 주지 않는다.
+        chosen = _choose_gaps(
+            [(index, x1 - x0) for index, (x0, x1) in enumerate(column_gaps)], cols - 1,
+            ruled if len(ruled) < cols else frozenset(),
+        )
+        if chosen is None:
+            return None
+        # 빈 열은 글자 사이의 틈을 열 경계로 보이게 한다 — 틈이 글자의 높이보다는 넓어야 열이다.
+        letter = median(y1 - y0 for y0, y1 in bands)
+        if not all(filled) and any(
+            index not in ruled and column_gaps[index][1] - column_gaps[index][0] < letter
+            for index in chosen
+        ):
+            return None
+        inner = [(column_gaps[index][0] + column_gaps[index][1]) // 2 for index in chosen]
+    col_bounds = [left_edge, *inner, right_edge]
 
     # 6) 서로 다른 셀 사이의 열 경계를 가로지르는 잉크가 없어야 한다 — 가로 병합 셀이
     #    있는 행은 위 빈 띠 계산에 들어가지 않았으므로 여기서 따로 본다.

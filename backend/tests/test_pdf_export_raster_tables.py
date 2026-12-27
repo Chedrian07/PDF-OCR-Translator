@@ -1068,6 +1068,72 @@ def test_translated_paragraph_beside_a_table_leaves_its_rules(
     assert len(fills) == 1, fills            # 토막마다 색이 달라지지 않는다
 
 
+def _export_beside_table(tmp_path, degrees, area, rotation=0, cut=False, box=TILT_BOX):
+    """표와 `area`에 찍힌 문단을 함께 스캔해 내보낸다. `(결과, 원본 화소, 결과 화소, 번역 글자, 문단만의
+    글자)`."""
+    drawn = _draw_tilt_table(1.0, grid=True)
+    alone = _draw_tilt_table(1.0, rules=False, cells=())
+    for doc in (drawn, alone):
+        doc[0].insert_text((area[0], area[1] + 8), PARAGRAPH, fontsize=10)
+    job_dir, result = _export_tilted(
+        tmp_path, _scan_of(drawn, degrees, 200), degrees, rotation, paragraph=area, cut=cut, box=box,
+    )
+    with _scan_of(alone, degrees, 200) as doc:
+        text = _dark(doc[0], 160)
+    with fitz.open(job_dir / "source.pdf") as before, fitz.open(result.path) as after:
+        original, exported = _gray(before[0]), _gray(after[0])
+        for info in after[0].get_images(full=True):
+            after[0].delete_image(info[0])
+        translation = _dark(after[0], 200)
+    return result, original, exported, translation, text
+
+
+@pytest.mark.parametrize(
+    ("degrees", "gap", "below", "cut", "rotation"),
+    [
+        (1.5, 4, True, False, 0),
+        (-2.5, 4, False, False, 0),
+        (3.0, 3, True, False, 90),
+        (2.0, 6, True, True, 0),                   # 두 상자가 모두 모서리를 자른다
+        (0.7, 2, False, False, 0),
+    ],
+)
+def test_translated_paragraph_beside_a_tilted_table_leaves_none_of_its_source(
+    tmp_path, degrees, gap, below, cut, rotation,
+):
+    """기운 표를 감싼 똑바른 상자는 옆 문단의 줄까지 품는다. 그 상자째 비켜, 문단 끝의 원문이 번역
+    밑에 남았다. 표의 괘선과 글자는 그대로여야 한다."""
+    top = TILT_YS[-1] + gap if below else TILT_YS[0] - gap - 11
+    width = fitz.get_text_length(PARAGRAPH, fontsize=10)
+    for left in (TILT_XS[0], TILT_XS[-1] - width):               # 기울기에 따라 한쪽 끝이 표에 걸린다
+        run = tmp_path / str(left)
+        run.mkdir()
+        result, original, exported, translation, text = _export_beside_table(
+            run, degrees, (left, top, left + width, top + 11), rotation, cut,
+        )
+
+        assert result.table_cells_replaced == len(TILT_CHANGED), result.report()
+        assert result.raster_blocks_erased == 2 and not result.kept, result.report()
+        assert text.sum() > 1500 and (text & (exported < 160) & ~translation).sum() == 0
+        with _scan_of(_draw_tilt_table(1.0, grid=True, cells={(1, 1), (2, 1), (2, 2)}), degrees, 200) as doc:
+            kept = _dark(doc[0])
+        assert kept.sum() > 5000 and (kept & (exported >= original + 60)).sum() == 0
+
+
+def test_paragraph_inside_the_box_of_a_tilted_table_is_kept(tmp_path):
+    """표의 상자가 문단까지 품으면 그 글자가 표의 것인지 문단의 것인지 모른다 — 덮지 않으면 번역이
+    원문과 겹치고, 덮으면 표의 줄을 지울 수 있다."""
+    top = TILT_YS[-1] + 4
+    area = (TILT_XS[0], top, TILT_XS[0] + fitz.get_text_length(PARAGRAPH, fontsize=10), top + 11)
+    result, original, exported, translation, text = _export_beside_table(
+        tmp_path, 1.5, area, box=(*TILT_BOX[:3], top + 14),
+    )
+
+    assert result.replaced == 0 and result.kept_reasons["ambiguous_source"] == 1, result.report()
+    assert any("원문만 지울 수 없음" in warning for warning in result.warnings)
+    assert (exported[text] == original[text]).all() and not (text & translation).any()
+
+
 def _draw_table_and_figure(figure, *, table=True):
     """표와 회색 그림 상자를 함께 그린 쪽."""
     doc = _draw_tilt_table(0.8, cells=None if table else (), rules=table)

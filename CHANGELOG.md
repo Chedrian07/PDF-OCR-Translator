@@ -38,6 +38,11 @@ Performance figures below were measured on an Apple M4 Max on a quiet machine on
 
 - Chat requests stream by default (`TRANSLATE_STREAM`). Cancelling stops generation on the server, and `TRANSLATE_TIMEOUT_S` now bounds the gap between tokens.
 - `TRANSLATE_REASONING=off` works on local servers: `TRANSLATE_REASONING_STYLE=auto` sends `chat_template_kwargs` to loopback and private hosts. New `TRANSLATE_EXTRA_BODY` and `TRANSLATE_MAX_RESPONSE_MB` settings.
+- `TRANSLATE_API_MODE=auto` asks local servers for Chat Completions first, so oMLX and LM Studio stream and runaway output is cut early. If chat fails, the Responses API is tried once, so a local gateway that only works there keeps working. Public hosts are unchanged.
+- Local servers get thinking turned off by default when `TRANSLATE_REASONING` is empty. A server that refuses the field gets the request again without it, and existing translation caches stay valid.
+- With `TRANSLATE_REASONING=off` set explicitly, a server that keeps thinking anyway is stopped at about half of the token budget and the request is not repeated with a doubled budget. Leave the setting empty for models that cannot turn thinking off.
+- Errors that arrive as HTTP 200 with an error body (oMLX) are retried or limited to one unit like other server errors, instead of failing the whole job.
+- Translation requests to loopback addresses and `host.docker.internal` no longer go through `HTTP_PROXY`/`HTTPS_PROXY`.
 - Truncated, empty and timed-out responses are never used or cached; the unit stays in the original language with a recorded reason. Stricter output checks catch repetition loops, labels turned into sentences, dropped numbers, canned outputs repeated across units and the source copied verbatim inside Korean filler text (`echo`), and old cache entries are re-checked.
 - Markdown and layout translations are matched per unit, so partially covered paragraphs no longer keep English lines, with far fewer LLM calls.
 - A paragraph that follows a list on the same page stays a separate paragraph in the translated Markdown (`result.ko.md`, the Korean preview and the reader's flow view); it used to be pulled into the last list item. Translations made before this release keep the old structure until they are translated again.

@@ -1137,11 +1137,13 @@ def _soft_shadow(page, box) -> str:
     return f"q /Soft gs 1 1 1 rg {area} f {area} f Q"
 
 
-def _clipped_bands(page, count, colors, box, outline, *, inner="", group=False, shadow=None):
+def _clipped_bands(
+    page, count, colors, box, outline, *, rule="W", inner="", group=False, shadow=None,
+):
     """`box`를 채운 띠를 `outline`(PDF 좌표의 path) 안에서만 보이게 그린다.
 
-    `inner`는 띠보다 먼저 그릴 연산자, `shadow`는 그 자리에 그릴 소프트 마스크의 상자다. `group`이면
-    띠를 투명 그룹(Form XObject)에 담는다. 색이 하나면 모든 띠가 한 path다.
+    `rule`은 클립의 연산자, `inner`는 띠보다 먼저 그릴 연산자, `shadow`는 그 자리에 그릴 소프트 마스크의
+    상자다. `group`이면 띠를 투명 그룹(Form XObject)에 담는다. 색이 하나면 모든 띠가 한 path다.
     """
     doc, box = page.parent, fitz.Rect(box)
     if shadow:
@@ -1163,7 +1165,7 @@ def _clipped_bands(page, count, colors, box, outline, *, inner="", group=False, 
         )
         doc.xref_set_key(page.xref, "Resources", f"<</XObject<</Bands {form} 0 R>>>>")
         ops = ["/Bands Do"]
-    contents = _add_stream(doc, "<<>>", [f"q {outline} W n", *ops, "Q"])
+    contents = _add_stream(doc, "<<>>", [f"q {outline} {rule} n", *ops, "Q"])
     doc.xref_set_key(page.xref, "Contents", f"[{contents} 0 R]")
 
 
@@ -1221,8 +1223,14 @@ def test_text_stays_in_the_visible_part_of_a_clipped_gradient(
     assert min(span["size"] for span in spans) > 8          # 띠를 비켜 가면 7.2pt다
 
 
-def _bands_in_own_clips(page, box, step, spill, *, upward=False) -> None:
-    """띠마다 제자리만큼 클립을 걸고 그보다 `spill`만큼 크게 칠한다."""
+def _bands_in_own_clips(
+    page, box, step, spill, *, upward=False, card=None, badge=None,
+) -> None:
+    """띠마다 제자리만큼 클립을 걸고 그보다 `spill`만큼 크게 칠한다.
+
+    `card`가 있으면 모두 그 클립 안에서, 소프트 마스크를 쓴 그림자 다음에 그린다. `badge`는 카드 안의
+    띠와 밖의 띠 사이에 그리는 두 칸짜리 장식이다.
+    """
     x0, y0, x1, y1 = box
     count = round((y1 - y0) / step)
     ops = []
@@ -1230,7 +1238,13 @@ def _bands_in_own_clips(page, box, step, spill, *, upward=False) -> None:
         strip = fitz.Rect(x0, y0 + index * step, x1, y0 + (index + 1) * step)
         fill = " ".join(f"{value:.4f}" for value in _step_fill(*DARK, index, count))
         painted = strip + (-spill, -spill, spill, spill)
+        if badge and strip.y0 == card[3]:
+            left, right = +fitz.Rect(badge), +fitz.Rect(badge)
+            left.x1 = right.x0 = (badge[0] + badge[2]) / 2
+            ops.append(f"0.9 0.6 0.1 rg {_box_path(page, left)} {_box_path(page, right)} f")
         ops.append(f"q {_box_path(page, strip)} W n {fill} rg {_box_path(page, painted)} f Q")
+    if card:
+        ops = [f"q {_box_path(page, card)} W n", _soft_shadow(page, (500, 90, 530, 310)), *ops, "Q"]
     doc = page.parent
     doc.xref_set_key(page.xref, "Contents", f"[{_add_stream(doc, '<<>>', ops)} 0 R]")
 
@@ -1262,6 +1276,31 @@ def test_text_stays_on_bands_painted_past_their_own_clips(tmp_path, step, spill,
     page.insert_textbox((61, 106, 534, 140), EN, fontsize=11, color=(1, 1, 1))
     result, exported = _build(tmp_path, doc, [
         ("text", (61, 106, 534, 138), EN, f"{KO} {KO[:45]}"),
+    ])
+
+    assert (result.replaced, result.kept) == (1, 0)
+    spans = _korean_spans(exported[0])
+    _assert_inside(card, spans)
+    assert {span["color"] for span in spans} == {WHITE}
+
+
+@pytest.mark.parametrize("step, spill, bottom, badge", [
+    (4, 0, 200, None),
+    (5, 0, 300, None),
+    (5, 5, 300, None),
+    (4, 0, 200, (510, 130, 530, 150)),       # 장식도 카드에 잘린다 — 그 앞뒤의 띠는 이어져 있다
+])
+def test_text_stays_in_a_card_whose_bands_have_own_clips_after_a_soft_mask(
+    tmp_path, step, spill, bottom, badge,
+):
+    """카드보다 긴 그러데이션 — 카드 밖의 띠는 카드와 겹치지 않아도 카드의 클립에 가려져 있다."""
+    card = (55, 100, 540, 144)
+    doc = fitz.open()
+    page = doc.new_page()
+    _bands_in_own_clips(page, (55, 100, 540, bottom), step, spill, card=card, badge=badge)
+    page.insert_textbox((61, 108, 500, 144), EN, fontsize=11, color=(1, 1, 1))
+    result, exported = _build(tmp_path, doc, [
+        ("text", (61, 108, 500, 140), EN, f"{KO} {KO[:45]}"),
     ])
 
     assert (result.replaced, result.kept) == (1, 0)
@@ -1375,6 +1414,41 @@ def test_gradient_clipped_to_a_trapezoid_does_not_offer_its_corners(tmp_path):
         ink = _ink(span)
         slant = (ink.y1 - 100) / 120 * 180
         assert 60 + slant - 1 <= ink.x0 and ink.x1 <= 540 - slant + 1, ink
+
+
+def _square_frame(page, box, inner) -> str:
+    return f"{_box_path(page, box)} {_box_path(page, inner)}"
+
+
+def _round_frame(page, box, inner) -> str:
+    return f"{_round_path(page, box, (6, 6))} {_round_path(page, inner, (5, 5))}"
+
+
+def _open_frame(page, box, inner) -> str:
+    """위가 트인 테두리 — 윤곽 하나가 바깥 변과 안쪽 변을 다 지난다."""
+    points = [box.tl, box.bl, box.br, box.tr, inner.tr, inner.br, inner.bl, inner.tl]
+    points[4].y = points[7].y = box.y0
+    steps = [f"{point.x} {page.rect.height - point.y}" for point in points]
+    return f"{steps[0]} m {' '.join(f'{step} l' for step in steps[1:])} h"
+
+
+@pytest.mark.parametrize("width", [0.375, 0.75, 1])
+@pytest.mark.parametrize("outline", [_square_frame, _round_frame, _open_frame])
+def test_hairline_gradient_border_is_not_the_ground_of_its_box(tmp_path, outline, width):
+    """테두리만 남긴 클립 — 상자 안은 흰 종이인데 어두운 바탕으로 알고 본문을 상자 밖에 썼다."""
+    box = fitz.Rect(55, 100, 540, 144)
+    doc = fitz.open()
+    page = doc.new_page()
+    frame = outline(page, box, box + (width, width, -width, -width))
+    _clipped_bands(page, 60, DARK, page.rect, frame, rule="W*")
+    page.insert_textbox((61, 108, 534, 144), EN, fontsize=11)
+    result, exported = _build(tmp_path, doc, [("text", (61, 108, 534, 140), EN, KO)])
+
+    assert result.replaced + result.kept == 1
+    spans = _korean_spans(exported[0])
+    if spans:                                               # 자리가 없으면 원문을 남긴다
+        _assert_inside(box, spans)
+        assert {span["color"] for span in spans} == {0}
 
 
 @pytest.mark.parametrize("colors, color", [(DARK, (1, 1, 1)), (LIGHT, (0, 0, 0))])

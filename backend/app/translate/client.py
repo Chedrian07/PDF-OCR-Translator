@@ -262,11 +262,11 @@ class OpenAICompatClient:
         if _host_is_loopback(host):
             # requests는 NO_PROXY가 없으면 127.0.0.1도 HTTP(S)_PROXY로 보낸다 — 문서 원문과
             # 키가 프록시로 나가거나 요청이 실패한다(Q&A의 _LOCAL_TRUST_ENV와 같은 경계).
-            # trust_env를 끄면 CA 묶음 설정도 무시되므로 그것만 그대로 옮긴다.
+            # trust_env를 끄면 환경의 CA 묶음(사설 인증서) 설정도 무시되므로 그 값만 먼저 옮긴다.
+            self.session.verify = self.session.merge_environment_settings(
+                "https://localhost", {}, True, None, None,
+            )["verify"]
             self.session.trust_env = False
-            self.session.verify = (
-                os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("CURL_CA_BUNDLE") or True
-            )
         self._request_semaphore = request_semaphore
         self._transport_group = transport_group
         self._cancel_check = cancel_check

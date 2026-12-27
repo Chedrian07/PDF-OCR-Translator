@@ -1,8 +1,7 @@
 # Vendored from mlx-vlm 0.7.4 (MIT): mlx_vlm/models/deepseekocr/language.py
-# (LlamaAttention·MoEGate·DeepseekV2MoE·디코더) + mlx_vlm/models/unlimited_ocr/language.py
-# (링 캐시 모델) + mlx_vlm/models/mlp.py (DeepseekMLP). MLA·YaRN 분기는 이 모델이 쓰지
-# 않아 뺐다(config가 거부). MoE 라우팅 수치는 업스트림 그대로다 — fp32 라우팅 패치(M6)는
-# 측정 후 기각했다. 출처·패치 내역: PROVENANCE.md
+# (MoEGate·DeepseekV2MoE·디코더) + mlx_vlm/models/mlp.py (DeepseekMLP). 어텐션과 캐시는
+# sparse.py에 있다. MLA·YaRN 분기는 이 모델이 쓰지 않아 뺐다(config가 거부). MoE 라우팅과 가중합은 v2 torch 레퍼런스처럼 fp32다.
+# 출처·패치 내역: PROVENANCE.md
 """DeepseekV2 MoE 디코더 (Unlimited-OCR: 12층, MHA 10헤드, 64 routed top-6 + shared 2)."""
 
 from __future__ import annotations
@@ -10,7 +9,6 @@ from __future__ import annotations
 import mlx.core as mx
 import mlx.nn as nn
 
-from .cache import RingSlidingKVCache
 from .sparse import SparseAttention, SparseCache
 from .config import TextConfig
 from .switch_layers import SwitchGLU, swiglu
@@ -31,49 +29,6 @@ class DeepseekV2MLP(nn.Module):
         return self.down_proj(swiglu(self.gate_proj(x), self.up_proj(x)))
 
 
-class LlamaAttention(nn.Module):
-    """torch SlidingWindowLlamaAttention의 연산 경로 (RoPE = rotate_half, base 1e4)."""
-
-    def __init__(self, config: TextConfig):
-        super().__init__()
-        dim = config.hidden_size
-        self.n_heads = n_heads = config.num_attention_heads
-        self.n_kv_heads = n_kv_heads = config.num_key_value_heads
-        self.head_dim = head_dim = config.head_dim
-        self.scale = head_dim**-0.5
-        bias = bool(config.attention_bias)
-        self.q_proj = nn.Linear(dim, n_heads * head_dim, bias=bias)
-        self.k_proj = nn.Linear(dim, n_kv_heads * head_dim, bias=bias)
-        self.v_proj = nn.Linear(dim, n_kv_heads * head_dim, bias=bias)
-        self.o_proj = nn.Linear(n_heads * head_dim, dim, bias=bias)
-        # transformers LlamaRotaryEmbedding(default) == 비-traditional(rotate_half) RoPE
-        self.rope = nn.RoPE(head_dim, traditional=False, base=config.rope_theta)
-
-    def __call__(
-        self, x: mx.array, mask=None, cache: RingSlidingKVCache | None = None
-    ) -> mx.array:
-        B, L, _ = x.shape
-        queries, keys, values = self.q_proj(x), self.k_proj(x), self.v_proj(x)
-        queries = queries.reshape(B, L, self.n_heads, -1).transpose(0, 2, 1, 3)
-        keys = keys.reshape(B, L, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
-        values = values.reshape(B, L, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
-
-        if cache is not None:
-            # 캐시에 넣기 전에 절대 위치(offset)로 RoPE — 링 덮어쓰기와 무관하게 위치 증가
-            queries = self.rope(queries, offset=cache.offset)
-            keys = self.rope(keys, offset=cache.offset)
-            keys, values = cache.update_and_fetch(keys, values)
-        else:
-            queries = self.rope(queries)
-            keys = self.rope(keys)
-
-        output = mx.fast.scaled_dot_product_attention(
-            queries, keys, values, scale=self.scale, mask=mask
-        )
-        output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
-        return self.o_proj(output)
-
-
 class MoEGate(nn.Module):
     def __init__(self, config: TextConfig):
         super().__init__()
@@ -84,10 +39,8 @@ class MoEGate(nn.Module):
         self.weight = mx.zeros((self.n_routed_experts, config.hidden_size))
 
     def __call__(self, x: mx.array) -> tuple[mx.array, mx.array]:
-        # 업스트림 그대로: 게이트 로짓은 x dtype(bf16) matmul, softmax는 fp32 누적(precise).
-        # torch MPS/CPU 경로는 fp32 linear, CUDA autocast 경로는 bf16 linear로 계산한다.
-        # fp32로 바꾸는 패치(M6)는 8쪽 출력이 스파이크·MPS 모두에서 더 멀어져 기각했다
-        # (PROVENANCE.md M6 측정 기록).
+        # v2 torch 레퍼런스처럼 fp32 로짓·softmax. loader가 게이트 가중치를 fp32로 올려 두므로
+        # 아래 가중치 캐스트는 실모델에서 아무 일도 하지 않는다.
         gates = x.astype(mx.float32) @ self.weight.astype(mx.float32).T
         scores = mx.softmax(gates, axis=-1, precise=True)
         k = self.top_k
@@ -141,8 +94,8 @@ class DeepseekV2DecoderLayer(nn.Module):
         self.input_layernorm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
-    def __call__(self, x: mx.array, mask=None, cache: RingSlidingKVCache | None = None) -> mx.array:
-        h = x + self.self_attn(self.input_layernorm(x), mask, cache)
+    def __call__(self, x: mx.array, cache: SparseCache | None = None) -> mx.array:
+        h = x + self.self_attn(self.input_layernorm(x), cache)
         return h + self.mlp(self.post_attention_layernorm(h))
 
 
@@ -158,15 +111,11 @@ class DeepseekV2Model(nn.Module):
         self,
         inputs: mx.array | None,
         inputs_embeds: mx.array | None = None,
-        cache: list[RingSlidingKVCache] | None = None,
+        cache: SparseCache | None = None,
     ) -> mx.array:
         h = self.embed_tokens(inputs) if inputs_embeds is None else inputs_embeds
-        if cache is None:
-            cache = [None] * len(self.layers)
-        # 프리필은 인과 마스크, 디코드(q=1)는 마스크 없음 — torch DeepseekV2Model과 동일
-        mask = "causal" if h.shape[1] > 1 else None
-        for layer, c in zip(self.layers, cache):
-            h = layer(h, mask, c)
+        for layer in self.layers:
+            h = layer(h, cache)
         return self.norm(h)
 
 
@@ -181,23 +130,41 @@ class LanguageModel(nn.Module):
         self,
         inputs: mx.array | None,
         inputs_embeds: mx.array | None = None,
-        cache: list[RingSlidingKVCache] | None = None,
+        cache: list[SparseCache] | None = None,
         last_only: bool = False,
     ) -> mx.array:
-        h = self.model(inputs, inputs_embeds=inputs_embeds, cache=cache)
+        """프리필은 prepare(ids)를 마친 cache와 inputs_embeds로, 디코드는 토큰 [1, 1]로 부른다.
+
+        디코드 inputs는 아직 계산되지 않은 배열이어도 된다 — 값을 호스트로 읽지 않는다."""
+        if not cache:
+            raise ValueError("SR-SWA requires a prepared request cache")
+        state = cache[0]
+        if inputs_embeds is None:
+            state.reserve()
+            if state.step is None:
+                # 모양이 고정된 스텝 전체를 컴파일한다. 함수는 요청이 소유한다: 가중치를
+                # 상수로 잡으므로 모델보다 오래 살면 안 되고, 추적은 버퍼가 커질 때만 다시 한다.
+                state.step = mx.compile(self._decode_step)
+            logits, arrays = state.step(inputs, state.state, state.tables)
+            state.update(arrays)
+            return logits
+        h = self.model(None, inputs_embeds=inputs_embeds, cache=state)
         if last_only:
             # torch vendor patch P21과 같은 이유: 생성은 마지막 위치 로짓만 쓴다 —
             # 프리필에서 (길이 × vocab) 로짓을 실체화하지 않는다.
             h = h[:, -1:, :]
         return self.lm_head(h)
 
-    def make_cache(self) -> list[RingSlidingKVCache]:
-        return [SparseCache(self.config.sparse_attention_config) for _ in self.layers]
+    def _decode_step(self, token: mx.array, arrays: dict, tables: dict) -> tuple[mx.array, dict]:
+        """토큰 하나의 순수 함수 forward — 배열 상태를 받아 로짓과 새 상태를 돌려준다."""
+        state = SparseCache(self.config.sparse_attention_config, len(self.layers), self.config.head_dim)
+        state.update({**arrays, **tables})
+        state.advance(token)
+        return self.lm_head(self.model(token, cache=state)), state.state
 
-        window = self.config.sliding_window
-        if not window:
-            raise ValueError("sliding_window_size가 없는 설정은 지원하지 않습니다 (R-SWA 전제)")
-        return [RingSlidingKVCache(window) for _ in self.layers]
+    def make_cache(self) -> list[SparseCache]:
+        """요청 상태 하나 — 모든 층이 공유한다."""
+        return [SparseCache(self.config.sparse_attention_config, len(self.layers), self.config.head_dim)]
 
     @property
     def layers(self):

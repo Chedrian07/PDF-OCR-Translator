@@ -6,7 +6,9 @@
 >
 > **이력으로만 남긴 절**: §12(로드맵)와 §16(textlayer 엔진)은 지금 코드에 없는 내용이며, 절 제목 아래에 표시했습니다.
 > 본문의 "예전에는 …"은 규칙이 생긴 이유이고 지금 동작이 아닙니다. 모델을 Unlimited-OCR-2로
-> 바꾸기 전(2026-10-30 이전)에 잰 OCR 속도와 메모리는 지금 모델의 성능이 아닙니다.
+> 바꾸기 전(2026-10-30 이전)에 잰 OCR 속도와 메모리는 지금 모델의 성능이 아닙니다. MLX는 §6의 메모리·디코드
+> 속도·스레드 전환 간격과 §11의 테스트 시간이 v2에서 잰 값이고, 나머지 측정값은
+> [운영 문서](UNLIMITED_OCR_2.md#mlx-설정과-측정)에 있습니다.
 
 ## 1. 개요
 
@@ -32,7 +34,7 @@
 | 로딩 (torch) | 벤더링된 모델 코드(`backend/app/vendor/unlimited_ocr2/`)의 `UnlimitedOCRForCausalLM.from_pretrained()` — `trust_remote_code` 불필요. 고정 리비전은 `local_files_only`로 HF 캐시에서 먼저 읽고, 캐시에 없거나 불완전할 때만 Hub에 묻는다(`app/engine/hf_snapshot.py`). 캐시만 보는 시도가 **어떤 예외로든** 실패하면 Hub 호출로 한 번 다시 한다 — 중단된 첫 다운로드(tokenizer.json 누락)는 OSError가 아니라 ImportError(protobuf)·ValueError(trust_remote_code)로 끝나기 때문이다 |
 | 로딩 (MLX) | 캐시 디렉터리를 바로 쓰는 완전성 판정은 config.json·tokenizer_config.json·토크나이저 본체(tokenizer.json 또는 tokenizer.model)·인덱스의 샤드 전부다 |
 | 로딩 (CUDA) | 고정한 SGLang 이미지가 같은 리비전의 스냅샷을 연다. 웹은 `/model_info`로 리비전을 확인한다 |
-| 단일 이미지 | 프롬프트 `<image>document parsing.`, 타일링(1024/640/crop), ngram 창 128 |
+| 단일 이미지 | 프롬프트 `<image>Multi page parsing.`(여러 쪽과 같다), 타일링(1024/640/crop), ngram 창 128 |
 | PDF/멀티페이지 | 프롬프트 `<image>Multi page parsing.`, 해상도 1024, no-repeat-ngram 35, 창 1024, `max_length=32768` |
 | 페이지 구분 | 출력 텍스트에 `<PAGE>` 마커 |
 | 블록 | 모델은 `<BLOCK>종류<LEVELn>[x1,y1,x2,y2]<FORK>내용`(0–999 정규화 좌표)을 낸다. 스트림과 산출물에는 `<\|ref\|>종류<\|/ref\|><\|det\|>[[x1,y1,x2,y2]]<\|/det\|>`로 바꿔 넣는다(`engine/postprocess.py`·`engine/page_budget.py`) |
@@ -40,8 +42,8 @@
 | 레이아웃 시각화 | 페이지별 `result_with_boxes_{i}.jpg` 저장 |
 | 고정 의존성 (웹) | torch==2.10.0, torchvision==0.25.0, transformers==4.57.1. 벤더 모델 코드가 이 API에 묶여 고정하며, 남은 pip-audit 권고는 수용한 잔여 위험이다(근거는 `backend/pyproject.toml` 고정 옆 주석). CUDA 모델 서비스의 의존성은 [UNLIMITED_OCR_2.md](UNLIMITED_OCR_2.md)에 있다 |
 | 보안 고정 | pymupdf==1.28.2(동봉 MuPDF의 CVE-2026-3308 수정), pillow==13.0.0(native storage·JPEG 디코더 보안 수정). 전이 의존 certifi≥2026.10.18·filelock≥4.3.0·opentelemetry-api≥1.45.2·setuptools≥84.1.0·urllib3≥2.8.0·anyio≥4.14.2와 함께 `backend/tests/test_dependency_floor.py`가 하한을 지킨다 |
-| MLX extra | `mlx==0.32.5`(darwin-arm64 마커, macOS 14+ 휠) — in-process MLX OCR 엔진(§6)의 런타임. torch와 겹치지 않아 `uv sync --extra metal --extra mlx`(= `make setup-mlx`)로 함께 설치한다. metal 단독·mlx 단독 sync는 서로를(그리고 `uv pip`로 넣은 C++ 모듈을) 지운다 |
-| MLX 포팅 | `backend/app/vendor/unlimited_ocr_mlx/` — mlx-vlm **0.7.4**의 비전 인코더·MoE 코드(MIT)에 이 모델의 디코더를 옮겨 붙였다. mlx-vlm·torch에 의존하지 않고 transformers 4.57.1은 토크나이저에만 쓴다. torch 경로와 **같은 스냅샷**을 변환 없이 strict 로드한다 |
+| MLX extra | `mlx==0.32.3`(darwin-arm64 마커, macOS 14+ 휠) — in-process MLX OCR 엔진(§6)의 런타임. torch와 겹치지 않아 `uv sync --extra metal --extra mlx`(= `make setup-mlx`)로 함께 설치한다. metal 단독·mlx 단독 sync는 서로를(그리고 `uv pip`로 넣은 C++ 모듈을) 지운다 |
+| MLX 포팅 | `backend/app/vendor/unlimited_ocr_mlx/` — mlx-vlm **0.7.4**의 Unlimited-OCR 모델 코드를 벤더링(MIT). v2 디코더(`sparse.py`)는 Baidu DASH 코드를 옮긴 것이고 구조는 mlx-vlm 커밋 `a1d02377`의 `dash.py`를 따른다. mlx-vlm·torch에 의존하지 않고 transformers 4.57.1은 토크나이저에만 쓴다. torch 경로와 **같은 스냅샷**을 변환 없이 strict 로드한다 |
 
 ### 벤더링 패치 (backend/app/vendor/unlimited_ocr2/)
 
@@ -67,15 +69,17 @@
 | # | 내용 | 이유 |
 |---|---|---|
 | M1 | CLIP MLP를 `quick_gelu`, LayerNorm eps 1e-5로 | mlx-vlm 버그 — 원본(torch)과 달라 CLIP 출력 상대오차 0.309, 1쪽 det 블록 19 → 11 |
-| M2 | 원샷 프리필(`prefill_length = P`) | mlx-vlm chunked prefill은 P-1을 기록해 마지막 프롬프트 토큰이 링 캐시에서 밀려났다(8쪽 출력이 토큰 105에서 갈림) |
-| M3 | 생성 모듈 — GPU no-repeat-ngram, 토큰 콜백, 토큰마다 취소·반복 확인, `hit_max_length` | 엔진의 스트리밍·취소·반복 감지·`OutputLimitError` 계약 |
+| M2 | 원샷 프리필(v1은 링 캐시에 `prefill_length = P`를 기록, v2에는 링 캐시가 없다) | mlx-vlm 0.7.4의 chunked prefill은 P-1을 기록해 마지막 프롬프트 토큰이 링 캐시에서 밀려났다(8쪽 출력이 토큰 105에서 갈림) |
+| M3 | 생성 모듈 — no-repeat-ngram(생성 토큰만, 쪽마다 새로 시작), 토큰 콜백, 토큰마다 취소·반복 확인, `hit_max_length` | 엔진의 스트리밍·취소·반복 감지·`OutputLimitError` 계약 |
 | M4 | torch 없는 후처리 — 지금은 torch·SGLang 엔진과 같은 `engine/postprocess.py`를 쓴다 | 산출물(마크다운·크롭·boxes.json·raw_pages.json) 규약이 엔진마다 갈리지 않게 한다 |
 | M5 | 인메모리 8비트 양자화 — 디코더만(group 64), 8 이외 비트 거부 | 처리량 약 1.44배·재현율 동일, 4비트는 숫자 오인식(2504 → 2304) |
-| M6 | **기각** — MoE 게이트 fp32 계산 | 측정상 스파이크·MPS 출력에서 오히려 멀어짐 |
+| M6 | MoE 게이트 fp32 계산 — v1에서는 **기각**, v2에서는 적용 | v1에서는 스파이크·MPS 출력에서 오히려 멀어졌다. v2는 torch 레퍼런스처럼 게이트·softmax·가중합을 fp32로 계산한다 |
 | M7 | gundam 크롭의 위치 임베딩 리샘플을 torch `F.interpolate`와 같은 가중치로 | mlx-vlm이 CLIP 채널 축을 리샘플하고 SAM rel_pos 좌표가 틀렸다 |
 
-M1·M7은 mlx-vlm 업스트림에 알릴 만한 버그다. bf16 MLX 출력은 torch 출력과 토큰 단위로 같지 않으므로,
-엔진 간 회귀 판정은 토큰 일치가 아니라 유사도·재현율로 한다.
+M1·M7은 mlx-vlm 0.7.4의 버그이고 업스트림은 0.7.11에서 고쳤다. bf16 MLX 출력은 torch MPS bf16과 토큰 단위로
+같지 않다(1쪽 첫 분기 122번째 토큰 — MPS의 fp16·bf16끼리도 같은 지점에서 갈린다). fp32에서는
+torch CPU와 로짓 상대오차 1e-5 수준으로 맞으므로, 엔진 간 회귀 판정은 토큰 일치가 아니라
+유사도·재현율로 한다.
 
 ## 3. 디렉터리 구조
 
@@ -699,7 +703,9 @@ layout/page_0001.jpg ...    # 레이아웃 박스 오버레이
                                     //  이름 조회 10초가 health를 붙잡지 않게)
   "config_warnings": [],            // 앱이 직접 읽은 .env(로컬 uv 실행)에서 이 앱이 읽지 않는
                                     //  키와, 뒤의 빈 줄이 앞 값을 지운 키의 짧은 안내(키
-                                    //  이름·오타 후보만, 값 없음 — §7). 컨테이너에는 .env가 없다
+                                    //  이름·오타 후보만, 값 없음 — §7). 컨테이너에는 .env가 없다.
+                                    //  Apple Silicon에서 auto가 MLX를 못 써 torch로 떨어졌거나
+                                    //  MLX 워밍업이 실패하면 그 안내도 여기 붙는다
   "storage": {                      // 데이터 볼륨. 1초 안에 답이 없으면 null
     "free_bytes": 52613349376, "total_bytes": 269490393088,
     "min_free_bytes": 1073741824,   // MIN_FREE_DISK_MB
@@ -1364,7 +1370,8 @@ auto·cpu·cuda·metal·mlx)과 엔진 이름(`unlimited2`, 테스트 전용 `fa
   기본은 테스트·스크립트가 결정적이도록 `cpu`).
 - `resolve_auto_device()`가 mlx(macOS arm64 + mlx 임포트 가능 + Metal 사용 가능 — 플랫폼을 먼저 봐서
   Linux·Docker는 mlx를 임포트하지 않는다) → cuda(`torch.cuda.is_available()`) → metal(torch MPS) →
-  cpu 순으로 처음 쓸 수 있는 것을 고르고 INFO로 남긴다(`OCR_DEVICE=auto → mlx (…)`). 엔진은
+  cpu 순으로 처음 쓸 수 있는 것을 고르고 INFO로 남긴다(`OCR_DEVICE=auto → mlx (…)`). Apple Silicon에서
+  mlx를 못 써 torch로 넘어가면 WARNING이고 health의 `config_warnings`에도 싣는다. 엔진은
   디바이스를 푼 설정 사본을 받으므로 health의 `device`·`dtype`은 실제 값이다
   (`app.state.settings.device`는 `auto` 그대로 — 디바이스가 필요하면 `engine.device`를 본다).
 - 기본 설치의 torch는 CPU 휠이라 CUDA를 찾지 못한다. SGLang을 쓰려면 `OCR_DEVICE=cuda`를 적는다.
@@ -1377,26 +1384,46 @@ auto·cpu·cuda·metal·mlx)과 엔진 이름(`unlimited2`, 테스트 전용 `fa
 
 ### MLX 엔진 (`engine/unlimited_mlx.py`)
 
-- torch 엔진과 같은 프롬프트·해상도·no-repeat-ngram(35, 창 1024/128)·`MAX_LENGTH`, 같은 산출물 이름
-  규약, 같은 capability를 쓴다(테스트가 고정). 영역 재처리는 없다.
+- torch 엔진과 같은 프롬프트·해상도·no-repeat-ngram(35, 창 1024/128, 이력은 쪽마다 새로
+  시작)·`MAX_LENGTH`, 같은 산출물 이름 규약, 같은 capability를 쓴다(테스트가 고정). 영역 재처리는 없다.
 - dtype: `OCR_DTYPE=auto` → bfloat16(float16·float32도 가능), `OCR_MLX_QUANT_BITS=8`이면
-  디코더만 인메모리 8비트(group 64, affine — SAM·CLIP·projector·MoE 게이트는 그대로)로
+  디코더만 인메모리 8비트(group 64, affine — SAM·CLIP·projector·MoE 게이트·dash_router는 그대로)로
   health `dtype`은 `bfloat16+q8`. 0·8 밖의 값은 기동 시 실패한다.
 - `load()`: 가용성 확인 → 고정 스냅샷 해석 — 커밋 고정 리비전이 캐시에 완전하면(설정·토크나이저
   설정·인덱스의 샤드 전부) 그 디렉터리를 바로 쓰고(Hub 조회 0회), 아니면
   `huggingface_hub.snapshot_download`로 받는다(`HF_HOME`·`HF_HUB_CACHE`·`HF_HUB_OFFLINE` 존중,
-  torch 경로와 같은 캐시) → strict 로드(키·모양이 정확히 같아야 한다. 쓰지 않는 indexer 가중치만
-  제외) → `warmup()` 1회(Metal 커널을 미리 JIT). 멱등·스레드 세이프.
+  torch 경로와 같은 캐시) → strict 로드(키·모양이
+  정확히 같아야 한다) → `warmup()` 1회(약 0.5초 — 두 모드의 Metal 커널을 미리 JIT하고 모델이
+  도는지 확인한다. v1에서는 없으면 첫 실행 TTFT가 약 4배였고, v2에서는 OS 셰이더 캐시가 있으면 0.04초
+  차이다). 멱등·스레드 세이프.
+- 스트리밍: HF `TextStreamer`와 같은 텍스트를 같은 단위로 낸다. 바이트 수준 토크나이저면
+  접두 메모 디코더가 줄마다 통째로 다시 디코드하던 O(L²)를 없앤다(6,000토큰 한 줄 1.56 →
+  0.018초). EOS 문자열은 `\n`으로 바꿔 낸다(torch v2 루프는 EOS를 내지 않는다).
 - 취소·반복 감지는 토큰마다 확인한다(멈출 때 버리는 GPU 스텝 최대 1개). 취소는 부분 출력을
-  돌려주고, 반복은 `RepetitiveOutputError`, `MAX_LENGTH`는 `OutputLimitError`(multi는
-  `partial_output` 포함)다. 실행이 끝나면(예외 포함) `mx.clear_cache()`, 실행 락이 GPU 사용을
+  돌려주고, 반복은 `RepetitiveOutputError`, `MAX_PAGE_OUTPUT_TOKENS`는 그 페이지의 경계를 강제하고
+  멈춘 뒤 `PageOutputLimit`(판정은 torch와 같고, torch와 달리 뒤 페이지를 더 생성하지 않는다),
+  `MAX_LENGTH`는 `OutputLimitError`(multi는 `partial_output` 포함)다. 실행이 끝나면(예외 포함) `mx.clear_cache()`, 실행 락이 GPU 사용을
   직렬화한다. 실행마다 INFO 한 줄(프롬프트·생성 토큰·TTFT·tok/s·종료 사유).
 - 공유 노브: `MAX_LENGTH`, `MAX_PAGE_OUTPUT_*`, `PAGES_PER_CHUNK`, `OCR_FIDELITY_*`, `OCR_DTYPE`.
   `OCR_CPU_THREADS`는 무시한다.
-- `mlx==0.32.5` 고정. `mx.fast.rope`·`scaled_dot_product_attention`·`gather_mm`/`gather_qmm`·
-  `nn.quantize`에 기대므로, 올릴 때는 패리티 테스트와 `make test-mlx-real`을 다시 돌린다.
-- Apple GPU에서의 속도·메모리는 이 모델로 아직 재지 않았다. OCR_BENCHMARK.md의 MLX·Metal 수치는
-  예전 모델의 것이다.
+- MLX 코드는 torch를 임포트하지 않지만 transformers의 `AutoTokenizer` 임포트가 torch가 설치돼
+  있으면 함께 올린다(약 1.2초·메모리). GPU를 기다리는 동안 GIL을 놓아 이벤트 루프가 막히지 않는다.
+- gundam 모드는 torch처럼 크롭 전부(최대 32타일)를 SAM 배치 하나로 인코딩한다 — 아주 긴 이미지는
+  메모리가 작은 Mac에서 순간적으로 튈 수 있다.
+- 메모리: 파라미터 bf16 6.67 GB(8비트 3.92 GB), 8쪽 청크 피크 약 8.3 GB(8비트 5.5 GB). 첫 토큰
+  뒤와 실행 뒤 캐시를 비워 활성 메모리가 파라미터 크기로 돌아온다. MLX 버퍼 풀은 로더가 1 GB로
+  묶는다(`loader.CACHE_LIMIT_BYTES` — 기본은 사실상 무제한이라 버퍼 크기가 매번 다른 코드가 들어오면
+  수십 GB까지 쌓인다. 속도 차이는 없다). 프로세스 phys_footprint는 청크 사이 약 7,700–8,500 MB이고
+  최고치(약 10,600 MB, 8비트 7,900 MB)는 위 gundam 크롭 경로에서 나온다. MLX 피크는 살아 있는
+  배열만 세므로 메모리 문제는 footprint(활성 상태 보기)로 본다. 잡 단위 ObjC 풀은 쓰지
+  않는다(§4 — 실측상 누적 없음). 속도 실측(v2, M4 Max 128 GB, bf16, 2026-12-25): 디코드 약
+  4.7 ms/토큰으로 문맥 길이와 거의 무관하고, 25쪽 잡은 5.1 s/쪽이다. OCR_BENCHMARK.md의 MLX
+  수치는 v1 모델이다.
+- 디코드 스텝은 한 토큰 앞서 띄운다(look-ahead) — 콜백·스트리밍이 GPU를 세우지 않는다. 다만 토큰마다
+  이 스레드가 GIL을 잡아야 하므로, 생성하는 동안만 파이썬 스레드 전환 간격을 5 ms에서 0.5 ms로 낮춘다
+  (`SWITCH_INTERVAL_S` — 바쁜 파이썬 스레드가 하나 있을 때 12.9 → 5.4 ms/토큰, 한가할 때는 차이 없음).
+- `mlx==0.32.3` 고정. `mx.compile`·`scaled_dot_product_attention`·`gather_mm`/`gather_qmm`·
+  `nn.quantize`에 기대므로, 올릴 때는 `make test-mlx`와 `make test-mlx-real`을 다시 돌린다(§11).
 
 ### Metal(MPS) 구현 노트
 
@@ -1425,7 +1452,7 @@ auto·cpu·cuda·metal·mlx)과 엔진 이름(`unlimited2`, 테스트 전용 `fa
 |---|---|---|
 | `OCR_DEVICE` | `auto` | `auto`\|`cpu`\|`cuda`\|`metal`\|`mlx` (`mps`는 `metal`의 별칭). 미설정·빈 값 = `auto` — mlx → cuda → metal → cpu 중 처음 쓸 수 있는 것(§6). `Settings()` 직접 생성 기본은 `cpu`. compose는 서비스마다 고정 |
 | `OCR_DTYPE` | `auto` | (cpu·metal·mlx) `auto`(mlx→bf16, metal→bf16 또는 fp32 폴백, cpu→fp32)\|`bfloat16`\|`float16`\|`float32`. SGLang은 언제나 bf16이다 |
-| `OCR_MLX_QUANT_BITS` | `0` | (MLX 엔진) `0`=dtype 그대로 \| `8`=디코더만 인메모리 8비트(group 64 — health dtype `bfloat16+q8`). 그 밖의 값은 기동 실패(4비트는 숫자 오인식으로 미지원). 컨테이너에는 Metal이 없어 compose에 전달하지 않는다 |
+| `OCR_MLX_QUANT_BITS` | `0` | (MLX 엔진) `0`=dtype 그대로 \| `8`=디코더만 인메모리 8비트(group 64 — health dtype `bfloat16+q8`). 그 밖의 값은 기동 실패(4비트는 v2에서 검증하지 않아 미지원). 컨테이너에는 Metal이 없어 compose에 전달하지 않는다 |
 | `OCR_ENGINE` | `unlimited2` | 다른 값은 기동 실패(`fake`는 `OCR_TEST_MODE=1`인 테스트 전용) |
 | `OCR_SIDECAR_URL` | `http://127.0.0.1:10000` | (cuda) SGLang 모델 서비스 주소 — compose의 ocr-cuda는 `http://unlimited-ocr2:10000` |
 | `OCR_SIDECAR_CONNECT_TIMEOUT_S` | `10` | (cuda) 연결 타임아웃(초) — 유한한 양수 |
@@ -1445,7 +1472,7 @@ auto·cpu·cuda·metal·mlx)과 엔진 이름(`unlimited2`, 테스트 전용 `fa
 | `MAX_UPLOAD_MB` | `100` | 업로드 상한 (1 이상) |
 | `MAX_LENGTH` | `32768` | 요청 하나의 생성 총 길이 상한 (1 이상) |
 | `MAX_PAGE_OUTPUT_CHARS` | `16384` | `<PAGE>` 기준 페이지별 출력 **내용** 문자 hard limit — 레이아웃 태그(`<\|ref\|>`/`<\|det\|>` 블록)·HTML 표 태그는 세지 않는다(태그가 델타 사이에 걸치면 닫힐 때까지 최대 512자 보류). single에도 동일 적용, 0 이하=비활성 |
-| `MAX_PAGE_OUTPUT_TOKENS` | `6144` | 페이지별 생성 토큰 hard limit. 0 이하로 끌 수 있는 것은 MLX뿐이다 — torch(cpu·metal)와 SGLang(cuda)은 그때도 페이지를 20,000토큰에서 끊는다. 마크업만 반복하는 폭주는 이 상한이 멈춘다 |
+| `MAX_PAGE_OUTPUT_TOKENS` | `6144` | 페이지별 생성 토큰 hard limit. 0 이하면 엔진 기본값 20000이다. 마크업만 반복하는 폭주는 이 상한이 멈춘다 |
 | `PAGE_SEPARATOR` | `\n\n---\n\n` | 병합 시 페이지 구분자. 백슬래시 이스케이프(`\n`·`\t`·`\uXXXX`)를 해석하고 한글 등 비ASCII는 그대로 보존 |
 | `OCR_CPU_THREADS` | `0` | (cpu) torch 스레드 수 (0=torch 기본) |
 | `FAKE_DELAY` | `0.02` | FakeEngine 페이지당 지연(초, 0 이상) — 테스트 전용 |
@@ -1454,7 +1481,7 @@ auto·cpu·cuda·metal·mlx)과 엔진 이름(`unlimited2`, 테스트 전용 `fa
 | `OPENAI_API_KEY` | (없음) | **번역 전용** 프로바이더 API 키 (로컬 서버는 생략 가능). Q&A는 이 키를 쓰지 않는다 → `LLM_OPENAI_API_KEY` |
 | `OPENAI_MODEL` | (없음) | 번역 모델 ID. `OPENAI_BASE_URL`과 함께 있어야 번역 활성화 |
 | `TRANSLATE_MODEL` | `OPENAI_MODEL` | 번역 전용 모델 오버라이드 |
-| `TRANSLATE_API_MODE` | `auto` | `auto`\|`chat`\|`responses`. auto는 로컬 주소면 chat, 그 밖에는 responses를 먼저 쓰고 서버가 지원하지 않으면(404·405·501) 다른 쪽으로 바꾼다 |
+| `TRANSLATE_API_MODE` | `auto` | `auto`\|`chat`\|`responses`. auto: 공개 호스트는 responses 시도 → 404/405/501이면 chat. 로컬 주소(`TRANSLATE_REASONING_STYLE`의 로컬 목록)는 chat 시도 → 실패하면 responses, §13 |
 | `TRANSLATE_CONCURRENCY` | `8` | 잡당 동시 번역 요청 수 (1–8, 범위 밖이면 가까운 끝값) |
 | `TRANSLATE_GLOBAL_CONCURRENCY` | `TRANSLATE_CONCURRENCY` | 여러 잡을 합친 프로세스 전체 실제 번역 HTTP 상한 (1–8, 범위 밖이면 가까운 끝값) |
 | `TRANSLATE_TIMEOUT_S` | `180` | 응답 읽기 타임아웃(초, 5보다 작으면 5). 연결은 `min(10초, 이 값)`으로 별도 제한. 스트리밍(chat 기본)에서는 **토큰 사이 정지 시간** 상한, 비스트리밍(responses·`TRANSLATE_STREAM=0`)에서는 대기열+생성 전체 시간 상한. 읽기 타임아웃은 1번만 다시 시도하고, 그래도 넘으면 그 유닛을 분할 래더로 넘긴다(끝내 실패하면 `timeout` 사유로 원문을 둔다) |
@@ -1465,7 +1492,7 @@ auto·cpu·cuda·metal·mlx)과 엔진 이름(`unlimited2`, 테스트 전용 `fa
 | `TRANSLATE_MAX_RESPONSE_MB` | `32` | 번역 응답 본문 상한(MB, 1–1024, 범위 밖이면 번역만 503) — 선언된 Content-Length와 실제로 읽은 바이트(비스트리밍 본문·SSE 스트림 모두)를 센다. 64KB 조각마다 점진 적용(압축은 풀린 크기); 잘림 뒤 2배 재시도의 상한 초과는 잡 오류가 아니라 유닛 단위 잘림 |
 | `TRANSLATE_REASONING_STYLE` | `auto` | `TRANSLATE_REASONING`을 보낼 필드: `auto`\|`openrouter`\|`chat_template_kwargs`\|`reasoning_effort`\|`none`. auto는 base URL로 고른다 — 루프백·사설 IP·단일 라벨·`localhost`·`*.localhost`·`*.local`·`*.lan`·`*.home.arpa`·`*.internal`(`host.docker.internal`·`host.containers.internal` 포함) → `chat_template_kwargs`(`enable_thinking`), `openrouter.ai` → `openrouter`(`reasoning.enabled/effort`), `api.openai.com`·`*.api.openai.com` → `reasoning_effort`(off=`none`), 그 밖 공개 호스트 → `openrouter`(종전) (§13) |
 | `TRANSLATE_EXTRA_BODY` | (빈 값) | 모든 번역 요청 본문에 병합할 JSON 객체(4,096자 이하, 객체 값은 한 단계 병합). `model`·`messages`·`input`·`instructions`·`stream`·`stream_options`·`n`·`max_tokens`·`max_completion_tokens`·`max_output_tokens`·`store`는 덮어쓸 수 없다 |
-| `TRANSLATE_REASONING` | (미전송) | reasoning 모델 제어: `off`\|`low`\|`medium`\|`high`\|`xhigh`(`max` 없음 — Q&A의 `LLM_REASONING_EFFORT`와 다르다). 전달 필드는 `TRANSLATE_REASONING_STYLE`. reasoning 모델은 `off` 권장 — 실측 유닛당 37s→1.7s, 출력 토큰 ~1/40. effort별 요청 max_tokens: 8192/10240/20480/40960/81920 (미설정=8192) |
+| `TRANSLATE_REASONING` | (빈 값) | 빈 값이면 공개 호스트에는 아무것도 보내지 않고, 로컬 주소에는 thinking 끄기를 기본으로 보낸다(거부하면 뺀다, §13). reasoning 모델 제어: `off`\|`low`\|`medium`\|`high`\|`xhigh`(`max` 없음 — Q&A의 `LLM_REASONING_EFFORT`와 다르다). 전달 필드는 `TRANSLATE_REASONING_STYLE`. reasoning 모델은 `off` 권장 — 실측 유닛당 37s→1.7s, 출력 토큰 ~1/40. effort별 요청 max_tokens: 8192/10240/20480/40960/81920 (미설정=8192) |
 | `TRANSLATE_CONTEXT` | `1` | 직전 유닛 꼬리를 번역 문맥으로 제공. `0`이면 비활성 |
 | `QA_RATE_LIMIT_PER_MIN` | `30` | `POST /qa`의 잡·IP별 60초 윈도우 상한 (0 이하=비활성, §5) |
 | `QA_MAX_CONCURRENT` | `4` | 동시 처리 중인 Q&A 요청 수 상한 — 초과 시 429 `Retry-After: 5` |
@@ -1572,7 +1599,8 @@ auto·cpu·cuda·metal·mlx)과 엔진 이름(`unlimited2`, 테스트 전용 `fa
   들여쓴 설명 줄 — 인라인 주석 금지)과 compose 두 웹 서비스 스레딩, 또는 `SERVICE_SCOPED`·
   `NOT_OPERATOR_KNOBS` 등록(이유와 함께)이 필요하다.
 - **테스트·하네스 전용 스위치**(운영 노브 아님 — `.env.example`에 없다): `OCR_MPS_TESTS`
-  (`make test-mps`), `OCR_MLX_REAL_TESTS`(`make test-mlx-real`), `E2E_MOCK_PORT`·
+  (`make test-mps`), `OCR_MLX_REAL_TESTS`(`make test-mlx-real`), `OCR_MLX_CPU_TESTS`(MLX 연산
+  테스트를 CPU에서 — CI `backend-mlx-cpu`), `E2E_MOCK_PORT`·
   `E2E_BACKEND_PORT`(mock 브라우저 E2E 포트), `E2E_BASE_URL`·`E2E_PDF`·`E2E_TIMEOUT_S`·
   `E2E_VERIFY_MOCK_LLM`(`ui.e2e.mjs`), `MOCK_STREAM_DELAY_S`·`MOCK_STREAM_CHUNK`·`MOCK_FINISH`·
   `MOCK_REASONING_CHARS`·`MOCK_TRANSLATE_RATIO`·`FAULT`(`scripts/mock_llm.py`), `DISABLE_DOTENV`,
@@ -1727,6 +1755,8 @@ def banned_ngram_tokens_ref(sequence: list[int], ngram_size: int, window: int) -
     '모델 로드 실패'(사유는 툴팁), `worker_alive=false`는 '작업 처리기 중지됨' 배지다. 배지는
     자리(slot)마다 바뀐 곳만 갱신한다 — 같은 응답의 재폴링은 aria-live 배지 영역과 업로드 안내
     (role=alert)를 다시 쓰지 않아 스크린리더가 폴링마다 다시 읽지 않고, 상태가 바뀌면 한 번 알린다.
+    `config_warnings`는 업로드 패널 맨 아래의 접힌 목록 '서버 안내 N건'으로 보이고, 펼치면 전문이
+    글자로 나온다(마크업은 해석하지 않는다). 비었거나 필드가 없으면 숨긴다.
   - 좌측: PDF 드롭존(+파일선택, 확장자/크기 검증) · 옵션(workflow, mode, dpi) · 잡 목록과 파일 이름 검색(`?q=`). 목록은 최신 50건을
     5초마다 갱신하고(직렬화 — 진행 중이면 건너뜀), 서버가 `has_more`를 주면 '더 보기 (50/132)'로
     `?before=<마지막 id>` 50건씩 이어 받는다. 넓힌 창은 5초 폴에서도 유지된다(500건 넘게는 커서로
@@ -1841,22 +1871,37 @@ def banned_ngram_tokens_ref(sequence: list[int], ngram_size: int, window: int) -
     `pdf_worker_processes` 픽스처(그 테스트만 process 모드, 앞뒤로 풀 종료)와
     `test_pdf_worker.py`·`test_pdf_complexity_gate.py`·`test_pdf_isolation.py`가 검증한다.
     테스트는 `create_app()`을 인자 없이 부르지 않는다(`Settings(data_dir=tmp_path/…)`).
-  - MLX 테스트(`test_mlx_*.py`)는 mlx가 없으면 건너뛰고, 전처리·후처리 패리티는 Linux CI에서도
-    돈다. 문서·계약 드리프트 검사: `test_ci_ops_contracts.py`(env 키·compose·Dockerfile·워크플로·
+  - MLX 연산 테스트(`test_mlx_*.py`·`test_unlimited2_sparse.py`)는 가중치 없이 돈다. 실행 여부는
+    `tests/_mlx_gate.py` 한 곳이 정한다 — 기본은 제품과 같은 `mlx_status()`라 mlx·Metal이 없으면
+    사유를 남기고 건너뛰고, `OCR_MLX_CPU_TESTS=1`이면 CPU 장치로 돌며 mlx가 없으면 실패한다.
+    수치의 기준은 torch fp32 대조다: 어텐션 한 층(`test_unlimited2_sparse.py` — 헤드 1·2개, 타일
+    페이지, 블록 경계), 비전 인코더(`test_mlx_vision_parity.py` — 1024·640), 작은 전체 모델의 그리디
+    토큰(`test_mlx_torch_e2e.py`). 라우팅의 작은 결함(상위 16블록 창·12블록·바이어스)은 실가중치
+    텍스트로는 보이지 않는다(쪽당 CER 0.003 이하). 느려질 구조(그래프 크기·버퍼 풀·K/V 복사·선행
+    실행)는 `test_mlx_decode_cost.py`가 시계 없이 막는다 — 실제 속도는 재지 않는다. 전처리·후처리
+    패리티는 mlx 없는 잡에서도 돈다.
+  - 문서·계약 드리프트 검사: `test_ci_ops_contracts.py`(env 키·compose·Dockerfile·워크플로·
     SECURITY.md), `test_config_env_registry.py`(키 레지스트리), `test_docs_contracts.py`(문서의 링크·모델
     고정값, 이 문서의 §5 라우트와 §7 설정 표), `test_dependency_floor.py`
     (보안 하한·레거시 `import fitz` 금지), `test_security_headers.py`(CSP 두 층 동기화).
 - **기기 의존 opt-in 테스트**(기본 스위트에서는 건너뛴다 — `-rs`로 사유가 보인다):
+  - `make test-mlx` = 위 MLX 연산 테스트 전부. mlx를 쓸 수 없으면 건너뛰지 않고 실패한다. MLX
+    디코더·생성 루프를 고치거나 mlx를 올릴 때 Apple Silicon에서 반드시 돌린다.
   - `make test-mps` = `OCR_MPS_TESTS=1` `tests/test_mps_contract.py`·`test_objc_pool.py` — 실제
     MPS에서 이미지 임베딩 대입과 ObjC 풀 회수를 확인한다. torch·macOS 업그레이드 전후에 돌린다.
-  - `make test-mlx-real` = `OCR_MLX_REAL_TESTS=1` `tests/test_mlx_model_parity.py` — 고정 스냅샷의
-    실가중치로 한 쪽을 읽는다. 스냅샷이 로컬 HF 캐시(`HF_HOME`, 기본 `~/.cache/huggingface`)에 있어야
-    한다(`make dev`를 한 번 띄우면 받아진다). 테스트는 `.env`를 읽지 않으므로(`DISABLE_DOTENV=1`) 앞단
+  - `make test-mlx-real` = `OCR_MLX_REAL_TESTS=1` `tests/test_mlx_model_parity.py` — 실가중치로
+    표본 논문 1–8쪽 청크와 1쪽 단독(타일)을 앱 엔진으로 돌려 기준 토큰(`tests/fixtures/mlx-golden`)과
+    비교한다: 쪽별 글자 오류율·길이·본문 중복·상자, 토큰을 강제했을 때 torch와 다른 선택의 비율,
+    디코드 중 버퍼 풀·프로세스 메모리, 취소(M4 Max에서 bf16 약 100초, `OCR_MLX_QUANT_BITS=8`이면
+    약 80초). 작은 라우팅 결함은 여기서 보이지 않으므로 `make test-mlx`와 함께 돌린다. 속도는
+    `scripts/benchmark_mlx.py`로 잰다. 고정 스냅샷이 로컬 HF 캐시
+    (`HF_HOME`, 기본 `~/.cache/huggingface`)에 있어야 한다(`local_files_only` — `make dev`를 한
+    번 띄우면 받아진다). 테스트는 `.env`를 읽지 않으므로(`DISABLE_DOTENV=1`) 앞단
     `scripts/require_hf_snapshot.py`가 `make dev`와 같은 `.env`(cwd → 저장소 루트)에서 HF 캐시 위치
     키(`HF_HOME`·`HF_HUB_CACHE`·`HUGGINGFACE_HUB_CACHE`·`XDG_CACHE_HOME`, 셸 값 우선)만 넘기고,
     코드 기본 스냅샷의 가중치(`*.safetensors`)가 없으면 pytest를 돌리지 않고 종료코드 2로 멈춘다.
     mlx 업그레이드·MLX 포팅 수정·스냅샷 갱신 전후에 돌린다.
-  - 두 타깃은 `uv run` 대신 `backend/.venv/bin/python`을 직접 부른다(extra·C++ 모듈이 기본
+  - 세 타깃은 `uv run` 대신 `backend/.venv/bin/python`을 직접 부른다(extra·C++ 모듈이 기본
     동기화 밖이라).
 - **기록된 출력 재생**(`make replay` = `scripts/replay_unlimited2.py --check`): 실제 Unlimited-OCR-2가 낸
   출력(`benchmark_docs/unlimited2/results/`)을 후처리·병합·목 번역·모든 내보내기에 통과시켜
@@ -1947,9 +1992,9 @@ def banned_ngram_tokens_ref(sequence: list[int], ngram_size: int, window: int) -
 |---|---|
 | `backend` | `uv sync --locked --extra cpu` → 패키지·모델 고정값 확인(`verify_release.py`) → Noto CJK 설치 → `pytest --cov`(term+xml), coverage.xml 아티팩트 업로드 → 기록된 출력 재생(`replay_unlimited2.py --check`). **네이티브 미설치 = 순수 파이썬 폴백 경로** |
 | `backend-native` | 선택 모듈을 `uv pip install ../native`로 설치하고 `HAVE_NATIVE=True`를 확인한 뒤 `.venv/bin/python -m pytest`로 전체 스위트를 다시 실행한다. |
-| `backend-mlx` | Linux에서 `mlx[cpu]==0.32.5`을 넣고 `tests/test_mlx_*.py`를 실제 MLX 연산으로 돌린다. Apple GPU 확인은 아니다 |
+| `backend-mlx-cpu` | pyproject `mlx` extra와 같은 버전의 Linux CPU 휠(`mlx[cpu]`)을 넣고 import·연산을 단언한 뒤 `OCR_MLX_CPU_TESTS=1`로 MLX 연산 테스트(§11 `make test-mlx`와 같은 파일)를 돌린다. 다른 잡에는 mlx가 없어 이 테스트들이 건너뛰어진다. Metal에서만 나는 결함·버퍼 풀·K/V 복사는 Mac에서 `make test-mlx`로 보고, 속도는 `scripts/benchmark_mlx.py`로 잰다 |
 | `lint` | `ruff check . ../services` — backend uv.lock에 고정된 ruff |
-| `dependency-audit` | backend `uv.lock`(배포 이미지와 같은 cpu extra)을 `uv export`로 풀어 `pip-audit==2.10.1 --strict`로 검사(torch `+cpu` 같은 로컬 버전 표기는 떼고 감사 — 안 떼면 조용히 빠진다). 수용 권고 11건(torch 2·transformers 8·pillow 1)은 이유 주석과 함께 `--ignore-vuln`, **2027-04-01**이 지나면 잡이 실패한다. backend 감사가 실패해도 SGLang 서비스의 `requirements.lock` 감사는 따로 돌며, 그쪽 수용 권고 2건은 `services/unlimited_ocr2/audit-policy.json`에 버전·이유·기한과 함께 있다. `make audit`(`scripts/dependency_audit.sh`)이 같은 검사를 로컬에서 돌린다(수용 목록·기한·pip-audit 버전이 같은지 계약 테스트가 본다) |
+| `dependency-audit` | backend `uv.lock`(배포 이미지와 같은 cpu extra)을 `uv export`로 풀어 `pip-audit==2.10.1 --strict`로 검사(torch `+cpu` 같은 로컬 버전 표기는 떼고 감사 — 안 떼면 조용히 빠진다). 수용 권고 11건(torch 2·transformers 8·pillow 1)은 이유 주석과 함께 `--ignore-vuln`, **2027-04-01**이 지나면 잡이 실패한다. backend 감사가 실패해도 SGLang 서비스의 `requirements.lock` 감사는 따로 돌며, 그쪽 수용 권고는 pillow·transformers 2건뿐이고 `scripts/audit_unlimited_ocr2.py`의 `ACCEPTED`에 있다(고정 버전이 바뀌면 실패한다). `make audit`(`scripts/dependency_audit.sh`)이 같은 검사를 로컬에서 돌린다(수용 목록·기한·pip-audit 버전이 같은지 계약 테스트가 본다) |
 | `frontend` | `node --test` 단위 테스트 |
 | `native` | C++ 빌드 + 패리티 pytest (`native/tests` — 모듈 자체의 의미론) |
 | `docker-image` | matrix(amd64·arm64) CPU 이미지 빌드(push 없음) → `scripts/smoke_image.sh`(compose와 같은 하드닝 아래 fake 엔진 전 구간). GHA 캐시는 main(push·nightly·수동)에서만 쓴다 — PR·태그 캐시는 다른 ref에서 복원되지 않아 쿼터만 먹는다 |
@@ -1978,11 +2023,11 @@ def banned_ngram_tokens_ref(sequence: list[int], ngram_size: int, window: int) -
   ("install `httpx2` instead")을 낸다. 지금은 경고뿐이지만, httpx 지원을 뺀 starlette로 올리는 갱신(Dependabot의 backend uv 묶음
   포함)은 TestClient를 쓰는 테스트를 한꺼번에 깨뜨린다. 그 갱신 때 backend dev 그룹에
   `httpx2`를 더하고 lock을 함께 다시 만든다(새 패키지라 공급망 검토 대상).
-- **`backend-native`에서는 `uv run`을 쓰지 않는다**: `uv run`은 환경을
-  `uv.lock`에 맞춰 재동기화한다. `uocr-native`는 lock 밖 패키지라 정리 대상이 될지가
-  uv 버전·설정에 달려 있어, 의존하지 않고 `uv sync` 뒤 `.venv/bin/python`을 직접
+- **`backend-native`·`backend-mlx-cpu`에서는 `uv run`을 쓰지 않는다**: `uv run`은 환경을
+  `uv.lock`에 맞춰 재동기화한다. `uocr-native`와 Linux의 `mlx`는 lock 밖 패키지라 정리
+  대상이 될지가 uv 버전·설정에 달려 있어, 의존하지 않고 `uv sync` 뒤 `.venv/bin/python`을 직접
   부른다. 진짜 가드는
-  pytest 앞의 `HAVE_NATIVE` 단언 스텝이다 — 설치가 되돌려지면 거기서 붉어진다.
+  pytest 앞의 `HAVE_NATIVE`·mlx 연산 단언 스텝이다 — 설치가 되돌려지면 거기서 붉어진다.
 
 ## 12. 로드맵
 
@@ -2025,8 +2070,7 @@ OCR로 얻은 **데이터 레이어**(`result.md` + `layout.json`)를 OpenAI 호
        - 잡당 최대 8 worker, 프로세스 전역 HTTP 세마포어 기본 8
          (`TRANSLATE_GLOBAL_CONCURRENCY`로 1–8 조정)
        - 같은 cache key는 single-flight로 결과·오류를 공유해 중복 과금/재시도를 차단
-       - auto 모드는 먼저 쓸 API를 보내 보고 404·405·501이면 다른 쪽을 쓴다 — 로컬 주소는 chat,
-         그 밖은 responses가 먼저다. 이 협상도 동시 최초 호출끼리는 single-flight.
+       - auto 모드는 공개 호스트에 Responses→Chat, 로컬 주소에 Chat→Responses 순서로 협상한다. 이 협상도 동시 최초 호출끼리는 single-flight.
          초기 협상이 일시 오류로 실패하면 후속 순차 호출은 재협상 가능. owner 유닛 고유의
          거부(400·413·422·빈 출력·잘림·시간 초과)는 대기자에게 복제하지 않고, 대기자는 각자
          자기 요청으로 협상한다(연결·인증·5xx 같은 전역 원인만 공유)
@@ -2357,6 +2401,34 @@ translations/{lang}/runs/{run_id}/ 실행 하나의 산출물 — 게시된 뒤�
   나오면(콜드 실행) 잡은 thinking을 끄라는 안내와 함께 실패한다(로컬 서버면 `--chat-template-args`
   ·모델별 설정까지 안내). repair(태그만 바로잡기) 패스는 태그가 빠지거나 겹쳤고 출력이 루프도
   과다 길이도 아닐 때만 돈다.
+- **auto 협상**: 공개 호스트는 responses를 보내고 404/405/501이면 chat으로 고정한다. 로컬 주소는
+  chat이 먼저다 — oMLX·LM Studio는 responses에도 답하지만 그쪽으로 고정되면 SSE와 폭주 차단이
+  빠진다. 로컬 주소의 게이트웨이가 responses만 처리할 수도 있어 chat이 실패하면 responses를 한 번
+  보내고, 성공하면 responses로 고정한다. 취소·시간 초과·잘림·콘텐츠 정책 거부·401·연결 실패와
+  풀리지 않는 429(한도 소진, 그 원문만의 거절 포함)는 바로 올린다(403은 chat 경로만 막힌 키일 수 있어 responses를 시도한다). 둘 다 실패하면 chat 오류를 보여 주되, chat이 404/405/501이고 responses는 다른 이유로
+  실패했으면 responses 오류를 보여 준다. 로컬 주소에서 chat으로 고정한 뒤 유닛이 400·413·422로
+  거부되면 고정은 그대로 두고 그 유닛만 responses로 한 번 보낸다 — vLLM(0.16까지)의 chat은 입력 +
+  max_tokens가 컨텍스트를 넘으면 거부하지만 responses는 출력 상한을 줄여 받는다. responses가
+  유닛 거부가 아닌 오류(404·5xx 등)를 내면 그 클라이언트에서는 더 시도하지 않고, 풀리지 않는
+  429나 한도 소진이면 잡을 끝낸다.
+- **로컬 서버의 기본 thinking 끄기**: `TRANSLATE_REASONING`이 비었고 로컬 주소이며 전달 방식이
+  `chat_template_kwargs`면 `from_env`가 `default_reasoning="off"`를 정한다(mlx_lm은 아무것도 없으면
+  Qwen 계열의 thinking을 켠다). `TRANSLATE_EXTRA_BODY`가 `chat_template_kwargs`·`reasoning`·
+  `reasoning_effort`·`enable_thinking`·`thinking` 중 하나를 정했으면 얹지 않는다. 사용자의 선택이
+  아니므로 `reasoning`·`request_variant`·캐시 키·state/report는 그대로다. 서버가 400/415/422나 이름
+  없는 500·연결 끊김으로 실패하거나, 빈 답을 주거나(vLLM의 Qwen3 + deepseek_r1 파서는 끄기를 받으면 답을
+  reasoning 필드에 넣는다), 오류 본문이 `chat_template`·`enable_thinking`을 말하면 빼고 한 번
+  더 보내고, 그게 성공하거나 본문이 필드를 말했으면 그 클라이언트에서는 더 보내지 않는다(경고 로그
+  1회). 과부하(429·502·503·504, 200 본문에 실린 것 포함)와 모델 언로드는 필드 탓으로 보지 않는다. 이
+  필드로 답을 받은 뒤에는 필드를 말하는 오류만 이를 뺀다.
+- **무시된 `off`**: 사용자가 `TRANSLATE_REASONING=off`를 적었는데 스트림이 본문 없이 2,000자 넘게
+  생각하면 경고를 한 번 남긴다(로그·state·report의 `warnings`). 스트림을 끊거나 2배 재시도를 건너뛰지는
+  않는다 — gpt-oss처럼 끌 수 없는 모델도 느릴 뿐 번역은 하고, 끊으면 나뉜 조각도 그만큼 생각해 원문으로
+  남는다. 기본값으로 보낸 끄기는 사용자의 선택이 아니라서 알리지 않는다.
+- **로컬 서버는 프록시를 타지 않는다**: base URL 호스트가 로컬 주소(루프백·사설 IP·단일 라벨·`*.local`
+  등 `TRANSLATE_REASONING_STYLE`의 로컬 목록)면 리다이렉트까지 `HTTP(S)_PROXY`·`ALL_PROXY`를 쓰지
+  않는다 — 문서 원문과 키가 프록시로 나가지 않게. 루프백과 `host.docker.internal`은 `.netrc`도 보지
+  않는다. CA 묶음 설정은 유지하고, 그 밖의 호스트는 환경 설정을 따른다.
 - **스트리밍**(chat 기본, `TRANSLATE_STREAM`): HTTP 교환은 도우미 스레드가 하고 워커는 0.1초마다
   취소를 확인한다 — 취소면 소켓을 끊어 서버 생성까지 멈춘다(실측 mlx_lm: 취소 1.52초 뒤 반환,
   서버는 BrokenPipe 뒤 토큰을 더 내지 않음). usage·finish_reason은 스트림에서 읽고 `: keepalive`
@@ -2382,9 +2454,12 @@ translations/{lang}/runs/{run_id}/ 실행 하나의 산출물 — 게시된 뒤�
     LM Studio 분리 끔, vLLM parser 없음) content가 여는 태그 없이 사고로 시작해 `</think>` 전에는
     답과 가를 수 없다 — 그런 출력은 반복 루프만 보고, 길이는 완료 뒤 길이비 게이트가 판정한다
     (사고를 답으로 세어 끊던 때는 그 구성의 콜드 런 잡이 전부 실패했다).
-  - 스트림 중간 `{"error": …}` 이벤트와 `finish_reason: "error"`는 상태코드 정책을 따른다 —
+  - 스트림 중간 `{"error": …}` 이벤트, HTTP 200에 실린 `{"error": …}` 본문(oMLX는 헤더를 먼저
+    보낸다)과 `finish_reason: "error"`는 상태코드 정책을 따른다 —
     5xx·408·429·코드 없음은 5xx처럼 백오프 재시도, 400·413·422 또는 invalid_request·
-    context_length 유형과 콘텐츠 정책 거부(코드와 무관)는 유닛 거부, 401·403은 인증 오류. 부분 출력은 번역문으로 쓰지 않는다.
+    context_length·prefill_memory 유형과 콘텐츠 정책 거부(코드와 무관)는 유닛 거부, 401·403은 인증
+    오류. oMLX의 모델 언로드·관리자 중단(`Request aborted …`, code 없음)은 invalid_request 유형이어도
+    재시도한다. 부분 출력은 번역문으로 쓰지 않는다.
   - 연결 실패 문구는 원인 요약만 담고(`번역 API 연결 실패(연결 거부) — OPENAI_BASE_URL과 …`)
     URL·호스트·쿼리는 쿼리를 가린 서버 로그에만 남긴다(원인 사슬을 끊어 `logger.exception`의
     traceback에도 requests·urllib3 예외의 쿼리가 찍히지 않는다). 엔진이 쓰는 state.json `error`는
@@ -2518,8 +2593,8 @@ translations/{lang}/runs/{run_id}/ 실행 하나의 산출물 — 게시된 뒤�
   `tests/test_dependency_floor.py`가 MuPDF/PyMuPDF·Pillow·urllib3·anyio 보안 하한을 지킨다.
   수용한 잔여 권고(고정한 torch·transformers와 수정판이 없는 pillow)는 이유와 2027-04-01 기한을
   달고 있다(SECURITY.md).
-- **설정 노출**: `/api/health`의 `config_warnings`는 이 앱이 읽지 않는 `.env` 키의 **이름**만
-  싣는다(값은 로그에도 남기지 않는다).
+- **설정 노출**: `/api/health`의 `config_warnings`는 이 앱이 읽지 않는 `.env` 키의 **이름**과
+  엔진 안내(MLX 폴백·워밍업 실패의 예외 이름)만 싣는다(값은 로그에도 남기지 않는다).
 - **자격증명 분리**: Q&A는 `LLM_OPENAI_API_KEY`만 읽고 번역용 `OPENAI_API_KEY`로
   폴백하지 않는다 (§17.3·§17.4) — 제3자 게이트웨이 키가 `api.openai.com`으로
   전송되던 유출 경로를 막는다.
@@ -2630,7 +2705,7 @@ translations/{lang}/runs/{run_id}/ 실행 하나의 산출물 — 게시된 뒤�
   MPS), cu129 extra를 깐 Linux는 CUDA. compose는 서비스마다 고정이라 그대로다.
 - **번역은 기본 스트리밍**(chat 모드) — 스트리밍을 못 다루는 게이트웨이면 `TRANSLATE_STREAM=0`.
 - **`.env` 확인**: 로컬(uv) 실행은 이 앱이 읽지 않는 키를 기동 로그·`/api/health`의
-  `config_warnings`로 알린다. Docker는 컨테이너에 `.env`가 없어 이 목록이 늘 비어 있으니 README
+  `config_warnings`·화면의 '서버 안내'로 알린다. Docker는 컨테이너에 `.env`가 없어 이 목록이 늘 비어 있으니 README
   §빠른 시작 (Docker)의 점검 명령을 쓴다. `REASONING_EFFORT`는 번역 `TRANSLATE_REASONING` 또는
   Q&A `LLM_REASONING_EFFORT`로 바꾼다.
 - **프록시 배포**: `TRUSTED_PROXY_HOPS>0`인데 프록시가 루프백이 아니면 `TRUSTED_PROXY_IPS`가

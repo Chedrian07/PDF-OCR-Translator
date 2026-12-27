@@ -84,6 +84,7 @@ def provider(monkeypatch):
     for name, value in {
         "OPENAI_BASE_URL": fake.url, "OPENAI_MODEL": "mock", "OPENAI_API_KEY": "mock",
         "TRANSLATE_API_MODE": "chat", "TRANSLATE_STREAM": "off", "TRANSLATE_MAX_RETRIES": "0",
+        "TRANSLATE_REASONING": "off",  # 기본값이면 실패한 요청을 thinking 필드 없이 한 번 더 보낸다
     }.items():
         monkeypatch.setenv(name, value)
     monkeypatch.setattr("app.api._warm_export_pdf", lambda *args: False)

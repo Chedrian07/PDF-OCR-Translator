@@ -24,7 +24,6 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from .base import RepetitiveOutputError
 from .figure_geometry import refine_figure_box
 from .math_delimiters import MathDelimiterStream, recover_math_delimiters
 
@@ -64,16 +63,8 @@ def normalize_blocks(text: str, *, keep_level: bool = False) -> str:
     return _BLOCK.sub(convert, text)
 
 
-# 닫히지 않은 채 숫자만 이어지는 머리 — 모델이 좌표 안에서 반복에 빠졌다
-_RUNAWAY_HEADER = re.compile(r"<BLOCK>\s*[\w-]+(?:<LEVEL[1-6]>)?\s*\[[\d\s,.\[\]-]*")
-_MAX_PENDING_HEADER = 1024
-
-
 class BlockStream:
-    """Normalize v2 headers, then recover algebra with bounded line lookahead.
-
-    끝나지 않는 `<BLOCK>`은 본문에 인쇄된 글자로 보고 그대로 흘린다. 좌표가 끝없이 이어지는
-    머리만 RepetitiveOutputError다 — runner가 그 페이지를 나눠 다시 읽는다."""
+    """Normalize v2 headers, then recover algebra with bounded line lookahead."""
 
     def __init__(self, sink):
         self.sink = MathDelimiterStream(sink)
@@ -83,9 +74,9 @@ class BlockStream:
         self.pending += text
         text = normalize_blocks(self.pending)
         marker = text.rfind("<BLOCK>")
-        waiting = marker >= 0 and "<FORK>" not in text[marker:]
-        overlong = waiting and len(text) - marker > _MAX_PENDING_HEADER
-        if waiting and not overlong:
+        # 1,024자 안에 닫히지 않으면 머리글이 아니다(본문에 인쇄된 "<BLOCK>" 등) — 그대로 흘린다.
+        # 라이브 표시용 필터라 생성을 실패시키지 않는다. 폭주는 반복 감지·페이지 상한이 막는다.
+        if marker >= 0 and "<FORK>" not in text[marker:] and len(text) - marker <= 1024:
             cut = marker
         else:
             cut = len(text)
@@ -95,8 +86,6 @@ class BlockStream:
         self.pending = text[cut:]
         if cut:
             self.sink.on_text(text[:cut])
-        if overlong and _RUNAWAY_HEADER.fullmatch(text, marker):
-            raise RepetitiveOutputError("블록 머리의 좌표가 끝나지 않고 반복되어 생성을 중단했습니다")
 
     def end(self):
         if self.pending:

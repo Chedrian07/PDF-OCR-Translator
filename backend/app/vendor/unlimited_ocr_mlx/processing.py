@@ -7,12 +7,12 @@
 torch 레퍼런스와 같은 PIL 호출(``ImageOps.exif_transpose``·``ImageOps.pad``·
 ``Image.resize``·``dynamic_preprocess``)을 같은 순서로 하고, torchvision
 ``ToTensor()+Normalize(0.5, 0.5)``와 같은 float32 산술로 픽셀을 만든다 — 그래서
-입력 토큰 ids·이미지 토큰 마스크·픽셀 값이 torch 경로와 비트 단위로 같다
-(tests/test_mlx_model_parity.py가 고정). 픽셀 배열은 MLX conv 규약인 NHWC다.
+입력 토큰 ids·이미지 토큰 마스크·타일 격자와 전역 뷰(torch처럼 bf16으로 반올림한 뒤)가 torch 경로와
+같다(tests/test_mlx_model_parity.py가 고정). 픽셀 배열은 MLX conv 규약인 NHWC다.
 
 두 모드:
 - 멀티페이지(``prepare_multi``, torch infer_multi): 단일 ``<image>`` 자리에 페이지별
-  ``([img]*q + [img])*q + [img]`` 토큰(1024px: q=16 → 273개)을 잇는다. 크롭 없음,
+  ``<PAGE>`` + ``([img]*q + [img])*q + [img]`` 토큰(1024px: q=16 → 이미지 273개)을 잇는다. 크롭 없음,
   ``ImageOps.pad`` 채움색 127.
 - 단일 gundam(``prepare_single``, torch infer crop_mode=True): 전역 뷰(base_size) +
   ``dynamic_preprocess`` 타일(640px) — 둘 중 한 변이라도 640을 넘을 때만 타일링.

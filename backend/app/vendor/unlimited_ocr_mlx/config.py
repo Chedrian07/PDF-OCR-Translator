@@ -8,8 +8,8 @@
 않는다), SAM ViT-B·CLIP-L 크기는 deepencoder.py에 하드코딩한다. 여기서는 같은 값을
 같은 위치에서 읽고, 비전 크기는 config.json의 vision_config.width(정보용 사본)가 있으면
 그 값을, 없으면 torch 하드코딩 값을 쓴다(축소 설정 테스트용 — 실가중치는 strict 로드가
-모양을 검증한다). 이 포팅이 구현하지 않는 변형(MLA·YaRN·group-limited 라우팅 등)은
-조용히 다르게 돌지 않도록 로드 단계에서 거부한다.
+모양을 검증한다). DASH·page2d 설정은 sparse_attention_config에서 읽는다. 이 포팅이 구현하지
+않는 변형(MLA·YaRN·group-limited 라우팅 등)은 조용히 다르게 돌지 않도록 로드 단계에서 거부한다.
 """
 
 from __future__ import annotations
@@ -49,8 +49,6 @@ class TextConfig:
     rope_theta: float = 10000.0
     attention_bias: bool = False
     hidden_act: str = "silu"
-    # R-SWA 링 창 — torch: sliding_window_size or sliding_window (infer/infer_multi)
-    sliding_window: int | None = 128
     bos_token_id: int = BOS_ID
     eos_token_id: int = 1
     sparse_attention_config: dict = field(default_factory=dict)
@@ -99,7 +97,6 @@ class TextConfig:
             out["num_key_value_heads"] = out["num_attention_heads"]
         out["rms_norm_eps"] = float(out["rms_norm_eps"])
         out["rope_theta"] = float(out["rope_theta"])
-        out["sliding_window"] = cfg.get("sliding_window_size") or cfg.get("sliding_window")
         out["sparse_attention_config"] = sp
         return cls(**out)
 

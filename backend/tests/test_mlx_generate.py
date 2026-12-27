@@ -2,8 +2,9 @@
 
 torch 경로와 같은 의미: EOS는 출력에 포함하고 멈춘다, max_length는 프롬프트+생성 총
 길이 상한이며 거기서 끊기면 hit_max_length, should_stop은 토큰마다 확인한다, ngram
-금지는 생성한 토큰만 본다(프롬프트 제외 — v2 torch와 같다). async_eval 파이프라이닝
-때문에 멈출 때 계산이 버려지는 스텝은 최대 1개여야 하고, 길이 상한을 넘는 스텝은 아예 띄우지 않아야 한다.
+금지는 생성 토큰만 본다, 페이지 수·페이지 토큰 상한 가드는 torch와 같은 규칙이되 첫 상한에서
+멈춘다. async_eval 파이프라이닝 때문에 멈출 때 계산이 버려지는 스텝은 최대 1개여야 하고,
+길이 상한을 넘는 스텝은 아예 띄우지 않아야 한다.
 """
 
 from __future__ import annotations
@@ -12,11 +13,9 @@ import numpy as np
 import pytest
 
 from app.native_ops import banned_ngram_tokens_py
-from mlx_support import mlx_status
+from _mlx_gate import require_mlx
 
-_OK, _WHY = mlx_status()
-if not _OK:
-    pytest.skip(_WHY, allow_module_level=True)
+require_mlx()
 
 import mlx.core as mx  # noqa: E402
 
@@ -29,7 +28,8 @@ V = 16
 class ScriptedLM:
     """호출 k번째(0 = 프리필)에 script[k]가 최댓값인 로짓을 낸다 (지연 mx 배열)."""
 
-    def __init__(self, script=None, preference=None):
+    def __init__(self, script=None, preference=None, vocab=V):
+        self.vocab = vocab
         self.script = list(script or [])
         self.preference = preference  # 고정 선호 순서 (ngram 테스트용)
         self.calls = 0
@@ -45,7 +45,7 @@ class ScriptedLM:
             ranks[self.preference] = np.arange(len(self.preference), 0, -1, dtype=np.float32)
             return mx.array(ranks)[None, None, :]
         tok = self.script[k] if k < len(self.script) else 15
-        return (mx.arange(V) == tok).astype(mx.float32)[None, None, :] * 10.0
+        return (mx.arange(self.vocab) == tok).astype(mx.float32)[None, None, :] * 10.0
 
 
 class FakeModel:
@@ -141,20 +141,92 @@ def test_callback_errors_propagate():
 @pytest.mark.parametrize("n,w", [(2, 8), (3, 6), (2, 0)])
 def test_ngram_bans_follow_reference_over_generated_tokens_only(n, w):
     preference = [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1]
-    # 프롬프트까지 세면 첫 토큰부터 2가 금지되는 프롬프트 — 세지 않아야 2로 시작한다
-    prompt = [0, 3, 9, 2, 2, 2]
-    assert 2 in banned_ngram_tokens_py(prompt, n, w or 10**9)
+    prompt = [0, 2, 3, 2, 4, 9, 2, 5]
     new = 24
     res = generate(
         FakeModel(ScriptedLM(preference=preference)), _inputs(prompt),
         max_length=len(prompt) + new, eos_token_id=99, no_repeat_ngram_size=n, ngram_window=w,
     )
+    seq: list[int] = []
     expected = []
     for _ in range(new):
-        banned = set(banned_ngram_tokens_py(expected, n, w or 10**9))
-        expected.append(next(t for t in preference if t not in banned))
+        banned = set(banned_ngram_tokens_py(seq, n, w if w > 0 else 10**9))
+        tok = next(t for t in preference if t not in banned)
+        expected.append(tok)
+        seq.append(tok)
     assert res.token_ids == expected
     assert len(set(expected)) > 1  # 금지가 실제로 선택을 바꿨다
+
+
+PAGE, EOS, VOCAB = 128827, 1, 129280
+
+
+@pytest.mark.parametrize("window", [0, 5, 1024])
+def test_ngram_history_restarts_on_every_page(window):
+    """쪽마다 같은 머리말·서식은 반복 루프가 아니다. 한 쪽 안의 반복은 그대로 막는다."""
+
+    def run(script, pages):
+        return generate(
+            FakeModel(ScriptedLM(script, vocab=VOCAB)), _inputs([0] + [PAGE] * pages), max_length=100,
+            eos_token_id=EOS, no_repeat_ngram_size=3, ngram_window=window,
+        ).token_ids
+
+    repeated = [PAGE, 5, 6, 7, 8] * 3 + [EOS]
+    assert run(repeated, pages=3) == repeated
+    loop = run([PAGE, 5, 6, 7, 5, 6, 7, EOS], pages=1)
+    assert loop[:6] == [PAGE, 5, 6, 7, 5, 6] and loop[6] != 7
+
+
+def _random_logits(seed: int, step: int, bias: float) -> np.ndarray:
+    """본문 토큰 20개와 <PAGE>·EOS가 겨루는 로짓 — bias가 클수록 경계가 자주 나온다."""
+    rng = np.random.default_rng((seed, step))
+    logits = np.full(VOCAB, -50.0, np.float32)
+    logits[rng.integers(100, 5000, 20)] = rng.normal(0, 1, 20)
+    logits[PAGE], logits[EOS] = rng.normal(bias, 1, 2)
+    return logits
+
+
+@pytest.mark.parametrize("cap", [0, 5, 20])
+def test_page_guard_matches_the_torch_reference(cap):
+    """같은 로짓에서 torch _uocr_page_count_guard와 같다 — 첫 상한에서 강제한 경계까지만 낸다."""
+    torch = pytest.importorskip("torch")
+    from app.vendor.unlimited_ocr2.modeling_unlimitedocr import _uocr_page_count_guard
+
+    capped_runs = 0
+    for seed in range(24):
+        pages, bias, limit = 1 + seed % 4, (-3.0, 0.0, 1.0)[seed % 3], 120
+        want, finish = [], "length"
+        state = {"marker_cum": 0, "scanned": 0, "page_len": 0}
+        while len(want) < limit:
+            logits = torch.from_numpy(_random_logits(seed, len(want), bias))
+            token = int(torch.argmax(
+                _uocr_page_count_guard(logits, want, pages, PAGE, EOS, cap, state)
+            ))
+            if token == EOS:
+                finish = "eos"
+                break
+            want.append(token)
+            if state.get("capped_pages"):
+                finish = "stop"
+                break
+
+        class RandomLM:
+            calls = 0
+
+            def __call__(self, inputs, inputs_embeds=None, cache=None, last_only=False):
+                self.calls += 1
+                return mx.array(_random_logits(seed, self.calls - 1, bias))[None, None, :]
+
+        prompt = [0] + [PAGE] * pages
+        got = generate(
+            FakeModel(RandomLM()), _inputs(prompt), max_length=len(prompt) + limit,
+            eos_token_id=EOS, max_page_tokens=cap,
+        )
+        assert [t for t in got.token_ids if t != EOS] == want
+        assert got.capped_pages == state.get("capped_pages", [])
+        assert got.finish_reason == finish
+        capped_runs += bool(got.capped_pages)
+    assert (capped_runs > 0) is (cap > 0)
 
 
 def test_timings_and_rate_are_reported():

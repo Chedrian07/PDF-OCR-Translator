@@ -10,7 +10,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from mlx_support import mlx_status
+from _mlx_gate import needs_mlx
 from app.vendor.unlimited_ocr_mlx.resample import bicubic_aa_matrix, linear_matrix
 
 torch = pytest.importorskip("torch")
@@ -44,10 +44,7 @@ def test_matrices_are_cached_and_read_only():
         linear_matrix(0, 3)
 
 
-_OK, _WHY = mlx_status()
-
-
-@pytest.mark.skipif(not _OK, reason=_WHY)
+@needs_mlx
 def test_mlx_position_embeddings_match_torch_functions():
     import mlx.core as mx
 

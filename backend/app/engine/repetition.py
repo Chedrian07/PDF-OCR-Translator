@@ -178,7 +178,7 @@ class SemanticRepetitionDetector:
 
         태그·블록이 델타 경계에서 쪼개지면 닫힐 때까지 잠깐 보류해(최대
         _MARKUP_HOLD_CHARS) 마크업 조각이 내용으로 새지 않게 한다. 마크업만 반복하는
-        폭주는 토큰 예산(feed_tokens)이 그대로 막는다 — 토큰 상한이 하드 리밋이다."""
+        폭주는 생성 루프·서버가 세는 페이지 토큰 상한이 막는다 — 그것이 하드 리밋이다."""
         data = self._markup_tail + content
         hold = self._pending_markup(data)
         self._markup_tail = data[len(data) - hold:] if hold else ""

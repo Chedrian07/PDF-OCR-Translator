@@ -6,8 +6,9 @@
 #
 # transformers 4.57.1: 벤더 모델 코드(backend/app/vendor/unlimited_ocr2)가 4.57.1 API에
 # 묶여 고정한다(모델 카드 고정 — backend/pyproject.toml 주석). 아래 권고는 모두 5.x에서만
-# 고쳐졌고, 전부 원격 저장소의 config·코드·채팅 템플릿을 믿는 경로다. 이 앱은 리비전을
-# SHA로 고정(MODEL_REVISION)하고 trust_remote_code·custom_generate·Trainer·save_pretrained를
+# 고쳐졌다. CVE-2026-145808은 transformers serve 명령의 결함이고 앱은 그 명령을 실행하지
+# 않는다. 나머지는 원격 저장소의 config·코드·채팅 템플릿을 믿는 경로인데, 리비전을 SHA로
+# 고정(MODEL_REVISION)하고 trust_remote_code·custom_generate·Trainer·save_pretrained를
 # 쓰지 않는다. MODEL_ID를 바꿀 땐 신뢰하는 저장소의 SHA만 쓴다.
 # 같은 권고의 pip-audit ID(PYSEC-*)는 .github/workflows/ci.yml dependency-audit 잡에 있다.
 vulnerabilities:
@@ -44,16 +45,15 @@ vulnerabilities:
     purls:
       - pkg:pypi/transformers@4.57.1
     statement: >-
-      `transformers serve` HTTP 서버에서 허용하지 않은 모델을 로드할 수 있는 문제(5.25.0에서
-      수정). 이미지는 uvicorn으로 app.main만 실행하고 이 명령을 쓰지 않는다.
+      transformers serve의 /load_model이 모델 고정(force_model)을 무시해 아무 모델이나
+      올릴 수 있는 결함. 앱은 serve 명령을 실행하지 않는다.
     expired_at: 2027-04-01
-  # 모델 서비스(SGLang) 이미지 — services/unlimited_ocr2/audit-policy.json의 accepted_risks와
-  # 같은 판단·기한이다.
+  # 모델 서비스(SGLang) 이미지 — scripts/audit_unlimited_ocr2.py의 ACCEPTED와 같은 판단·기한이다.
   - id: CVE-2026-145808
     purls:
       - pkg:pypi/transformers@5.12.1
     statement: >-
-      `transformers serve` HTTP 서버의 모델 고정 우회. 모델 서비스는 sglang.launch_server만
-      실행하고 이 명령을 쓰지 않는다. 공식 SGLang 휠이 transformers==5.12.1을 요구해, 수정판
+      transformers serve의 /load_model이 모델 고정(force_model)을 무시하는 결함. 모델 서비스는
+      sglang.launch_server만 실행한다. 공식 SGLang 휠이 transformers==5.12.1을 요구해, 수정판
       5.25.0으로 올리려면 새 휠을 다시 검토해야 한다.
     expired_at: 2027-04-01

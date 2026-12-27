@@ -91,7 +91,7 @@ _DEPLOY_ENV_KEYS = frozenset("""
 """.split())
 # 문서화된 테스트·하네스 스위치 (opt-in 실기기 테스트·E2E·모의 LLM)
 _HARNESS_ENV_KEYS = frozenset("""
-    E2E_OCR_ENGINE E2E_OCR_DEVICE OCR_MPS_TESTS OCR_MLX_REAL_TESTS E2E_MOCK_PORT E2E_BACKEND_PORT E2E_BASE_URL E2E_PDF
+    E2E_OCR_ENGINE E2E_OCR_DEVICE OCR_MPS_TESTS OCR_MLX_REAL_TESTS OCR_MLX_CPU_TESTS E2E_MOCK_PORT E2E_BACKEND_PORT E2E_BASE_URL E2E_PDF
     E2E_TIMEOUT_S E2E_VERIFY_MOCK_LLM MOCK_STREAM_DELAY_S MOCK_STREAM_CHUNK MOCK_FINISH
     MOCK_REASONING_CHARS MOCK_TRANSLATE_RATIO FAULT
 """.split())
@@ -467,7 +467,7 @@ class Settings:
     device: str = "cpu"
     dtype: str = "auto"                 # auto | bfloat16 | float16 | float32
     # MLX 엔진(device=mlx) 디코더 인메모리 양자화 비트 — 0=없음(dtype 그대로) | 8.
-    # 4비트는 감사 스파이크에서 숫자 오인식(2504→2304)이 측정돼 받지 않는다.
+    # 4비트는 v1 모델에서 숫자 오인식(2504→2304)이 측정됐고 v2에서는 재지 않아 받지 않는다.
     mlx_quant_bits: int = 0
     engine: str = "unlimited2"           # unlimited2 | fake (test harness only)
     model_id: str = "baidu/Unlimited-OCR-2"
@@ -490,7 +490,7 @@ class Settings:
     max_length: int = 32768
     # 페이지별 출력 내용 문자 hard limit — 레이아웃 태그·HTML 표 태그 제외 (env 0 이하=비활성)
     max_page_output_chars: int | None = 16_384
-    max_page_output_tokens: int | None = 6_144  # 페이지별 생성 토큰 hard limit (env 0 이하=torch·SGLang은 20,000)
+    max_page_output_tokens: int | None = 6_144  # 페이지별 생성 토큰 hard limit (env 0 이하=엔진 기본 20000)
     page_separator: str = "\n\n---\n\n"
     cpu_threads: int = 0                # 0=torch 기본값 (CPU 백엔드 전용)
     fake_delay: float = 0.02            # FakeEngine 페이지당 지연(초)
@@ -576,7 +576,7 @@ class Settings:
             dtype=os.environ.get("OCR_DTYPE", "auto").strip().lower(),
             mlx_quant_bits=_env_int_choice(
                 "OCR_MLX_QUANT_BITS", 0, (0, 8),
-                " (0=양자화 없음, 8=MLX 디코더 8비트 — 4비트는 숫자 오인식으로 미지원)",
+                " (0=양자화 없음, 8=MLX 디코더 8비트 — 4비트는 검증하지 않아 미지원)",
             ),
             engine=os.environ.get("OCR_ENGINE", "unlimited2").strip().lower(),
             model_id=os.environ.get("MODEL_ID", "baidu/Unlimited-OCR-2"),

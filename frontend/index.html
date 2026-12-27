@@ -96,6 +96,13 @@
         <div id="upload-progress" class="progress-track upload-progress" hidden>
           <div id="upload-progress-fill" class="progress-fill"></div>
         </div>
+
+        <!-- 서버 설정·엔진 안내(/api/health의 config_warnings) — 오류가 아니라 참고라 접어 둔다.
+             늦게 나타나도 업로드 버튼이 밀리지 않게 패널 맨 아래에 둔다 -->
+        <details id="config-warnings" class="result-notes config-warnings" hidden>
+          <summary id="config-warnings-summary" class="result-notes-summary">서버 안내</summary>
+          <ul id="config-warnings-list" class="result-notes-list"></ul>
+        </details>
       </section>
 
       <!-- Options -->

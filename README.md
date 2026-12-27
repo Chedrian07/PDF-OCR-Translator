@@ -60,6 +60,10 @@ make setup-mlx
 make dev
 ```
 
+화면 위 배지가 `MLX · <칩 이름>`인지 확인하세요. `Metal`이나 `CPU`로 나오면 MLX가 아니라 훨씬 느린
+torch로 돌고 있는 것입니다. `.env`에 `OCR_DEVICE`를 적었다면 그 줄을 지우세요. 적지 않았다면 mlx를 쓸 수
+없는 것이니 `make setup-mlx`를 다시 실행하세요. 자세한 이유는 로컬 서버의 시작 로그에 나옵니다.
+
 호스트 `.env`의 오타는 키 이름만 검사합니다. 실행 중인 웹 서비스에 맞게 아래의 `ocr-cpu`를 `ocr-cuda`로 바꿀 수 있습니다.
 
 ```bash
@@ -314,8 +318,8 @@ cp -n .env.example .env   # 기존 설정이 있으면 그대로 둡니다
 로컬(uv — `make dev`·`make dev-metal`)로 띄웠다면 `.env`를 고친 뒤 서버를 Ctrl+C로 끄고 다시
 실행하세요 — `.env`는 기동할 때 한 번만 읽고, `--reload`는 `backend/`의 파이썬 파일만 지켜봐
 `.env` 변경으로는 재시작하지 않습니다. 예시 블록을 `.env.example`을 복사한 `.env`에 붙여 넣을 때는
-같은 키의 빈 줄이 뒤에 남지 않게 하세요(뒤쪽 줄이 이깁니다 — 남아 있으면 `/api/health`의
-`config_warnings`가 그 키를 알려 줍니다).
+같은 키의 빈 줄이 뒤에 남지 않게 하세요(뒤쪽 줄이 이깁니다 — 남아 있으면 화면 업로드
+패널의 '서버 안내'와 `/api/health`의 `config_warnings`가 그 키를 알려 줍니다).
 
 `.env`에 아래 값을 설정하면 활성화됩니다:
 
@@ -343,13 +347,16 @@ cp -n .env.example .env   # 기존 설정이 있으면 그대로 둡니다
   취소하면 수신 중인 연결을 닫습니다. 응답 헤더를 기다리는 연결도 바로 끊고 전역 슬롯을
   반납합니다(아직 연결 중인 요청만 최대 10초). 서버가 스트리밍을 거부하면(400/415/422)
   자동으로 비스트리밍으로 바꾸고, `TRANSLATE_STREAM=0`이면 예전 방식입니다.
+  `TRANSLATE_API_MODE=auto`(기본)는 로컬 주소면 chat을 먼저 쓰고, chat이 실패하면 responses를 시도합니다.
+  공개 호스트는 responses가 먼저이고, 그 API가 없으면 chat으로 갑니다.
 - **reasoning 제어**: `TRANSLATE_REASONING`(`off`|`low`|`medium`|`high`|`xhigh`)을 어떤 필드로
   보낼지는 `TRANSLATE_REASONING_STYLE`(기본 `auto`)이 base URL로 고릅니다 — 루프백·사설 IP·
   단일 라벨·`localhost`·`*.localhost`·`*.local`·`*.lan`·`*.home.arpa`·`*.internal`
   (`host.docker.internal`·Podman `host.containers.internal` 포함) → `chat_template_kwargs`
   (`enable_thinking`), `openrouter.ai` → `reasoning`, `api.openai.com`·`*.api.openai.com`
   (eu./us. 데이터 레지던시) → `reasoning_effort`. 서버 전용 파라미터는
-  `TRANSLATE_EXTRA_BODY`(JSON 객체)로 덧붙입니다.
+  `TRANSLATE_EXTRA_BODY`(JSON 객체)로 덧붙입니다. `TRANSLATE_REASONING`을 비우면 공개 호스트에는 아무것도 보내지
+  않고, 로컬 주소에는 thinking 끄기를 보냅니다(아래 로컬 MLX 서버 절).
 - **잘린 출력은 쓰지 않습니다**: 응답이 출력 상한에서 잘리거나 비었거나 시간 초과면 그 문단은
   분할 재시도를 거쳐 끝내 원문으로 남고(캐시하지 않음), 사유가 `report.json`에 남습니다.
   번역 품질 경고는 결과 화면의 흐린 접이식 '번역 참고 사항 N건' 목록에 보입니다.
@@ -397,17 +404,22 @@ curl http://127.0.0.1:8080/v1/models                                  # 떠 있�
 
 - Docker 컨테이너의 backend에서 호스트 서버로 갈 때는 `127.0.0.1` 대신 `host.docker.internal`.
 - 모델 id가 틀리면 서버가 404를 내고, 오류 문구가 모델 id를 확인하라고 알려 줍니다.
-- **thinking 끄기**: `TRANSLATE_REASONING=off` — `TRANSLATE_REASONING_STYLE=auto`(기본)가 루프백·
+- **thinking은 기본으로 꺼집니다**: `TRANSLATE_REASONING`을 비워 두면 루프백·
   사설 IP·단일 라벨·`localhost`·`*.localhost`·`*.local`·`*.lan`·`*.home.arpa`·`*.internal`
-  (`host.docker.internal`·Podman `host.containers.internal` 포함) 주소를 보고
-  `chat_template_kwargs: {"enable_thinking": false}`로
-  전달합니다(공개 호스트 이름으로 띄웠다면 `TRANSLATE_REASONING_STYLE=chat_template_kwargs`로
-  고정). 실측(mlx_lm.server + Qwen3.5-0.8B): 유닛당 0.18초·reasoning 0자 — 예전 방식은
-  5.8초 동안 4,075자를 생각하다 잘렸습니다. 서버가 이 인자를 무시하면
+  (`host.docker.internal`·Podman `host.containers.internal` 포함) 주소에
+  `chat_template_kwargs: {"enable_thinking": false}`를 보냅니다. 서버가 이 인자를 거부하면 빼고 다시
+  보내고, `TRANSLATE_EXTRA_BODY`에서 thinking을 직접 정했거나 `TRANSLATE_REASONING_STYLE=none`이면
+  보내지 않습니다. 공개 호스트 이름으로 띄웠다면 `TRANSLATE_REASONING=off`와
+  `TRANSLATE_REASONING_STYLE=chat_template_kwargs`를 함께 적으세요.
+- `TRANSLATE_REASONING=off`를 직접 적었는데 서버가 따르지 않고 계속 생각하면 결과 화면과 `report.json`에
+  경고가 남습니다. 번역은 그대로 진행하지만 시간과 토큰이 더 듭니다.
+- 실측(mlx_lm.server + Qwen3.5-0.8B): 유닛당 0.18초·reasoning 0자 — 예전 방식은
+  5.8초 동안 4,075자를 생각하다 잘렸습니다. 서버가 이 인자를 받고도 무시하면
   서버 쪽에서 끕니다: `mlx_lm.server --chat-template-args '{"enable_thinking":false}'`,
   oMLX·LM Studio는 모델별 thinking 설정 또는 비-thinking(Instruct) 모델.
-- `TRANSLATE_API_MODE`는 `auto`로 두어도 됩니다 — 로컬 서버에는 스트리밍되는 chat부터
-  시도합니다.
+- `TRANSLATE_API_MODE`는 비워 두면 됩니다 — 로컬 주소에는 스트리밍이 되는 chat을 먼저 씁니다.
+  `TRANSLATE_EXTRA_BODY`에 `reasoning` 같은 Responses 전용 필드를 적었다면 `TRANSLATE_API_MODE=responses`로
+  고정하거나 chat용 필드(`reasoning_effort`)로 바꾸세요.
 - `TRANSLATE_MAX_TOKENS_PARAM=none`은 쓰지 마세요 — mlx_lm은 `max_tokens`가 없으면 512토큰에서
   자릅니다.
 - 동시성: 요청을 모아 처리하는(연속 배칭) 서버는 8이 맞습니다(실측 mlx_lm 0.32: 동시 1/4/8/16
@@ -416,7 +428,8 @@ curl http://127.0.0.1:8080/v1/models                                  # 떠 있�
 - 모델: 0.8B급은 출력 게이트를 자주 통과하지 못해(프롬프트 echo·반복) 원문이 많이 남습니다 —
   4B 이상의 비-thinking Instruct 모델을 권장합니다. 번역이 하나도 통과하지 못하면 모델 이름을
   담은 오류로 끝납니다.
-- OCR(MLX)과 로컬 번역 모델은 같은 GPU를 씁니다. 큰 문서는 OCR이 끝난 뒤 번역하세요.
+- OCR(MLX)과 로컬 번역 모델은 같은 GPU를 씁니다. 함께 돌리면 OCR이 2배 넘게 느려집니다. 전체는 조금
+  일찍 끝나지만(합성 부하 실측 약 18%), OCR 결과를 먼저 보려면 OCR이 끝난 뒤 번역하세요.
 
 `.env` 예시 (mlx_lm.server 기준 — 다른 서버는 base URL과 모델 id만 바꾼다):
 
@@ -429,10 +442,11 @@ OPENAI_API_KEY=
 # mlx_lm.server는 default_model(= --model로 띄운 모델).
 # oMLX·LM Studio는 서버 /v1/models가 보고하는 id를 그대로 쓴다.
 OPENAI_MODEL=default_model
-# auto는 로컬 서버에 chat부터 시도한다
+# auto는 로컬 주소에 chat부터 시도한다
 TRANSLATE_API_MODE=auto
-# thinking 끄기 — 루프백 주소면 chat_template_kwargs enable_thinking=false로 전달된다
-TRANSLATE_REASONING=off
+# 비워 두면 로컬 주소에는 thinking 끄기(chat_template_kwargs enable_thinking=false)를 보내고,
+# 서버가 거부하면 뺀다. off로 적으면 서버가 따르지 않을 때 경고가 남는다
+TRANSLATE_REASONING=
 # reasoning 전달 방식 — auto는 루프백·사설 IP·단일 라벨·localhost·*.localhost·*.local·*.lan·
 # *.home.arpa·*.internal(host.docker.internal·host.containers.internal 포함)이면 chat_template_kwargs
 TRANSLATE_REASONING_STYLE=auto
@@ -670,7 +684,7 @@ Ollama 0.40부터는 예전 버전으로 받은 모델을 처음 쓸 때 새 형
 ## 개발 및 검증
 
 ```bash
-make setup
+make setup      # Apple Silicon에서 C++ 모듈까지 쓰려면 make setup-mlx
 make dev
 make test
 npm --prefix frontend run test:e2e-mock
@@ -683,7 +697,9 @@ E2E_BASE_URL=http://127.0.0.1:8001 npm --prefix frontend run test:e2e
 인증 오류는 성공으로 세지 않고 별도로 기록합니다.
 
 실모델 측정은 `scripts/benchmark_unlimited2.py`를 사용합니다. 모델 없는 테스트는
-실모델 품질·성능 검증을 대신하지 않습니다. Apple Silicon 실기기 검증은 사용자 측에서 진행합니다.
+실모델 품질·성능 검증을 대신하지 않습니다. Apple Silicon에서는 `make test-mlx`와 `make test-mlx-real`로
+확인하고 `scripts/benchmark_mlx.py`로 속도와 메모리를 잽니다. 측정값은
+[운영 문서](docs/UNLIMITED_OCR_2.md#mlx-설정과-측정)에 있습니다.
 
 기본 Docker 이미지에는 C++ 확장이 들어가지 않습니다. 선택 설치는 `make setup-native`입니다.
 기록된 37쪽을 외부 요청 없이 재생하려면 저장소 루트에서 아래 명령을 사용하세요.

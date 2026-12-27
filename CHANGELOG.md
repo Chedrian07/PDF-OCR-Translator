@@ -20,7 +20,7 @@ Upgrading from 0.1.0? Follow [0.1.0에서 업그레이드](README.md#010에서-�
 - Out-of-range numeric settings fail at startup instead of being clamped. Translation settings are the exception: `TRANSLATE_CONCURRENCY` and `TRANSLATE_GLOBAL_CONCURRENCY` are still clamped to 1–8, `TRANSLATE_TIMEOUT_S` to at least 5 seconds and `TRANSLATE_MAX_RETRIES` to at least 0, and a `TRANSLATE_MAX_RESPONSE_MB` outside 1–1024 only makes translation unavailable (503). `OCR_SIDECAR_MAX_RESPONSE_MB` and `OCR_SIDECAR_MODEL_WAIT_S` are raised to their minimum.
 - Rename `REASONING_EFFORT` in `.env` to `TRANSLATE_REASONING` (translation) or `LLM_REASONING_EFFORT` (Q&A); the old key was never read.
 - Translation streams by default in chat mode; set `TRANSLATE_STREAM=0` for gateways that cannot stream.
-- With `TRANSLATE_API_MODE=auto`, local servers are asked for streaming chat completions first; remote servers keep the previous order. Cached translations stay valid.
+- With `TRANSLATE_API_MODE=auto`, local servers are asked for streaming chat completions first; public hosts keep the previous order. Cached translations stay valid.
 - A translation job fails when a whole wave of units times out with no success; for slow non-streaming endpoints raise `TRANSLATE_TIMEOUT_S` or lower `TRANSLATE_CONCURRENCY`.
 - Jobs translated with `TRANSLATE_EXTRA_BODY`, or with `TRANSLATE_REASONING` behind `*.api.openai.com` or `*.localhost`, `*.lan`, `*.home.arpa` and `*.internal` hosts, re-translate once. An internal gateway that forwards to OpenAI must set `TRANSLATE_REASONING_STYLE` explicitly.
 - Export failures return 409 instead of 500.
@@ -32,11 +32,20 @@ Upgrading from 0.1.0? Follow [0.1.0에서 업그레이드](README.md#010에서-�
 - The automatic API pages `/docs` and `/redoc` are turned off: they load scripts from a CDN that the Content Security Policy blocks, so they only showed a blank page. The schema stays at `/openapi.json`.
 - The per-job `MAX_LENGTH` budget warning is replaced by a single INFO note at startup.
 
+Performance figures below were measured on an Apple M4 Max on a quiet machine on 2026-10-02, with nothing else running but the desktop (see `docs/OCR_BENCHMARK.md`). They describe the previous model, `baidu/Unlimited-OCR`, unless an entry names Unlimited-OCR-2; those were measured on 2026-12-25 (the current MLX figures are in `docs/UNLIMITED_OCR_2.md`).
+
 ### Apple Silicon / MLX
 
-- New in-process MLX OCR engine for Apple Silicon (`OCR_DEVICE=mlx`), the default on Macs through `OCR_DEVICE=auto`. It reads the same Unlimited-OCR-2 weights as the torch engine and does not depend on mlx-vlm or torch. Optional 8-bit decoder quantization with `OCR_MLX_QUANT_BITS=8`. MLX does not yet re-read a looping page in regions.
+- The MLX engine runs `baidu/Unlimited-OCR-2` with a decoder written for its sparse attention. On an M4 Max a 25-page paper takes 127 s (5.1 s per page) and the process peaks at 9.7 GB. The first port of this model needed 375 s and 45 GB.
+- Page-by-page OCR works again on MLX. It sent the prompt of the previous model, so Unlimited-OCR-2 repeated itself and most pages failed, including the recovery of failed chunks.
+- Pages that share a header or a table layout with earlier pages no longer lose text on MLX, torch MPS and CPU: the repetition filter starts over on every page.
+- A page that reaches `MAX_PAGE_OUTPUT_TOKENS` on MLX stops there, and the finished pages before it are kept.
+- When `OCR_DEVICE=auto` cannot use MLX on Apple Silicon, or the MLX warm-up fails, the server logs the reason as a warning and `/api/health` reports the problem in `config_warnings`. `make setup` keeps MLX installed.
+- New in-process MLX OCR engine for Apple Silicon (`OCR_DEVICE=mlx`), the default on Macs through `OCR_DEVICE=auto`. It ports the Unlimited-OCR model code from mlx-vlm 0.7.4 without depending on mlx-vlm or torch, and reads the same pinned weights. About 3.8 s per page on 8-page chunks (a whole 25-page job takes 96 s, 3.85 s per page), versus 34 s per page on the previous torch MPS default, with the same text-layer recall.
+- Optional 8-bit decoder quantization with `OCR_MLX_QUANT_BITS=8` (about 2.6 s per page, same recall).
 - `make setup-mlx` installs the MLX engine, the torch MPS fallback and the C++ module together; `make setup-metal` now does the same, and `make dev-metal` runs the torch MPS fallback.
-- The torch MPS fallback no longer grows in memory over long sessions.
+- Faster, leaner torch MPS fallback for the previous model: fused MoE decode, host-side ring slots and a fixed-size n-gram window took an 8-page chunk from 34 to 9.1 s per page. These patches are not in the Unlimited-OCR-2 code, where one page takes 78 s on torch MPS. Objective-C autorelease pools still stop memory from growing over long sessions.
+- MLX does not yet re-read a looping page in regions.
 - The device badge shows MLX with the chip name.
 
 ### OCR pipeline
@@ -67,6 +76,10 @@ Upgrading from 0.1.0? Follow [0.1.0에서 업그레이드](README.md#010에서-�
 - Every temporary 5xx answer is retried, including 520 to 529, and so are provider error events in the middle of a stream.
 - Chat requests stream by default (`TRANSLATE_STREAM`). Cancelling closes the connection, also while the server has not answered yet, and `TRANSLATE_TIMEOUT_S` bounds the gap between tokens. Runaway output is cut off early.
 - `TRANSLATE_REASONING=off` works on local servers (`TRANSLATE_REASONING_STYLE=auto` sends `chat_template_kwargs` to loopback and private hosts). New settings `TRANSLATE_EXTRA_BODY` and `TRANSLATE_MAX_RESPONSE_MB`.
+- `TRANSLATE_API_MODE=auto` asks local servers for Chat Completions first, so oMLX and LM Studio stream and runaway output is cut early. If chat fails, the Responses API is tried once, so a local gateway that only works there keeps working; a single paragraph that chat refuses is also tried there. Fields that only the Responses API understands (such as `reasoning` in `TRANSLATE_EXTRA_BODY`) need `TRANSLATE_API_MODE=responses` on local servers. Public hosts are unchanged.
+- Local servers get thinking turned off by default when `TRANSLATE_REASONING` is empty. A server that refuses the field, or answers with nothing because of it, gets the request again without it, and existing translation caches stay valid.
+- With `TRANSLATE_REASONING=off` set explicitly, a server that keeps thinking anyway is reported as a warning on the page and in `report.json`. The translation goes on; it only takes more time and tokens.
+- Errors that arrive as HTTP 200 with an error body (oMLX) are retried or limited to one unit like other server errors, instead of failing the whole job.
 - Truncated, empty and timed-out answers are never used or cached; the unit stays in the original language with a recorded reason. Stricter output checks catch repetition loops, dropped numbers, canned answers repeated across units and the source copied into Korean filler text, and old cache entries are checked again.
 - Changed numbers are detected: a table with changed numbers is retried and finally kept in the source language, and prose gets a warning with the pages.
 - A model that cannot write Korean stops the run early with an error that names it, and an earlier translation stays available.
@@ -128,6 +141,7 @@ Upgrading from 0.1.0? Follow [0.1.0에서 업그레이드](README.md#010에서-�
 - Oversized KaTeX formulas are shown as TeX source so that a hostile PDF cannot freeze the page, and Safari 16.0 to 16.3 no longer shows a blank page.
 - `HEAD` works on download and page routes, unsupported methods get 405 with `Allow`, and unknown API paths get a JSON 404.
 - The full-screen viewer makes everything outside it inert, and health badges are no longer re-read by screen readers on every poll.
+- The upload panel lists the server's `config_warnings` (ignored `.env` keys, a Mac that fell back from MLX to torch, a failed MLX warm-up) under a collapsed '서버 안내' heading. Until now they were only in the log and `/api/health`.
 
 ### Security and operations
 
@@ -147,7 +161,7 @@ Upgrading from 0.1.0? Follow [0.1.0에서 업그레이드](README.md#010에서-�
 - `unlimited-ocr2` has a health check, so `docker compose ps` shows when the model is ready. New settings: `OCR_WEB_IMAGE`, `OCR_CUDA_WEB_IMAGE`, `OCR_SGLANG_IMAGE`, `OCR_SGLANG_MEM_LIMIT` and `OCR_SGLANG_PIDS_LIMIT` (default: no limit). `HF_HUB_OFFLINE` from `.env` now reaches the web and model containers.
 - Unknown keys in a `.env` the app reads itself are reported by name in the log and in `config_warnings`; `.env.example` labels the keys Docker ignores and states that Docker listens on all interfaces by default.
 - When a PDF worker cannot start at all (for example `PDF_WORKER_MEM_LIMIT_MB` under emulation), uploads fail with a 500 that names the server configuration instead of calling every PDF corrupt.
-- Dependency upgrades: PyMuPDF 1.28.2 (MuPDF CVE-2026-3308), Pillow 13.0.0, urllib3 2.8.0, anyio 4.14.2, FastAPI 0.168.3, Starlette 1.11.2, httpx 0.29.0, python-multipart 0.0.36, NumPy 2.5.5, MLX 0.32.5, and markdown-it-py 4.4.0 with mdit-py-plugins 0.8.0, which fix inputs that could stall Markdown rendering. The images build with uv 0.14.0. The SGLang service installs from a hash-checked lock.
+- Dependency upgrades: PyMuPDF 1.28.2 (MuPDF CVE-2026-3308), Pillow 13.0.0, urllib3 2.8.0, anyio 4.14.2, FastAPI 0.168.3, Starlette 1.11.2, httpx 0.29.0, python-multipart 0.0.36, NumPy 2.5.5, and markdown-it-py 4.4.0 with mdit-py-plugins 0.8.0, which fix inputs that could stall Markdown rendering. The images build with uv 0.14.0. The SGLang service installs from a hash-checked lock.
 - The optional Ollama overlay moves from 0.35.0 to 0.40.24. Ollama converts models downloaded by an older version on first use and keeps the originals as a backup, so the `ollama_models` volume temporarily needs about twice the space.
 - The Docker build context excludes `backend/data` and `.env`, key and log files at any depth, and test-only front-end files are no longer served.
 - CI audits dependencies, runs the backend tests in parallel, tests the MLX engine on Linux, replays recorded model output through the whole pipeline against a committed baseline (`make replay`), and builds and smoke-tests the CPU image on amd64 and arm64. A weekly workflow builds and scans the SGLang image. Releases wait for CI, gate images on `trivy` and attach offline image tarballs with `SHA256SUMS`.

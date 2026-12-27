@@ -263,6 +263,39 @@ def test_auto_resolves_mlx_then_cuda_then_metal_then_cpu(
     assert settings.device == "auto"  # 호출자의 설정은 바꾸지 않는다
 
 
+@pytest.mark.parametrize(
+    "plat,machine,warns", [("darwin", "arm64", True), ("linux", "x86_64", False)]
+)
+def test_auto_fallback_from_mlx_is_visible_on_apple_silicon(
+    monkeypatch, tmp_path, caplog, plat, machine, warns
+):
+    """mlx가 없어 torch로 떨어진 Mac은 경고와 health로 알린다. Linux의 같은 판정은 정상이다."""
+    import logging
+    import sys
+
+    from fastapi.testclient import TestClient
+
+    from app.engine import registry
+    from app.main import create_app
+
+    _stub_probes(monkeypatch, mlx=False, mps=warns)
+    settings = Settings(
+        engine="unlimited2", device="auto", preload_model=False, config_warnings=("KEY: 안내",),
+        data_dir=tmp_path / "data", frontend_dir=tmp_path / "no-frontend",
+    )
+    with monkeypatch.context() as patch, caplog.at_level(logging.INFO, logger="app.engine.registry"):
+        patch.setattr(sys, "platform", plat)
+        patch.setattr(registry.platform, "machine", lambda: machine)
+        app = create_app(settings)
+    decision = next(r for r in caplog.records if "OCR_DEVICE=auto →" in r.getMessage())
+    assert decision.levelno == (logging.WARNING if warns else logging.INFO)
+    with TestClient(app) as client:
+        shown = client.get("/api/health").json()["config_warnings"]
+    assert shown[0] == "KEY: 안내" and len(shown) == (2 if warns else 1)
+    if warns:
+        assert "MLX를 쓸 수 없어" in shown[1] and "uv sync --extra metal --extra mlx" in shown[1]
+
+
 @pytest.mark.parametrize("engine", ["fake"])
 def test_auto_does_not_probe_hardware_for_engines_without_a_local_model(monkeypatch, engine):
     calls = _stub_probes(monkeypatch, mlx=True, cuda=True, mps=True)

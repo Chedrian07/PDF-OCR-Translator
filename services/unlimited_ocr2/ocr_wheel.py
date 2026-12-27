@@ -15,7 +15,6 @@ import tempfile
 import urllib.parse
 import urllib.request
 import zipfile
-from datetime import date
 from email.parser import BytesParser
 from pathlib import Path
 
@@ -101,40 +100,6 @@ def verified_wheel_version(path: Path, digest: str, expected: str) -> str:
     return expected
 
 
-def accepted_risks(policy: dict, locked: list[str]) -> list[dict]:
-    """Return the reviewed advisories that the package index audit may ignore.
-
-    Each entry names one exact pin, so changing that package in the lock voids it.
-    The review date is only checked for its format here: the image build and the
-    release check call this too and must not start failing on a calendar date.
-    scripts/audit_unlimited_ocr2.py enforces the date.
-    """
-    risks = policy.get("accepted_risks", [])
-    fields = {"id", "package", "version", "reason", "review_by"}
-    if not isinstance(risks, list) or any(
-        not isinstance(risk, dict)
-        or set(risk) != fields
-        or not all(isinstance(value, str) and value.strip() for value in risk.values())
-        for risk in risks
-    ):
-        raise ValueError(f"Accepted risks need exactly these text fields: {sorted(fields)}")
-    if len({risk["id"] for risk in risks}) != len(risks):
-        raise ValueError("Accepted risks must not repeat an advisory id")
-    pins = {line.split(" ", 1)[0].lower() for line in locked}
-    for risk in risks:
-        if not re.fullmatch(
-            r"CVE-\d{4}-\d{4,}|PYSEC-\d{4}-\d+|GHSA(?:-[0-9a-z]{4}){3}", risk["id"]
-        ):
-            raise ValueError(f"Not an advisory id: {risk['id']}")
-        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", risk["review_by"]):
-            raise ValueError(f"{risk['id']}: review_by must be YYYY-MM-DD")
-        date.fromisoformat(risk["review_by"])
-        pin = f"{risk['package']}=={risk['version']}".lower()
-        if pin.startswith("sglang==") or pin not in pins:
-            raise ValueError(f"{risk['id']}: {pin} is not an index package in the lock; review it again")
-    return risks
-
-
 def validate_policy(policy: dict, locked: list[str]) -> None:
     if "advisories" in policy or "expires" in policy:
         raise ValueError("The expired DiskCache exemption cannot be reused")
@@ -148,7 +113,6 @@ def validate_policy(policy: dict, locked: list[str]) -> None:
         raise ValueError("Unexpected dependency in the OCR-only lock")
     if locked_digest(locked, policy["reviewed_wheel"]["version"]) != policy.get("ocr_wheel_sha256"):
         raise ValueError("The OCR build hash differs from the reviewed pin")
-    accepted_risks(policy, locked)
 
 
 def locked_digest(locked: list[str], version: str) -> str:

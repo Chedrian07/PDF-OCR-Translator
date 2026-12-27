@@ -35,6 +35,20 @@ def test_v2_block_headers_across_every_stream_boundary():
         assert "<|ref|>image<|/ref|>" in sink.text
 
 
+@pytest.mark.parametrize("step", [1, 7, 4000])
+def test_unclosed_block_header_is_streamed_as_text(step):
+    """본문에 인쇄된 "<BLOCK>"은 머리글이 아니다 — 예전에는 ValueError로 정상 페이지가 실패했고
+    SGLang은 이를 연결 끊김으로 처리했다. 뒤따르는 진짜 머리글은 그대로 바뀐다."""
+    raw = "See the <BLOCK> tag. " + "word " * 300 + "\n<BLOCK>text[1,2,3,4]<FORK>next"
+    sink = Sink()
+    stream = BlockStream(sink)
+    for i in range(0, len(raw), step):
+        stream.on_text(raw[i : i + step])
+    stream.end()
+    assert sink.text == normalize_blocks(raw)
+    assert sink.text.endswith("<|det|>[1,2,3,4]<|/det|>next")
+
+
 def test_official_prompt_and_sampling(tmp_path):
     p = tmp_path / "p.png"
     Image.new("RGB", (2, 2)).save(p)
@@ -707,24 +721,8 @@ def test_a_loop_inside_a_block_header_is_a_repetition_not_a_lost_server(
     sink = Sink()
     with pytest.raises(RepetitiveOutputError) as error:
         engine.run_single(image, tmp_path / "out", sink, threading.Event())
-    assert "블록 머리" in str(error.value)  # 반복 감지기보다 먼저 머리에서 멈춘다
-    assert "12, 12" not in str(error.value)  # 메시지는 잡 경고에 남는다 — 모델 출력은 싣지 않는다
+    assert "반복" in str(error.value) and "12, 12" not in str(error.value)
     assert engine.loaded and "first" in sink.text
-
-
-@pytest.mark.parametrize("step", [1, 7, 5000])
-def test_an_endless_header_stops_the_stream_early(step):
-    header = "<BLOCK>text[" + "12, " * 2000
-    sink, fed = Sink(), 0
-    stream = BlockStream(sink)
-    stream.on_text("<PAGE>before ")
-    with pytest.raises(RepetitiveOutputError):
-        for i in range(0, len(header), step):
-            fed = i + step
-            stream.on_text(header[i:i + step])
-    assert fed <= max(1100, step)
-    stream.end()
-    assert "before" in sink.text
 
 
 @pytest.mark.parametrize("step", [1, 7, 5000])

@@ -413,18 +413,34 @@ def test_backend_native_job_exercises_the_installed_native_path(ci):
     assert "uv run" not in after_install, "설치 후 uv run 재동기화에 운을 맡기고 있다"
 
 
-def test_backend_mlx_job_runs_the_mlx_tests_for_real(ci):
-    """MLX 검사가 CI에서 skip되지 않고 도는가 — 제품이 고정한 것과 같은 mlx 버전으로."""
-    script = _job_script(ci["jobs"]["backend-mlx"])
-    extras = tomllib.loads((REPO / "backend/pyproject.toml").read_text(encoding="utf-8"))[
-        "project"]["optional-dependencies"]
-    version = re.match(r"mlx==([\d.]+);", extras["mlx"][0])[1]
-    install = f'"mlx[cpu]=={version}"'
-    assert install in script, "mlx CPU 휠의 버전이 pyproject.toml의 mlx extra와 다르다"
+def test_backend_mlx_cpu_job_runs_the_mlx_tests_on_the_pinned_mlx(ci):
+    """기본 잡에는 mlx가 없어 MLX 테스트가 전부 건너뛰어진다 — v2 디코더가 3~4배 느려지고
+    single 모드가 깨진 것도 그래서 아무도 몰랐다. 이 잡만은 실제로 계산해야 한다."""
+    job = ci["jobs"]["backend-mlx-cpu"]
+    script = _job_script(job)
+    native = ci["jobs"]["backend-native"]
+    assert [s["uses"] for s in job["steps"] if "uses" in s] == [
+        s["uses"] for s in native["steps"] if "uses" in s
+    ]
+    install = next(s["run"] for s in job["steps"] if "uv pip install" in s.get("run", ""))
+    # 설치할 버전을 적힌 그대로의 스크립트로 풀어 pyproject의 핀과 대조한다
+    read_pin = re.search(r"\.venv/bin/python -c '([^']+)'", install).group(1)
+    pin = subprocess.run(
+        [sys.executable, "-c", read_pin], cwd=REPO / "backend", capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    assert re.fullmatch(r"mlx==\d+\.\d+\.\d+", pin), pin
+    data = tomllib.loads((REPO / "backend/pyproject.toml").read_text(encoding="utf-8"))
+    assert data["project"]["optional-dependencies"]["mlx"][0].startswith(f"{pin};")
+    assert '"${pin/mlx==/mlx[cpu]==}"' in install and "--python .venv/bin/python" in install
     after_install = script.split(install, 1)[1]
-    assert "mlx_support import mlx_status" in after_install, "조용한 skip을 막는 단언이 없다"
-    assert "tests/test_mlx_*.py" in after_install
-    assert "uv run" not in after_install, "uv run은 lock 밖의 mlx를 지울 수 있다"
+    assert "uv run" not in after_install and "uv sync" not in after_install
+    check, tests = after_install.strip().split("\n", 1)
+    assert "import mlx.core" in check and "assert" in check, "조용한 skip을 막는 단언 스텝이 사라졌다"
+    assert job["steps"][-1]["env"] == {"OCR_MLX_CPU_TESTS": "1"}
+    # 같은 이름 규칙을 make test-mlx와 나눠 쓴다(목록의 완전성은 test_makefile_targets.py)
+    makefile = (REPO / "Makefile").read_text(encoding="utf-8")
+    assert tests.strip().startswith(".venv/bin/python -m pytest -rs tests/test_mlx_*.py")
+    assert tests.strip() in makefile
 
 
 def test_every_ci_job_has_a_time_limit(ci):
@@ -780,17 +796,16 @@ def test_image_scan_accepts_the_reviewed_model_service_advisories():
     """SGLang 감사가 수용한 권고 중 수정판이 있는 것은 이미지 스캔에도 같은 버전으로 걸려야 한다 —
     빠지면 모델 이미지 스캔이 늘 빨갛고, 새 권고가 그 뒤에 묻힌다."""
     yaml = pytest.importorskip("yaml")
-    policy = json.loads(
-        (REPO / "services/unlimited_ocr2/audit-policy.json").read_text(encoding="utf-8")
-    )
+    audit = _load("audit_unlimited_ocr2")
     entries = yaml.safe_load((REPO / ".github/trivyignore.yaml").read_text(encoding="utf-8"))
     accepted = {(e["id"], purl): str(e["expired_at"])
                 for e in entries["vulnerabilities"] for purl in e["purls"]}
-    for risk in policy["accepted_risks"]:
-        if risk["package"] == "pillow":
+    for advisory, pin in audit.ACCEPTED.items():
+        package, version = pin.split("==")
+        if package == "pillow":
             continue  # 수정판이 없다 — --ignore-unfixed가 뺀다. 나오면 스캔이 알려야 한다
-        key = (risk["id"], f"pkg:pypi/{risk['package']}@{risk['version']}")
-        assert accepted.get(key) == risk["review_by"], key
+        key = (advisory, f"pkg:pypi/{package}@{version}")
+        assert accepted.get(key) == str(audit.REVIEW_BY), key
 
 
 def test_release_waits_for_ci_and_ships_checksummed_assets(release):

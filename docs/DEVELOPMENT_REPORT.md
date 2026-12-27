@@ -367,6 +367,10 @@ MLX 어댑터, 벤더 전체 18개, 전용 테스트 8개, Makefile, 백엔드 �
 3. 단일 페이지·예열 프롬프트를 실제 어댑터 경로로 비교하고, Apple GPU에서 양자화·캐시·생성 결과를 검증한다.
 4. MLX 벤더 내부의 이전 어텐션과 캐시, n-gram 보조 코드 정리는 독립 변경으로 진행한다.
 
+**2026-12-25 갱신:** 네 가지를 모두 처리했다. Apple M4 Max에서 v2 가중치로 검증했고, 결과는
+[운영 문서](UNLIMITED_OCR_2.md#mlx-설정과-측정)에 있다. 위 보호 파일 해시는 2026-12-13 트리의 기록이다.
+MLX 파일이 바뀌었으므로 지금 트리와는 일치하지 않는다.
+
 ## 9. 재현 명령
 
 저장소 루트에서 실행한다. `backend/.venv`와 Chromium은 설치된 상태를 전제로 한다.
@@ -381,7 +385,7 @@ npm --prefix frontend run test:e2e-markdown
 PYTHONPATH=backend DISABLE_DOTENV=1 backend/.venv/bin/python scripts/benchmark_job_list.py
 backend/.venv/bin/python scripts/replay_unlimited2.py --out /tmp/ocr-replay.json
 REF_TYPE=tag RELEASE_TAG=v0.1.0 python3 scripts/verify_release.py
-sha256sum -c benchmark_docs/unlimited2/validation/2026-12-13/protected.sha256
+sha256sum -c benchmark_docs/unlimited2/validation/2026-12-13/protected.sha256  # 2026-12-13 트리에서만 일치
 docker compose --env-file /dev/null --profile cuda config -q
 ```
 

@@ -5,7 +5,7 @@
 #   1) backend uv.lock — 배포 이미지와 같은 cpu extra 집합을 pip-audit --strict로
 #   2) sidecar 잠금(services/*/requirements.lock)
 #      커스텀 SGLang 휠은 SHA-256·METADATA를 검증하고 정확한 버전으로 OSV 조회
-#      (이쪽 수용 목록은 services/unlimited_ocr2/audit-policy.json의 accepted_risks)
+#      (이쪽의 수용 권고는 scripts/audit_unlimited_ocr2.py의 ACCEPTED에 있다)
 #
 # 한쪽이 실패해도 둘 다 돌리고, 하나라도 실패하면 1로 끝난다.
 #
@@ -18,7 +18,7 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PIP_AUDIT="pip-audit==2.10.1"
 DEADLINE="2027-04-01"
 IGNORES=(
-  # torch 2.10.0 — v2 벤더 코드를 이 버전으로만 확인해 고정(backend/pyproject.toml 주석)
+  # torch 2.10.0 — v1 벤더 패치를 이 버전에서 검증했고 v2도 이 버전으로 돌려 고정(backend/pyproject.toml 주석)
   PYSEC-2025-194   # CVE-2025-3000 jit.script 메모리 손상: 벤더 quick_gelu 정의만 script, 업로드 입력 미도달
   PYSEC-2026-139   # CVE-2026-4538 pt2 로딩 역직렬화: 가중치는 safetensors로만 읽는다(.pt/.pt2 없음)
   # transformers 4.57.1 — 벤더 모델 코드가 4.57.1 API에 묶여 고정. 리비전 SHA 고정·신뢰 저장소만
@@ -29,9 +29,9 @@ IGNORES=(
   PYSEC-2026-2290  # CVE-2026-5241 LightGlue trust_remote_code 우회: LightGlue를 로드하지 않는다
   PYSEC-2026-3929  # CVE-2026-9856 save_pretrained chat_template 경로 탈출: 저장하지 않는다
   CVE-2026-80047   # load_custom_generate 신뢰 확인 전 원격 파일 기록: custom_generate 미사용
-  CVE-2026-145808  # `transformers serve` 서버의 모델 고정 우회: 이 명령을 실행하지 않는다
-  # pillow 13.0.0 — 수정판이 아직 없다. 나오면 올리고 이 줄을 지운다
-  CVE-2026-137940  # ImageMath의 INT32_MIN / -1 크래시: 앱도 의존 패키지도 ImageMath를 쓰지 않는다
+  CVE-2026-145808  # transformers serve의 /load_model이 모델 고정을 무시: serve 명령을 쓰지 않는다
+  # pillow 13.0.0 — 수정판이 아직 없다. 나오면 올리고 아래 줄을 지운다
+  CVE-2026-137940  # ImageMath 정수 나눗셈(INT32_MIN / -1) 크래시: ImageMath를 쓰지 않는다
 )
 
 command -v uv >/dev/null || { echo "uv가 필요합니다 — https://docs.astral.sh/uv/" >&2; exit 2; }

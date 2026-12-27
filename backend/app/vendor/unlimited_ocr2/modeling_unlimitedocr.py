@@ -1049,6 +1049,7 @@ class UnlimitedOCRForCausalLM(DeepseekV2ForCausalLM):
         dash_state = configure_dash_inference(self.model, True, topm=dash_topm)
         streamer = streamer or (TextStreamer(tokenizer, skip_prompt=False, skip_special_tokens=False) if stream else None)
         gen, finish = [], 'length'
+        page_start = 0  # Local patch: the n-gram history restarts after each <PAGE>.
         t0 = time.time()
         t_first = None
         try:
@@ -1065,7 +1066,7 @@ class UnlimitedOCRForCausalLM(DeepseekV2ForCausalLM):
                     raise InterruptedError("OCR generation canceled")
                 logits = self.lm_head(h).float()[0, -1]
                 if ngram_size > 0:
-                    logits = _uocr_no_repeat_ngram(logits, gen, ngram_size, ngram_window, ngram_whitelist or set())
+                    logits = _uocr_no_repeat_ngram(logits, gen[page_start:], ngram_size, ngram_window, ngram_whitelist or set())
                 if expected_pages > 0:
                     logits = _uocr_page_count_guard(logits, gen, expected_pages, page_id, eos_id,
                                                     max_page_tokens, guard_st)
@@ -1079,6 +1080,8 @@ class UnlimitedOCRForCausalLM(DeepseekV2ForCausalLM):
                     finish = 'stop'
                     break
                 gen.append(nxt)
+                if nxt == page_id:
+                    page_start = len(gen)
                 if streamer is not None:
                     streamer.put(torch.tensor([nxt]))
                 if tps_interval and len(gen) % tps_interval == 0:

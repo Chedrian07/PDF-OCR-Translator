@@ -144,6 +144,8 @@ class OCREngine(abc.ABC):
     # 수 있어 워커가 대기 상한을 넘겨도 잡을 실패시키지 않는다. in-process 엔진은 load()가
     # 끝까지 블로킹하므로 해당이 없다(True).
     ever_ready: bool = True
+    # 엔진 선택·준비에서 나온 운영자 안내 — /api/health의 config_warnings에 이어 붙인다.
+    config_warnings: tuple[str, ...] = ()
 
     @property
     @abc.abstractmethod

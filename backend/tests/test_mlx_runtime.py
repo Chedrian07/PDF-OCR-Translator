@@ -8,6 +8,7 @@ mlx 0.32.3에서 확인한 동작을 고정). 가중치는 작은 무작위 MLX 
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import textwrap
@@ -18,36 +19,54 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from mlx_support import PAGE_TOKEN_ID, TINY_CONFIG, mlx_status
+from _mlx_gate import require_mlx
 
-_OK, _WHY = mlx_status()
-if not _OK:
-    pytest.skip(_WHY, allow_module_level=True)
+require_mlx()
 
 BACKEND = Path(__file__).resolve().parents[1]
 
-
-class Tok:
-    """문자마다 토큰 하나, <PAGE>는 실제 마커 id — 희소 어텐션이 프롬프트의 마커로 쪽을 나눈다."""
-
-    eos_token_id = 1
-
-    def encode(self, text, add_special_tokens=False):
-        head, *pages = text.split("<PAGE>")
-        ids = [2 + ord(c) % 50 for c in head]
-        for page in pages:
-            ids += [PAGE_TOKEN_ID, *(2 + ord(c) % 50 for c in page)]
-        return ids
-
+# 작은 MLX 전용 설정: 어휘는 실제 크기(이미지 토큰 128815가 임베딩 범위 안), 나머지는 축소
+TINY_CONFIG = {
+    "model_type": "unlimited-ocr",
+    "vocab_size": 129280,
+    "hidden_size": 64,
+    "intermediate_size": 128,
+    "moe_intermediate_size": 64,
+    "num_hidden_layers": 2,
+    "num_attention_heads": 2,
+    "num_key_value_heads": 2,
+    "n_shared_experts": 1,
+    "n_routed_experts": 4,
+    "num_experts_per_tok": 2,
+    "first_k_dense_replace": 1,
+    "topk_method": "greedy",
+    "use_mla": False,
+    "sparse_attention_config": json.loads(
+        (BACKEND / "tests/fixtures/unlimited2-config.json").read_text(encoding="utf-8")
+    )["sparse_attention_config"],
+    "sliding_window_size": 8,
+    "projector_config": {"projector_type": "linear", "input_dim": 256, "n_embed": 64},
+    "vision_config": {
+        "width": {
+            "sam_vit_b": {
+                "width": 32, "layers": 2, "heads": 2, "global_attn_indexes": [1],
+                "downsample_channels": [64, 128],
+            },
+            "clip-l-14-224": {"width": 128, "layers": 1, "heads": 2, "image_size": 224, "patch_size": 14},
+        }
+    },
+}
 
 SCRIPT = textwrap.dedent(
     """
     import sys
     sys.modules["torch"] = None          # import torch → ImportError
     sys.modules["mlx_vlm"] = None
-    import json, tempfile
+    import json, os, tempfile
     from pathlib import Path
     import mlx.core as mx
+    if os.environ.get("OCR_MLX_CPU_TESTS") == "1":
+        mx.set_default_device(mx.cpu)    # 자식 프로세스도 _mlx_gate와 같은 장치
     import numpy as np
     from PIL import Image
     from app.vendor.unlimited_ocr_mlx import Model, ModelConfig, generate, prepare_multi
@@ -56,14 +75,13 @@ SCRIPT = textwrap.dedent(
     class Tok:
         eos_token_id = 1
         def encode(self, text, add_special_tokens=False):
-            if text == "<PAGE>":  # 전처리는 페이지 마커를 따로 인코딩한다
-                return [page_token_id]
-            return [2 + ord(c) % 50 for c in text]
+            # vendor는 "<PAGE>"를 따로(multi) 또는 프롬프트 맨 앞에(single) 넣는다
+            page = [128827] if text.startswith("<PAGE>") else []
+            return page + [2 + ord(c) % 50 for c in text.removeprefix("<PAGE>")]
         def decode(self, ids, skip_special_tokens=False):
             return "<PAGE>" + "".join(chr(97 + i % 26) for i in ids)
 
     cfg = json.loads(sys.argv[1])
-    page_token_id = cfg["sparse_attention_config"]["page_token_id"]
     mx.random.seed(0)
     model = Model(ModelConfig.from_dict(cfg))
     mx.eval(model.parameters())
@@ -81,14 +99,26 @@ SCRIPT = textwrap.dedent(
 
 
 def test_full_pipeline_runs_without_torch_or_mlx_vlm():
-    import json
-
     out = subprocess.run(
         [sys.executable, "-c", SCRIPT, json.dumps(TINY_CONFIG)],
         cwd=BACKEND, capture_output=True, text=True, timeout=300,
     )
     assert out.returncode == 0, out.stderr[-2000:]
     assert out.stdout.split() == ["6", "length", "0"]
+
+
+class Tok:
+    """<PAGE>만 실제 id로 내는 최소 토크나이저 — 받은 문구를 기록한다."""
+
+    eos_token_id = 1
+
+    def __init__(self) -> None:
+        self.texts: list[str] = []
+
+    def encode(self, text, add_special_tokens=False):
+        self.texts.append(text)
+        page = [128827] if text.startswith("<PAGE>") else []
+        return page + [2 + ord(c) % 50 for c in text.removeprefix("<PAGE>")]
 
 
 @pytest.fixture(scope="module")
@@ -103,7 +133,7 @@ def tiny_model_and_inputs(tmp_path_factory):
     d = tmp_path_factory.mktemp("img")
     rng = np.random.default_rng(0)
     Image.fromarray(rng.integers(0, 256, (620, 1280, 3), dtype=np.uint8)).save(d / "wide.png")
-    inp = prepare_single(Tok(), "<image>document parsing.", str(d / "wide.png"))
+    inp = prepare_single(Tok(), "<image>Multi page parsing.", str(d / "wide.png"))
     assert inp.crops is not None  # gundam 타일 경로까지 포함
     return model, inp
 
@@ -148,8 +178,10 @@ def test_warmup_runs_both_modes_and_cleans_up(tiny_model_and_inputs, tmp_path, m
 
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
     model, _ = tiny_model_and_inputs
-    seconds = warmup(model, Tok(), max_new_tokens=2)
+    tok = Tok()
+    seconds = warmup(model, tok, max_new_tokens=2)
     assert seconds > 0
+    assert set(tok.texts) == {"", "<PAGE>", "Multi page parsing."}  # 두 모드 모두 v2 문구
     assert list(tmp_path.iterdir()) == []  # 임시 이미지 정리
 
 

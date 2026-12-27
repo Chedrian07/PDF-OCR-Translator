@@ -29,6 +29,11 @@ def _cfg(**kw) -> TranslateConfig:
     return TranslateConfig(**base)
 
 
+# auto 협상 순서는 호스트로 갈린다. "host"는 단일 라벨이라 로컬(chat 먼저)로 보므로, responses가
+# 먼저인 공개 호스트의 협상은 이 주소로 본다. 로컬 쪽은 test_translate_local_server.py.
+_PUBLIC = "https://gateway.example.com/v1"
+
+
 def test_base_url_정규화():
     assert _normalize_base_url("https://host:/v1") == "https://host/v1"   # 빈 포트 교정
     assert _normalize_base_url("  https://host/v1/ ") == "https://host/v1"  # strip + 끝 /
@@ -195,7 +200,7 @@ def test_auto_404_chat_래치():
             return (404, "not found", {})
         return (200, {"choices": [{"message": {"content": "챗"}}]}, {})
 
-    c = OpenAICompatClient(_cfg(api_mode="auto"))
+    c = OpenAICompatClient(_cfg(base_url=_PUBLIC, api_mode="auto"))
     c._post = post
     assert c.complete("s", "u", max_tokens=100) == "챗"
     assert paths == ["responses", "chat/completions"]
@@ -207,7 +212,7 @@ def test_auto_404_chat_래치():
 
 
 def test_auto_responses_성공시_래치():
-    c = OpenAICompatClient(_cfg(api_mode="auto"))
+    c = OpenAICompatClient(_cfg(base_url=_PUBLIC, api_mode="auto"))
     c._post = lambda p, pl: (200, {"output_text": "ok"}, {})
     c.complete("s", "u", max_tokens=100)
     assert c.api_mode_used == "responses"
@@ -231,7 +236,7 @@ def test_auto_첫_probe는_concurrency에서도_single_flight():
             return (404, "not found", {})
         return (200, {"choices": [{"message": {"content": payload["messages"][1]["content"]}}]}, {})
 
-    client = OpenAICompatClient(_cfg(api_mode="auto"))
+    client = OpenAICompatClient(_cfg(base_url=_PUBLIC, api_mode="auto"))
     client._post = post
 
     def complete(index):
@@ -264,7 +269,7 @@ def test_auto_첫_probe_실패도_동시_대기자에게_single_flight():
         time.sleep(0.08)
         return (500, "provider down", {})
 
-    client = OpenAICompatClient(_cfg(api_mode="auto", max_retries=0))
+    client = OpenAICompatClient(_cfg(base_url=_PUBLIC, api_mode="auto", max_retries=0))
     client._post = post
 
     def complete(index):
@@ -310,7 +315,7 @@ def test_auto_협상_owner의_유닛_단위_오류는_대기자에게_복제하�
             return (200, {"output_text": "", "status": "completed"}, {})
         return (200, {"output_text": f"{user} 번역", "status": "completed"}, {})
 
-    client = OpenAICompatClient(_cfg(api_mode="auto"))
+    client = OpenAICompatClient(_cfg(base_url=_PUBLIC, api_mode="auto"))
     client._backoff = lambda headers, attempt: 0.0
     client._post = post
 
@@ -341,7 +346,7 @@ def test_auto_실패_flight는_후속_순차호출의_회복을_막지_않음():
             return (500, "temporary", {})
         return (200, {"output_text": "회복"}, {})
 
-    client = OpenAICompatClient(_cfg(api_mode="auto", max_retries=0))
+    client = OpenAICompatClient(_cfg(base_url=_PUBLIC, api_mode="auto", max_retries=0))
     client._post = post
     with pytest.raises(TranslateAPIError, match="HTTP 500"):
         client.complete("s", "first", max_tokens=100)

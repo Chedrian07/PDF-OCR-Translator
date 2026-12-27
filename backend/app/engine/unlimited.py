@@ -50,7 +50,6 @@ def _default_mps_fallback_env() -> bool:
 _TORCH_LOADED_WITHOUT_MPS_FALLBACK = _default_mps_fallback_env()
 
 MULTI_PROMPT = "<image>Multi page parsing."
-SINGLE_PROMPT = "<image>document parsing."
 NGRAM_SIZE = 35
 MULTI_NGRAM_WINDOW = 1024
 SINGLE_NGRAM_WINDOW = 128

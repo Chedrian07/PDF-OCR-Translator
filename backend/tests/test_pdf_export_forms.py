@@ -786,6 +786,24 @@ def test_scanned_label_beside_a_field_is_translated(tmp_path, field, framed, kin
 
 
 @pytest.mark.parametrize("degrees", [0.0, 2.0])
+def test_scanned_label_without_room_before_its_field_leaves_the_other_cells(tmp_path, degrees):
+    """입력란 앞에 번역이 들어가지 않는 라벨 하나 때문에 표 전체가 원문으로 남았다."""
+    frame = fitz.Rect(86, 104, 200, 120)
+    doc = _scanned_form_table("ID", frame, frame=frame, degrees=degrees)
+    result, exported = _build(tmp_path, doc, [(
+        "table", (58, 94, 422, 154) if degrees else (60, 100, 420, 148),
+        TABLE_HTML.format("ID", "Occupation", "Signature", "Comment"),
+        TABLE_HTML.format("주민등록번호", "직업", "서명", "의견"),
+    )])
+
+    assert (result.table_cells_replaced, result.kept_reasons) == (3, {"form_field": 1}), result.report()
+    assert _warnings(result), result.warnings
+    text = exported[0].get_text()
+    assert "주민등록번호" not in text and "직업" in text
+    assert all(not _ink(span).intersects(frame) for span in _korean_spans(exported[0]))
+
+
+@pytest.mark.parametrize("degrees", [0.0, 2.0])
 @pytest.mark.parametrize(
     "grow, shift, line, radius",
     [

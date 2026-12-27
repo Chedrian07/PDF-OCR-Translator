@@ -889,6 +889,76 @@ def test_covers_do_not_thin_the_hairline_beside_them(tmp_path, degrees, dpi, rul
         assert share.min() > 0.75, (y, share.min())
 
 
+def _spans(page) -> list[tuple[dict, fitz.Point]]:
+    """번역 span마다 `(span, baseline의 가운데 점)`."""
+    return [
+        (span, fitz.Point((span["bbox"][0] + span["bbox"][2]) / 2, span["origin"][1]))
+        for block in page.get_text("dict")["blocks"]
+        for line in block.get("lines", ()) for span in line["spans"]
+    ]
+
+
+TIGHT_KO = (
+    ("번역가가", "평균gjpqy", "(값), Q"),
+    ("번역나가", "Å단위", "오차±값"),
+    ("번역다가", "합계;y", "값 [a]"),
+    ("번역라가", "평균βy", "값|계"),
+    ("번역마가", "Åg단위", "번역마다"),
+    ("번역바가", "(항목)", "번역바다"),
+)
+
+
+@pytest.mark.parametrize("grid", [False, True])
+@pytest.mark.parametrize(("degrees", "pitch", "fontsize"), [(0.0, 13, 9), (0.0, 14, 10), (0.9, 13, 9)])
+def test_text_that_visibly_fits_between_close_rules_is_translated(
+    tmp_path, degrees, pitch, fontsize, grid,
+):
+    """폰트의 행 상자(Noto는 1.44em)는 보이는 글자보다 훨씬 높다. 그 상자로 괘선과의 충돌을 재면
+    촘촘한 표가 자리가 있는데도 원문으로 남았다. 디센더와 악센트는 괘선에 닿지 않아야 한다."""
+    ys = tuple(200 + pitch * index for index in range(7))
+    drawn = {"rows": DENSE_ROWS, "ys": ys, "rule_gray": 0.5, "grid": grid, "fontsize": fontsize}
+    _job_dir, result = _export_tilted(
+        tmp_path, _scan_of(_draw_tilt_table(0.4, **drawn), degrees, 200), degrees,
+        ko=TIGHT_KO, rows=DENSE_ROWS, box=(TILT_XS[0], ys[0], TILT_XS[-1], ys[-1]),
+    )
+
+    assert result.table_cells_replaced == 18, result.report()
+    with _scan_of(_draw_tilt_table(0.4, cells=(), **drawn), degrees, 200) as doc:
+        rules = _dark(doc[0], 235)
+    with fitz.open(result.path) as after:
+        page = after[0]
+        lines = [(span["size"], fitz.Point(span["origin"])) for span, _middle in _spans(page)]
+        for info in page.get_images(full=True):
+            page.delete_image(info[0])
+        translation = _dark(page)
+    assert rules.sum() > 4000 and translation.sum() > 2000
+    assert (translation & rules).sum() == 0
+    # 글자는 원문보다 작아지지 않고, 줄마다 원문의 baseline 곁에 있다.
+    assert len(lines) == 18 and min(size for size, _origin in lines) > fontsize * 0.85, lines
+    for _size, origin in lines:
+        height = _tilted(origin.x, origin.y, -degrees).y - ys[0]
+        assert abs(height % pitch - (pitch / 2 + 0.4 * fontsize)) < 2.5, origin
+
+
+@pytest.mark.parametrize("degrees", [1.3, -1.3])
+def test_translation_sits_on_the_tilted_baseline_of_the_source(tmp_path, degrees):
+    """큰 CJK 폰트는 글자마다의 상자 대신 폰트 전체의 상자를 돌려준다. 문서에 '—'가 하나만 있어도
+    Noto의 그 상자는 셀보다 높아, 번역이 원문의 줄로 내려오지 못하고 셀 위쪽에 떠 있었다."""
+    ys = (200, 228, 256, 284)
+    ko = (*TILT_KO[:2], ("제안 — 소형", *TILT_KO[2][1:]))
+    source = _scan_of(_draw_tilt_table(0.8, ys=ys), degrees, 200)
+    _job_dir, result = _export_tilted(
+        tmp_path, source, degrees, ko=ko, box=(TILT_XS[0], ys[0], TILT_XS[-1], ys[-1]),
+    )
+
+    assert result.table_cells_replaced == len(TILT_CHANGED), result.report()
+    with fitz.open(result.path) as after:
+        middles = {span["text"]: middle for span, middle in _spans(after[0])}
+    for row, col in TILT_CHANGED:
+        middle = middles[ko[row][col]]
+        assert _tilted(middle.x, middle.y, -degrees).y == pytest.approx(ys[row] + 18, abs=0.6)
+
+
 def test_translation_stays_right_of_a_grey_vertical_hairline(tmp_path):
     """흐린 세로 괘선을 모르면 가운데 정렬로 본 번역이 괘선을 가로질러 놓였다."""
     ys = tuple(200 + 16 * index for index in range(7))

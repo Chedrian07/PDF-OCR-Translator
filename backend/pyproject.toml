@@ -18,9 +18,10 @@ dependencies = [
     # ── 모델 (Unlimited-OCR-2 이식 런타임) ──
     # transformers: 벤더 모델 코드(app/vendor/unlimited_ocr2)가 4.57.1 API에 묶여 고정한다.
     #   4.57.x는 보안 백포트가 끝난 라인이라 pip-audit 권고(CVE-2026-80047·CVE-2026-4372
-    #   등)가 남는다. 수용 근거: 모두 원격 저장소의 config·코드를 믿는 경로인데 리비전을
+    #   등)가 남는다. 수용 근거: 원격 저장소의 config·코드를 믿는 경로인데 리비전을
     #   SHA로 고정(MODEL_REVISION)하고 trust_remote_code·custom_generate·Trainer·
     #   save_pretrained를 쓰지 않는다. MODEL_ID를 바꿀 땐 신뢰 저장소의 SHA만 쓴다.
+    #   CVE-2026-145808은 transformers serve 명령의 결함이라 그 명령을 쓰지 않으면 닿지 않는다.
     "transformers==4.57.1",
     "einops==0.8.2",
     "addict==2.4.0",
@@ -31,6 +32,8 @@ dependencies = [
     #   패키지 스캐너는 동봉 MuPDF를 못 본다 — tests/test_dependency_floor.py가 지킨다.
     # pillow: 13.0.0은 모드 전환 뒤 native storage 재사용·JPEG 디코더 오버플로 등
     # 보안 수정판이다. https://pillow.readthedocs.io/en/stable/releasenotes/13.0.0.html
+    # CVE-2026-137940(ImageMath 정수 나눗셈 크래시)은 수정판이 아직 없어 수용한다 —
+    # ImageMath를 쓰지 않는다. 수정판이 나오면 올린다.
     "pillow==13.0.0",
     "pymupdf==1.28.2",
     # 내보내기 PDF에 임베드하는 CJK 폰트 서브셋 — 없으면 전체 폰트를

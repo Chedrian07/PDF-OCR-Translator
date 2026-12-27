@@ -1663,6 +1663,8 @@ def banned_ngram_tokens_ref(sequence: list[int], ngram_size: int, window: int) -
     '모델 로드 실패'(사유는 툴팁), `worker_alive=false`는 '작업 처리기 중지됨' 배지다. 배지는
     자리(slot)마다 바뀐 곳만 갱신한다 — 같은 응답의 재폴링은 aria-live 배지 영역과 업로드 안내
     (role=alert)를 다시 쓰지 않아 스크린리더가 폴링마다 다시 읽지 않고, 상태가 바뀌면 한 번 알린다.
+    `config_warnings`는 업로드 패널 맨 아래의 접힌 목록 '서버 안내 N건'으로 보이고, 펼치면 전문이
+    글자로 나온다(마크업은 해석하지 않는다). 비었거나 필드가 없으면 숨긴다.
   - 좌측: PDF 드롭존(+파일선택, 확장자/크기 검증) · 옵션(mode, dpi) · 잡 목록. 목록은 최신 50건을
     5초마다 갱신하고(직렬화 — 진행 중이면 건너뜀), 서버가 `has_more`를 주면 '더 보기 (50/132)'로
     `?before=<마지막 id>` 50건씩 이어 받는다. 넓힌 창은 5초 폴에서도 유지된다(500건 넘게는 커서로
@@ -2457,7 +2459,7 @@ load_existing)과 같은 사상 — 좀비 running을 사용자에게 보이지 
   MPS), cu129 extra를 깐 Linux는 CUDA. compose는 서비스마다 고정이라 그대로다.
 - **번역은 기본 스트리밍**(chat 모드) — 스트리밍을 못 다루는 게이트웨이면 `TRANSLATE_STREAM=0`.
 - **`.env` 확인**: 로컬(uv) 실행은 이 앱이 읽지 않는 키를 기동 로그·`/api/health`의
-  `config_warnings`로 알린다. Docker는 컨테이너에 `.env`가 없어 이 목록이 늘 비어 있으니 README
+  `config_warnings`·화면의 '서버 안내'로 알린다. Docker는 컨테이너에 `.env`가 없어 이 목록이 늘 비어 있으니 README
   §빠른 시작 (Docker)의 점검 명령을 쓴다. `REASONING_EFFORT`는 번역 `TRANSLATE_REASONING` 또는
   Q&A `LLM_REASONING_EFFORT`로 바꾼다.
 - **프록시 배포**: `TRUSTED_PROXY_HOPS>0`인데 프록시가 루프백이 아니면 `TRUSTED_PROXY_IPS`가

@@ -32,6 +32,7 @@ from . import (
     raster_tables,
     fitting,
     subset,
+    surfaces,
     build,
 )
 from .constants import (
@@ -294,7 +295,7 @@ __all__ = [
 
 _SUBMODULES = (
     active_content, constants, report, models, text, fonts, geometry, layers, spans, tables,
-    raster_tables, fitting, subset, build,
+    raster_tables, fitting, subset, surfaces, build,
 )
 
 

@@ -96,6 +96,7 @@ from .spans import (
     _source_text_rects,
 )
 from .subset import drawable_charset, subset_font_files
+from .surfaces import Hatch, fill_runs, hatches
 from .tables import (
     _drawing_horizontal_segments,
     _drawing_rules,
@@ -338,9 +339,14 @@ class _PageContext:
         return None if background is None else background.bounds
 
     def flow_zone(self, block: int) -> tuple:
-        """함께 흘릴 수 있는 블록끼리 같은 값 — 담긴 상자와 글자를 덮은 양식 필드."""
-        box = self.box_of(block)
-        return None if box is None else tuple(box), frozenset(self.fields_over.get(block, ()))
+        """함께 흘릴 수 있는 블록끼리 같은 값 — 담긴 상자, 밑에 깔린 빗금, 글자를 덮은 양식 필드."""
+        background = self.backgrounds.get(block)
+        box, hatch = (None, frozenset()) if background is None else (
+            background.bounds, background.hatch,
+        )
+        return (
+            None if box is None else tuple(box), hatch, frozenset(self.fields_over.get(block, ())),
+        )
 
     def paint_of(self, block: int, spans) -> _TextPaint | None:
         """원문 span들의 글자색. 원문이 래스터 픽셀이면 밝은 덮개 위라 정하지 않는다(검정)."""
@@ -432,6 +438,11 @@ class _PageVisuals:
     panels: list = field(default_factory=list)
     # 표가 있는 쪽의 가로·세로 선분(_drawing_rules) — 표마다 셀을 나누는 괘선을 고른다.
     rule_segments: list = field(default_factory=list)
+    # 여러 조각으로 칠한 바탕(surfaces) — 띠를 이어 그린 그러데이션과 빗금.
+    fill_runs: list = field(default_factory=list)
+    hatches: list = field(default_factory=list)
+    # get_drawings() 목록의 자리마다 그 도형이 만든 장애물 — drawing_rects 인덱스들.
+    drawing_obstacles: dict = field(default_factory=dict)
 
 
 def _page_image_infos(page) -> list:
@@ -571,19 +582,29 @@ def _page_visual_obstacles(
     drawings: list = []
     has_table = any(isinstance(b, dict) and str(b.get("type") or "") == "table" for b in oblocks)
     rule_segments: list = []
+    runs: list = []
+    hatched: list = []
+    drawing_obstacles: dict[int, tuple[int, ...]] = {}
     try:
         drawings = page.get_drawings()
-        for drawing in drawings:
+        runs, hatched = _visible_fill_runs(page, drawings), hatches(drawings)
+        # 얇은 띠와 촘촘한 가로줄은 수식 선이 아니다 — 문단이 소유하면 번역할 때 지워진다.
+        patterned = {
+            number for run in runs for low, high in run.shades
+            for number in (piece.drawing for piece in run.pieces[low:high + 1])
+        }.union(*(hatch.drawings for hatch in hatched))
+        cut_away = frozenset().union(*(run.hidden for run in runs))
+        for number, drawing in enumerate(drawings):
             # 표 rule 보정용 가로 선분도 같은 순회에서 뽑는다 — 표 블록 × 계획 패스마다
             # 페이지 벡터 목록 전체를 다시 파싱하지 않게.
             horizontal_segments.extend(_drawing_horizontal_segments(drawing))
             if has_table:
                 rule_segments.extend(_drawing_rules(drawing))
             bbox = drawing.get("rect")
-            if bbox is None:
+            if bbox is None or number in cut_away:
                 continue
             drawing_rect = fitz.Rect(bbox)
-            if _is_inline_rule_shape(drawing, display):
+            if number not in patterned and _is_inline_rule_shape(drawing, display):
                 pad = 0.5 + float(drawing.get("width") or 0.0) / 2
                 rule_rect = drawing_rect + (-pad, -pad, pad, pad)
                 rule_rect &= page.mediabox
@@ -605,16 +626,16 @@ def _page_visual_obstacles(
                 )
             else:
                 drawing_rects.append(drawing_rect)
+            drawing_obstacles[number] = tuple(range(first, len(drawing_rects)))
             if not (interior_open and area_fraction >= _PAGE_FILL_FRACTION):
-                panels.extend(_drawing_panels(
-                    fitz, drawing, tuple(range(first, len(drawing_rects))),
-                ))
+                panels.extend(_drawing_panels(fitz, drawing, drawing_obstacles[number]))
     except Exception:  # noqa: BLE001 — 벡터 목록 실패가 텍스트 교체를 막지 않는다
         drawing_rects = []
         panels = []
         horizontal_segments = None
         rule_candidates = []
         rule_segments = []
+        runs = hatched = []
     # 그림 위 텍스트 방어용 영역: layout image 블록 ∪ 래스터 인스턴스.
     # 스캔 배경(페이지의 85% 이상을 덮는 래스터 — 띠로 나뉜 스캔이면 그 덩어리, 여백 있는
     # 스캔도 포함: _scan_backgrounds)은 제외한다 — 스캔 문서에서 모든 블록 교체가 생략되는
@@ -653,6 +674,7 @@ def _page_visual_obstacles(
     return _PageVisuals(
         raster_rects, image_regions, drawing_rects, horizontal_segments,
         scan_rasters, image_infos, inline_rules, panels, rule_segments,
+        runs, hatched, drawing_obstacles,
     )
 
 
@@ -690,13 +712,17 @@ class _Panel:
     outline: tuple = ()
 
     def shows(self, color) -> bool:
-        """이 도형의 채움 위에서 글자색이 읽히는가. 반투명하면 흰·검은 바탕 중 하나에서라도."""
-        return self.fill is None or any(
-            _contrast(color, [
-                value * self.opacity + under * (1 - self.opacity) for value in self.fill
-            ]) >= _MIN_CONTRAST
-            for under in (1.0, 0.0)
-        )
+        return self.fill is None or _shows_on(self, color)
+
+
+def _shows_on(shape, color) -> bool:
+    """도형의 채움 위에서 글자색이 읽히는가. 반투명하면 흰·검은 바탕 중 하나에서라도."""
+    return any(
+        _contrast(color, [
+            value * shape.opacity + under * (1 - shape.opacity) for value in shape.fill
+        ]) >= _MIN_CONTRAST
+        for under in (1.0, 0.0)
+    )
 
 
 @dataclass(frozen=True)
@@ -709,6 +735,8 @@ class _BlockBackground:
     # 상자들은 문단으로 흘리면 번역문이 상자 사이를 가로지르거나 빈 상자를 남기고 옮겨 간다.
     # 블록이 걸쳐 있는 상자는 안팎의 바탕이 다르면 흘린 문단의 한 가지 색이 한쪽에서 사라진다.
     separate: frozenset = frozenset()
+    # `behind` 가운데 빗금의 선 — 빗금 밖의 블록은 그 위로 흘러들지 않아야 한다.
+    hatch: frozenset = frozenset()
 
 
 def _drawing_panels(fitz, drawing: dict, obstacles: tuple[int, ...]) -> list[_Panel]:
@@ -747,15 +775,16 @@ def _drawing_panels(fitz, drawing: dict, obstacles: tuple[int, ...]) -> list[_Pa
 
 # path의 점이 상자의 변 위에 있다고 볼 거리(pt).
 _OUTLINE_TOLERANCE_PT = 1.0
+# 클립의 점은 더 가까워야 한다 — 가는 테두리만 남긴 클립은 안쪽 변도 상자의 변에서 1pt 안에 있다.
+_CLIP_OUTLINE_TOLERANCE_PT = 0.1
 
 
-def _follows_box_outline(items, bbox) -> bool:
+def _follows_box_outline(items, bbox, tol: float = _OUTLINE_TOLERANCE_PT) -> bool:
     """선·곡선 path가 자기 bbox의 변만 따라가 안쪽이 비었는가(직사각형·둥근 모서리·알약 모양).
 
     마주 보는 두 변은 곧아야 한다. 곧은 선은 변 위에만, 곡선은 곧은 변이 끝난 곳과 모서리
     사이에만 있어야 한다.
     """
-    tol = _OUTLINE_TOLERANCE_PT
     middle_x, middle_y = (bbox.x0 + bbox.x1) / 2, (bbox.y0 + bbox.y1) / 2
 
     def sides(point) -> set[str]:
@@ -867,12 +896,151 @@ def _outline_points(item) -> list:
     return [shape.ul, shape.ur, shape.lr, shape.ll, shape.ul]
 
 
-def _span_in_panel(span: _SourceSpan, panel: _Panel) -> bool:
+def _visible_fill_runs(page, drawings: list) -> list:
+    """이어 칠한 띠들(surfaces)에서 클립 안에 남아 보이는 부분.
+
+    클립으로 잘라 낸 띠는 좌표만 카드 밖까지 이어질 뿐 종이에는 없다 — 바탕도 장애물도 아니다. 클립을
+    읽지 못하면 어디까지 보이는지 모르므로 묶지 않는다 — 띠는 예전처럼 장애물이다.
+    """
+    if not fill_runs(drawings):
+        return []
+    try:
+        clips, doubtful = _clips_in_force(page)
+    except Exception:  # noqa: BLE001
+        logger.warning("PDF 내보내기: 도형의 클립을 읽지 못해 띠로 칠한 바탕을 가리지 않음")
+        return []
+    bounds = _page_bounds(page)
+
+    def may_be_cut(run, piece) -> bool:
+        # 바탕이 통째로 놓친 클립 밖이면 그 클립은 끝난 것이다. 띠 하나로는 알 수 없다 — 카드보다 긴
+        # 그러데이션을 띠마다 따로 자르면 카드 밖의 띠도 카드의 클립에 가려져 있다.
+        seen = piece.rect & bounds
+        return not seen.is_empty and any(
+            outer is None or _rect_overlap_area(run.rect, outer) > 0
+            and not (outer + (-1, -1, 1, 1)).contains(seen)
+            for outer in doubtful.get(piece.seqno, ())
+        )
+
+    while True:
+        runs = fill_runs(drawings, clips)
+        unknown = {piece.seqno for run in runs for piece in run.pieces if may_be_cut(run, piece)}
+        if not unknown:
+            return runs
+        # 뺀 조각의 앞뒤가 새로 이어질 수 있어 다시 묶는다.
+        clips.update(dict.fromkeys(unknown))
+
+
+# 놓쳤을 수 있는 클립이 이보다 많으면 하나하나 견주지 않고 모른다고 한다 — 아이콘마다 클립과 그룹을 쓰는
+# 쪽에는 수천 개다.
+_MAX_LOST_CLIPS = 50
+
+
+def _clips_in_force(page) -> tuple[dict, dict]:
+    """({도형의 순번: 걸린 클립 사각형}, {순번: 더 걸려 있을 수 있는 클립들}).
+
+    클립의 모양을 모르면 None이고, 클립이 없는 도형은 앞의 것에 없다.
+
+    소프트 마스크는 목록에 없고, 걷힐 때 깊이(level)만 하나 더 낮춘다 — 그 뒤로는 아직 걸린 바깥
+    클립이 끝난 것처럼 보인다. 마스크의 내용은 독립(isolated) 그룹으로 나오므로 그 그룹을 지나 깊이가
+    낮아지면 클립 하나를 놓쳤을 수 있다고 본다.
+    """
+    fitz = quiet_fitz()
+    unclipped = fitz.INFINITE_RECT()
+    out, doubtful = {}, {}
+    # 깊이마다 거기까지 걸린 클립. 글자·이미지로 자른 클립은 목록에 없이 깊이만 늘린다(None).
+    stack: list = []
+    # 놓친 것까지 아직 걸려 있을 수 있는 클립들 — `stack`보다 `lost`만큼 깊다.
+    held: list = []
+    lost = 0
+    masks: list[int] = []         # 마스크일 수 있는 그룹들이 놓인 `held`의 깊이
+    for entry in page.get_cdrawings(extended=True):
+        level = entry.get("level", 0)
+        while masks and level + lost < masks[-1]:
+            masks.pop()
+            lost += 1
+        for clips, depth in ((stack, level), (held, level + lost)):
+            del clips[depth:]
+            clips.extend([None] * (depth - len(clips)))
+        clip = stack[-1] if stack else unclipped
+        kind = entry.get("type")
+        if kind in ("clip", "group"):
+            if kind == "clip":
+                boxy = clip is not None and _is_box_clip(fitz, entry["items"])
+                clip = fitz.Rect(entry["scissor"]) if boxy else None
+            elif entry.get("isolated"):
+                masks.append(level + lost)
+            stack.append(clip)
+            held.append(clip)
+            continue
+        if lost:
+            doubtful[entry["seqno"]] = (None,) if lost > _MAX_LOST_CLIPS else tuple(held)
+        if clip is not unclipped:
+            out[entry["seqno"]] = clip
+    return out, doubtful
+
+
+def _is_box_clip(fitz, items) -> bool:
+    """클립 path가 상자(모서리가 둥글어도 된다) 하나인가. 같은 상자를 되풀이해 그린 것도 하나다.
+
+    안쪽을 비운 얇은 테두리는 상자가 아니다 — 그 안의 글자 밑에는 아무것도 보이지 않는다.
+    """
+    if len(items) == 1 and items[0][0] == "re":
+        return True
+    path, corners = [], []
+    for kind, *points in items:
+        if kind in ("re", "qu"):      # qu — 처음 점으로 돌아온 뒤에 닫은 상자
+            points = fitz.Rect(points[0]).quad if kind == "re" else fitz.Quad(points[0])
+            path.append(("qu", points))
+        else:
+            points = [fitz.Point(point) for point in points]
+            path.append((kind, *points))
+        corners.extend(points)
+    xs, ys = zip(*corners)
+    bounds = fitz.Rect(min(xs), min(ys), max(xs), max(ys))
+    return _follows_box_outline(path, bounds, _CLIP_OUTLINE_TOLERANCE_PT)
+
+
+def _span_in_panel(span: _SourceSpan, panel) -> bool:
     slack = _PANEL_SPAN_SLACK * min(span.rect.width, span.rect.height)
     return (
         panel.rect.x0 <= span.rect.x0 + slack and span.rect.x1 - slack <= panel.rect.x1
         and panel.rect.y0 <= span.rect.y0 + slack and span.rect.y1 - slack <= panel.rect.y1
     )
+
+
+def _pieced_ground(page, visuals: _PageVisuals, held, order, shows, cards: list[int]):
+    """여러 조각으로 이룬 바탕들 — (그 조각들의 장애물 번호, 번역문이 머물 자리들, 빗금의 번호).
+
+    `held`는 `(바탕, 그 안의 span들)`이고, `cards`는 이 블록을 담은 불투명한 상자들의 순번이다. 그
+    상자에 가려진 조각은 글자색과 견주지 않는다.
+    """
+    bounds = _page_bounds(page)
+    opened: set[int] = set()
+    hatched: set[int] = set()
+    rooms = []
+    for surface, spans in held:
+        painted = min(order(span) for span in spans)
+        slack = [_PANEL_SPAN_SLACK * min(span.rect.width, span.rect.height) for span in spans]
+        inked = [span.rect + (gap, gap, -gap, -gap) for span, gap in zip(spans, slack)]
+        if isinstance(surface, Hatch):
+            if surface.seqno > painted or not surface.runs_under(inked):
+                continue
+            drawings, found = surface.drawings, hatched
+        else:
+            own = {piece.seqno for piece in surface.pieces}
+            card = max((seqno for seqno in cards if seqno not in own), default=-1)
+            ground = surface.ground(
+                inked, painted, lambda piece, card=card: piece.seqno < card or shows(piece), bounds,
+            )
+            if ground is None:
+                continue
+            (room, drawings), found = ground, opened
+            inset = min(_PANEL_INSET_PT, room.width / 4, room.height / 4)
+            rooms.append(room + (inset, inset, -inset, -inset))
+        found.update(
+            number for drawing in drawings for number in visuals.drawing_obstacles.get(drawing, ())
+        )
+    return opened, rooms, hatched
 
 
 def _block_backgrounds(
@@ -884,7 +1052,8 @@ def _block_backgrounds(
     줄마다 칠한 문단 음영)도 비켜 갈 것이 아니지만, 번역문의 글자색이 그 위에서도 그 밖에서도
     읽혀야 한다. 밖의 바탕은 흰 종이일 수도 어두운 쪽이나 사진일 수도 있어 픽셀로 본다.
     """
-    if not visuals.panels:
+    surfaces = [*visuals.fill_runs, *visuals.hatches]
+    if not visuals.panels and not surfaces:
         return {}
     sideways = page.rotation in (90, 270)
     entries = sorted(
@@ -900,8 +1069,9 @@ def _block_backgrounds(
     centers = [entry[0] for entry in entries]
     display = page.rotation_matrix if page.rotation else None
     order = None
+    # {블록 인덱스: {번호: 담은 span들}} — 상자(panels) 다음 번호가 조각난 바탕(surfaces)이다.
     held: dict[int, dict[int, list[_SourceSpan]]] = {}
-    for number, panel in enumerate(visuals.panels):
+    for number, panel in enumerate([*visuals.panels, *surfaces]):
         first = bisect_left(centers, panel.rect.y0)
         for _center, index, span in entries[first:bisect_right(centers, panel.rect.y1)]:
             if not _span_in_panel(span, panel):
@@ -909,7 +1079,9 @@ def _block_backgrounds(
             if order is None:
                 order = _span_paint_order(page)
             painted = order(span)
-            if painted is not None and painted > panel.seqno:
+            if painted is not None and (
+                number >= len(visuals.panels) or painted > panel.seqno
+            ):
                 held.setdefault(index, {}).setdefault(number, []).append(span)
     sizes: dict[int, int] = {}
     texts: dict[int, list[_SourceSpan]] = {}
@@ -927,13 +1099,37 @@ def _block_backgrounds(
                 backdrop.unreadable_share(region, paint, ink) > share
             )
 
-        behind: set[int] = set()
+        def holds(spans) -> bool:
+            return (
+                sum(len(s.text.strip()) for s in spans) >= sizes[index] * _PANEL_OWNER_FRACTION
+            )
+
+        cards = [
+            visuals.panels[number].seqno for number, spans in by_panel.items()
+            if number < len(visuals.panels) and visuals.panels[number].fill is not None
+            and visuals.panels[number].opacity >= 1 and not visuals.panels[number].outline
+            and holds(spans)
+        ]
+        behind, boxes, hatch = _pieced_ground(
+            page, visuals, [
+                (surfaces[number - len(visuals.panels)], spans)
+                for number, spans in by_panel.items()
+                if number >= len(visuals.panels) and holds(spans)
+            ],
+            order, lambda piece: _shows_on(piece, color), cards,
+        )
+        pieces = frozenset(behind)
+        behind |= hatch
         separate: set[int] = set()
-        boxes, partial = [], []
+        partial = []
         holders = []
         for number, spans in by_panel.items():
+            if number >= len(visuals.panels):
+                continue
             panel = visuals.panels[number]
-            if sum(len(s.text.strip()) for s in spans) >= sizes[index] * _PANEL_OWNER_FRACTION:
+            if pieces.issuperset(panel.obstacles):
+                continue              # 이어진 바탕의 한 조각
+            if holds(spans):
                 holders.append(panel)
                 boxes.append(panel.inner)
                 behind.update(panel.obstacles)
@@ -970,7 +1166,9 @@ def _block_backgrounds(
             for box in boxes[1:]:
                 bounds &= box
         if behind or separate:
-            out[index] = _BlockBackground(frozenset(behind), bounds, frozenset(separate))
+            out[index] = _BlockBackground(
+                frozenset(behind), bounds, frozenset(separate), frozenset(hatch),
+            )
     return out
 
 

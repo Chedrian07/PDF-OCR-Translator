@@ -177,10 +177,11 @@ Uploaded PDFs, and the text an OCR model produces from them, are treated as host
   refuses to push an image while `trivy` reports a HIGH or CRITICAL vulnerability that has a fix.
 - Accepted advisories are listed with a reason and a review date: pip-audit IDs in
   `.github/workflows/ci.yml` (mirrored in `scripts/dependency_audit.sh`), image-scan IDs
-  in `.github/trivyignore.yaml`. They all come from the model-card pins
-  (`transformers==4.57.1`, `torch==2.10.0`) and cover code paths the application does not
-  use. The lists expire on 2027-04-01; after that the gates fail until someone reviews
-  them again.
+  in `.github/trivyignore.yaml`. They come from the model-card pins
+  (`transformers==4.57.1`, `torch==2.10.0`), except CVE-2026-137940, a Pillow `ImageMath`
+  crash that has no fixed release yet. All of them cover code paths the application does
+  not use. The lists expire on 2027-04-01; after that the gates fail until someone
+  reviews them again.
 - `backend/tests/test_dependency_floor.py` checks the installed backend packages and
   enforces the filelock and opentelemetry-api floors in both service locks.
 - Base images are pinned by digest and rebuilt with `apt-get upgrade`. The SGLang

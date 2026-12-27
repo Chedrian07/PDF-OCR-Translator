@@ -15,6 +15,7 @@ import uuid
 from bisect import bisect_left, bisect_right
 from collections import Counter
 from dataclasses import dataclass, field, replace
+from itertools import accumulate
 from pathlib import Path
 from statistics import median
 from urllib.parse import quote
@@ -3433,8 +3434,9 @@ def _apply_page_redactions(
 # 덮을 영역의 바탕색을 고를 때 쓰는 렌더 해상도. 50dpi면 A4가 413x585px라 페이지당
 # 한 번 렌더하는 비용이 작고, 글자 획은 흐려져도 가장 흔한 색은 종이색이다.
 _RASTER_SAMPLE_DPI = 50
-# 표 셀은 글자 양옆으로 이만큼 더 본다.
-_SAMPLE_REACH_PT = 4.0
+# 표 셀은 글자에 바짝 붙은 제 덮개 안에서만 고른다 — 괘선은 가늘어 고른 회색이고 옆 칸은 색이 다를 수
+# 있다. 획 사이의 종이가 흐려지지 않아야 하므로 이 해상도로 렌더한다.
+_CELL_SAMPLE_DPI = 144
 # OCR bbox는 0–999 정수 좌표라 글리프 가장자리를 1pt 안쪽에서 자르기도 한다.
 _RASTER_ERASE_PAD_PT = 0.8
 # 잡음 낀 종이는 이만큼의 밝기 단계(0–255)에 흩어진다. 한 색만 세면 한 줄이 고른 회색인 괘선이
@@ -3513,21 +3515,6 @@ def _kept_areas(ctx: _PageContext, replaced) -> list[tuple[int, object]]:
     return areas
 
 
-def _beside_glyphs(ctx: _PageContext, cover):
-    """셀 덮개의 바탕색을 고를 자리 — 화면에서 위아래 괘선을 피하고 글자 양옆의 바탕을 넣는다.
-
-    낮은 해상도에서 가는 괘선은 한 줄이 같은 회색이라, 작은 덮개에서는 그 색이 가장 흔했다.
-    """
-    shown = cover * ctx.page.rotation_matrix
-    shown.normalize()
-    # `_sample_clip`이 더하는 위아래 1px과 괘선이 번진 행까지 비킨다.
-    edge = min(2.5 * 72.0 / _RASTER_SAMPLE_DPI, shown.height * 0.45)
-    shown += (-_SAMPLE_REACH_PT, edge, _SAMPLE_REACH_PT, -edge)
-    shown *= ctx.page.derotation_matrix
-    shown.normalize()
-    return shown
-
-
 def _table_rules_near(ctx: _PageContext, pieces: list) -> dict[int, object]:
     """텍스트 블록의 덮개 `pieces`가 닿는 스캔 표마다 그 괘선 — {표의 블록 인덱스: RasterRules}."""
     near = {}
@@ -3566,7 +3553,8 @@ def _tilted_table_edges(ctx: _PageContext, block_index: int) -> dict[int, object
 def _raster_erase_regions(ctx: _PageContext, targets) -> tuple[list, list, set[int]]:
     """원문이 래스터인 교체 대상마다 덮을 원래 영역(번역이 옮겨 가도 원래 자리).
 
-    `(덮을 영역 목록, 영역마다 바탕색을 고를 자리, 덮을 곳이 남지 않은 블록 인덱스)`를 낸다.
+    `(덮을 영역 목록, 영역마다 바탕색을 고를 (해상도, 사각형들), 덮을 곳이 남지 않은 블록 인덱스)`를
+    낸다.
     바탕색은 덮을 영역에서 고르되, 기운 표의 셀은 잘게 나뉜 조각마다 글자색이 골라지거나
     조각끼리 색이 달라지지 않게 셀 전체에서 하나를 고른다. 표 셀의 `source_rect`는
     셀 사각형이 아니라 그 셀 글자 잉크의 상자다(raster_tables) — 괘선과 이웃 셀 글자를
@@ -3645,6 +3633,11 @@ def _raster_erase_regions(ctx: _PageContext, targets) -> tuple[list, list, set[i
         if not pieces:
             uncovered.add(target.block_index)
             continue
+        whole = None                         # 조각들이 함께 쓸 색을 고를 자리
+        if target.kind == "table":
+            whole = _CELL_SAMPLE_DPI, target.redact_rects or (target.source_rect,)
+        elif split:
+            whole = _RASTER_SAMPLE_DPI, (cover,)
         for piece in pieces:
             key = tuple(round(value, 2) for value in piece)
             if key in seen:
@@ -3652,46 +3645,58 @@ def _raster_erase_regions(ctx: _PageContext, targets) -> tuple[list, list, set[i
             seen.add(key)
             spread = _REDACT_FILL_SPREAD_PT if target.kind == "table" else 0.0
             regions.append(piece + (spread, spread, -spread, -spread))
-            whole = target.source_rect if sliced else cover if split else piece
-            samples.append(_beside_glyphs(ctx, whole) if target.kind == "table" else whole)
+            samples.append(whole or (_RASTER_SAMPLE_DPI, (piece,)))
     return regions, samples, uncovered
 
 
-def _sample_clip(fitz, page, region, zoom: float):
-    """비회전 영역이 `zoom`배로 렌더한 화면에서 차지하는 픽셀 상자(가장자리 1px 포함)."""
+def _sample_clip(fitz, page, region, zoom: float, margin: int = 1):
+    """비회전 영역이 `zoom`배로 렌더한 화면에서 차지하는 픽셀 상자(가장자리 `margin`px 포함)."""
     shown = region * page.rotation_matrix
     shown.normalize()
     return fitz.IRect(
-        int(shown.x0 * zoom) - 1, int(shown.y0 * zoom) - 1,
-        int(shown.x1 * zoom) + 2, int(shown.y1 * zoom) + 2,
+        int(shown.x0 * zoom) - margin, int(shown.y0 * zoom) - margin,
+        int(shown.x1 * zoom) + 1 + margin, int(shown.y1 * zoom) + 1 + margin,
     )
 
 
-def _raster_background_fills(fitz, page, regions) -> list:
-    """덮을 영역마다 스캔 바탕색(가장 흔한 밝기대에서 가장 흔한 색). 알 수 없으면 흰색.
+def _raster_background_fills(fitz, page, samples) -> list:
+    """덮을 영역마다 스캔 바탕색(가장 흔한 밝기대의 색). 알 수 없으면 흰색.
 
-    누렇게 바랜 스캔을 흰색으로 덮으면 블록마다 흰 사각형이 도드라진다. 페이지를
-    한 번만 낮은 해상도로 렌더하고(표시 공간), 영역별 최빈색을 고른다.
+    누렇게 바랜 스캔을 흰색으로 덮으면 블록마다 흰 사각형이 도드라진다. `samples`는
+    `_raster_erase_regions`가 낸 (해상도, 사각형들)이고, 페이지는 해상도마다 한 번만
+    렌더한다(표시 공간).
     """
     white = (1.0, 1.0, 1.0)
-    if not regions:
-        return []
-    zoom = _RASTER_SAMPLE_DPI / 72.0
-    try:
-        pixmap = page.get_pixmap(
-            matrix=fitz.Matrix(zoom, zoom), colorspace=fitz.csRGB, alpha=False,
-        )
-    except Exception:  # noqa: BLE001 — 렌더 실패는 흰색 덮기로 폴백
-        return [white] * len(regions)
-    bounds = fitz.IRect(0, 0, pixmap.width, pixmap.height)
-
-    def fill_of(region) -> tuple:
-        clip = _sample_clip(fitz, page, region, zoom) & bounds
-        if clip.is_empty:
-            return white
+    pixmaps: dict[int, tuple] = {}
+    for dpi in {dpi for dpi, _rects in samples}:
+        zoom = dpi / 72.0
+        area = page.rect.width * page.rect.height
+        if dpi > _RASTER_SAMPLE_DPI and area > _SHAPE_MAX_AREA:
+            zoom *= math.sqrt(_SHAPE_MAX_AREA / area)       # 큰 쪽은 글자도 크다
         try:
-            counts = pixmap.color_count(colors=True, clip=clip)
-        except Exception:  # noqa: BLE001
+            pixmaps[dpi] = zoom, page.get_pixmap(
+                matrix=fitz.Matrix(zoom, zoom), colorspace=fitz.csRGB, alpha=False,
+            )
+        except Exception:  # noqa: BLE001 — 렌더 실패는 흰색 덮기로 폴백
+            logger.warning("PDF 내보내기: 스캔 바탕색 렌더 실패 — 흰색으로 덮음")
+
+    def fill_of(dpi: int, rects) -> tuple:
+        if dpi not in pixmaps:
+            return white
+        zoom, pixmap = pixmaps[dpi]
+        bounds = fitz.IRect(0, 0, pixmap.width, pixmap.height)
+        # 셀의 덮개는 괘선 바로 앞에서 멈추므로 가장자리에 걸친 픽셀을 뺀다.
+        margin = -1 if dpi == _CELL_SAMPLE_DPI else 1
+        counts: Counter = Counter()
+        for rect in rects:
+            clip = _sample_clip(fitz, page, rect, zoom, margin) & bounds
+            if clip.is_empty:
+                continue
+            try:
+                counts.update(pixmap.color_count(colors=True, clip=clip))
+            except Exception:  # noqa: BLE001
+                return white
+        if not counts:
             return white
         shades = [
             (int(0.299 * red + 0.587 * green + 0.114 * blue), count, (red, green, blue))
@@ -3700,24 +3705,28 @@ def _raster_background_fills(fitz, page, regions) -> list:
         histogram = [0] * 256
         for luma, count, _color in shades:
             histogram[luma] += count
-        band = [sum(histogram[level:level + _PAPER_NOISE]) for level in range(256)]
-        low = band.index(max(band))
-        # 작은 글자를 바짝 두른 자리에서는 흐려진 획의 회색이 종이보다 흔하기도 하다 — 뚜렷이 더 밝은
-        # 쪽이 그 절반은 되면 그쪽이 종이다.
-        brighter = max(range(low + 2 * _PAPER_NOISE, 256), key=band.__getitem__, default=low)
-        if band[brighter] * 2 >= band[low]:
-            low = brighter
-        luma, _count, color = max(
-            (shade for shade in shades if low <= shade[0] < low + _PAPER_NOISE),
-            key=lambda shade: shade[1],
-        )
-        return tuple(part / 255.0 for part in color) if luma >= _RASTER_DARK_LUMA * 255 else white
+        low = max(range(256), key=lambda level: sum(histogram[level:level + _PAPER_NOISE]))
+        paper = [shade for shade in shades if low <= shade[0] < low + _PAPER_NOISE]
+        if low + _PAPER_NOISE / 2 < _RASTER_DARK_LUMA * 255:
+            return white
+        total = sum(count for _luma, count, _color in paper)
+        _luma, most, common = max(paper, key=lambda shade: shade[1])
+        if most * 4 >= total:                # 고른 종이는 그 색 그대로 덮는다
+            return tuple(part / 255.0 for part in common)
 
-    fills: dict[tuple, tuple] = {}           # 기운 셀의 조각들은 같은 자리에서 색을 고른다
-    for region in regions:
-        if tuple(region) not in fills:
-            fills[tuple(region)] = fill_of(region)
-    return [fills[tuple(region)] for region in regions]
+        def middle(channel: int) -> int:
+            """`paper`의 한 색 성분의 중앙값 — 잡음 낀 종이에서 가장 흔한 색 하나는 우연히 정해진다."""
+            values = sorted((color[channel], count) for _luma, count, color in paper)
+            seen = accumulate(count for _value, count in values)
+            return next(value for (value, _count), part in zip(values, seen) if part * 2 >= total)
+
+        return tuple(middle(channel) / 255.0 for channel in range(3))
+
+    fills: dict[int, tuple] = {}
+    for sample in samples:
+        if id(sample) not in fills:          # 조각들은 한 자리를 함께 쓴다
+            fills[id(sample)] = fill_of(*sample)
+    return [fills[id(sample)] for sample in samples]
 
 
 def _warn_unerased_raster_sources(ctx: _PageContext, targets, visuals, result) -> None:

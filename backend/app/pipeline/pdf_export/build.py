@@ -944,7 +944,7 @@ def _clips_in_force(page, reach: dict) -> dict:
             if kind == "clip":
                 boxy = clip is not None and _is_box_clip(fitz, entry["items"])
                 clip = fitz.Rect(entry["scissor"]) if boxy else None
-            elif entry.get("isolated") and clip is not unclipped:
+            elif entry.get("isolated"):
                 masks.append(level + lost)
             stack.append(clip)
             held.append(clip)

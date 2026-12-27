@@ -212,6 +212,16 @@ class RasterTableGrid:
     # 셀 글자의 실제 픽셀 — 덮개가 잘리거나 양식 필드에 가린 글자를 가려낸다.
     glyphs: "_CellGlyphs | None" = field(default=None, compare=False, repr=False)
 
+    def area(self, page, index: int):
+        """셀의 자리를 감싼 표시 공간의 사각형 — 기운 표의 `cell_rects`는 원문 폭까지만이다."""
+        if self.tilt is None:
+            return self.cell_rects[index] * page.rotation_matrix
+        x0, y0, x1, y1 = self.tilted_cells[index]
+        shown = quiet_fitz().Rect(self.tilt.shown(x0, y0), self.tilt.shown(x0, y0))
+        for corner in ((x1, y0), (x0, y1), (x1, y1)):
+            shown.include_point(self.tilt.shown(*corner))
+        return shown
+
     def place(self, index: int, width: float = math.inf):
         """폭 `width`pt인 글이 들어갈 셀 안 사각형(기본은 셀 전체 폭). 높이가 없으면 빈 사각형.
 

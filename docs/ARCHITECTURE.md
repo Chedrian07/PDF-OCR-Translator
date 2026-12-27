@@ -2220,20 +2220,28 @@ layout.{lang}.json                 blocks[].content만 교체된 layout.json (�
 - **auto 협상**: 공개 호스트는 responses를 보내고 404/405/501이면 chat으로 고정한다. 로컬 주소는
   chat이 먼저다 — oMLX·LM Studio는 responses에도 답하지만 그쪽으로 고정되면 SSE와 폭주 차단이
   빠진다. 로컬 주소의 게이트웨이가 responses만 처리할 수도 있어 chat이 실패하면 responses를 한 번
-  보내고, 성공하면 responses로 고정한다. 취소·시간 초과·잘림·콘텐츠 정책 거부·401/403·연결 실패는
-  바로 올린다. 둘 다 실패하면 chat 오류를 보여 주되, chat이 404/405/501이고 responses는 다른 이유로
-  실패했으면 responses 오류를 보여 준다.
+  보내고, 성공하면 responses로 고정한다. 취소·시간 초과·잘림·콘텐츠 정책 거부·401·연결 실패는
+  바로 올린다(403은 chat 경로만 막힌 키일 수 있어 responses를 시도한다). 둘 다 실패하면 chat 오류를 보여 주되, chat이 404/405/501이고 responses는 다른 이유로
+  실패했으면 responses 오류를 보여 준다. 로컬 주소에서 chat으로 고정한 뒤 유닛이 400·413·422로
+  거부되면 고정은 그대로 두고 그 유닛만 responses로 한 번 보낸다 — vLLM(0.16까지)의 chat은 입력 +
+  max_tokens가 컨텍스트를 넘으면 거부하지만 responses는 출력 상한을 줄여 받는다. responses가
+  유닛 거부가 아닌 오류(404·5xx 등)를 내면 그 클라이언트에서는 더 시도하지 않는다.
 - **로컬 서버의 기본 thinking 끄기**: `TRANSLATE_REASONING`이 비었고 로컬 주소이며 전달 방식이
   `chat_template_kwargs`면 `from_env`가 `default_reasoning="off"`를 정한다(mlx_lm은 아무것도 없으면
   Qwen 계열의 thinking을 켠다). `TRANSLATE_EXTRA_BODY`가 `chat_template_kwargs`·`reasoning`·
   `reasoning_effort`·`enable_thinking`·`thinking` 중 하나를 정했으면 얹지 않는다. 사용자의 선택이
   아니므로 `reasoning`·`request_variant`·캐시 키·state/report는 그대로다. 서버가 400/415/422나 이름
-  없는 500·연결 끊김으로 실패하거나 오류 본문이 `chat_template`·`enable_thinking`을 말하면 빼고 한 번
+  없는 500·연결 끊김으로 실패하거나, 빈 답을 주거나(vLLM의 Qwen3 + deepseek_r1 파서는 끄기를 받으면 답을
+  reasoning 필드에 넣는다), 오류 본문이 `chat_template`·`enable_thinking`을 말하면 빼고 한 번
   더 보내고, 그게 성공하거나 본문이 필드를 말했으면 그 클라이언트에서는 더 보내지 않는다(경고 로그
-  1회). 이 필드로 성공한 뒤에는 필드를 말하는 오류만 이를 뺀다.
-- **무시된 `off`**: 사용자가 `TRANSLATE_REASONING=off`를 적었는데 본문 없이 사고만 `max_tokens`의
-  2배 글자(16,384자)를 넘으면 스트림을 끊고, 본문이 빈 잘림은 2배 재시도를 하지 않는다. 기본값으로
-  보낸 끄기에는 적용하지 않는다 — gpt-oss처럼 끌 수 없는 모델도 느릴 뿐 번역은 한다.
+  1회). 과부하(429·502·503·504, 200 본문에 실린 것 포함)와 모델 언로드는 필드 탓으로 보지 않는다. 이
+  필드로 답을 받은 뒤에는 필드를 말하는 오류만 이를 뺀다.
+- **무시된 `off`**: 사용자가 `TRANSLATE_REASONING=off`를 적었는데 스트림이 본문 없이 2,000자 넘게
+  생각하면 경고를 한 번 남긴다(로그·state·report의 `warnings`). 클라이언트가 답을 하나라도 돌려준
+  뒤에는 본문 없이 사고만 `max_tokens`의 2배 글자(16,384자)를 넘으면 스트림을 끊고, 본문이 빈 잘림은
+  2배 재시도를 하지 않는다 — 그 유닛은 분할 래더로 가고, 조각도 그만큼 생각하면 원문으로 남는다.
+  첫 답 전에는 끊지 않는다(콜드 실행의 잘림은 잡 전체의 실패다). 기본값으로 보낸 끄기에는 적용하지
+  않는다 — gpt-oss처럼 끌 수 없는 모델도 느릴 뿐 번역은 한다.
 - **루프백은 프록시를 타지 않는다**: base URL 호스트가 `localhost`·`*.localhost`·127.0.0.0/8·`::1`·
   `host.docker.internal`이면 `HTTP(S)_PROXY`·`.netrc`를 쓰지 않는다(CA 묶음 설정은 유지). 그 밖의
   호스트는 환경 설정을 따른다.

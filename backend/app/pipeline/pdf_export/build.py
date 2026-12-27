@@ -895,46 +895,91 @@ def _visible_fill_runs(page, drawings: list) -> list:
     클립으로 잘라 낸 띠는 좌표만 카드 밖까지 이어질 뿐 종이에는 없다 — 바탕도 장애물도 아니다. 클립을
     읽지 못하면 어디까지 보이는지 모르므로 묶지 않는다 — 띠는 예전처럼 장애물이다.
     """
-    if not fill_runs(drawings):
+    runs = fill_runs(drawings)
+    if not runs:
         return []
     try:
-        clips = _clips_in_force(page)
+        clips = _clips_in_force(page, {
+            piece.seqno: run.rect for run in runs for piece in run.pieces
+        })
     except Exception:  # noqa: BLE001
         logger.warning("PDF 내보내기: 도형의 클립을 읽지 못해 띠로 칠한 바탕을 가리지 않음")
         return []
     return fill_runs(drawings, clips)
 
 
-def _clips_in_force(page) -> dict:
-    """{도형의 순번: 그릴 때 걸린 클립 사각형}. 상자 모양이 아닌 클립이면 None, 클립이 없으면 없다."""
+# 놓쳤을 수 있는 클립이 이보다 많으면 하나하나 견주지 않고 모른다고 한다 — 아이콘마다 클립과 그룹을 쓰는
+# 쪽에는 수천 개다.
+_MAX_LOST_CLIPS = 50
+
+
+def _clips_in_force(page, reach: dict) -> dict:
+    """{도형의 순번: 그릴 때 걸린 클립 사각형}. 어디까지 보이는지 모르면 None, 클립이 없으면 없다.
+
+    소프트 마스크는 목록에 없고, 걷힐 때 깊이(level)만 하나 더 낮춘다 — 그 뒤로는 아직 걸린 바깥
+    클립이 끝난 것처럼 보인다. 마스크의 내용은 독립(isolated) 그룹으로 나오므로 그 그룹을 지나 깊이가
+    낮아지면 클립 하나를 놓쳤을 수 있다고 보고, 놓친 클립에 잘릴 수 있는 도형은 모른다고 한다.
+    `reach`는 `{띠의 순번: 그 띠가 속한 바탕의 상자}` — 바탕이 통째로 그 밖이면 그 클립은 끝난 것이다.
+    """
     fitz = quiet_fitz()
-    unclipped = fitz.INFINITE_RECT()
+    unclipped, bounds = fitz.INFINITE_RECT(), _page_bounds(page)
     out = {}
-    # 깊이(level)마다 거기까지 걸린 클립. 글자·이미지로 자른 클립은 목록에 없이 깊이만 늘린다(None).
+    # 깊이마다 거기까지 걸린 클립. 글자·이미지로 자른 클립은 목록에 없이 깊이만 늘린다(None).
     stack: list = []
+    # 놓친 것까지 아직 걸려 있을 수 있는 클립들 — `stack`보다 `lost`만큼 깊다.
+    held: list = []
+    lost = 0
+    masks: list[int] = []         # 마스크일 수 있는 그룹들이 놓인 `held`의 깊이
     for entry in page.get_cdrawings(extended=True):
         level = entry.get("level", 0)
-        del stack[level:]
-        stack.extend([None] * (level - len(stack)))
+        while masks and level + lost < masks[-1]:
+            masks.pop()
+            lost += 1
+        for clips, depth in ((stack, level), (held, level + lost)):
+            del clips[depth:]
+            clips.extend([None] * (depth - len(clips)))
         clip = stack[-1] if stack else unclipped
-        if entry.get("type") == "clip":
-            boxy = clip is not None and _is_box_clip(fitz, entry["items"])
-            stack.append(fitz.Rect(entry["scissor"]) if boxy else None)
-        elif entry.get("type") == "group":
+        kind = entry.get("type")
+        if kind in ("clip", "group"):
+            if kind == "clip":
+                boxy = clip is not None and _is_box_clip(fitz, entry)
+                clip = fitz.Rect(entry["scissor"]) if boxy else None
+            elif entry.get("isolated") and clip is not unclipped:
+                masks.append(level + lost)
             stack.append(clip)
-        elif clip is not unclipped:
+            held.append(clip)
+            continue
+        if lost and clip is not None:
+            seen = fitz.Rect(entry["rect"]) & clip & bounds
+            around = reach.get(entry["seqno"], seen) & clip
+            if not seen.is_empty and (lost > _MAX_LOST_CLIPS or any(
+                outer is None or _rect_overlap_area(around, outer) > 0
+                and not (outer + (-1, -1, 1, 1)).contains(seen)
+                for outer in held
+            )):
+                clip = None
+        if clip is not unclipped:
             out[entry["seqno"]] = clip
     return out
 
 
-def _is_box_clip(fitz, items) -> bool:
-    """클립 path가 상자(모서리가 둥글어도 된다) 하나인가."""
+def _is_box_clip(fitz, entry) -> bool:
+    """클립 path가 상자(모서리가 둥글어도 된다) 하나인가. 같은 상자를 되풀이해 그린 것도 하나다."""
+    items = entry["items"]
     if len(items) == 1 and items[0][0] == "re":
         return True
-    if any(kind not in ("l", "c") for kind, *_points in items):
-        return False
-    path = [(kind, *map(fitz.Point, points)) for kind, *points in items]
-    xs, ys = zip(*(point for _kind, *points in path for point in points))
+    if entry.get("even_odd") and len(items) > 1 and any(item[0] in ("re", "qu") for item in items):
+        return False                  # 짝수 번 겹친 자리는 보이지 않는다
+    path, corners = [], []
+    for kind, *points in items:
+        if kind in ("re", "qu"):      # qu — 처음 점으로 돌아온 뒤에 닫은 상자
+            points = fitz.Rect(points[0]).quad if kind == "re" else fitz.Quad(points[0])
+            path.append(("qu", points))
+        else:
+            points = [fitz.Point(point) for point in points]
+            path.append((kind, *points))
+        corners.extend(points)
+    xs, ys = zip(*corners)
     return _follows_box_outline(path, fitz.Rect(min(xs), min(ys), max(xs), max(ys)))
 
 

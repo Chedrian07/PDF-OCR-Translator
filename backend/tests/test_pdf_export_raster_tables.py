@@ -1829,17 +1829,25 @@ def test_merged_text_does_not_follow_the_alignment_of_its_first_column():
     assert grid.aligns[0] == 0 and grid.aligns[1] == 2, grid.aligns
 
 
-def test_longest_text_of_a_right_aligned_column_uses_the_room_before_it(tmp_path):
+@pytest.mark.parametrize(
+    ("words", "aligned"),
+    [(("Gain", "Length", "Bias", "Joy"), (0, 1)), (("Gain", "Item", "Gain", "Item"), (0, 1)),
+     (("Gain", "Item", "Gain", "Item"), ())],
+    ids=["longest", "same-width", "same-width-left"],
+)
+def test_longest_text_of_a_right_aligned_column_uses_the_room_before_it(tmp_path, words, aligned):
     """열에서 가장 긴 글은 왼쪽 정렬로 보여, 번역이 제 폭과 괘선 사이의 좁은 틈에만 들어가야 했다."""
-    rows = (("Item", "Gain"), ("Type", "Length"), ("Status", "Bias"), ("Bolt", "Joy"))
-    ko = (("항목", "이득"), ("종류", "길이의 단위와 값"), ("상태", "편향"), ("볼트", "기쁨"))
+    first = ("Item", "Type", "Status", "Bolt")
+    rows = tuple(zip(first, words))
+    ko = tuple(zip(("항목", "종류", "상태", "볼트"), ("이득", "길이의 단위와 값", "편향", "기쁨")))
     ys = tuple(200 + 26 * index for index in range(5))
     result, rules, lost, left = _export_ruled(
-        tmp_path, 0.0, 150, 0.4, rows, ko, ys, xs=(72, 290, 510), grid=True, right=(0, 1), fontsize=9,
+        tmp_path, 0.0, 150, 0.4, rows, ko, ys, xs=(72, 290, 510), grid=True, right=aligned, fontsize=9,
     )
 
     assert result.table_cells_replaced == 8, result.report()
     assert left == 0 and lost <= rules * 0.005, (rules, lost, left)
     with fitz.open(result.path) as after:
-        ends = [word[2] for word in after[0].get_text("words") if word[0] > 290]
-    assert max(ends) == pytest.approx(504, abs=1.5), ends
+        words = [word for word in after[0].get_text("words") if word[0] > 290]
+    edge = max(word[2] for word in words) if aligned else min(word[0] for word in words)
+    assert edge == pytest.approx(504 if aligned else 296, abs=1.5), words

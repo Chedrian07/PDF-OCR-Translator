@@ -138,18 +138,26 @@ NEIGHBOURS = (
 
 def _draw_tilt_table(
     rule_pt: float, *, cells=None, rules=True, neighbours=False, grid=False, rows=TILT_ROWS,
-    xs=TILT_XS, ys=TILT_YS, header_fill=None, rule_gray=0.0, rule_ys=None, fontsize=10,
+    xs=TILT_XS, ys=TILT_YS, header_fill=None, rule_gray=0.0, rule_ys=None, fontsize=10, right=(),
+    font="helv",
 ):
-    """`cells`에 든 셀(없으면 전부)과 괘선(`rule_ys`가 없으면 모든 행 사이)을 벡터로 그린 쪽."""
+    """`cells`에 든 셀(없으면 전부)과 괘선(`rule_ys`가 없으면 모든 행 사이)을 벡터로 그린 쪽.
+
+    글이 None인 자리까지 왼쪽 셀이 병합되어 있다 — 그 사이에는 세로 괘선이 없다. `right`열은 오른쪽에
+    맞춘다.
+    """
     doc = fitz.open()
     page = doc.new_page(width=PAGE_W, height=PAGE_H)
     if header_fill is not None:
         page.draw_rect(fitz.Rect(xs[0], ys[0], xs[-1], ys[1]), color=None, fill=header_fill)
     for row, values in enumerate(rows):
         for col, text in enumerate(values):
-            if cells is None or (row, col) in cells:
+            if text is not None and (cells is None or (row, col) in cells):
+                x = xs[col] + 6
+                if col in right:
+                    x = xs[col + 1] - 6 - fitz.get_text_length(text, font, fontsize)
                 page.insert_text(
-                    (xs[col] + 6, (ys[row] + ys[row + 1]) / 2 + 0.4 * fontsize), text,
+                    (x, (ys[row] + ys[row + 1]) / 2 + 0.4 * fontsize), text, fontname=font,
                     fontsize=fontsize,
                 )
     if neighbours:
@@ -159,8 +167,14 @@ def _draw_tilt_table(
         ink = (rule_gray,) * 3
         for y in rule_ys or ys:
             page.draw_line((xs[0], y), (xs[-1], y), width=rule_pt, color=ink)
-        for x in xs if grid else ():
-            page.draw_line((x, ys[0]), (x, ys[-1]), width=rule_pt, color=ink)
+        for col, x in enumerate(xs if grid else ()):
+            inner = [col < len(xs) - 1 and values[col] is None for values in rows]
+            for _merged, run in itertools.groupby(
+                (row for row, merged in enumerate(inner) if not merged),
+                key=lambda row: inner[:row].count(True),
+            ):
+                run = list(run)
+                page.draw_line((x, ys[run[0]]), (x, ys[run[-1] + 1]), width=rule_pt, color=ink)
     return doc
 
 
@@ -205,9 +219,16 @@ def _tilted_box(degrees: float, box=TILT_BOX) -> fitz.Rect:
 
 
 def _html(rows) -> str:
-    return "<table>" + "".join(
-        "<tr>" + "".join(f"<td>{cell}</td>" for cell in row) + "</tr>" for row in rows
-    ) + "</table>"
+    """None은 왼쪽 셀이 차지한 자리다."""
+    html = ""
+    for row in rows:
+        html += "<tr>"
+        for col, cell in enumerate(row):
+            if cell is not None:
+                span = 1 + len(list(itertools.takewhile(lambda text: text is None, row[col + 1:])))
+                html += f'<td colspan="{span}">{cell}</td>' if span > 1 else f"<td>{cell}</td>"
+        html += "</tr>"
+    return f"<table>{html}</table>"
 
 
 def _cut_box(degrees: float, box=TILT_BOX) -> fitz.Rect:
@@ -698,16 +719,23 @@ def _export_dense(tmp_path, degrees: float, dpi: int, pitch: float, rule_pt: flo
     """
     rows = tuple(DENSE_ROWS[index] for index in order)
     ys = tuple(200 + pitch * index for index in range(len(rows) + 1))
+    return _export_ruled(
+        tmp_path, degrees, dpi, rule_pt, rows, DENSE_KO[:len(rows)], ys, noisy=noisy, cut=cut,
+        left_level=left_level, **drawn,
+    )
 
+
+def _export_ruled(tmp_path, degrees: float, dpi: int, rule_pt: float, rows, ko, ys, *,
+                  noisy=False, cut=False, left_level=120, xs=TILT_XS, **drawn):
+    """글이 있는 칸을 모두 번역해 내보낸다. 결과는 `_export_dense`와 같다."""
     def scan(**parts):
         return _scan_of(
-            _draw_tilt_table(rule_pt, rows=rows, ys=ys, **drawn, **parts), degrees, dpi,
+            _draw_tilt_table(rule_pt, rows=rows, xs=xs, ys=ys, **drawn, **parts), degrees, dpi,
             noisy=noisy and not parts,
         )
 
     job_dir, result = _export_tilted(
-        tmp_path, scan(), degrees, ko=DENSE_KO[:len(rows)], rows=rows, cut=cut,
-        box=(TILT_XS[0], ys[0], TILT_XS[-1], ys[-1]),
+        tmp_path, scan(), degrees, ko=ko, rows=rows, cut=cut, box=(xs[0], ys[0], xs[-1], ys[-1]),
     )
     with scan(cells=()) as doc:
         rules = _dark(doc[0], 235)
@@ -1029,6 +1057,28 @@ def test_cover_of_a_cell_has_the_paper_colour_not_that_of_its_rules(
     assert len(fills) >= 18 and min(min(fill) for fill in fills) >= 0.97, sorted(fills)[:3]
 
 
+@pytest.mark.parametrize(("top", "fontsize"), [(200, 7), (201.05, 8)])
+def test_cover_of_small_type_has_the_paper_colour_not_that_of_its_strokes(tmp_path, top, fontsize):
+    """위아래 괘선을 비켜 고른 낮은 자리에는 흐려진 획의 회색이 종이보다 많기도 하다 — 번역 뒤에 회색
+    상자가 남았다."""
+    rows = (
+        ("Supply voltage", "Study group", "Quantity"), ("Typography", "Frequency", "Early type"),
+        ("Weight, g", "Package", "ImageNet"), ("Hygiene", "Physics", "Copyright"),
+        ("jpqy group", "Output", "Length"),
+    )
+    ys = tuple(top + 16 * index for index in range(len(rows) + 1))
+    drawn = _draw_tilt_table(0.75, rows=rows, ys=ys, grid=True, fontsize=fontsize, font="cour")
+    _job_dir, result = _export_tilted(
+        tmp_path, _scan_of(drawn, 0.0, 200), 0.0, ko=_numbered(rows), rows=rows,
+        box=(TILT_XS[0], ys[0], TILT_XS[-1], ys[-1]),
+    )
+
+    assert result.table_cells_replaced == 15, result.report()
+    with fitz.open(result.path) as after:
+        fills = [drawing["fill"] for drawing in after[0].get_drawings() if drawing["fill"]]
+    assert len(fills) >= 15 and min(min(fill) for fill in fills) >= 0.97, sorted(fills)[:3]
+
+
 @pytest.mark.parametrize(
     ("degrees", "top", "pitch", "fontsize", "rule_pt", "rule_gray"),
     [
@@ -1099,10 +1149,10 @@ def test_translated_paragraph_beside_a_table_leaves_its_rules(
     assert len(fills) == 1, fills            # 토막마다 색이 달라지지 않는다
 
 
-def _export_beside_table(tmp_path, degrees, area, rotation=0, cut=False, box=TILT_BOX):
+def _export_beside_table(tmp_path, degrees, area, rotation=0, cut=False, box=TILT_BOX, rules=True):
     """표와 `area`에 찍힌 문단을 함께 스캔해 내보낸다. `(결과, 원본 화소, 결과 화소, 번역 글자, 문단만의
     글자)`."""
-    drawn = _draw_tilt_table(1.0, grid=True)
+    drawn = _draw_tilt_table(1.0, grid=True, rules=rules)
     alone = _draw_tilt_table(1.0, rules=False, cells=())
     for doc in (drawn, alone):
         doc[0].insert_text((area[0], area[1] + 8), PARAGRAPH, fontsize=10)
@@ -1149,6 +1199,28 @@ def test_translated_paragraph_beside_a_tilted_table_leaves_none_of_its_source(
         with _scan_of(_draw_tilt_table(1.0, grid=True, cells={(1, 1), (2, 1), (2, 2)}), degrees, 200) as doc:
             kept = _dark(doc[0])
         assert kept.sum() > 5000 and (kept & (exported >= original + 60)).sum() == 0
+
+
+@pytest.mark.parametrize("below", [True, False])
+@pytest.mark.parametrize("degrees", [0.8, -2.5, 3.0])
+def test_translated_paragraph_beside_a_tilted_table_without_rules_leaves_none_of_its_source(
+    tmp_path, degrees, below,
+):
+    """괘선이 없는 표도 옆 문단과 함께 기울어 있다 — 똑바른 상자째 비켜, 문단의 한 줄이 반쯤 지워진 채
+    번역 곁에 남았다."""
+    top = TILT_YS[-1] + 3 if below else TILT_YS[0] - 3 - 11
+    width = fitz.get_text_length(PARAGRAPH, fontsize=10)
+    area = (TILT_XS[0], top, TILT_XS[0] + width, top + 11)
+    result, original, exported, translation, text = _export_beside_table(
+        tmp_path, degrees, area, rules=False,
+    )
+
+    assert result.replaced - result.table_cells_replaced == 1, result.report()
+    assert text.sum() > 1500 and (text & (exported < 160) & ~translation).sum() == 0
+    kept = {(1, 1), (2, 1), (2, 2)} if result.table_cells_replaced else None
+    with _scan_of(_draw_tilt_table(1.0, rules=False, cells=kept), degrees, 200) as doc:
+        cells = _dark(doc[0])
+    assert cells.sum() > 700 and (cells & (exported >= original + 60)).sum() == 0
 
 
 def test_paragraph_inside_the_box_of_a_tilted_table_is_kept(tmp_path):
@@ -1412,3 +1484,163 @@ def test_margins_around_large_type_grow_with_it():
         x0, y0, x1, y1 = (round(value * 2) for value in rect)
         glyphs[y0:y1, x0:x1] = False
     assert not glyphs.any(), glyphs.sum()
+
+
+# ── 병합 셀과 빈 열 ──────────────────────────────────────────────────────────
+SECTION_ROWS = (
+    ("Group one", None, None),
+    ("Voltage", "Supply", "Output"),
+    ("Gain", "Total", "Weight"),
+    ("Typography (jpq)", None, None),
+    ("Status", "Length", "Price"),
+    ("Item", "Type", "Joy"),
+    ("Query", None, None),
+    ("Package", "Bias", "Egypt"),
+)
+
+
+def _numbered(rows):
+    """빈 칸과 병합된 자리는 그대로 두고 칸마다 다른 번역을 넣는다."""
+    return tuple(
+        tuple(
+            text and f"번역{'가나다라마바사아'[row]}{'가나다라'[col]}"
+            for col, text in enumerate(values)
+        )
+        for row, values in enumerate(rows)
+    )
+
+
+@pytest.mark.parametrize(
+    ("degrees", "dpi", "pitch", "rule_pt", "rule_gray"),
+    [
+        (0.0, 150, 24, 1.5, 0.0),
+        (0.0, 200, 26, 0.8, 0.0),
+        (0.0, 300, 18, 1.0, 0.0),
+        (0.0, 200, 22, 0.3, 0.0),                  # 잉크 문턱을 넘지 못하는 괘선
+        (0.0, 300, 24, 0.5, 0.55),
+        (-1.0, 200, 22, 0.8, 0.0),
+        (1.5, 300, 20, 0.4, 0.3),
+    ],
+)
+def test_column_rules_between_full_width_rows_survive_the_covers(
+    tmp_path, degrees, dpi, pitch, rule_pt, rule_gray,
+):
+    """소제목 행이 세로 괘선을 두 행짜리 토막으로 나눈 표 — 표 높이의 절반이 안 되는 토막을 글자로 보고
+    지웠고, 번역은 괘선이 있던 자리에 찍혔다."""
+    ko = _numbered(SECTION_ROWS)
+    ys = tuple(200 + pitch * index for index in range(len(SECTION_ROWS) + 1))
+    result, rules, lost, left = _export_ruled(
+        tmp_path, degrees, dpi, rule_pt, SECTION_ROWS, ko, ys, grid=True, rule_gray=rule_gray,
+    )
+
+    assert result.table_cells_replaced == 18, result.report()
+    assert rules > 5000 and lost <= rules * 0.005, (rules, lost)
+    assert left == 0, left
+    with fitz.open(result.path) as after:
+        words = {word[4]: word[0] for word in after[0].get_text("words")}
+    for row, values in enumerate(ko):
+        for col, text in enumerate(values):
+            if text:
+                start = _tilted(TILT_XS[col] + 6, (ys[row] + ys[row + 1]) / 2, degrees)
+                assert words[text] == pytest.approx(start.x, abs=2.5), text
+
+
+BLANK_COLUMN_ROWS = {
+    "last": (("Full name", ""), ("Birth date 1", ""), ("Address 13", ""), ("Phone (home)", ""), ("City", "")),
+    "middle": (
+        ("Group 11", "", "Item 17"), ("Address", "", "Gain 13"), ("Birth date", "", "Total"),
+        ("Status 4", "", "Item 11"),
+    ),
+    "first": (("", "Item 17", "Weight"), ("", "Bolt 13", "Gain 1"), ("", "Yes 11", "Output 5")),
+}
+
+
+@pytest.mark.parametrize(("degrees", "dpi"), [(0.0, 150), (0.0, 300), (0.05, 200), (1.0, 200), (-2.0, 300)])
+@pytest.mark.parametrize("place", list(BLANK_COLUMN_ROWS))
+def test_empty_column_does_not_put_a_boundary_inside_the_words(tmp_path, place, degrees, dpi):
+    """통째로 빈 열은 글자의 빈 띠로 보이지 않아, 단어의 가장 넓은 틈이 열 경계가 되었다. 그 오른쪽의
+    글자는 빈 칸의 것이 되어 번역 옆에 '7'이나 '13'이 남았다."""
+    rows = BLANK_COLUMN_ROWS[place]
+    xs = TILT_XS if len(rows[0]) == 3 else (72, 290, 510)
+    ys = tuple(200 + 24 * index for index in range(len(rows) + 1))
+    result, rules, lost, left = _export_ruled(
+        tmp_path, degrees, dpi, 0.8, rows, _numbered(rows), ys, xs=xs, grid=True,
+    )
+
+    assert result.table_cells_replaced == sum(bool(text) for row in rows for text in row), result.report()
+    assert rules > 4000 and lost <= rules * 0.005, (rules, lost)
+    assert left == 0, left
+
+
+@pytest.mark.parametrize("degrees", [0.0, 1.0])
+def test_empty_column_without_rules_keeps_the_table(tmp_path, degrees):
+    """세로 괘선이 없으면 빈 열이 어디인지 모른다 — 단어를 갈라 반만 지우지 않고 표를 남긴다."""
+    rows = BLANK_COLUMN_ROWS["last"]
+    ys = tuple(200 + 24 * index for index in range(len(rows) + 1))
+    source = _scan_of(_draw_tilt_table(0.8, rows=rows, xs=(72, 290, 510), ys=ys), degrees, 200)
+    job_dir, result = _export_tilted(
+        tmp_path, source, degrees, ko=_numbered(rows), rows=rows, box=(72, ys[0], 510, ys[-1]),
+    )
+
+    assert result.table_cells_replaced == 0, result.report()
+    assert result.kept_reasons == {"table_grid_untrusted": 1}, result.report()
+    with fitz.open(job_dir / "source.pdf") as before, fitz.open(result.path) as after:
+        assert (_gray(before[0]) == _gray(after[0])).all()
+
+
+@pytest.mark.parametrize("degrees", [0.0, 1.0])
+def test_text_that_runs_over_a_rule_into_an_empty_column_keeps_the_table(tmp_path, degrees):
+    """이웃한 빈 칸까지 넘어간 글은 괘선에서 잘라 덮으면 넘어간 만큼 남는다."""
+    rows = (("Name", ""), ("Signature of the applicant", ""), ("City", ""))
+    xs, ys = (72, 150, 510), (200, 224, 248, 272)
+    source = _scan_of(_draw_tilt_table(0.8, rows=rows, xs=xs, ys=ys, grid=True), degrees, 200)
+    job_dir, result = _export_tilted(
+        tmp_path, source, degrees, ko=_numbered(rows), rows=rows, box=(72, ys[0], 510, ys[-1]),
+    )
+
+    assert result.table_cells_replaced == 0, result.report()
+    with fitz.open(job_dir / "source.pdf") as before, fitz.open(result.path) as after:
+        assert (_gray(before[0]) == _gray(after[0])).all()
+
+
+@pytest.mark.parametrize(
+    ("degrees", "dpi", "pitch", "underlined"),
+    [
+        (0.0, 200, 15, True), (0.1, 200, 14, True), (0.8, 150, 15, True), (-1.5, 300, 16, True),
+        (0.0, 200, 15, False), (-1.5, 300, 15, False),       # 머리글 밑에 가로 괘선이 없다
+    ],
+)
+def test_merged_header_over_column_rules_is_erased_to_its_ends(
+    tmp_path, degrees, dpi, pitch, underlined,
+):
+    """병합 머리글 바로 밑에서 시작하는 세로 괘선이 덮개를 옆에서 잘라, 머리글의 가운데만 지워졌다."""
+    rows = (
+        ("Item", "Measured output voltage and typical gain (jpq)", None, None),
+        ("Voltage", "Supply", "Output", "Gain"), ("Weight", "Total", "Length", "Price"),
+        ("Status", "Type", "Joy", "Bias"),
+    )
+    ys = tuple(200 + pitch * index for index in range(len(rows) + 1))
+    result, rules, lost, left = _export_ruled(
+        tmp_path, degrees, dpi, 0.8, rows, _numbered(rows), ys, xs=(72, 170, 255, 340, 510),
+        grid=True, fontsize=9, rule_ys=ys if underlined else (ys[0], *ys[2:]),
+    )
+
+    assert result.table_cells_replaced == 14, result.report()
+    assert rules > 4000 and lost <= rules * 0.01, (rules, lost)
+    assert left == 0, left
+
+
+def test_longest_text_of_a_right_aligned_column_uses_the_room_before_it(tmp_path):
+    """열에서 가장 긴 글은 왼쪽 정렬로 보여, 번역이 제 폭과 괘선 사이의 좁은 틈에만 들어가야 했다."""
+    rows = (("Item", "Gain"), ("Type", "Length"), ("Status", "Bias"), ("Bolt", "Joy"))
+    ko = (("항목", "이득"), ("종류", "길이의 단위와 값"), ("상태", "편향"), ("볼트", "기쁨"))
+    ys = tuple(200 + 26 * index for index in range(5))
+    result, rules, lost, left = _export_ruled(
+        tmp_path, 0.0, 150, 0.4, rows, ko, ys, xs=(72, 290, 510), grid=True, right=(0, 1), fontsize=9,
+    )
+
+    assert result.table_cells_replaced == 8, result.report()
+    assert left == 0 and lost <= rules * 0.005, (rules, lost, left)
+    with fitz.open(result.path) as after:
+        ends = [word[2] for word in after[0].get_text("words") if word[0] > 290]
+    assert max(ends) == pytest.approx(504, abs=1.5), ends

@@ -885,7 +885,7 @@ class OpenAICompatClient:
                     wait = self._backoff({}, attempt)
                     logger.warning(
                         "번역 API %s — %.1fs 후 재시도 (%d/%d)",
-                        "스트림 오류" if stream_error else f"연결 오류({type(e).__name__})",
+                        "오류 응답" if stream_error else f"연결 오류({type(e).__name__})",
                         wait, attempt + 1, self.cfg.max_retries,
                     )
                     self._wait_or_cancel(wait)

@@ -38,7 +38,8 @@ GitHub's private vulnerability reporting or another agreed private channel.
 - Keep `.env`, private keys, certificates, job data, and model caches outside Git and the
   Docker build context. The supplied ignore files enforce the common cases. Unknown
   `.env` keys are reported by name only (never by value) in the server log and in the
-  `config_warnings` field of the unauthenticated `GET /api/health`.
+  `config_warnings` field of the unauthenticated `GET /api/health`, which the page lists in
+  its upload panel.
 - The application is unauthenticated and has no CSRF protection. The Compose default
   binds ports to `0.0.0.0` with `ALLOWED_HOSTS=*`, assuming a trusted network
   (VPN/Tailscale, firewalled LAN). Put authentication and TLS at a reverse proxy before

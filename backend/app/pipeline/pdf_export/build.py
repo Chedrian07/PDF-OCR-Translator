@@ -3700,7 +3700,13 @@ def _raster_background_fills(fitz, page, regions) -> list:
         histogram = [0] * 256
         for luma, count, _color in shades:
             histogram[luma] += count
-        low = max(range(256), key=lambda level: sum(histogram[level:level + _PAPER_NOISE]))
+        band = [sum(histogram[level:level + _PAPER_NOISE]) for level in range(256)]
+        low = band.index(max(band))
+        # 작은 글자를 바짝 두른 자리에서는 흐려진 획의 회색이 종이보다 흔하기도 하다 — 뚜렷이 더 밝은
+        # 쪽이 그 절반은 되면 그쪽이 종이다.
+        brighter = max(range(low + 2 * _PAPER_NOISE, 256), key=band.__getitem__, default=low)
+        if band[brighter] * 2 >= band[low]:
+            low = brighter
         luma, _count, color = max(
             (shade for shade in shades if low <= shade[0] < low + _PAPER_NOISE),
             key=lambda shade: shade[1],

@@ -27,7 +27,7 @@ from .constants import (
     _SHRINK_STEPS,
     _SINGLE_LINE_SCALES,
 )
-from .fonts import _metrics_font, _portable_text_for_font
+from .fonts import _metrics_font, _portable_text_for_font, _text_ink_bounds
 from .geometry import (
     _ink_collides,
     _page_bounds,
@@ -633,6 +633,7 @@ def _plan_single_line(
     bold: bool = False,
     avoid_rects: list[object] | None = None,
     scales: tuple[float, ...] = _SINGLE_LINE_SCALES,
+    in_cell: bool = False,
 ) -> _TextFitPlan | None:
     """한 줄 번역을 원문 baseline 크기로 배치한다.
 
@@ -640,6 +641,9 @@ def _plan_single_line(
     성공으로 판정하므로, 실제로는 한 줄이 넉넉히 들어가는 제목·목록 항목도 60~70%로
     축소하는 문제가 있다. 줄바꿈이 필요 없고 가로 폭이 맞는 경우에는 폰트 메트릭으로
     baseline을 계산해 `insert_text()` 경로를 사용한다.
+
+    `in_cell`은 스캔 표의 셀이다. 괘선과 이웃 셀은 픽셀이라 보이는 글자에만 닿지 않으면
+    되므로, 폰트의 행 상자 대신 글자 윤곽으로 자리와 충돌을 재고 `ink_rect`도 그 상자다.
     """
     if not text or "\n" in text:
         return None
@@ -683,6 +687,7 @@ def _plan_single_line(
             font, text, max(_MIN_FONT_PT, base_pt * max(scales, default=1.0)),
         ) if fontfile and not bold else None
     )
+    outline = _text_ink_bounds(fontfile, text) if in_cell and not bold else None
     for scale in scales:
         size = max(_MIN_FONT_PT, base_pt * scale)
         # PyMuPDF의 내장 CJK 폰트는 ``Font.text_length()``와 실제
@@ -714,7 +719,10 @@ def _plan_single_line(
         # 높이가 넉넉하면 전역 bbox를 유지해 표의 위쪽 rule 안으로 span이
         # 돌출하지 않게 한다. 알 수 없는 문자와 bold도 전역 bbox를 사용한다.
         visible_bounds = _noto_visible_ink_bounds(text)
-        if (
+        if outline is not None:
+            if size * (layout_ascender - layout_descender) > vertical.y1 - working.y0:
+                layout_ascender, layout_descender = outline
+        elif (
             fontfile
             and not bold
             and layout_ascender - layout_descender > 1.30
@@ -746,11 +754,9 @@ def _plan_single_line(
         # 예약해야 다음 블록이 위쪽 glyph bbox 안으로 끌려 들어오지 않는다.
         # Noto에서 작은 실측 상자를 예약하면 flow의 3pt 간격보다 0.291em 위로
         # 돌출하는 다음 행의 bbox가 앞 단락과 겹칠 수 있다.
+        ink_ascender, ink_descender = outline or (float(font.ascender), float(font.descender))
         ink = fitz.Rect(
-            x,
-            baseline - size * float(font.ascender),
-            x + width,
-            baseline - size * float(font.descender),
+            x, baseline - size * ink_ascender, x + width, baseline - size * ink_descender,
         )
         if bold:
             ink += (-0.5, -0.5, 0.5, 0.5)

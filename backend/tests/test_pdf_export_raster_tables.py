@@ -557,8 +557,8 @@ def test_table_that_needs_too_many_cover_pieces_is_kept(tmp_path):
         assert (_gray(exported[0]) == before).all()
 
 
-def _gray(page) -> np.ndarray:
-    pixmap = page.get_pixmap(dpi=144, colorspace=fitz.csGRAY, alpha=False)
+def _gray(page, dpi: int = 144) -> np.ndarray:
+    pixmap = page.get_pixmap(dpi=dpi, colorspace=fitz.csGRAY, alpha=False)
     pixels = np.frombuffer(pixmap.samples, dtype=np.uint8)
     return pixels.reshape(pixmap.height, pixmap.stride)[:, :pixmap.width].astype(int)
 
@@ -889,6 +889,32 @@ def test_covers_do_not_thin_the_hairline_beside_them(tmp_path, degrees, dpi, rul
         assert share.min() > 0.75, (y, share.min())
 
 
+@pytest.mark.parametrize(("pitch", "rule_pt"), [(14.5, 0.8), (15, 0.6)])
+def test_cover_of_descenders_does_not_thin_the_straight_rule_they_touch(tmp_path, pitch, rule_pt):
+    """디센더가 닿은 행은 괘선의 가장자리이기도 하다 — 그 행까지 단어 폭으로 덮으면, 분석과 다른
+    배율로 볼 때 괘선이 그 폭만큼 가늘었다."""
+    ys = tuple(200.3 + pitch * index for index in range(7))
+
+    def scan(**parts):
+        return _scan_of(
+            _draw_tilt_table(rule_pt, rows=DENSE_ROWS, ys=ys, grid=True, **parts), 0.0, 150,
+        )
+
+    _job_dir, result = _export_tilted(
+        tmp_path, scan(), 0.0, ko=DENSE_KO, rows=DENSE_ROWS,
+        box=(TILT_XS[0], ys[0], TILT_XS[-1], ys[-1]),
+    )
+
+    assert result.table_cells_replaced == 18, result.report()
+    with scan(cells=()) as doc, fitz.open(result.path) as after:
+        drawn, kept = (255.0 - _gray(page, 288) for page in (doc[0], after[0]))
+    cols = slice(round(TILT_XS[0] * 4) + 8, round(TILT_XS[-1] * 4) - 8)
+    for y in ys:
+        rows = slice(round(y * 4) - 5, round(y * 4) + 6)
+        share = kept[rows, cols].sum(axis=0) / drawn[rows, cols].sum(axis=0)
+        assert np.convolve(share, np.ones(40) / 40, "valid").min() > 0.85, y       # 10pt 폭의 평균
+
+
 def _spans(page) -> list[tuple[dict, fitz.Point]]:
     """번역 span마다 `(span, baseline의 가운데 점)`."""
     return [
@@ -980,12 +1006,17 @@ def test_translation_stays_right_of_a_grey_vertical_hairline(tmp_path):
             assert ys[row] < (y0 + y1) / 2 < ys[row + 1], (text, y0, y1)
 
 
-@pytest.mark.parametrize("pitch", [13, 15])
-def test_cover_of_a_cell_has_the_paper_colour_not_that_of_its_rules(tmp_path, pitch):
+@pytest.mark.parametrize(
+    ("top", "pitch", "rule_pt", "rule_gray"),
+    [(200, 13, 0.4, 0.5), (200, 15, 0.4, 0.5), (200.4, 13, 0.6, 0.0)],
+)
+def test_cover_of_a_cell_has_the_paper_colour_not_that_of_its_rules(
+    tmp_path, top, pitch, rule_pt, rule_gray,
+):
     """작은 덮개에서는 낮은 해상도로 본 괘선의 고른 회색이 가장 흔해, 흰 종이에 회색 상자가 남았다."""
-    ys = tuple(200 + pitch * index for index in range(7))
+    ys = tuple(top + pitch * index for index in range(7))
     drawn = _draw_tilt_table(
-        0.4, rows=DENSE_ROWS, ys=ys, rule_gray=0.5, grid=True, fontsize=9,
+        rule_pt, rows=DENSE_ROWS, ys=ys, rule_gray=rule_gray, grid=True, fontsize=9,
     )
     _job_dir, result = _export_tilted(
         tmp_path, _scan_of(drawn, 0.0, 150), 0.0, ko=DENSE_KO, rows=DENSE_ROWS,
@@ -1305,7 +1336,8 @@ def test_straight_full_grid_is_translated_in_place(tmp_path, dpi, pitch, rule_pt
 
 
 def test_letter_tail_that_touches_a_straight_rule_is_covered_up_to_it():
-    """괘선 옆 1px의 점은 괘선의 번진 가장자리지만, 글자에서 내려온 획의 끝이면 글자다."""
+    """괘선 옆 1px의 점은 괘선의 번진 가장자리지만, 글자에서 내려온 획의 끝이면 글자다 — 그 획만큼만
+    괘선까지 덮는다."""
     rule_top = 240
 
     def paint(draw):
@@ -1319,8 +1351,11 @@ def test_letter_tail_that_touches_a_straight_rule_is_covered_up_to_it():
     doc.close()
 
     assert grid is not None
-    tail, plain = grid.ink_rects[0], grid.ink_rects[1]
-    assert tail.y1 == pytest.approx(rule_top / 2, abs=0.01), tail
+    word, tail = grid.cover_rects[0]
+    assert word.y1 == pytest.approx(rule_top / 2 - 0.5, abs=0.01), word
+    assert tail.y1 == pytest.approx(rule_top / 2, abs=0.01) and tail.width < 4, tail
+    assert tail.contains(fitz.Rect(70, 119.5, 71.5, 120)), tail
+    plain = grid.ink_rects[1]
     assert plain.x0 > 210 and plain.y1 <= 114, plain
 
 

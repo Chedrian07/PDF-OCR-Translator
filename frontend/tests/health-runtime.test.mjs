@@ -276,3 +276,67 @@ test('연결 실패 배지도 반복 조회마다 다시 쓰지 않고, 회복�
   renderHealth({ model_loaded: true, device: 'cpu' });
   assert.deepEqual(badges(), ['baidu/Unlimited-OCR-2', 'CPU']);
 });
+
+/* ---------------- 서버 안내(config_warnings) ---------------- */
+
+const TORCH_NOTE = 'OCR_DEVICE=auto: MLX를 쓸 수 없어 훨씬 느린 metal(torch)로 동작합니다.';
+const MARKUP_NOTE = '<img src=x onerror=alert(1)> & <b>KEY</b>: 이 앱이 읽지 않는 키입니다';
+const HEALTHY = { model_loaded: true, worker_alive: true, device: 'cpu' };
+const warningTexts = () => el.configWarningsList.children.map((li) => li.textContent);
+
+function setupWarnings(t) {
+  setup(t, [{}]);
+  el.configWarnings.hidden = true; // index.html의 초기 상태
+  el.configWarnings.open = false;
+}
+
+test('서버 안내: 건수와 전문을 글자로 보이고 마크업은 해석하지 않는다', (t) => {
+  setupWarnings(t);
+  renderHealth({ ...HEALTHY, config_warnings: [TORCH_NOTE, MARKUP_NOTE] });
+  assert.equal(el.configWarnings.hidden, false);
+  assert.equal(el.configWarnings.open, false, '접힌 채로 나타난다');
+  assert.equal(el.configWarningsSummary.textContent, '서버 안내 2건');
+  assert.deepEqual(warningTexts(), [TORCH_NOTE, MARKUP_NOTE]);
+  for (const li of el.configWarningsList.children) {
+    assert.equal(li.children.length, 0, '서버 문자열이 요소가 되지 않는다');
+    assert.equal(li.innerHTML, '', 'innerHTML로 넣지 않는다');
+  }
+});
+
+test('서버 안내: 비었거나 필드가 없거나 형식이 다르면 아무것도 보이거나 고치지 않는다', (t) => {
+  setupWarnings(t);
+  const log = [];
+  for (const node of [el.configWarnings, el.configWarningsSummary, el.configWarningsList]) watchWrites(node, log);
+  for (const config_warnings of [undefined, [], null, 'not a list']) renderHealth({ ...HEALTHY, config_warnings });
+  renderHealth(HEALTHY);
+  assert.equal(el.configWarnings.hidden, true);
+  assert.deepEqual(log, []);
+});
+
+test('서버 안내: 같은 응답·조회 실패에는 DOM을 다시 쓰지 않고 펼침을 지킨다', (t) => {
+  setupWarnings(t);
+  const data = { ...HEALTHY, config_warnings: [TORCH_NOTE, MARKUP_NOTE] };
+  renderHealth(data);
+  el.configWarnings.open = true;
+  const log = [];
+  for (const node of [el.configWarnings, el.configWarningsSummary, el.configWarningsList]) watchWrites(node, log);
+  renderHealth({ ...data, config_warnings: [...data.config_warnings] });
+  renderHealthError();
+  assert.deepEqual(log, []);
+  assert.equal(el.configWarnings.open, true);
+  // 내용이 바뀌면 목록만 고치고 펼침은 그대로 둔다
+  renderHealth({ ...data, config_warnings: [MARKUP_NOTE] });
+  assert.deepEqual(warningTexts(), [MARKUP_NOTE]);
+  assert.equal(el.configWarningsSummary.textContent, '서버 안내 1건');
+  assert.equal(el.configWarnings.open, true);
+});
+
+test('서버 안내: 안내가 사라지면 목록을 비우고 숨긴다', (t) => {
+  setupWarnings(t);
+  renderHealth({ ...HEALTHY, config_warnings: [TORCH_NOTE] });
+  el.configWarnings.open = true;
+  renderHealth({ ...HEALTHY, config_warnings: [] });
+  assert.equal(el.configWarnings.hidden, true);
+  assert.equal(el.configWarnings.open, false);
+  assert.deepEqual(warningTexts(), []);
+});

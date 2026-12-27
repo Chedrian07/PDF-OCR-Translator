@@ -304,6 +304,10 @@ class _PageContext:
     fields_over: dict = field(default_factory=dict)
     # 필드 중 체크 상자·라디오 단추의 사각형.
     check_boxes: list = field(default_factory=list)
+    # 텍스트 블록 곁의 스캔 표에서 찾은 괘선 — {표의 블록 인덱스: RasterRules | None}(_table_rules_near).
+    table_rules: dict = field(default_factory=dict)
+    # 텍스트 블록과 그 곁의 기운 표 사이의 경계 — {블록 인덱스: {표의 블록 인덱스: TiltedEdge}}.
+    table_edges: dict = field(default_factory=dict)
 
     def field_obstacles(self, block: int) -> list:
         """이 블록이 비켜 갈 양식 필드 — 그 글자를 처음부터 덮고 있던 필드(투명한 버튼)는 뺀다."""
@@ -1750,6 +1754,14 @@ def _plan_table_block(
     return targets
 
 
+def _on_one_sheet(ctx: _PageContext, *areas) -> bool:
+    """이 영역들이 같은 스캔 이미지에 있는가 — 그러면 같은 만큼 기울었다."""
+    return any(
+        all(_rect_overlap_area(sheet, area) >= 0.9 * area.width * area.height for area in areas)
+        for sheet in ctx.analysis["sheets"]
+    )
+
+
 def _erasable_targets(
     ctx: _PageContext, block_index: int, grid, cells: list[int], targets: list[_Replacement],
 ) -> list[_Replacement] | None:
@@ -1763,18 +1775,8 @@ def _erasable_targets(
     if not grid.cut_cells.isdisjoint(cells):
         return None
 
-    def shares_sheet(rect) -> bool:
-        """이 블록과 표가 같은 스캔 이미지에 있는가 — 그러면 같은 만큼 기울었다."""
-        return any(
-            all(
-                _rect_overlap_area(sheet, area) >= 0.9 * area.width * area.height
-                for area in (rect, ctx.block_rects[block_index])
-            )
-            for sheet in ctx.analysis["sheets"]
-        )
-
     neighbours = [
-        (rect, shares_sheet(rect))
+        (rect, _on_one_sheet(ctx, rect, ctx.block_rects[block_index]))
         for index, rect in _kept_areas(ctx, ctx.cleared_indices) if index != block_index
     ]
     out = []
@@ -2150,6 +2152,15 @@ def _plan_text_block(
     if block_index in ctx.unerasable:
         result.keep(ctx.unerasable[block_index])
         return None
+    if block_index in ctx.raster_blocks:
+        ctx.table_edges[block_index] = edges = _tilted_table_edges(ctx, block_index)
+        if edges is None:
+            result.keep("ambiguous_source")
+            result.warnings.append(
+                f"p{ctx.pno}: 블록 {block_index + 1} 교체 생략"
+                "(기운 표와 겹쳐 원문만 지울 수 없음) — 원문 보존"
+            )
+            return None
     fs_cqw = ob.get("fs") or tb.get("fs") or _estimated_fs_cqw(ctx, block_type, ob) or 1.8
     base_pt = min(_MAX_FONT_PT, max(
         _MIN_FONT_PT, fs_cqw / 100 * ctx.page.rect.width))
@@ -3516,12 +3527,9 @@ def _beside_glyphs(ctx: _PageContext, cover):
     return shown
 
 
-def _clear_of_table_rules(ctx: _PageContext, pieces: list, found: dict[int, object]) -> list:
-    """텍스트 블록의 덮개 `pieces`에서 스캔 표의 괘선이 지나는 자리를 뺀 조각들.
-
-    표 상자의 가장자리가 곧 바깥 괘선이라, 상자끼리 맞닿거나(여유만큼 들어간다) 표가 기울면(괘선
-    끝이 상자의 귀퉁이에 놓인다) 문단의 덮개가 괘선을 지운다. `found`는 표마다 찾은 괘선이다.
-    """
+def _table_rules_near(ctx: _PageContext, pieces: list) -> dict[int, object]:
+    """텍스트 블록의 덮개 `pieces`가 닿는 스캔 표마다 그 괘선 — {표의 블록 인덱스: RasterRules}."""
+    near = {}
     for index, block in enumerate(ctx.oblocks):
         rect = ctx.block_rects[index]
         if index not in ctx.raster_blocks or rect is None or block.get("type") != "table":
@@ -3531,14 +3539,27 @@ def _clear_of_table_rules(ctx: _PageContext, pieces: list, found: dict[int, obje
         area = rect + (-reach, -reach, reach, reach)
         if not any(piece.intersects(area) for piece in pieces):
             continue
-        if index not in found:
-            found[index] = raster_table_rules(ctx.page, rect)
-        if found[index] is not None:
-            pieces = [
-                part for piece in pieces
-                for part in found[index].clear_of(piece, _TABLE_RULE_GAP_PT)
-            ]
-    return pieces
+        if index not in ctx.table_rules:
+            ctx.table_rules[index] = raster_table_rules(ctx.page, rect)
+        if ctx.table_rules[index] is not None:
+            near[index] = ctx.table_rules[index]
+    return near
+
+
+def _tilted_table_edges(ctx: _PageContext, block_index: int) -> dict[int, object] | None:
+    """텍스트 블록과 그 곁의, 함께 기운 스캔 표 사이의 경계 — {표의 블록 인덱스: TiltedEdge}.
+
+    기운 표를 감싼 똑바른 상자는 옆 문단의 첫 줄이나 끝 줄까지 품는다. 상자째 비키면 문단의 원문이
+    번역 밑에 남는다. 표와 문단의 글자를 가릴 수 없으면 None이다.
+    """
+    rect = ctx.block_rects[block_index]
+    edges = {}
+    for index, rules in _table_rules_near(ctx, [rect]).items():
+        if rules.tilted and _on_one_sheet(ctx, rect, ctx.block_rects[index]):
+            edges[index] = rules.edge_beside(ctx.block_rects[index], rect)
+            if edges[index] is None:
+                return None
+    return edges
 
 
 def _raster_erase_regions(ctx: _PageContext, targets) -> tuple[list, list, set[int]]:
@@ -3570,7 +3591,6 @@ def _raster_erase_regions(ctx: _PageContext, targets) -> tuple[list, list, set[i
     uncovered: set[int] = set()
     seen: set[tuple] = set()
     backdrop = _Backdrop(ctx.page)
-    table_rules: dict[int, object] = {}
     for target in targets:
         if target.block_index not in ctx.raster_blocks:
             continue
@@ -3592,18 +3612,29 @@ def _raster_erase_regions(ctx: _PageContext, targets) -> tuple[list, list, set[i
         if not pieces:
             continue
         cover, split = pieces[0], False
+        edges = {}
         if target.kind != "table":
             for keep_out in _rules_past_fields(ctx, backdrop, cover):
                 pieces = [part for piece in pieces for part in _subtract_rect(piece, keep_out)]
+            edges = ctx.table_edges.get(target.block_index, {})
         for index, keep_out in protected:
             # 기운 표의 조각은 계획할 때 이웃 블록을 이미 비켰다(_erasable_targets).
-            if index != target.block_index and not (sliced and index >= 0):
+            if index != target.block_index and index not in edges and not (sliced and index >= 0):
                 pieces = [
                     part for piece in pieces for part in _subtract_rect(piece, keep_out)
                 ]
         if target.kind != "table":
             uncut = pieces
-            pieces = _clear_of_table_rules(ctx, uncut, table_rules)
+            for index, edge in edges.items():
+                pieces = [
+                    part for piece in pieces for part in edge.clip(piece, ctx.block_rects[index])
+                ]
+            # 표 상자의 가장자리가 곧 바깥 괘선이라, 상자끼리 맞닿거나(여유만큼 들어간다) 표가
+            # 기울면(괘선 끝이 상자의 귀퉁이에 놓인다) 문단의 덮개가 괘선을 지운다.
+            for rules in _table_rules_near(ctx, pieces).values():
+                pieces = [
+                    part for piece in pieces for part in rules.clear_of(piece, _TABLE_RULE_GAP_PT)
+                ]
             split = pieces != uncut
         pieces = [
             piece for piece in pieces

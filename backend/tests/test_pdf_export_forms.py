@@ -12,6 +12,8 @@ import pymupdf as fitz
 import pytest
 from PIL import Image
 
+from app.pipeline.pdf_export.build import _resolve_export_fonts
+from app.pipeline.pdf_export.constants import _SINGLE_LINE_SCALES
 from app.pipeline.pdf_export.fonts import _resolve_font
 from app.pipeline.pdf_export.spans import _page_fields, _source_span_records
 from test_pdf_export_backgrounds import EN, KO, _build, _ink, _korean_spans
@@ -224,11 +226,22 @@ def test_labels_of_several_check_boxes_stay_at_their_boxes(
 
 def test_label_too_long_for_the_space_before_its_box_is_not_printed_over_the_box(tmp_path):
     """라벨은 상자 앞(60pt)에 들어가야 한다 — 다음 라벨 앞(75pt)까지가 아니다."""
+    # 가장 작게 줄여도 60pt를 넘지만 75pt에는 드는 라벨 — 글자 폭은 폰트마다 다르다.
+    resolved = _resolve_export_fonts("")
+    fonts = [fitz.Font(fontfile=path) for path in (resolved.serif_ff, resolved.sans_ff)]
+
+    def widths(label):
+        return [font.text_length(label, 11 * min(_SINGLE_LINE_SCALES)) for font in fonts]
+
+    label = next(
+        text for ones in range(12)
+        if min(widths(text := f"{'1' * ones}현재 혼인 여부는:")) > 61
+    )
+    assert max(widths(label)) < 73, (label, widths(label))
     doc = _options([MARRIED], border_width=0)
     before = _pixels(doc[0], None)
     result, exported = _build(tmp_path, doc, [(
-        "text", (59, 139, 212, 153), "Married: ☐ Yes ☐ No",
-        "현재 혼인 여부는: ☐ 예 ☐ 아니오",
+        "text", (59, 139, 212, 153), "Married: ☐ Yes ☐ No", f"{label} ☐ 예 ☐ 아니오",
     )])
 
     assert (result.replaced, result.kept_reasons) == (0, {"form_field": 1}), result.report()

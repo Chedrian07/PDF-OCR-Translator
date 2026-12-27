@@ -184,8 +184,8 @@ cp -n .env.example .env   # 기존 설정이 있으면 그대로 둡니다
 로컬(uv — `make dev`·`make dev-metal`)로 띄웠다면 `.env`를 고친 뒤 서버를 Ctrl+C로 끄고 다시
 실행하세요 — `.env`는 기동할 때 한 번만 읽고, `--reload`는 `backend/`의 파이썬 파일만 지켜봐
 `.env` 변경으로는 재시작하지 않습니다. 예시 블록을 `.env.example`을 복사한 `.env`에 붙여 넣을 때는
-같은 키의 빈 줄이 뒤에 남지 않게 하세요(뒤쪽 줄이 이깁니다 — 남아 있으면 `/api/health`의
-`config_warnings`가 그 키를 알려 줍니다).
+같은 키의 빈 줄이 뒤에 남지 않게 하세요(뒤쪽 줄이 이깁니다 — 남아 있으면 화면 업로드
+패널의 '서버 안내'와 `/api/health`의 `config_warnings`가 그 키를 알려 줍니다).
 
 `.env`에 아래 값을 설정하면 활성화됩니다:
 

@@ -1160,6 +1160,34 @@ def test_cover_of_a_cell_on_noisy_paper_has_the_colour_of_that_paper(
         assert cover["fill"][0] * 255 == pytest.approx(paper, abs=8), cover["rect"]
 
 
+@pytest.mark.parametrize(("degrees", "dpi", "level"), [(0.0, 200, 1.0), (0.0, 300, 0.85), (0.8, 200, 1.0)])
+def test_cover_of_bold_text_on_grainy_paper_is_not_white(tmp_path, degrees, dpi, level):
+    """잡음 낀 종이는 밝기가 흩어지고 굵은 글자의 검정은 고르다 — 글자 자리만 본 바탕이 검정으로
+    정해져, 어두운 칸처럼 흰 상자로 덮였다."""
+    rows = (("NUMBER", "TOTAL", "MMM"), ("WWW", "BILL", "NUMBER"), ("AMOUNT", "MWM", "TOTAL"))
+    ys = tuple(200 + 26 * index for index in range(4))
+    drawn = _draw_tilt_table(
+        0.8, rows=rows, ys=ys, grid=True, fontsize=16, font="hebo",
+        tints={(row, col): level for row in range(3) for col in range(3)},
+    )
+    job_dir, result = _export_tilted(
+        tmp_path, _scan_of(drawn, degrees, dpi, noisy=True), degrees, ko=_numbered(rows), rows=rows,
+        box=(TILT_XS[0], ys[0], TILT_XS[-1], ys[-1]),
+    )
+
+    assert result.table_cells_replaced == 9, result.report()
+    with fitz.open(job_dir / "source.pdf") as before, fitz.open(result.path) as after:
+        original = _gray(before[0])
+        covers = [
+            item for item in after[0].get_drawings() if item["fill"] and item["rect"].height > 5
+        ]
+    assert len(covers) >= 9
+    for cover in covers:
+        x0, y0, x1, y1 = (round(value * 2) for value in cover["rect"])
+        paper = np.percentile(original[y0:y1, x0:x1], 80)
+        assert cover["fill"][0] * 255 == pytest.approx(paper, abs=10), cover["rect"]
+
+
 @pytest.mark.parametrize(
     ("degrees", "gap", "below", "translated", "rotation"),
     [

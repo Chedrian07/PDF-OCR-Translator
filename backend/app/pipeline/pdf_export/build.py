@@ -769,15 +769,16 @@ def _drawing_panels(fitz, drawing: dict, obstacles: tuple[int, ...]) -> list[_Pa
 
 # path의 점이 상자의 변 위에 있다고 볼 거리(pt).
 _OUTLINE_TOLERANCE_PT = 1.0
+# 클립의 점은 더 가까워야 한다 — 가는 테두리만 남긴 클립은 안쪽 변도 상자의 변에서 1pt 안에 있다.
+_CLIP_OUTLINE_TOLERANCE_PT = 0.1
 
 
-def _follows_box_outline(items, bbox) -> bool:
+def _follows_box_outline(items, bbox, tol: float = _OUTLINE_TOLERANCE_PT) -> bool:
     """선·곡선 path가 자기 bbox의 변만 따라가 안쪽이 비었는가(직사각형·둥근 모서리·알약 모양).
 
     마주 보는 두 변은 곧아야 한다. 곧은 선은 변 위에만, 곡선은 곧은 변이 끝난 곳과 모서리
     사이에만 있어야 한다.
     """
-    tol = _OUTLINE_TOLERANCE_PT
     middle_x, middle_y = (bbox.x0 + bbox.x1) / 2, (bbox.y0 + bbox.y1) / 2
 
     def sides(point) -> set[str]:
@@ -973,7 +974,10 @@ def _clips_in_force(page) -> tuple[dict, dict]:
 
 
 def _is_box_clip(fitz, items) -> bool:
-    """클립 path가 상자(모서리가 둥글어도 된다) 하나인가. 같은 상자를 되풀이해 그린 것도 하나다."""
+    """클립 path가 상자(모서리가 둥글어도 된다) 하나인가. 같은 상자를 되풀이해 그린 것도 하나다.
+
+    안쪽을 비운 얇은 테두리는 상자가 아니다 — 그 안의 글자 밑에는 아무것도 보이지 않는다.
+    """
     if len(items) == 1 and items[0][0] == "re":
         return True
     path, corners = [], []
@@ -986,7 +990,8 @@ def _is_box_clip(fitz, items) -> bool:
             path.append((kind, *points))
         corners.extend(points)
     xs, ys = zip(*corners)
-    return _follows_box_outline(path, fitz.Rect(min(xs), min(ys), max(xs), max(ys)))
+    bounds = fitz.Rect(min(xs), min(ys), max(xs), max(ys))
+    return _follows_box_outline(path, bounds, _CLIP_OUTLINE_TOLERANCE_PT)
 
 
 def _span_in_panel(span: _SourceSpan, panel) -> bool:

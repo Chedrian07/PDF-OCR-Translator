@@ -547,20 +547,24 @@ class TiltedEdge:
         shown, kept = piece * ~frame.to_page, keep_out * ~frame.to_page
         shown.normalize()
         kept.normalize()
-        low, high = shown[along], shown[along + 2]
-        count = max(1, math.ceil((high - low) * abs(frame.sin) / _TILT_STEP_PT))
-        near, far = (0, 2) if self.after else (2, 0)
+        near = axis if self.after else axis + 2          # 표를 마주 보는 변
         inner, outer = (max, min) if self.after else (min, max)
-        out = []
+        table_end = kept[axis + 2 if self.after else axis]
+
+        def limit(at: float) -> float:
+            """다른 좌표가 `at`인 곳에서 덮개의 표 쪽 변이 놓일 자리."""
+            cut, start = (frame.line_at(value, axis, at) for value in (self.cut, self.start))
+            return inner(shown[near], cut, outer(start, table_end))
+
+        low, high = shown[along], shown[along + 2]
+        if limit(low) == limit(high) == shown[near]:
+            return [piece]
+        count = max(1, math.ceil((high - low) * abs(frame.sin) / _TILT_STEP_PT))
+        size, out = (high - low) / count, []
         for index in range(count):
             part = [*shown]
-            part[along] = low + index * (high - low) / count
-            part[along + 2] = low + (index + 1) * (high - low) / count
-            middle = (part[along] + part[along + 2]) / 2
-            cut, start = (frame.line_at(value, axis, middle) for value in (self.cut, self.start))
-            part[axis + near] = inner(
-                part[axis + near], cut, outer(start, kept[axis + far]),
-            )
+            part[along], part[along + 2] = low + index * size, low + (index + 1) * size
+            part[near] = limit(low + (index + 0.5) * size)
             if part[axis] < part[axis + 2]:
                 out.append(frame._page_rect(*part))
         return out
@@ -636,9 +640,11 @@ class RasterRules:
         if first is None:
             cut = max(cut, end)
             first = max(own, cut)
+        elif cut == -math.inf:
+            cut = min(end, first)            # 블록과 나란한 자리에 표의 글자도 괘선도 없다
         if cut - first > _MAX_TICK_PX:
             return None                      # 괘선이 블록의 글자를 가로지른다
-        cut = (cut + first) / 2 if cut < first else cut
+        cut = max(cut, (cut + first) / 2)
         if after:
             return TiltedEdge(self.frame, axis, after, cut, own_loose)
         return TiltedEdge(self.frame, axis, after, size - cut, size - own_loose)

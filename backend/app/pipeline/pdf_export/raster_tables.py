@@ -655,6 +655,23 @@ def _long_runs(mask, length: int):
     return starts[:, length:] > starts[:, :-length]
 
 
+def _without_rule_fringe(ink, hrule, vrule, reach: int):
+    """글자 잉크에서 바른 괘선의 번진 가장자리를 뺀다.
+
+    괘선 옆 `reach`px은 밝기가 잉크 문턱에 걸쳐, 다른 괘선과 만나는 곳이나 잡음이 낀 곳만 군데군데
+    잉크가 된다. 그 점들이 빈 띠를 쪼개고 셀의 잉크 상자를 괘선까지 늘린다. 괘선에서 더 떨어진
+    잉크와 맞닿은 픽셀은 괘선에 닿은 글자의 끝이므로 남긴다.
+    """
+    across, along = hrule, vrule.T
+    for _ in range(reach):
+        across, along = _grown(across), _grown(along)
+    letters = ink & ~(across | along.T)
+    ends = letters
+    for _ in range(reach):
+        ends = _grown(_grown(ends).T).T
+    return ink & ends
+
+
 def _rule_boxes(mask, horizontal: bool) -> list[tuple[int, int, int, int]]:
     """괘선 마스크 → 이어진 선분마다 px 상자 (x0, y0, x1, y1)."""
     out: list[tuple[int, int, int, int]] = []
@@ -1108,8 +1125,8 @@ def _with_faint_rules(pixels: _TablePixels) -> _TablePixels:
     )
 
 
-def _tilted_zoom(page, shown) -> float:
-    """표 자리(표시 공간)를 돌려 렌더할 배율."""
+def _scan_resolution(page, shown) -> float:
+    """표 자리(표시 공간)에 놓인 가장 고운 이미지의 px/pt. 이미지가 없으면 0."""
     finest = 0.0
     for info in page.get_image_info():
         a, b, c, d = info["transform"][:4]
@@ -1118,7 +1135,12 @@ def _tilted_zoom(page, shown) -> float:
         rect.normalize()
         if area and rect.intersects(shown):
             finest = max(finest, math.sqrt(info["width"] * info["height"] / area))
-    zoom = finest * _MAX_ENLARGE
+    return finest
+
+
+def _tilted_zoom(page, shown) -> float:
+    """표 자리(표시 공간)를 돌려 렌더할 배율."""
+    zoom = _scan_resolution(page, shown) * _MAX_ENLARGE
     return zoom if _MIN_TILTED_ZOOM <= zoom < _ZOOM else _ZOOM
 
 
@@ -1263,6 +1285,10 @@ def _estimate_grid(
         return rect
 
     ink = dark & ~hrule & ~vrule
+    if tilt is None:
+        # 픽셀 하나를 1pt로 적은 쪽에서는 스캔 픽셀 하나가 분석 렌더의 2px이다.
+        coarse = 0 < _scan_resolution(page, shown) < _ZOOM / 1.5
+        ink = _without_rule_fringe(ink, hrule, vrule, 2 if coarse else 1)
     hrules = _rule_boxes(hrule, horizontal=True)
     vrules = _rule_boxes(vrule, horizontal=False)
 
@@ -1419,6 +1445,22 @@ def _estimate_grid(
         if typical > 0 and max(widths_per_char) > typical * _WIDTH_PER_CHAR_RATIO:
             return None
 
+    def baseline_px(y0: int, y1: int, x0: int, x1: int) -> int:
+        """줄 띠 [y0, y1)·열 [x0, x1)에서 투영이 짙은 마지막 픽셀 줄의 아랫변."""
+        counts = ink[y0:y1, x0:x1].sum(axis=1)
+        dense = np.flatnonzero(counts >= max(1, counts.max() * _BASELINE_DENSITY))
+        return y0 + int(dense[-1]) + 1 if len(dense) else y1
+
+    # 줄 띠는 입력란의 네모까지 품는다 — 크기는 글자의 윗변에서 잰다.
+    ascents = [
+        (baseline_px(y0, y1, 0, width) - y0 - int(inked.argmax())) / zoom
+        for y0, y1 in bands if (inked := ink[y0:y1].any(axis=1)).any()
+    ]
+    font_pt = median(ascents) / _ASCENT_EM if ascents else None
+
+    # 글자가 큰 표는 글자마다 다른 옆 여백도 번진 가장자리도 그만큼 크다.
+    enlarged = max(1.0, (font_pt or 0.0) * zoom / (_TILT_STEP_FONT_PT * _ZOOM))
+
     # 8) 정렬 — 원문 잉크가 열(병합 셀이면 그 셀이 덮는 열들)의 글자 범위 안 어디에 있나.
     column_extent: dict[int, tuple[int, int]] = {}
     for cell, box in zip(cells, spots):
@@ -1426,7 +1468,7 @@ def _estimate_grid(
             continue
         low, high = column_extent.get(cell.col, (box[0], box[2]))
         column_extent[cell.col] = (min(low, box[0]), max(high, box[2]))
-    slack = 2.0 * _ZOOM
+    slack = 2.0 * _ZOOM * enlarged
     aligns = []
     for index, (cell, box) in enumerate(zip(cells, spots)):
         if box is None or index in beside_marks:
@@ -1444,19 +1486,6 @@ def _estimate_grid(
             aligns.append(0)
     spots = [boxes[index] if index in beside_marks else spot for index, spot in enumerate(spots)]
 
-    def baseline_px(y0: int, y1: int, x0: int, x1: int) -> int:
-        """줄 띠 [y0, y1)·열 [x0, x1)에서 투영이 짙은 마지막 픽셀 줄의 아랫변."""
-        counts = ink[y0:y1, x0:x1].sum(axis=1)
-        dense = np.flatnonzero(counts >= max(1, counts.max() * _BASELINE_DENSITY))
-        return y0 + int(dense[-1]) + 1 if len(dense) else y1
-
-    # 줄 띠는 입력란의 네모까지 품는다 — 크기는 글자의 윗변에서 잰다.
-    ascents = [
-        (baseline_px(y0, y1, 0, width) - y0 - int(inked.argmax())) / zoom
-        for y0, y1 in bands if (inked := ink[y0:y1].any(axis=1)).any()
-    ]
-    font_pt = median(ascents) / _ASCENT_EM if ascents else None
-
     # 9) 조판 사각형과 덮개. 괘선은 셀 안쪽으로 들어온 것만 잘라 낸다.
     rule_gap = (_RULE_TEXT_GAP_PT if tilt is None else _TILT_RULE_TEXT_GAP_PT) * _ZOOM
     edge = _CELL_EDGE_PAD_PT * _ZOOM
@@ -1467,7 +1496,6 @@ def _estimate_grid(
     covers = []
     cut_cells = set()
     strip_count = 0
-    enlarged = max(1.0, (font_pt or 0.0) * zoom / (_TILT_STEP_FONT_PT * _ZOOM))
     pad = _INK_PAD_PT * _ZOOM * enlarged
     tick = max(_MAX_TICK_PX, _MAX_TICK_EM * (font_pt or 0.0) * zoom)
     for cell, spot, box, align in zip(cells, spots, boxes, aligns):

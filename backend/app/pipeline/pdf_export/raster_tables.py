@@ -59,8 +59,9 @@ _HRULE_MIN_PT = 18.0
 _HRULE_MIN_FRACTION = 0.15
 _VRULE_MIN_PT = 16.0
 _VRULE_MIN_FRACTION = 0.45
-# 위아래 가로 괘선을 잇는 세로 토막은 짧아도 괘선이다. 이 굵기와 토막 길이의 이 비율을 모두 넘으면 칠한 칸이다.
-_LINK_MAX_PT = 3.0
+# 위아래 가로 괘선을 잇는 세로 토막은 짧아도 괘선이다. 번진 가장자리까지 이 굵기와 토막 길이의 이 비율을
+# 모두 넘으면 칠한 칸이다.
+_LINK_MAX_PT = 5.0
 _LINK_MAX_ASPECT = 0.25
 # i·j의 점, 악센트처럼 같은 줄인데 몇 px 떨어진 잉크를 한 줄 띠로 합치는 간격.
 _BAND_MERGE_PT = 1.0
@@ -865,15 +866,14 @@ def _linking_rules(pixels: _TablePixels):
     import numpy as np
 
     dark, hrule, zoom = pixels.dark, pixels.hrule, pixels.frame.zoom
-    tilted = pixels.tilt is not None
     out = np.zeros_like(hrule)
     start = np.full(hrule.shape[1], -1)          # 열마다 이어져 온 토막의 윗변. 끊겼으면 -1
     above = 0
     for top, bottom in _runs(hrule.any(axis=1)):
         solid = dark[above:top].all(axis=0)
-        if tilted:                               # 바로 세운 괘선은 두세 열에 번져 있다
+        if pixels.tilt is not None:              # 바로 세운 괘선은 두세 열에 번져 있다
             solid = _grown(dark[above:top].T).all(axis=1)
-        solid |= _faint_lines(pixels.gray[above:top], pixels.background, margin=tilted)
+        solid |= _faint_lines(pixels.gray[above:top], pixels.background)
         start[~solid] = -1
         crossed = hrule[top:bottom].any(axis=0)
         linked = crossed & (start >= 0)
@@ -882,16 +882,15 @@ def _linking_rules(pixels: _TablePixels):
             for x0, x1 in _runs(linked & (start == y)):
                 if x1 - x0 <= most:
                     out[y:top, x0:x1] = True
-        start[~crossed & ~dark[top:bottom].all(axis=0)] = -1
         start[crossed] = above = bottom
     return out
 
 
-def _faint_lines(gray, background: int, *, margin: bool):
+def _faint_lines(gray, background: int):
     """두 가로 괘선 사이의 렌더 `gray`에서 위부터 아래까지 끊기지 않는 흐린 세로선이 지나는 열.
 
     기준은 `_follow_rules`와 같다. 세 행씩 모아 잡음을 누르되, 촘촘한 행의 글자와 괘선 사이는 1px뿐이기도
-    하므로 위아래 끝은 한 행씩 본다. `margin`이면 선의 양옆 1px도 든다.
+    하므로 위아래 끝은 한 행씩 본다.
     """
     import numpy as np
 
@@ -909,11 +908,11 @@ def _faint_lines(gray, background: int, *, margin: bool):
     line = near[0] + near[1] + near[2] - 3 * np.minimum(left, right)
     level = line.mean(axis=0)
     core = np.max([part.mean(axis=0) for part in near], axis=0)
-    found = (
+    return (
         (level >= _FAINT_RULE_LEVEL) & (line.min(axis=0) >= _RULE_SOLID * level)
         & (core >= np.maximum(left.mean(axis=0), right.mean(axis=0)) + _FAINT_RULE_PEAK)
+        & (near[1].mean(axis=0) >= _RULE_CORE * core)
     )
-    return found if margin else found & (near[1].mean(axis=0) >= _RULE_CORE * core)
 
 
 def _rule_boxes(mask, horizontal: bool) -> list[tuple[int, int, int, int]]:

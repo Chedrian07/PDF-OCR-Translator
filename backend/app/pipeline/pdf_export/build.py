@@ -2004,6 +2004,7 @@ def _plan_table_cells(
             align=cell_align,
             bold=cell_bold,
             avoid_rects=table_avoid,
+            in_cell=raster_grid is not None,
         )
         if plan is None and not (tilted and cell_rect.is_empty):
             plan = _plan_shrink_to_fit(

@@ -895,17 +895,32 @@ def _visible_fill_runs(page, drawings: list) -> list:
     클립으로 잘라 낸 띠는 좌표만 카드 밖까지 이어질 뿐 종이에는 없다 — 바탕도 장애물도 아니다. 클립을
     읽지 못하면 어디까지 보이는지 모르므로 묶지 않는다 — 띠는 예전처럼 장애물이다.
     """
-    runs = fill_runs(drawings)
-    if not runs:
+    if not fill_runs(drawings):
         return []
     try:
-        clips = _clips_in_force(page, {
-            piece.seqno: run.rect for run in runs for piece in run.pieces
-        })
+        clips, doubtful = _clips_in_force(page)
     except Exception:  # noqa: BLE001
         logger.warning("PDF 내보내기: 도형의 클립을 읽지 못해 띠로 칠한 바탕을 가리지 않음")
         return []
-    return fill_runs(drawings, clips)
+    bounds = _page_bounds(page)
+
+    def may_be_cut(run, piece) -> bool:
+        # 바탕이 통째로 놓친 클립 밖이면 그 클립은 끝난 것이다. 띠 하나로는 알 수 없다 — 카드보다 긴
+        # 그러데이션을 띠마다 따로 자르면 카드 밖의 띠도 카드의 클립에 가려져 있다.
+        seen = piece.rect & bounds
+        return not seen.is_empty and any(
+            outer is None or _rect_overlap_area(run.rect, outer) > 0
+            and not (outer + (-1, -1, 1, 1)).contains(seen)
+            for outer in doubtful.get(piece.seqno, ())
+        )
+
+    while True:
+        runs = fill_runs(drawings, clips)
+        unknown = {piece.seqno for run in runs for piece in run.pieces if may_be_cut(run, piece)}
+        if not unknown:
+            return runs
+        # 뺀 조각의 앞뒤가 새로 이어질 수 있어 다시 묶는다.
+        clips.update(dict.fromkeys(unknown))
 
 
 # 놓쳤을 수 있는 클립이 이보다 많으면 하나하나 견주지 않고 모른다고 한다 — 아이콘마다 클립과 그룹을 쓰는
@@ -913,17 +928,18 @@ def _visible_fill_runs(page, drawings: list) -> list:
 _MAX_LOST_CLIPS = 50
 
 
-def _clips_in_force(page, reach: dict) -> dict:
-    """{도형의 순번: 그릴 때 걸린 클립 사각형}. 어디까지 보이는지 모르면 None, 클립이 없으면 없다.
+def _clips_in_force(page) -> tuple[dict, dict]:
+    """({도형의 순번: 걸린 클립 사각형}, {순번: 더 걸려 있을 수 있는 클립들}).
+
+    클립의 모양을 모르면 None이고, 클립이 없는 도형은 앞의 것에 없다.
 
     소프트 마스크는 목록에 없고, 걷힐 때 깊이(level)만 하나 더 낮춘다 — 그 뒤로는 아직 걸린 바깥
     클립이 끝난 것처럼 보인다. 마스크의 내용은 독립(isolated) 그룹으로 나오므로 그 그룹을 지나 깊이가
-    낮아지면 클립 하나를 놓쳤을 수 있다고 보고, 놓친 클립에 잘릴 수 있는 도형은 모른다고 한다.
-    `reach`는 `{띠의 순번: 그 띠가 속한 바탕의 상자}` — 바탕이 통째로 그 밖이면 그 클립은 끝난 것이다.
+    낮아지면 클립 하나를 놓쳤을 수 있다고 본다.
     """
     fitz = quiet_fitz()
-    unclipped, bounds = fitz.INFINITE_RECT(), _page_bounds(page)
-    out = {}
+    unclipped = fitz.INFINITE_RECT()
+    out, doubtful = {}, {}
     # 깊이마다 거기까지 걸린 클립. 글자·이미지로 자른 클립은 목록에 없이 깊이만 늘린다(None).
     stack: list = []
     # 놓친 것까지 아직 걸려 있을 수 있는 클립들 — `stack`보다 `lost`만큼 깊다.
@@ -949,18 +965,11 @@ def _clips_in_force(page, reach: dict) -> dict:
             stack.append(clip)
             held.append(clip)
             continue
-        if lost and clip is not None:
-            seen = fitz.Rect(entry["rect"]) & clip & bounds
-            around = reach.get(entry["seqno"], seen) & clip
-            if not seen.is_empty and (lost > _MAX_LOST_CLIPS or any(
-                outer is None or _rect_overlap_area(around, outer) > 0
-                and not (outer + (-1, -1, 1, 1)).contains(seen)
-                for outer in held
-            )):
-                clip = None
+        if lost:
+            doubtful[entry["seqno"]] = (None,) if lost > _MAX_LOST_CLIPS else tuple(held)
         if clip is not unclipped:
             out[entry["seqno"]] = clip
-    return out
+    return out, doubtful
 
 
 def _is_box_clip(fitz, items) -> bool:

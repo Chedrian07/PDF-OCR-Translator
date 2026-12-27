@@ -12,6 +12,8 @@ import pymupdf as fitz
 import pytest
 from PIL import Image
 
+from app.pipeline.pdf_export.build import _resolve_export_fonts
+from app.pipeline.pdf_export.constants import _SINGLE_LINE_SCALES
 from app.pipeline.pdf_export.fonts import _resolve_font
 from app.pipeline.pdf_export.spans import _page_fields, _source_span_records
 from test_pdf_export_backgrounds import EN, KO, _build, _ink, _korean_spans
@@ -224,11 +226,22 @@ def test_labels_of_several_check_boxes_stay_at_their_boxes(
 
 def test_label_too_long_for_the_space_before_its_box_is_not_printed_over_the_box(tmp_path):
     """라벨은 상자 앞(60pt)에 들어가야 한다 — 다음 라벨 앞(75pt)까지가 아니다."""
+    # 가장 작게 줄여도 60pt를 넘지만 75pt에는 드는 라벨 — 글자 폭은 폰트마다 다르다.
+    resolved = _resolve_export_fonts("")
+    fonts = [fitz.Font(fontfile=path) for path in (resolved.serif_ff, resolved.sans_ff)]
+
+    def widths(label):
+        return [font.text_length(label, 11 * min(_SINGLE_LINE_SCALES)) for font in fonts]
+
+    label = next(
+        text for ones in range(12)
+        if min(widths(text := f"{'1' * ones}현재 혼인 여부는:")) > 61
+    )
+    assert max(widths(label)) < 73, (label, widths(label))
     doc = _options([MARRIED], border_width=0)
     before = _pixels(doc[0], None)
     result, exported = _build(tmp_path, doc, [(
-        "text", (59, 139, 212, 153), "Married: ☐ Yes ☐ No",
-        "현재 혼인 여부는: ☐ 예 ☐ 아니오",
+        "text", (59, 139, 212, 153), "Married: ☐ Yes ☐ No", f"{label} ☐ 예 ☐ 아니오",
     )])
 
     assert (result.replaced, result.kept_reasons) == (0, {"form_field": 1}), result.report()
@@ -683,11 +696,28 @@ def test_scanned_table_cell_with_several_check_boxes_keeps_only_that_cell(tmp_pa
     assert _pixels(exported[0], (62, 102, 160, 122)) == before
 
 
-def _scanned_form_table(label, field, *, frame=None, degrees=0.0, kind=fitz.PDF_WIDGET_TYPE_TEXT):
-    """첫 칸의 `label` 근처에 필드를 얹은, 텍스트 레이어 없는 표 스캔. `frame`은 인쇄된 테두리다."""
-    drawn, page = _form_table([(66, label)])
+def _scanned_form_table(
+    label, field, *, frame=None, degrees=0.0, kind=fitz.PDF_WIDGET_TYPE_TEXT, line=0.7, radius=None,
+    x=66, boxes=1, divider=None, side=None,
+):
+    """첫 칸의 `label` 근처에 필드를 얹은, 텍스트 레이어 없는 표 스캔. `frame`은 인쇄된 테두리이고
+    글자 하나씩 적는 `boxes`칸으로 나뉘어 있다.
+
+    `divider`는 밑변에 선 칸막이의 높이(없으면 테두리의 높이)다. `side`가 있으면 윗변이 없고 옆변이 그
+    높이다(0이면 밑줄뿐이다).
+    """
+    drawn, page = _form_table([(x, label)])
     if frame is not None:
-        page.draw_rect(frame, width=0.7)
+        x0, y0, x1, y1 = frame
+        if side is None:
+            page.draw_rect(frame, width=line, radius=radius)
+        else:
+            page.draw_line((x0, y1), (x1, y1), width=line)
+            for edge in (x0, x1) if side else ():
+                page.draw_line((edge, y1 - side), (edge, y1), width=line)
+        for index in range(1, boxes):
+            between = x0 + (x1 - x0) * index / boxes
+            page.draw_line((between, y1 - divider if divider else y0), (between, y1), width=line)
     pixmap = page.get_pixmap(dpi=200, colorspace=fitz.csGRAY)
     image = Image.frombytes("L", (pixmap.width, pixmap.height), pixmap.samples)
     # 첫 칸을 축으로 돌려 필드 자리는 그대로 둔다.
@@ -753,6 +783,162 @@ def test_scanned_label_beside_a_field_is_translated(tmp_path, field, framed, kin
 
     assert (result.table_cells_replaced, result.kept) == (4, 0), result.report()
     assert all(not _ink(span).intersects(field) for span in _korean_spans(exported[0]))
+
+
+@pytest.mark.parametrize("degrees", [0.0, 2.0])
+@pytest.mark.parametrize(
+    "grow, shift, line, radius",
+    [
+        (2.5, (0, 0), 0.7, None),
+        (4, (0, 0), 0.7, None),
+        (-3, (0, 0), 0.7, None),
+        (0, (2, 2), 0.7, None),
+        (0, (-3, 0), 0.7, None),
+        (0, (0, 0), 2.6, None),
+        (2.5, (0, 0), 0.4, None),
+        (1.5, (0, 0), 0.7, 0.2),
+    ],
+    ids=["larger", "much-larger", "smaller", "right-down", "left", "thick", "hairline", "rounded"],
+)
+def test_box_printed_beside_a_scanned_label_need_not_match_its_field(
+    tmp_path, grow, shift, line, radius, degrees,
+):
+    """필드와 어긋난 입력란의 변을 글자로 읽어 라벨과 옆 칸을 남기거나, 라벨의 덮개로 지웠다."""
+    frame = fitz.Rect(140, 104, 224, 120)
+    field = frame + (-grow, -grow, grow, grow) + (*shift, *shift)
+    doc = _scanned_form_table(
+        "Full name", field, frame=frame, degrees=degrees, line=line, radius=radius,
+    )
+    around = frame + (-3, -5, 3, 5) if degrees else frame + (-2, -2, 2, 2)
+    before = _pixels(doc[0], around)
+    result, exported = _build(tmp_path, doc, [(
+        "table", (58, 94, 422, 154) if degrees else (60, 100, 420, 148),
+        TABLE_HTML.format("Full name", "Occupation", "Signature", "Comment"),
+        TABLE_HTML.format("성명", "직업", "서명", "의견"),
+    )])
+
+    assert (result.table_cells_replaced, result.kept) == (4, 0), result.report()
+    assert _pixels(exported[0], around) == before
+    starts = {span["text"].strip(): span["bbox"][0] for span in _korean_spans(exported[0])}
+    assert starts["직업"] == pytest.approx(246, abs=3)
+
+
+@pytest.mark.parametrize("degrees", [0.0, 2.0])
+@pytest.mark.parametrize("boxes", [2, 5, 8])
+@pytest.mark.parametrize(
+    "divider, side", [(None, None), (4, None), (11, None), (6, 7), (2, 0)],
+    ids=["boxes", "ticks", "tall-ticks", "no-top-line", "base-line-only"],
+)
+def test_scanned_label_beside_a_row_of_character_boxes_is_translated(
+    tmp_path, divider, side, boxes, degrees,
+):
+    """필드 한가운데의 칸막이(칸이 짝수 개)나, 칸의 높이를 다 지나지 않는 칸막이를 필드에 가린 글자로
+    읽어 라벨을 원문으로 남겼다."""
+    frame = fitz.Rect(130, 105, 130 + 12 * boxes, 119)
+    doc = _scanned_form_table(
+        "Birth date", frame, frame=frame, degrees=degrees, boxes=boxes, divider=divider, side=side,
+    )
+    around = frame + (-3, -4, 3, 4) if degrees else frame + (-2, -2, 2, 2)
+    before = _pixels(doc[0], around)
+    result, exported = _build(tmp_path, doc, [(
+        "table", (58, 94, 422, 154) if degrees else (60, 100, 420, 148),
+        TABLE_HTML.format("Birth date", "Occupation", "Signature", "Comment"),
+        TABLE_HTML.format("생일", "직업", "서명", "의견"),
+    )])
+
+    assert (result.table_cells_replaced, result.kept) == (4, 0), result.report()
+    assert _pixels(exported[0], around) == before
+
+
+@pytest.mark.parametrize("degrees", [0.0, 2.0])
+@pytest.mark.parametrize("label, divider", [("Hill 1", None), ("Hill 1", 4), ("Illinois", None)])
+def test_letters_that_stand_on_the_line_of_their_field_keep_the_cell(tmp_path, label, divider, degrees):
+    """밑줄에 닿은 'l'·'1'은 칸막이처럼 보이지만, 함께 가려진 다른 글자가 있다."""
+    field = (64, 104, 124, 117)
+    doc = _scanned_form_table(
+        label, field, frame=(64, 104, 124, 116.6), degrees=degrees, boxes=5 if divider else 1,
+        divider=divider, side=0,
+    )
+    before = _pixels(doc[0], field)
+    result, exported = _build(tmp_path, doc, [(
+        "table", (58, 94, 422, 154) if degrees else (60, 100, 420, 148),
+        TABLE_HTML.format(label, "Occupation", "Signature", "Comment"),
+        TABLE_HTML.format("언덕", "직업", "서명", "의견"),
+    )])
+
+    assert (result.table_cells_replaced, result.kept_reasons) == (3, {"form_field": 1})
+    assert _pixels(exported[0], field) == before
+
+
+@pytest.mark.parametrize("degrees", [0.0, 0.7])
+@pytest.mark.parametrize("reach, kept", [(-1.0, 0), (0.1, 1)])
+def test_field_that_reaches_the_first_letter_of_a_scanned_label(tmp_path, reach, kept, degrees):
+    """필드 둘레까지 비우는 덮개가 첫 글자의 가장자리를 남겨, 번역 앞에 'H'의 왼쪽 끝이 비쳤다."""
+    label = "Home"
+    stem = 86 + 11 * fitz.Font("helv").glyph_bbox(ord("H")).x0
+    # 라벨의 덮개는 필드에서 1.5pt 떨어진다 — 그 자리가 글자에 `reach`만큼 걸친다.
+    field = fitz.Rect(62, 102, stem - 1.5 + reach, 122)
+    doc = _scanned_form_table(
+        label, field, frame=(66, 106, 78, 118), degrees=degrees, kind=fitz.PDF_WIDGET_TYPE_CHECKBOX, x=86,
+    )
+    cell = (81, 105, 130, 121)
+    before = _pixels(doc[0], cell)
+    result, exported = _build(tmp_path, doc, [(
+        "table", (58, 94, 422, 154) if degrees else (60, 100, 420, 148),
+        TABLE_HTML.format(label, "Occupation", "Signature", "Comment"),
+        TABLE_HTML.format("주소", "직업", "서명", "의견"),
+    )])
+
+    assert result.table_cells_replaced == 4 - kept, result.report()
+    assert result.kept_reasons == ({"form_field": 1} if kept else {}), result.report()
+    assert (_pixels(exported[0], cell) == before) == bool(kept)
+
+
+@pytest.mark.parametrize("degrees", [0.0, 2.0, -1.3])
+@pytest.mark.parametrize(
+    "box", [(66, 106, 78, 118), (69, 109, 75, 115), (65, 105, 79, 119)],
+    ids=["same", "smaller", "larger"],
+)
+def test_printed_check_box_beside_a_scanned_label_stays_whole(tmp_path, box, degrees):
+    """기운 표는 번역을 상자의 왼쪽 끝부터 앉히려다 자리가 없어 표 전체를 원문으로 남겼고, 바른 표는
+    필드 옆에 앉혀 필드보다 큰 상자에 닿았다."""
+    printed = fitz.Rect(66, 106, 78, 118)
+    doc = _scanned_form_table(
+        "Yes", box, frame=printed, degrees=degrees, kind=fitz.PDF_WIDGET_TYPE_CHECKBOX, x=86,
+    )
+    around = printed + (-1.5, -1.5, 1.5, 1.5)
+    before = _pixels(doc[0], around)
+    result, exported = _build(tmp_path, doc, [(
+        "table", (58, 94, 422, 154) if degrees else (60, 100, 420, 148),
+        TABLE_HTML.format("☐ Yes", "Occupation", "Signature", "Comment"),
+        TABLE_HTML.format("☐ 예", "직업", "서명", "의견"),
+    )])
+
+    assert (result.table_cells_replaced, result.kept, result.warnings) == (4, 0, [])
+    assert _pixels(exported[0], around) == before
+    [label] = [span for span in _korean_spans(exported[0]) if "예" in span["text"]]
+    assert label["bbox"][0] == pytest.approx(86, abs=2)            # 원문 라벨이 시작하던 자리
+    assert abs((label["bbox"][1] + label["bbox"][3]) / 2 - 112) < 4        # 상자의 위나 아래가 아니다
+
+
+@pytest.mark.parametrize("degrees", [0.0, 2.0])
+@pytest.mark.parametrize(
+    "field, framed", [((64, 104, 160, 120), True), ((76, 107, 84, 116), False)], ids=["boxed", "stems"],
+)
+def test_label_strokes_under_a_field_are_not_the_sides_of_a_box(tmp_path, field, framed, degrees):
+    """입력란 안에 인쇄된 라벨이나, 필드만큼 높은 세로획('ll')을 입력란의 변으로 읽지 않는다."""
+    doc = _scanned_form_table(
+        "Full name", field, frame=field if framed else None, degrees=degrees,
+    )
+    before = _pixels(doc[0], field)
+    result, exported = _build(tmp_path, doc, [(
+        "table", (58, 94, 422, 154) if degrees else (60, 100, 420, 148),
+        TABLE_HTML.format("Full name", "Occupation", "Signature", "Comment"),
+        TABLE_HTML.format("성명", "직업", "서명", "의견"),
+    )])
+
+    assert (result.table_cells_replaced, result.kept_reasons) == (3, {"form_field": 1})
+    assert _pixels(exported[0], field) == before
 
 
 @pytest.mark.parametrize("line_font", ["helv", "cour"])

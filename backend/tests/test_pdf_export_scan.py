@@ -187,6 +187,16 @@ def test_small_image_inside_a_scanned_paragraph_does_not_remove_the_scan(tmp_pat
     assert red == 0                                   # 원문 자리라 덮개 아래에 있다
 
 
+def _embedded_font_bytes(doc) -> int:
+    """문서에 박힌 글꼴 파일의 크기 — 번역에 쓴 글꼴에 따라 몇 배씩 다르다."""
+    return sum(
+        len(doc.xref_stream_raw(int(value.split()[0])))
+        for xref in range(1, doc.xref_length())
+        for kind, value in (doc.xref_get_key(xref, f"FontFile{suffix}") for suffix in ("", 2, 3))
+        if kind == "xref"
+    )
+
+
 def test_scan_cover_uses_the_paper_colour_and_keeps_the_scan_image_untouched(tmp_path):
     """흰 사각형이 도드라지지 않게 바탕색으로 덮고, 스캔 이미지를 다시 인코딩하지 않는다.
 
@@ -209,14 +219,71 @@ def test_scan_cover_uses_the_paper_colour_and_keeps_the_scan_image_untouched(tmp
         source_stream = source.xref_stream_raw(source_xref)
         export_filter = exported.xref_get_key(export_xref, "Filter")
         export_stream = exported.xref_stream_raw(export_xref)
+        font_bytes = _embedded_font_bytes(exported)
     assert covers, "블록 영역을 덮는 채움 사각형이 없다"
     fill = covers[0]["fill"]
     assert all(abs(a - b) <= 6 / 255 for a, b in zip(fill, paper)), fill
     # 스캔 이미지는 원래 JPEG 스트림 그대로다(디코드·재인코딩 없음).
     assert export_filter == ("name", "/DCTDecode"), export_filter
     assert export_stream == source_stream
-    # 원본이 압축된 JPEG라 크기 비교도 의미가 있다 — 번역·폰트 서브셋만큼만 는다.
-    assert result.path.stat().st_size < (job_dir / "source.pdf").stat().st_size + 200_000
+    # 원본이 압축된 JPEG라 크기 비교도 의미가 있다 — 글꼴과 그 글리프 표(글꼴 전체를 실어도 그 0.5%)를
+    # 빼면 덮개와 번역문만큼만 는다.
+    grown = result.path.stat().st_size - (job_dir / "source.pdf").stat().st_size
+    assert font_bytes > 20_000 and grown - font_bytes * 1.005 < 20_000, (grown, font_bytes)
+
+
+def _band_job(tmp_path: Path, band, text: str, *, fill, ink, font: str, degrees: float, dpi: int):
+    """칠한 띠 `band` 위에 `text` 한 줄이 있는 쪽을 돌려 찍은 스캔. `(작업 폴더, 글의 기운 상자)`."""
+    drawn = fitz.open()
+    page = drawn.new_page(width=PAGE_W, height=PAGE_H)
+    page.draw_rect(fitz.Rect(band), color=None, fill=fill)
+    line = fitz.Rect(80, band[1] + 2, 80 + fitz.get_text_length(text, font, 10), band[3] - 2)
+    page.insert_text((80, line.y0 + 8), text, fontname=font, fontsize=10, color=ink)
+    pixmap = page.get_pixmap(dpi=dpi)
+    image = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
+    pivot = (line.x0 * dpi / 72, line.y0 * dpi / 72)
+    image = image.rotate(degrees, Image.BICUBIC, center=pivot, fillcolor=(255, 255, 255))
+    buffer = io.BytesIO()
+    image.save(buffer, "PNG")
+    turn = fitz.Matrix(1, 0, 0, 1, -line.x0, -line.y0) * fitz.Matrix(-degrees)
+    line = line * turn * fitz.Matrix(1, 0, 0, 1, line.x0, line.y0)
+    job_dir = tmp_path / "band"
+    job_dir.mkdir()
+    doc = fitz.open()
+    page = doc.new_page(width=PAGE_W, height=PAGE_H)
+    page.insert_image(page.rect, stream=buffer.getvalue())
+    doc.save(job_dir / "source.pdf")
+    _write_layout(
+        job_dir, [{"type": "text", "bbox": _bbox(line), "content": text}], {0: "결과와 논의"},
+    )
+    return job_dir, line
+
+
+@pytest.mark.parametrize(("text", "ink", "font", "fill", "degrees", "dpi"), [
+    # 기운 띠를 감싼 똑바른 상자의 귀퉁이에는 흰 종이가 들어온다.
+    ("Values are averaged over five runs with different seeds and", (0, 0, 0), "tiro",
+     (0.95, 0.75, 0.75), 1.2, 200),
+    ("Values are averaged over five runs with different seeds and", (0, 0, 0), "tiro",
+     (0.8, 0.8, 0.8), -1.2, 150),
+    # 흰 글자의 획은 종이가 아니다.
+    ("Results and discussion", (1, 1, 1), "hebo", (0.9, 0.5, 0.2), 0, 150),
+    ("Typical group results (jpqy)", (1, 1, 1), "tibo", (0.6, 0.6, 0.8), 0, 150),
+], ids=["callout", "grey-callout", "white-heading", "white-serif-heading"])
+def test_cover_of_text_on_a_coloured_band_has_the_colour_of_the_band(
+    tmp_path, text, ink, font, fill, degrees, dpi,
+):
+    """상자 안에서 가장 흔한 색보다 밝은 쪽을 종이로 보면, 띠 위의 번역 뒤에 흰 상자가 남는다."""
+    job_dir, line = _band_job(
+        tmp_path, (74, 200.3, 520, 214.8), text, fill=fill, ink=ink, font=font, degrees=degrees, dpi=dpi,
+    )
+    result = build_translated_pdf(job_dir, "ko")
+
+    assert result.raster_blocks_erased == 1, result.report()
+    with fitz.open(result.path) as exported:
+        covers = [item for item in exported[0].get_drawings() if item["fill"]]
+    assert covers and all(item["rect"].intersects(line) for item in covers)
+    for cover in covers:
+        assert cover["fill"] == pytest.approx(fill, abs=4 / 255)
 
 
 def test_kept_scan_block_is_an_obstacle_for_growing_translations(tmp_path):

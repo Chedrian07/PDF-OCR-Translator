@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import functools
+import io
 import logging
 import shutil
 import subprocess
@@ -154,6 +155,48 @@ def _metrics_font(fontfile: str | None, fontname: str):
 # 테스트·운영에서 캐시를 다루는 인터페이스는 lru_cache와 동일하게 유지한다.
 _metrics_font.cache_clear = _metrics_font_cached.cache_clear
 _metrics_font.cache_info = _metrics_font_cached.cache_info
+
+
+@functools.lru_cache(maxsize=1)
+def _outline_font(fontfile: str, _mtime_ns: int, _size: int):
+    """글리프 윤곽을 읽을 `(글리프 집합, 문자→글리프 표, em 단위)`. PyMuPDF와 같은 face 0이다."""
+    from fontTools.ttLib import TTFont
+
+    # 서브셋 파일은 빌드가 끝나면 지워진다 — 파일을 열어 둔 채 캐시하지 않는다.
+    font = TTFont(io.BytesIO(Path(fontfile).read_bytes()), fontNumber=0, lazy=True)
+    return font.getGlyphSet(), font.getBestCmap(), font["head"].unitsPerEm
+
+
+@functools.lru_cache(maxsize=4096)
+def _char_ink_bounds(char: str, *font: object) -> tuple[float, float]:
+    """`_outline_font(*font)`에서 글자 하나의 (위, 아래) 높이(em). 폰트에 없으면 KeyError다."""
+    from fontTools.pens.boundsPen import BoundsPen
+
+    glyphs, cmap, em = _outline_font(*font)
+    pen = BoundsPen(glyphs)
+    glyphs[cmap[ord(char)]].draw(pen)
+    _x0, low, _x1, high = pen.bounds or (0, 0, 0, 0)
+    return high / em, low / em
+
+
+def _text_ink_bounds(fontfile: str | None, text: str) -> tuple[float, float] | None:
+    """`text`가 baseline 위아래로 실제로 칠해지는 (위, 아래) 높이(em). 잴 수 없으면 None.
+
+    글리프가 많은 CJK 폰트에서 `Font.glyph_bbox`는 어느 글자에나 폰트 전체의 bbox를 돌려주므로
+    (Noto는 문서에 '—'만 있어도 1.81/-1.05em) 윤곽을 직접 잰다. 어느 글이든 한글 한 줄
+    (0.86/-0.12em)보다 낮게 보지 않아, 낮은 글자만 있는 줄이 옆 줄보다 떠오르지 않는다.
+    """
+    if not fontfile:
+        return None
+    try:
+        stat = Path(fontfile).stat()
+        highs, lows = zip((0.86, -0.12), *(
+            _char_ink_bounds(char, fontfile, stat.st_mtime_ns, stat.st_size)
+            for char in set(text) if not char.isspace()
+        ))
+        return max(highs), min(lows)
+    except Exception:  # noqa: BLE001 — 윤곽을 못 읽으면 호출부가 폰트 메트릭을 쓴다
+        return None
 
 
 def _document_font_resource_names(doc) -> set[str]:

@@ -15,6 +15,7 @@ import uuid
 from bisect import bisect_left, bisect_right
 from collections import Counter
 from dataclasses import dataclass, field, replace
+from itertools import accumulate
 from pathlib import Path
 from statistics import median
 from urllib.parse import quote
@@ -77,7 +78,7 @@ from .models import (
     _TextFitPlan,
     _TextPaint,
 )
-from .raster_tables import plan_tilted_cell, raster_table_grid
+from .raster_tables import plan_tilted_cell, raster_table_grid, raster_table_rules
 from .report import PdfExportError, PdfExportResult
 from .spans import (
     _assign_source_spans,
@@ -305,6 +306,10 @@ class _PageContext:
     fields_over: dict = field(default_factory=dict)
     # 필드 중 체크 상자·라디오 단추의 사각형.
     check_boxes: list = field(default_factory=list)
+    # 텍스트 블록 곁의 스캔 표에서 찾은 괘선 — {표의 블록 인덱스: RasterRules | None}(_table_rules_near).
+    table_rules: dict = field(default_factory=dict)
+    # 텍스트 블록과 그 곁의 기운 표 사이의 경계 — {블록 인덱스: {표의 블록 인덱스: TiltedEdge}}.
+    table_edges: dict = field(default_factory=dict)
 
     def field_obstacles(self, block: int) -> list:
         """이 블록이 비켜 갈 양식 필드 — 그 글자를 처음부터 덮고 있던 필드(투명한 버튼)는 뺀다."""
@@ -1670,6 +1675,7 @@ def _plan_table_block(
         raster_grid = raster_table_grid(
             ctx.page, table_rect, old_cells, row_count, col_count,
             cache=ctx.analysis, key=block_index,
+            fields=[(rect, rect in ctx.check_boxes) for rect in ctx.fields],
         )
         if raster_grid is None:
             result.keep("table_grid_untrusted")
@@ -1750,6 +1756,14 @@ def _plan_table_block(
     return targets
 
 
+def _on_one_sheet(ctx: _PageContext, *areas) -> bool:
+    """이 영역들이 같은 스캔 이미지에 있는가 — 그러면 같은 만큼 기울었다."""
+    return any(
+        all(_rect_overlap_area(sheet, area) >= 0.9 * area.width * area.height for area in areas)
+        for sheet in ctx.analysis["sheets"]
+    )
+
+
 def _erasable_targets(
     ctx: _PageContext, block_index: int, grid, cells: list[int], targets: list[_Replacement],
 ) -> list[_Replacement] | None:
@@ -1763,18 +1777,8 @@ def _erasable_targets(
     if not grid.cut_cells.isdisjoint(cells):
         return None
 
-    def shares_sheet(rect) -> bool:
-        """이 블록과 표가 같은 스캔 이미지에 있는가 — 그러면 같은 만큼 기울었다."""
-        return any(
-            all(
-                _rect_overlap_area(sheet, area) >= 0.9 * area.width * area.height
-                for area in (rect, ctx.block_rects[block_index])
-            )
-            for sheet in ctx.analysis["sheets"]
-        )
-
     neighbours = [
-        (rect, shares_sheet(rect))
+        (rect, _on_one_sheet(ctx, rect, ctx.block_rects[block_index]))
         for index, rect in _kept_areas(ctx, ctx.cleared_indices) if index != block_index
     ]
     out = []
@@ -1974,6 +1978,8 @@ def _plan_table_cells(
             cell_align = raster_grid.aligns[cell_index]
             if raster_grid.font_pt:
                 base_pt = min(12.0, max(_MIN_FONT_PT, raster_grid.font_pt * 1.03))
+            if cell_index in raster_grid.beside_marks:
+                new_text = _without_box_marks(new_text)
         tilted_plan = None
         if tilted:
             cell_rect, tilted_plan = plan_tilted_cell(
@@ -2002,6 +2008,7 @@ def _plan_table_cells(
             align=cell_align,
             bold=cell_bold,
             avoid_rects=table_avoid,
+            in_cell=raster_grid is not None,
         )
         if plan is None and not (tilted and cell_rect.is_empty):
             plan = _plan_shrink_to_fit(
@@ -2041,7 +2048,7 @@ def _plan_table_cells(
             cover,
             block_index,
             paint=ctx.paint_of(block_index, _spans_in(cell_rect, ctx.source_records)),
-            redact_rects=raster_grid.cover_rects[cell_index] if tilted else (),
+            redact_rects=raster_grid.cover_rects[cell_index] if raster_grid is not None else (),
         ))
     return _TablePlan(table_targets, frozenset(in_field))
 
@@ -2147,6 +2154,15 @@ def _plan_text_block(
     if block_index in ctx.unerasable:
         result.keep(ctx.unerasable[block_index])
         return None
+    if block_index in ctx.raster_blocks:
+        ctx.table_edges[block_index] = edges = _tilted_table_edges(ctx, block_index)
+        if edges is None:
+            result.keep("ambiguous_source")
+            result.warnings.append(
+                f"p{ctx.pno}: 블록 {block_index + 1} 교체 생략"
+                "(기운 표와 겹쳐 원문만 지울 수 없음) — 원문 보존"
+            )
+            return None
     fs_cqw = ob.get("fs") or tb.get("fs") or _estimated_fs_cqw(ctx, block_type, ob) or 1.8
     base_pt = min(_MAX_FONT_PT, max(
         _MIN_FONT_PT, fs_cqw / 100 * ctx.page.rect.width))
@@ -3424,10 +3440,14 @@ def _apply_page_redactions(
 # 덮을 영역의 바탕색을 고를 때 쓰는 렌더 해상도. 50dpi면 A4가 413x585px라 페이지당
 # 한 번 렌더하는 비용이 작고, 글자 획은 흐려져도 가장 흔한 색은 종이색이다.
 _RASTER_SAMPLE_DPI = 50
-# 표 셀은 글자 양옆으로 이만큼 더 본다.
-_SAMPLE_REACH_PT = 4.0
+# 표 셀은 글자에 바짝 붙은 제 덮개 안에서만 고른다 — 괘선은 가늘어 고른 회색이고 옆 칸은 색이 다를 수
+# 있다. 획 사이의 종이가 흐려지지 않아야 하므로 이 해상도로 렌더한다.
+_CELL_SAMPLE_DPI = 144
 # OCR bbox는 0–999 정수 좌표라 글리프 가장자리를 1pt 안쪽에서 자르기도 한다.
 _RASTER_ERASE_PAD_PT = 0.8
+# 잡음 낀 종이는 이만큼의 밝기 단계(0–255)에 흩어진다. 한 색만 세면 한 줄이 고른 회색인 괘선이
+# 종이의 어느 색보다 흔할 수 있다.
+_PAPER_NOISE = 7
 # 바탕색이 이보다 어두우면(어두운 띠 위 흰 글자 등) 검은 번역 글자가 보이지 않으므로
 # 흰색으로 덮는다.
 _RASTER_DARK_LUMA = 0.5
@@ -3439,6 +3459,10 @@ _RASTER_DARK_LUMA = 0.5
 _RASTER_ERASE_MIN_PIECE_PT = 2 * _RASTER_ERASE_PAD_PT + 0.01
 # apply_redactions는 채움과 같은 색의 1pt 테두리도 그어, 덮개가 사방으로 이만큼 번진다.
 _REDACT_FILL_SPREAD_PT = 0.5
+# 텍스트 덮개가 스캔 표의 괘선에서 떨어지는 거리 — 채움이 번지는 폭과 괘선의 옅은 가장자리.
+_TABLE_RULE_GAP_PT = _REDACT_FILL_SPREAD_PT + 0.5
+# 기운 표의 괘선이 OCR 상자 밖으로 나가는 높이(표 폭의 비율).
+_TABLE_LEAN = 0.03
 # 스캔에 인쇄된 상자의 테두리가 그 위의 양식 필드보다 바깥에 놓이는 거리.
 _FIELD_BORDER_PT = 1.5
 
@@ -3497,24 +3521,46 @@ def _kept_areas(ctx: _PageContext, replaced) -> list[tuple[int, object]]:
     return areas
 
 
-def _beside_glyphs(ctx: _PageContext, cover):
-    """셀 덮개의 바탕색을 고를 자리 — 화면에서 위아래 괘선을 피하고 글자 양옆의 바탕을 넣는다.
+def _table_rules_near(ctx: _PageContext, pieces: list) -> dict[int, object]:
+    """텍스트 블록의 덮개 `pieces`가 닿는 스캔 표마다 그 괘선 — {표의 블록 인덱스: RasterRules}."""
+    near = {}
+    for index, block in enumerate(ctx.oblocks):
+        rect = ctx.block_rects[index]
+        if index not in ctx.raster_blocks or rect is None or block.get("type") != "table":
+            continue
+        # OCR 상자는 기운 표의 괘선 끝을 자르기도 한다.
+        reach = max(rect.width, rect.height) * _TABLE_LEAN + _REDACT_FILL_SPREAD_PT
+        area = rect + (-reach, -reach, reach, reach)
+        if not any(piece.intersects(area) for piece in pieces):
+            continue
+        if index not in ctx.table_rules:
+            ctx.table_rules[index] = raster_table_rules(ctx.page, rect)
+        if ctx.table_rules[index] is not None:
+            near[index] = ctx.table_rules[index]
+    return near
 
-    낮은 해상도에서 가는 괘선은 한 줄이 같은 회색이라, 작은 덮개에서는 그 색이 가장 흔했다.
+
+def _tilted_table_edges(ctx: _PageContext, block_index: int) -> dict[int, object] | None:
+    """텍스트 블록과 그 곁의, 함께 기운 스캔 표 사이의 경계 — {표의 블록 인덱스: TiltedEdge}.
+
+    기운 표를 감싼 똑바른 상자는 옆 문단의 첫 줄이나 끝 줄까지 품는다. 상자째 비키면 문단의 원문이
+    번역 밑에 남는다. 표와 문단의 글자를 가릴 수 없으면 None이다.
     """
-    shown = cover * ctx.page.rotation_matrix
-    shown.normalize()
-    edge = min(72.0 / _RASTER_SAMPLE_DPI, shown.height / 4)
-    shown += (-_SAMPLE_REACH_PT, edge, _SAMPLE_REACH_PT, -edge)
-    shown *= ctx.page.derotation_matrix
-    shown.normalize()
-    return shown
+    rect = ctx.block_rects[block_index]
+    edges = {}
+    for index, rules in _table_rules_near(ctx, [rect]).items():
+        if rules.tilted and _on_one_sheet(ctx, rect, ctx.block_rects[index]):
+            edges[index] = rules.edge_beside(ctx.block_rects[index], rect)
+            if edges[index] is None:
+                return None
+    return edges
 
 
 def _raster_erase_regions(ctx: _PageContext, targets) -> tuple[list, list, set[int]]:
     """원문이 래스터인 교체 대상마다 덮을 원래 영역(번역이 옮겨 가도 원래 자리).
 
-    `(덮을 영역 목록, 영역마다 바탕색을 고를 자리, 덮을 곳이 남지 않은 블록 인덱스)`를 낸다.
+    `(덮을 영역 목록, 영역마다 바탕색을 고를 (해상도, 사각형들), 덮을 곳이 남지 않은 블록 인덱스)`를
+    낸다.
     바탕색은 덮을 영역에서 고르되, 기운 표의 셀은 잘게 나뉜 조각마다 글자색이 골라지거나
     조각끼리 색이 달라지지 않게 셀 전체에서 하나를 고른다. 표 셀의 `source_rect`는
     셀 사각형이 아니라 그 셀 글자 잉크의 상자다(raster_tables) — 괘선과 이웃 셀 글자를
@@ -3560,15 +3606,31 @@ def _raster_erase_regions(ctx: _PageContext, targets) -> tuple[list, list, set[i
         pieces = [piece for piece in pieces if not piece.is_empty]
         if not pieces:
             continue
+        cover, split = pieces[0], False
+        edges = {}
         if target.kind != "table":
-            for keep_out in _rules_past_fields(ctx, backdrop, pieces[0]):
+            for keep_out in _rules_past_fields(ctx, backdrop, cover):
                 pieces = [part for piece in pieces for part in _subtract_rect(piece, keep_out)]
+            edges = ctx.table_edges.get(target.block_index, {})
         for index, keep_out in protected:
             # 기운 표의 조각은 계획할 때 이웃 블록을 이미 비켰다(_erasable_targets).
-            if index != target.block_index and not (sliced and index >= 0):
+            if index != target.block_index and index not in edges and not (sliced and index >= 0):
                 pieces = [
                     part for piece in pieces for part in _subtract_rect(piece, keep_out)
                 ]
+        if target.kind != "table":
+            uncut = pieces
+            for index, edge in edges.items():
+                pieces = [
+                    part for piece in pieces for part in edge.clip(piece, ctx.block_rects[index])
+                ]
+            # 표 상자의 가장자리가 곧 바깥 괘선이라, 상자끼리 맞닿거나(여유만큼 들어간다) 표가
+            # 기울면(괘선 끝이 상자의 귀퉁이에 놓인다) 문단의 덮개가 괘선을 지운다.
+            for rules in _table_rules_near(ctx, pieces).values():
+                pieces = [
+                    part for piece in pieces for part in rules.clear_of(piece, _TABLE_RULE_GAP_PT)
+                ]
+            split = pieces != uncut
         pieces = [
             piece for piece in pieces
             if piece.width > _RASTER_ERASE_MIN_PIECE_PT
@@ -3577,6 +3639,11 @@ def _raster_erase_regions(ctx: _PageContext, targets) -> tuple[list, list, set[i
         if not pieces:
             uncovered.add(target.block_index)
             continue
+        whole = None                         # 조각들이 함께 쓸 색을 고를 자리
+        if target.kind == "table":
+            whole = _CELL_SAMPLE_DPI, target.redact_rects or (target.source_rect,)
+        elif split:
+            whole = _RASTER_SAMPLE_DPI, (cover,)
         for piece in pieces:
             key = tuple(round(value, 2) for value in piece)
             if key in seen:
@@ -3584,58 +3651,95 @@ def _raster_erase_regions(ctx: _PageContext, targets) -> tuple[list, list, set[i
             seen.add(key)
             spread = _REDACT_FILL_SPREAD_PT if target.kind == "table" else 0.0
             regions.append(piece + (spread, spread, -spread, -spread))
-            if sliced:
-                samples.append(target.source_rect)
-            else:
-                samples.append(_beside_glyphs(ctx, piece) if target.kind == "table" else piece)
+            samples.append(whole or (_RASTER_SAMPLE_DPI, (piece,)))
     return regions, samples, uncovered
 
 
-def _sample_clip(fitz, page, region, zoom: float):
-    """비회전 영역이 `zoom`배로 렌더한 화면에서 차지하는 픽셀 상자(가장자리 1px 포함)."""
+def _sample_clip(fitz, page, region, zoom: float, margin: int = 1):
+    """비회전 영역이 `zoom`배로 렌더한 화면에서 차지하는 픽셀 상자(가장자리 `margin`px 포함)."""
     shown = region * page.rotation_matrix
     shown.normalize()
     return fitz.IRect(
-        int(shown.x0 * zoom) - 1, int(shown.y0 * zoom) - 1,
-        int(shown.x1 * zoom) + 2, int(shown.y1 * zoom) + 2,
+        int(shown.x0 * zoom) - margin, int(shown.y0 * zoom) - margin,
+        int(shown.x1 * zoom) + 1 + margin, int(shown.y1 * zoom) + 1 + margin,
     )
 
 
-def _raster_background_fills(fitz, page, regions) -> list:
-    """덮을 영역마다 스캔 바탕색(그 영역에서 가장 흔한 색). 알 수 없으면 흰색.
+def _raster_background_fills(fitz, page, samples) -> list:
+    """덮을 영역마다 스캔 바탕색(가장 흔한 밝기대의 색). 알 수 없으면 흰색.
 
-    누렇게 바랜 스캔을 흰색으로 덮으면 블록마다 흰 사각형이 도드라진다. 페이지를
-    한 번만 낮은 해상도로 렌더하고(표시 공간), 영역별 최빈색을 고른다.
+    누렇게 바랜 스캔을 흰색으로 덮으면 블록마다 흰 사각형이 도드라진다. `samples`는
+    `_raster_erase_regions`가 낸 (해상도, 사각형들)이고, 페이지는 해상도마다 한 번만
+    렌더한다(표시 공간).
     """
     white = (1.0, 1.0, 1.0)
-    if not regions:
-        return []
-    zoom = _RASTER_SAMPLE_DPI / 72.0
-    try:
-        pixmap = page.get_pixmap(
-            matrix=fitz.Matrix(zoom, zoom), colorspace=fitz.csRGB, alpha=False,
-        )
-    except Exception:  # noqa: BLE001 — 렌더 실패는 흰색 덮기로 폴백
-        return [white] * len(regions)
-    bounds = fitz.IRect(0, 0, pixmap.width, pixmap.height)
-
-    def fill_of(region) -> tuple:
-        clip = _sample_clip(fitz, page, region, zoom) & bounds
-        if clip.is_empty:
-            return white
+    pixmaps: dict[int, tuple] = {}
+    for dpi in {dpi for dpi, _rects in samples} | {_RASTER_SAMPLE_DPI}:
+        zoom = dpi / 72.0
+        area = page.rect.width * page.rect.height
+        if dpi > _RASTER_SAMPLE_DPI and area > _SHAPE_MAX_AREA:
+            zoom *= math.sqrt(_SHAPE_MAX_AREA / area)       # 큰 쪽은 글자도 크다
         try:
-            _ratio, color = pixmap.color_topusage(clip=clip)
-        except Exception:  # noqa: BLE001
-            return white
-        red, green, blue = (component / 255.0 for component in color[:3])
-        luma = 0.299 * red + 0.587 * green + 0.114 * blue
-        return (red, green, blue) if luma >= _RASTER_DARK_LUMA else white
+            pixmaps[dpi] = zoom, page.get_pixmap(
+                matrix=fitz.Matrix(zoom, zoom), colorspace=fitz.csRGB, alpha=False,
+            )
+        except Exception:  # noqa: BLE001 — 렌더 실패는 흰색 덮기로 폴백
+            logger.warning("PDF 내보내기: 스캔 바탕색 렌더 실패 — 흰색으로 덮음")
 
-    fills: dict[tuple, tuple] = {}           # 기운 셀의 조각들은 같은 자리에서 색을 고른다
-    for region in regions:
-        if tuple(region) not in fills:
-            fills[tuple(region)] = fill_of(region)
-    return [fills[tuple(region)] for region in regions]
+    def fill_of(dpi: int, rects) -> tuple:
+        if dpi not in pixmaps:
+            return white
+        zoom, pixmap = pixmaps[dpi]
+        bounds = fitz.IRect(0, 0, pixmap.width, pixmap.height)
+        # 셀의 덮개는 괘선 바로 앞에서 멈추므로 가장자리에 걸친 픽셀을 뺀다.
+        margin = -1 if dpi == _CELL_SAMPLE_DPI else 1
+        counts: Counter = Counter()
+        for rect in rects:
+            clip = _sample_clip(fitz, page, rect, zoom, margin) & bounds
+            if clip.is_empty:
+                continue
+            try:
+                counts.update(pixmap.color_count(colors=True, clip=clip))
+            except Exception:  # noqa: BLE001
+                return white
+        if not counts:
+            return white
+        shades = [
+            (int(0.299 * red + 0.587 * green + 0.114 * blue), count, (red, green, blue))
+            for (red, green, blue), count in counts.items()
+        ]
+        histogram = [0] * 256
+        for luma, count, _color in shades:
+            histogram[luma] += count
+        low = max(range(256), key=lambda level: sum(histogram[level:level + _PAPER_NOISE]))
+        paper = [shade for shade in shades if low <= shade[0] < low + _PAPER_NOISE]
+        if low + _PAPER_NOISE / 2 < _RASTER_DARK_LUMA * 255:
+            if dpi == _CELL_SAMPLE_DPI:
+                # 굵은 글자의 고른 검정이, 잡음에 흩어진 종이의 어느 밝기대보다 흔할 수 있다 —
+                # 어두운 칸으로 여기기 전에 글자 둘레까지 넣어 다시 본다.
+                around = +fitz.Rect(rects[0])
+                for rect in rects:
+                    around |= rect
+                return fill_of(_RASTER_SAMPLE_DPI, (around + (-4, -1, 4, 1),))
+            return white
+        total = sum(count for _luma, count, _color in paper)
+        _luma, most, common = max(paper, key=lambda shade: shade[1])
+        if most * 4 >= total:                # 고른 종이는 그 색 그대로 덮는다
+            return tuple(part / 255.0 for part in common)
+
+        def middle(channel: int) -> int:
+            """`paper`의 한 색 성분의 중앙값 — 잡음 낀 종이에서 가장 흔한 색 하나는 우연히 정해진다."""
+            values = sorted((color[channel], count) for _luma, count, color in paper)
+            seen = accumulate(count for _value, count in values)
+            return next(value for (value, _count), part in zip(values, seen) if part * 2 >= total)
+
+        return tuple(middle(channel) / 255.0 for channel in range(3))
+
+    fills: dict[int, tuple] = {}
+    for sample in samples:
+        if id(sample) not in fills:          # 조각들은 한 자리를 함께 쓴다
+            fills[id(sample)] = fill_of(*sample)
+    return [fills[id(sample)] for sample in samples]
 
 
 def _warn_unerased_raster_sources(ctx: _PageContext, targets, visuals, result) -> None:

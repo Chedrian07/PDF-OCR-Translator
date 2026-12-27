@@ -1125,7 +1125,7 @@ def test_first_band_belongs_to_the_gradient_on_a_page_fill(tmp_path, card):
 
 
 def _soft_shadow(page, box) -> str:
-    """소프트 마스크를 씌운 사각형을 그리는 연산자."""
+    """소프트 마스크를 씌운 사각형 둘을 겹쳐 그리는 연산자 — 마스크는 도형마다 새로 씌워진다."""
     doc, area = page.parent, _box_path(page, box)
     mask = _add_stream(
         doc, "<</Type/XObject/Subtype/Form/Group<</S/Transparency/CS/DeviceGray>>"
@@ -1134,7 +1134,7 @@ def _soft_shadow(page, box) -> str:
     doc.xref_set_key(
         page.xref, "Resources", f"<</ExtGState<</Soft<</SMask<</S/Luminosity/G {mask} 0 R>>>>>>>>",
     )
-    return f"q /Soft gs 1 1 1 rg {area} f Q"
+    return f"q /Soft gs 1 1 1 rg {area} f {area} f Q"
 
 
 def _clipped_bands(page, count, colors, box, outline, *, inner="", group=False, shadow=None):
@@ -1341,12 +1341,13 @@ def test_button_clipped_out_of_a_gradient_acts_as_a_plain_one(
     assert placed[0] == placed[1]
 
 
-def test_gradient_clipped_to_an_ellipse_does_not_offer_its_corners(tmp_path):
+@pytest.mark.parametrize("shadow", [None, (290, 150, 310, 170)])
+def test_gradient_clipped_to_an_ellipse_does_not_offer_its_corners(tmp_path, shadow):
     """사각형이 아닌 클립은 상자의 모서리까지 보이는 것이 아니다."""
     oval = fitz.Rect(100, 100, 500, 220)
     doc = fitz.open()
     page = doc.new_page()
-    _clipped_bands(page, 40, DARK, oval, _round_path(page, oval, (200, 60)))
+    _clipped_bands(page, 40, DARK, oval, _round_path(page, oval, (200, 60)), shadow=shadow)
     page.insert_textbox((180, 140, 420, 200), EN[:84], fontsize=11, color=(1, 1, 1))
     _result, exported = _build(tmp_path, doc, [
         ("text", (180, 140, 420, 170), EN[:84], " ".join([KO] * 4)),
@@ -1365,9 +1366,9 @@ def test_gradient_clipped_to_a_trapezoid_does_not_offer_its_corners(tmp_path):
     high, low = page.rect.height - 100, page.rect.height - 220
     outline = f"60 {high} m 540 {high} l 360 {low} l 240 {low} l 60 {high} l h"
     _clipped_bands(page, 40, DARK, (60, 100, 540, 220), outline)
-    page.insert_textbox((110, 106, 490, 150), EN, fontsize=11, color=(1, 1, 1))
+    page.insert_textbox((110, 106, 490, 150), EN[:84], fontsize=11, color=(1, 1, 1))
     _result, exported = _build(tmp_path, doc, [
-        ("text", (110, 106, 490, 136), EN, " ".join([KO] * 4)),
+        ("text", (110, 106, 490, 136), EN[:84], " ".join([KO] * 4)),
     ])
 
     for span in _korean_spans(exported[0]):
@@ -1377,16 +1378,22 @@ def test_gradient_clipped_to_a_trapezoid_does_not_offer_its_corners(tmp_path):
 
 
 @pytest.mark.parametrize("colors, color", [(DARK, (1, 1, 1)), (LIGHT, (0, 0, 0))])
+@pytest.mark.parametrize("nested", [False, True])
 @pytest.mark.parametrize("box, shadow", [
     ((55, 100, 540, 300), (500, 104, 530, 110)),
     ((0, 0, 595, 842), (30, 90, 560, 200)),
 ])
-def test_text_stays_on_a_clipped_gradient_after_a_soft_mask(tmp_path, colors, color, box, shadow):
-    """PyMuPDF는 소프트 마스크를 지나면 아직 걸린 클립을 끝난 것으로 알린다."""
+def test_text_stays_on_a_clipped_gradient_after_soft_masks(
+    tmp_path, colors, color, box, shadow, nested,
+):
+    """PyMuPDF는 소프트 마스크를 하나 지날 때마다 아직 걸린 클립 하나를 끝난 것으로 알린다."""
     card = (55, 100, 540, 144)
     doc = fitz.open()
     page = doc.new_page()
-    _clipped_bands(page, 40, colors, box, _box_path(page, card), shadow=shadow)
+    outline = _box_path(page, card)
+    if nested:
+        outline = f"{_box_path(page, page.rect)} W n {outline}"
+    _clipped_bands(page, 40, colors, box, outline, shadow=shadow)
     page.insert_textbox((61, 108, 534, 144), EN, fontsize=11, color=color)
     result, exported = _build(tmp_path, doc, [
         ("text", (61, 108, 534, 140), EN, f"{KO} {KO[:45]}"),
@@ -1399,15 +1406,24 @@ def test_text_stays_on_a_clipped_gradient_after_a_soft_mask(tmp_path, colors, co
         _assert_inside(card, spans)
 
 
-def test_each_card_keeps_its_text_when_all_have_a_soft_mask(tmp_path):
+@pytest.mark.parametrize("inside", [False, True])
+def test_cards_cut_out_of_page_wide_gradients_after_soft_masks(tmp_path, inside):
+    """마스크는 카드마다 그 클립 안에 있거나, 카드들보다 먼저 쪽의 클립 안에 있다."""
     cards = [(55, 100, 540, 144), (55, 180, 540, 224), (55, 260, 540, 304)]
+    shadow = (500, 90, 530, 310) if inside else (400, 500, 500, 540)
     doc = fitz.open()
     page = doc.new_page()
-    contents = []
+    contents = [] if inside else [_add_stream(
+        doc, "<<>>", [f"q {_box_path(page, page.rect)} W n", _soft_shadow(page, shadow)],
+    )]
     for card in cards:
-        _clipped_bands(page, 40, DARK, page.rect, _box_path(page, card), shadow=(500, 90, 530, 310))
-        contents.append(doc.xref_get_key(page.xref, "Contents")[1].strip("[]"))
-    doc.xref_set_key(page.xref, "Contents", f"[{' '.join(contents)}]")
+        _clipped_bands(
+            page, 40, DARK, page.rect, _box_path(page, card), shadow=shadow if inside else None,
+        )
+        contents.extend(page.get_contents())
+    if not inside:
+        contents.append(_add_stream(doc, "<<>>", ["Q"]))
+    doc.xref_set_key(page.xref, "Contents", f"[{' '.join(f'{xref} 0 R' for xref in contents)}]")
     for _x0, top, _x1, _y1 in cards:
         page.insert_textbox((61, top + 8, 534, top + 44), EN, fontsize=11, color=(1, 1, 1))
     result, exported = _build(tmp_path, doc, [
@@ -1415,6 +1431,7 @@ def test_each_card_keeps_its_text_when_all_have_a_soft_mask(tmp_path):
     ])
 
     assert result.replaced + result.kept == 3
+    assert inside or result.kept == 0
     for span in _korean_spans(exported[0]):
         assert span["color"] == WHITE
         assert any(fitz.Rect(card).contains(_ink(span)) for card in cards), _ink(span)
@@ -1436,6 +1453,25 @@ def test_soft_mask_elsewhere_does_not_spoil_a_gradient_card(tmp_path):
         (tmp_path / name).mkdir()
         result, exported = _build(tmp_path / name, doc, [("text", (60, 110, 535, 140), EN, KO)])
         assert (result.replaced, result.kept, result.warnings) == (1, 0, [])
+        placed.append(_placed(exported))
+    assert placed[0] == placed[1]
+
+
+def test_transparency_group_is_not_mistaken_for_a_soft_mask(tmp_path):
+    """카드 모서리 밑의 장식을 투명 그룹에 담아도 클립을 놓치지 않는다."""
+    card, glow = (55, 100, 540, 155), (300, 80, 560, 130)
+    placed = []
+    for group in (False, True):
+        doc = fitz.open()
+        page = doc.new_page()
+        _clipped_bands(page, 1, LIGHT, glow, _box_path(page, glow), group=group)
+        _bands(page, 20, DARK, card)
+        page.insert_textbox((60, 110, 535, 150), EN, fontsize=11, color=(1, 1, 1))
+        (tmp_path / str(group)).mkdir()
+        result, exported = _build(tmp_path / str(group), doc, [
+            ("text", (60, 110, 535, 140), EN, f"{KO} {KO[:45]}"),
+        ])
+        assert (result.replaced, result.kept) == (1, 0)
         placed.append(_placed(exported))
     assert placed[0] == placed[1]
 
@@ -1471,10 +1507,18 @@ def test_gradient_is_no_background_when_its_clip_cannot_be_read(tmp_path, monkey
     (_box_path, {"inner": "q 60 60 30 30 re W n 1 1 1 rg 0 0 960 540 re f Q"}),    # 이미 끝난 안쪽 클립
     (_box_path, {"group": True}),
     (_box_path, {"shadow": (800, 480, 900, 520)}),
+    # 띠는 쪽 밖까지 칠하고, 클립은 쪽보다 조금 작다.
+    (lambda page, box: _box_path(page, box + (0.5, 0.5, -0.5, -0.5)), {
+        "shadow": (800, 480, 900, 520), "bleed": 6,
+    }),
 ])
 def test_gradient_under_a_page_wide_clip_is_one_background(tmp_path, outline, extra):
     def bands(page):
-        _clipped_bands(page, 54, DARK, page.rect, outline(page, page.rect), **extra)
+        bleed = extra.get("bleed", 0)
+        _clipped_bands(
+            page, 54, DARK, page.rect + (-bleed, -bleed, bleed, bleed), outline(page, page.rect),
+            **{name: value for name, value in extra.items() if name != "bleed"},
+        )
 
     assert _placed_on(tmp_path, "bands", bands) == _placed_on(
         tmp_path, "fill", lambda page: page.draw_rect(page.rect, fill=NAVY, color=None),

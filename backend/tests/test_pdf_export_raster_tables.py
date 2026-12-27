@@ -139,9 +139,9 @@ NEIGHBOURS = (
 def _draw_tilt_table(
     rule_pt: float, *, cells=None, rules=True, neighbours=False, grid=False, rows=TILT_ROWS,
     xs=TILT_XS, ys=TILT_YS, header_fill=None, rule_gray=0.0, rule_ys=None, fontsize=10, right=(),
-    font="helv",
+    font="helv", rule_xs=None,
 ):
-    """`cells`에 든 셀(없으면 전부)과 괘선(`rule_ys`가 없으면 모든 행 사이)을 벡터로 그린 쪽.
+    """`cells`에 든 셀(없으면 전부)과 괘선(`rule_ys`·`rule_xs`가 없으면 모든 행·열 사이)을 벡터로 그린 쪽.
 
     글이 None인 자리까지 왼쪽 셀이 병합되어 있다 — 그 사이에는 세로 괘선이 없다. `right`열은 오른쪽에
     맞춘다.
@@ -167,8 +167,8 @@ def _draw_tilt_table(
         ink = (rule_gray,) * 3
         for y in rule_ys or ys:
             page.draw_line((xs[0], y), (xs[-1], y), width=rule_pt, color=ink)
-        for col, x in enumerate(xs if grid else ()):
-            inner = [col < len(xs) - 1 and values[col] is None for values in rows]
+        for x in (rule_xs or xs) if grid else ():
+            inner = [x in xs[:-1] and values[xs.index(x)] is None for values in rows]
             for _merged, run in itertools.groupby(
                 (row for row, merged in enumerate(inner) if not merged),
                 key=lambda row: inner[:row].count(True),
@@ -1520,6 +1520,8 @@ def _numbered(rows):
         (0.0, 300, 24, 0.5, 0.55),
         (-1.0, 200, 22, 0.8, 0.0),
         (1.5, 300, 20, 0.4, 0.3),
+        (0.7, 200, 18, 2.0, 0.0),
+        (2.2, 150, 18, 2.5, 0.0),
     ],
 )
 def test_column_rules_between_full_width_rows_survive_the_covers(
@@ -1555,16 +1557,28 @@ BLANK_COLUMN_ROWS = {
 }
 
 
-@pytest.mark.parametrize(("degrees", "dpi"), [(0.0, 150), (0.0, 300), (0.05, 200), (1.0, 200), (-2.0, 300)])
-@pytest.mark.parametrize("place", list(BLANK_COLUMN_ROWS))
-def test_empty_column_does_not_put_a_boundary_inside_the_words(tmp_path, place, degrees, dpi):
+@pytest.mark.parametrize(
+    ("place", "degrees", "dpi", "borders"),
+    [
+        ("last", 0.0, 150, "both"), ("last", 0.05, 200, "none"), ("last", 0.0, 300, "right"),
+        ("last", -2.0, 300, "left"), ("middle", 0.0, 150, "both"), ("middle", 1.0, 200, "none"),
+        ("middle", 0.0, 200, "double"), ("first", 0.0, 300, "both"), ("first", 0.05, 200, "right"),
+        ("first", -2.0, 300, "left"),
+    ],
+)
+def test_empty_column_does_not_put_a_boundary_inside_the_words(tmp_path, place, degrees, dpi, borders):
     """통째로 빈 열은 글자의 빈 띠로 보이지 않아, 단어의 가장 넓은 틈이 열 경계가 되었다. 그 오른쪽의
-    글자는 빈 칸의 것이 되어 번역 옆에 '7'이나 '13'이 남았다."""
+    글자는 빈 칸의 것이 되어 번역 옆에 '7'이나 '13'이 남았다. 바깥 괘선은 없기도 하고, 열 사이의 선은
+    두 줄이기도 하다."""
     rows = BLANK_COLUMN_ROWS[place]
     xs = TILT_XS if len(rows[0]) == 3 else (72, 290, 510)
     ys = tuple(200 + 24 * index for index in range(len(rows) + 1))
+    rule_xs = {
+        "both": xs, "none": xs[1:-1], "left": xs[:-1], "right": xs[1:],
+        "double": (*xs, *(x + 3.2 for x in xs[1:-1])),
+    }[borders]
     result, rules, lost, left = _export_ruled(
-        tmp_path, degrees, dpi, 0.8, rows, _numbered(rows), ys, xs=xs, grid=True,
+        tmp_path, degrees, dpi, 0.8, rows, _numbered(rows), ys, xs=xs, grid=True, rule_xs=rule_xs,
     )
 
     assert result.table_cells_replaced == sum(bool(text) for row in rows for text in row), result.report()
@@ -1572,20 +1586,154 @@ def test_empty_column_does_not_put_a_boundary_inside_the_words(tmp_path, place, 
     assert left == 0, left
 
 
-@pytest.mark.parametrize("degrees", [0.0, 1.0])
-def test_empty_column_without_rules_keeps_the_table(tmp_path, degrees):
-    """세로 괘선이 없으면 빈 열이 어디인지 모른다 — 단어를 갈라 반만 지우지 않고 표를 남긴다."""
-    rows = BLANK_COLUMN_ROWS["last"]
-    ys = tuple(200 + 24 * index for index in range(len(rows) + 1))
-    source = _scan_of(_draw_tilt_table(0.8, rows=rows, xs=(72, 290, 510), ys=ys), degrees, 200)
-    job_dir, result = _export_tilted(
-        tmp_path, source, degrees, ko=_numbered(rows), rows=rows, box=(72, ys[0], 510, ys[-1]),
-    )
-
+def _keeps_the_original(job_dir, result):
+    """표를 원문 그대로 남기고 이유를 알렸는가."""
     assert result.table_cells_replaced == 0, result.report()
     assert result.kept_reasons == {"table_grid_untrusted": 1}, result.report()
+    assert any("원문 표 보존" in warning for warning in result.warnings), result.warnings
     with fitz.open(job_dir / "source.pdf") as before, fitz.open(result.path) as after:
         assert (_gray(before[0]) == _gray(after[0])).all()
+
+
+@pytest.mark.parametrize("degrees", [0.0, 1.0])
+def test_empty_column_without_rules_keeps_the_table(tmp_path, degrees):
+    """세로 괘선이 없으면 빈 열이 어디인지 모른다 — 'Item'과 번호 사이를 갈라 반만 지우지 않는다."""
+    rows = (("Item 17", ""), ("Item 13", ""), ("Item 11", ""), ("Item 19", ""))
+    ys = tuple(200 + 24 * index for index in range(len(rows) + 1))
+    source = _scan_of(_draw_tilt_table(0.8, rows=rows, xs=(72, 290, 510), ys=ys), degrees, 200)
+    _keeps_the_original(*_export_tilted(
+        tmp_path, source, degrees, ko=_numbered(rows), rows=rows, box=(72, ys[0], 510, ys[-1]),
+    ))
+
+
+@pytest.mark.parametrize("degrees", [0.0, 1.0])
+def test_columns_that_ocr_read_as_one_keep_the_table(tmp_path, degrees):
+    """괘선이 나눈 두 열을 한 칸으로 읽은 표 — 덮개가 괘선에서 잘려 괘선 너머의 글자가 남았다."""
+    drawn = (("Item", "A 1", "Voltage"), ("Type", "B 2", "Supply"), ("Bolt", "C 3", "Output"))
+    rows = tuple((f"{first} {second}", third) for first, second, third in drawn)
+    ys = tuple(200 + 24 * index for index in range(len(rows) + 1))
+    source = _scan_of(
+        _draw_tilt_table(0.8, rows=drawn, xs=(72, 110, 350, 510), ys=ys, grid=True), degrees, 200,
+    )
+    _keeps_the_original(*_export_tilted(
+        tmp_path, source, degrees, ko=_numbered(rows), rows=rows, box=(72, ys[0], 510, ys[-1]),
+    ))
+
+
+@pytest.mark.parametrize("degrees", [0.0, 1.0])
+def test_rule_beside_a_word_is_the_column_boundary_not_the_wider_gap_in_a_cell(tmp_path, degrees):
+    """칸 안에서 벌려 적은 글의 틈이 열 사이보다 넓어도, 괘선이 지나가는 곳이 경계다."""
+    rows = (("No.          7", "Gain"), ("No.          8", "Total"), ("No.          9", "Bias"))
+    end = 78 + fitz.get_text_length(rows[0][0], fontsize=10)
+    ys = tuple(200 + 24 * index for index in range(len(rows) + 1))
+    result, rules, lost, left = _export_ruled(
+        tmp_path, degrees, 200, 0.8, rows, _numbered(rows), ys, xs=(72, end + 3, 510), grid=True,
+    )
+
+    assert result.table_cells_replaced == 6, result.report()
+    assert left == 0 and lost <= rules * 0.005, (rules, lost, left)
+
+
+def _grid_of(rows, xs, ys, degrees, rule_pt=0.8, dpi=200, paint=None, **drawn):
+    """그린 표의 격자. `paint`는 쪽에 더 그릴 것이 있을 때 부른다."""
+    doc = _draw_tilt_table(rule_pt, rows=rows, xs=xs, ys=ys, **drawn)
+    if paint is not None:
+        paint(doc[0])
+    cells, count, cols = _table_cells(_html(rows))
+    with _scan_of(doc, degrees, dpi) as scan:
+        return raster_table_grid(
+            scan[0], _tilted_box(degrees, (xs[0], ys[0], xs[-1], ys[-1])), cells, count, cols,
+        )
+
+
+@pytest.mark.parametrize("degrees", [0.0, 1.0])
+def test_boxes_printed_in_an_empty_column_are_not_column_rules(degrees):
+    """빈 열마다 인쇄된 입력란의 옆변은 행을 다 지나지 않는다 — 열 괘선으로 세면 열 수가 맞지 않는다."""
+    rows = (("Name", "", ""), ("City", "", ""), ("Status", "", ""))
+    xs, ys = (72, 150, 330, 510), (200, 230, 260, 290)
+
+    def paint(page):
+        for y in ys[:-1]:
+            page.draw_rect(fitz.Rect(160, y + 8, 320, y + 22), width=0.8)
+
+    grid = _grid_of(rows, xs, ys, degrees, grid=True, paint=paint)
+
+    assert grid is not None
+    for index in (0, 3, 6):
+        assert grid.cell_rects[index].x1 <= _tilted(xs[1], ys[index // 3], degrees).x + 1
+
+
+@pytest.mark.parametrize(
+    ("degrees", "dpi", "fontsize", "pitch"),
+    [(0.0, 150, 8, 11.8), (1.2, 150, 8, 11.5), (1.2, 300, 7, 9.2)],
+)
+def test_tall_letters_between_close_rules_are_not_a_column_rule(degrees, dpi, fontsize, pitch):
+    """촘촘한 행에서 위아래 괘선에 1px까지 다가간 'j'·'l'의 획을 괘선 사이를 잇는 흐린 선으로 보면 글자가
+    지워지지 않는다."""
+    rows = (("Bolt (j)", "Jelly"), ("Fjord", "All jig"), ("Object", "Lj [f]"), ("Majority", "fill j"))
+    ys = tuple(200 + pitch * index for index in range(len(rows) + 1))
+    grid = _grid_of(
+        rows, (72, 290, 510), ys, degrees, rule_pt=1.5, dpi=dpi, grid=True, font="hebo", fontsize=fontsize,
+    )
+
+    assert grid is not None
+    for index, text in enumerate(text for row in rows for text in row):
+        row, col = divmod(index, 2)
+        start = 78 + 218 * col
+        width = fitz.get_text_length(text, "hebo", fontsize)
+        middle = _tilted(start + width / 2, (ys[row] + ys[row + 1]) / 2 + 0.8, degrees)
+        pieces = grid.cover_rects[index] or (grid.ink_rects[index],)
+        assert grid.cell_rects[index].x0 == pytest.approx(_tilted(start, ys[row], degrees).x, abs=1.6), text
+        assert any(piece.contains(middle) for piece in pieces), text
+        box = grid.ink_rects[index]
+        assert box.width >= width - 1, (text, box)
+
+
+@pytest.mark.parametrize("degrees", [0.0, 1.0])
+def test_edge_of_a_shaded_cell_is_not_a_column_rule(degrees):
+    """가로 괘선 사이를 칠한 칸의 옆 가장자리는 위아래로 이어져 있어도 선이 아니다."""
+    rows = (("Item", "Voltage", "Gain"), ("Type", "Supply", "Total"), ("Bolt", "Output", "Bias"))
+    ys = (200, 224, 248, 272)
+
+    def paint(page):
+        page.draw_rect(fitz.Rect(200, 224.4, 300, 247.6), color=None, fill=(0.7,) * 3, overlay=False)
+
+    grid = _grid_of(rows, TILT_XS, ys, degrees, paint=paint)
+    plain = _grid_of(rows, TILT_XS, ys, degrees)
+
+    assert grid is not None
+    assert not [rect for rect in grid.rule_rects if rect.width < 20]
+    for rect, expected in zip(grid.cell_rects, plain.cell_rects):
+        assert (rect.x0, rect.x1) == pytest.approx((expected.x0, expected.x1), abs=0.8)
+
+
+def test_narrow_black_cell_between_rules_is_not_a_rule(tmp_path):
+    """흰 글자를 쓴 좁은 검은 칸은 위아래 괘선에 닿지만 괘선이 아니다 — 괘선으로 떼면 그 칸에 글자가 없어
+    표가 원문으로 남는다."""
+    rows = (("1", "Voltage", "Gain"), ("2", "Supply", "Total"), ("3", "Output", "Bias"))
+    xs, ys = (72, 92, 300, 510), (200, 224, 248, 272)
+
+    def paint(page):
+        page.draw_rect(fitz.Rect(72, 224, 92, 248), color=None, fill=(0, 0, 0))
+
+    grid = _grid_of(rows, xs, ys, 0.0, grid=True, paint=paint)
+
+    assert grid is not None and grid.ink_rects[3] is not None
+
+
+@pytest.mark.parametrize("degrees", [0.0, 1.0])
+def test_box_in_an_empty_column_beside_an_open_border_keeps_the_table(tmp_path, degrees):
+    """왼쪽 괘선이 없는 표의 양쪽 열이 비었고 한쪽에 상자만 인쇄되었으면, 글자가 어느 열의 것인지 두 가지로
+    읽힌다 — 상자를 글자로 알고 지우지 않는다."""
+    rows = (("", "Item 17", ""), ("", "Status", ""), ("", "Bolt 13", ""))
+    ys = (200, 230, 260, 290)
+    drawn = _draw_tilt_table(0.8, rows=rows, ys=ys, grid=True, rule_xs=TILT_XS[1:])
+    for y in ys[:-1]:
+        drawn[0].draw_rect(fitz.Rect(400, y + 9, 412, y + 21), width=0.8)
+    _keeps_the_original(*_export_tilted(
+        tmp_path, _scan_of(drawn, degrees, 200), degrees, ko=_numbered(rows), rows=rows,
+        box=(TILT_XS[0], ys[0], TILT_XS[-1], ys[-1]),
+    ))
 
 
 @pytest.mark.parametrize("degrees", [0.0, 1.0])
@@ -1595,12 +1743,23 @@ def test_text_that_runs_over_a_rule_into_an_empty_column_keeps_the_table(tmp_pat
     xs, ys = (72, 150, 510), (200, 224, 248, 272)
     source = _scan_of(_draw_tilt_table(0.8, rows=rows, xs=xs, ys=ys, grid=True), degrees, 200)
     job_dir, result = _export_tilted(
-        tmp_path, source, degrees, ko=_numbered(rows), rows=rows, box=(72, ys[0], 510, ys[-1]),
+        tmp_path, source, degrees, ko=_numbered(rows), rows=rows, box=(72, ys[0], 514, ys[-1]),
     )
 
-    assert result.table_cells_replaced == 0, result.report()
-    with fitz.open(job_dir / "source.pdf") as before, fitz.open(result.path) as after:
-        assert (_gray(before[0]) == _gray(after[0])).all()
+    _keeps_the_original(job_dir, result)
+
+
+@pytest.mark.parametrize("degrees", [0.0, 1.0])
+def test_text_that_ends_just_behind_a_rule_keeps_the_table(tmp_path, degrees):
+    """좁은 열의 글이 괘선을 조금 넘으면 괘선에서 자른 덮개 밖에 마지막 글자가 남는다."""
+    rows = (("Item", "12.5"), ("Supply voltage", "7.25"), ("Gain", "96.4"))
+    ko = (("항목", "12.5"), ("공급 전압", "7.25"), ("이득", "96.4"))
+    width = fitz.get_text_length("Supply voltag", fontsize=10)
+    xs, ys = (72, 78 + width, 300), (200, 224, 248, 272)
+    source = _scan_of(_draw_tilt_table(0.5, rows=rows, xs=xs, ys=ys, grid=True, right=(1,)), degrees, 200)
+    _keeps_the_original(*_export_tilted(
+        tmp_path, source, degrees, ko=ko, rows=rows, box=(xs[0], ys[0], xs[-1], ys[-1]),
+    ))
 
 
 @pytest.mark.parametrize(
@@ -1628,6 +1787,46 @@ def test_merged_header_over_column_rules_is_erased_to_its_ends(
     assert result.table_cells_replaced == 14, result.report()
     assert rules > 4000 and lost <= rules * 0.01, (rules, lost)
     assert left == 0, left
+
+
+@pytest.mark.parametrize("degrees", [0.0, 1.0])
+def test_merged_cell_with_a_rule_through_its_text_keeps_the_table(tmp_path, degrees):
+    """OCR은 병합했다는데 세로 괘선이 그 글자를 가로지르면, 괘선 너머의 글자는 덮이지 않는다."""
+    drawn = (
+        ("Item", "Measured output voltage", ""), ("Status", "Supply", "Output"), ("Weight", "Total", "Length"),
+    )
+    rows = (("Item", "Measured output voltage", None), *drawn[1:])
+    xs, ys = (72, 220, 300, 510), (200, 224, 248, 272)
+    source = _scan_of(_draw_tilt_table(0.8, rows=drawn, xs=xs, ys=ys, grid=True), degrees, 200)
+    job_dir, result = _export_tilted(
+        tmp_path, source, degrees, ko=_numbered(rows), rows=rows, box=(xs[0], ys[0], xs[-1], ys[-1]),
+    )
+
+    _keeps_the_original(job_dir, result)
+
+
+def test_cover_of_a_merged_header_stops_above_the_rules_below_it():
+    """머리글의 디센더 바로 밑에서 시작하는 세로 괘선 — 덮개의 여유가 괘선의 끝을 지우지 않는다."""
+    rows = (("Item", "Typical voltage (jpq)", None), ("Status", "Supply", "Output"), ("Weight", "Total", "Gain"))
+    ys = tuple(200 + 12.4 * index for index in range(4))
+    grid = _grid_of(
+        rows, (72, 220, 270, 510), ys, 0.0, grid=True, fontsize=9, rule_ys=(ys[0], *ys[2:]),
+    )
+
+    assert grid is not None and not grid.cut_cells
+    assert grid.ink_rects[1].width > fitz.get_text_length(rows[0][1], fontsize=9)
+    assert grid.ink_rects[1].y1 <= ys[1], grid.ink_rects[1]
+
+
+def test_merged_text_does_not_follow_the_alignment_of_its_first_column():
+    """두 열의 글자 범위를 꽉 채운 병합 머리글은 첫 열이 오른쪽 정렬이어도 제자리에서 시작한다."""
+    rows = (("Voltage and typical gain", None), ("12", "Supply"), ("340", "Total"))
+    grid = _grid_of(
+        rows, (72, 150, 260), (200, 224, 248, 272), 0.0, right=(0,), rule_xs=(72, 260), grid=True,
+    )
+
+    assert grid is not None
+    assert grid.aligns[0] == 0 and grid.aligns[1] == 2, grid.aligns
 
 
 def test_longest_text_of_a_right_aligned_column_uses_the_room_before_it(tmp_path):

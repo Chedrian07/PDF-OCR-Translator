@@ -84,6 +84,10 @@ EXTRA_BODY_RESERVED = frozenset({
     "max_tokens", "max_completion_tokens", "max_output_tokens", "store",
 })
 _EXTRA_BODY_MAX_CHARS = 4096
+# TRANSLATE_EXTRA_BODY에 이 키가 있으면 사용자가 thinking을 직접 정한 것이다 — 기본값을 얹지 않는다.
+_EXTRA_BODY_THINKING_KEYS = frozenset({
+    "chat_template_kwargs", "reasoning", "reasoning_effort", "enable_thinking", "thinking",
+})
 
 
 # 공개 DNS에 없는 사설·로컬 이름의 접미사 — mDNS(.local), RFC 6761 localhost 하위 이름,
@@ -107,11 +111,29 @@ def _host_is_local(host: str) -> bool:
     return not ip.is_global
 
 
+def _host_is_loopback(host: str) -> bool:
+    """이 컴퓨터 자신을 가리키는 호스트인가 — 컨테이너에서 본 호스트(host.docker.internal) 포함."""
+    if host in ("localhost", "host.docker.internal") or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _base_url_host(base_url: str) -> str:
+    """base URL의 호스트(소문자). 형식 오류면 "" — 그 오류는 클라이언트 생성이 알린다."""
+    try:
+        return (urlsplit(base_url.strip()).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return ""
+
+
 def resolve_reasoning_style(style: str, base_url: str) -> str:
     """auto를 base URL 기준의 실제 전달 방식으로 확정한다(그 외 값은 그대로)."""
     if style != "auto":
         return style
-    host = (urlsplit(base_url.strip()).hostname or "").lower().rstrip(".")
+    host = _base_url_host(base_url)
     if host == "openrouter.ai" or host.endswith(".openrouter.ai"):
         return "openrouter"
     if host == "api.openai.com" or host.endswith(".api.openai.com"):
@@ -334,6 +356,11 @@ class TranslateConfig:
     extra_body: str = ""
     stream: str = "auto"  # auto(chat 모드면 SSE) | on | off — TRANSLATE_STREAM
     max_response_mb: int = DEFAULT_MAX_RESPONSE_MB  # 응답 본문 상한 — TRANSLATE_MAX_RESPONSE_MB
+    # 로컬 서버에서 TRANSLATE_REASONING이 비었을 때 from_env가 정하는 기본값("" | "off").
+    # mlx_lm은 아무것도 보내지 않으면 Qwen 계열의 thinking을 켠다. 사용자의 선택이 아니라서
+    # reasoning과 따로 둔다 — 서버가 거부하면 클라이언트가 스스로 빼고, 캐시 키·
+    # request_variant·state/report에도 넣지 않는다(기존 units.json이 계속 적중해야 한다).
+    default_reasoning: str = ""
 
     @property
     def max_output_tokens(self) -> int:
@@ -401,6 +428,14 @@ class TranslateConfig:
             raise TranslateError(
                 "TRANSLATE_REASONING_STYLE은 " + "|".join(REASONING_STYLES) + " 중 하나여야 합니다"
             )
+        extra_body = _env_extra_body(e)
+        default_reasoning = ""
+        if (
+            not reasoning and _host_is_local(_base_url_host(base_url))
+            and resolve_reasoning_style(style, base_url) == "chat_template_kwargs"
+            and not (extra_body and _EXTRA_BODY_THINKING_KEYS & json.loads(extra_body).keys())
+        ):
+            default_reasoning = "off"
         return cls(
             base_url=base_url,
             api_key=_clean(e.get("OPENAI_API_KEY")),
@@ -420,9 +455,10 @@ class TranslateConfig:
             context=_env_flag(e, "TRANSLATE_CONTEXT", True),
             reasoning=reasoning,
             reasoning_style=style,
-            extra_body=_env_extra_body(e),
+            extra_body=extra_body,
             stream=_env_stream(e),
             max_response_mb=_env_max_response_mb(e),
+            default_reasoning=default_reasoning,
         )
 
 

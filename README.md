@@ -260,8 +260,7 @@ curl http://127.0.0.1:8080/v1/models                                  # 떠 있�
   보내지 않습니다. 공개 호스트 이름으로 띄웠다면 `TRANSLATE_REASONING=off`와
   `TRANSLATE_REASONING_STYLE=chat_template_kwargs`를 함께 적으세요.
 - `TRANSLATE_REASONING=off`를 직접 적었는데 서버가 따르지 않고 계속 생각하면 결과 화면과 `report.json`에
-  경고가 남습니다. 답을 한 번이라도 받은 뒤에는 본문 없이 16,384자 넘게 생각하는 문단을 끊고 나눠서
-  다시 시도하며, 그래도 안 되면 원문으로 둡니다.
+  경고가 남습니다. 번역은 그대로 진행하지만 시간과 토큰이 더 듭니다.
 - 실측(mlx_lm.server + Qwen3.5-0.8B): 유닛당 0.18초·reasoning 0자 — 예전 방식은
   5.8초 동안 4,075자를 생각하다 잘렸습니다. 서버가 이 인자를 받고도 무시하면
   서버 쪽에서 끕니다: `mlx_lm.server --chat-template-args '{"enable_thinking":false}'`,

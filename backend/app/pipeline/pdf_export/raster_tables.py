@@ -60,6 +60,8 @@ _VRULE_MIN_PT = 16.0
 _VRULE_MIN_FRACTION = 0.45
 # i·j의 점, 악센트처럼 같은 줄인데 몇 px 떨어진 잉크를 한 줄 띠로 합치는 간격.
 _BAND_MERGE_PT = 1.0
+# 표 옆 문단의 글자·단어 사이처럼, 세로 투영에서 한 덩어리로 보는 간격.
+_LETTER_GAP_PT = 3.0
 # 이보다 잉크가 적은 줄 띠는 티끌로 버린다.
 _MIN_BAND_INK_PX = 6
 # 고른 경계(열 사이·행 사이 빈 띠)는 고르지 않은 것(단어 사이·여러 줄 셀의 행간)보다
@@ -369,6 +371,13 @@ class _Tilt:
         """바로 세운 좌표에서 높이 `v`pt인 가로줄이 표시 공간 x에서 지나는 y."""
         return (v + x * self.sin) / self.cos
 
+    def line_at(self, px: float, axis: int, along: float) -> float:
+        """바로 세운 px에서 x(`axis` 0)나 y(1)가 `px`인 줄이, 표시 공간의 다른 좌표 `along`에서
+        지나는 자리."""
+        if axis == 1:
+            return self.line_y((self.origin_y + px) / self.zoom, along)
+        return ((self.origin_x + px) / self.zoom - along * self.sin) / self.cos
+
     def _page_rect(self, x0, y0, x1, y1):
         rect = quiet_fitz().Rect(x0, y0, x1, y1) * self.to_page
         rect.normalize()
@@ -389,6 +398,14 @@ class _Tilt:
         # 상자가 기운 내용을 다 감싸지 못했어도 그 가운데 줄은 그 블록의 자리다.
         x, y, least = (x0 + x1) / 2, (y0 + y1) / 2, _ZOOM
         return min(x0, x - least), min(y0, y - least), max(x1, x + least), max(y1, y + least)
+
+    def loose_box(self, rect) -> tuple[float, float, float, float]:
+        """페이지 사각형 `rect`가 기울기 전의 크기로 잰 상자일 때의, 표와 함께 기운 상자(바로 세운 px)."""
+        shown = rect * ~self.to_page
+        shown.normalize()
+        x, y = self._upright((shown.x0 + shown.x1) / 2, (shown.y0 + shown.y1) / 2)
+        half_w, half_h = shown.width * self.zoom / 2, shown.height * self.zoom / 2
+        return x - half_w, y - half_h, x + half_w, y + half_h
 
     def unwrap(self, shown) -> tuple[float, float, float, float]:
         """기운 상자를 감싼 표시 공간의 `shown`에서 그 상자 자신(바로 세운 px)을 되찾는다."""
@@ -508,6 +525,47 @@ def raster_table_grid(
 
 
 @dataclass(frozen=True)
+class TiltedEdge:
+    """기운 표와 그 옆 텍스트 블록 사이의, 표와 함께 기운 경계."""
+
+    frame: _Tilt
+    # 0이면 블록이 표의 왼쪽이나 오른쪽에, 1이면 위나 아래에 있다. `after`는 오른쪽이나 아래다.
+    axis: int
+    after: bool
+    # 표가 끝나는 자리와 블록이 시작할 수 있는 자리(바로 세운 px)
+    cut: float
+    start: float
+
+    def clip(self, piece, keep_out) -> list:
+        """똑바른 덮개 `piece`에서 블록 쪽만 남긴 조각들.
+
+        표의 똑바른 상자 `keep_out` 안에서는 블록 자신의 자리까지만 들어간다. 경계가
+        `_TILT_STEP_PT`만큼만 어긋나는 토막으로 나눠 토막마다 자른다.
+        """
+        frame, axis, along = self.frame, self.axis, 1 - self.axis
+        shown, kept = piece * ~frame.to_page, keep_out * ~frame.to_page
+        shown.normalize()
+        kept.normalize()
+        low, high = shown[along], shown[along + 2]
+        count = max(1, math.ceil((high - low) * abs(frame.sin) / _TILT_STEP_PT))
+        near, far = (0, 2) if self.after else (2, 0)
+        inner, outer = (max, min) if self.after else (min, max)
+        out = []
+        for index in range(count):
+            part = [*shown]
+            part[along] = low + index * (high - low) / count
+            part[along + 2] = low + (index + 1) * (high - low) / count
+            middle = (part[along] + part[along + 2]) / 2
+            cut, start = (frame.line_at(value, axis, middle) for value in (self.cut, self.start))
+            part[axis + near] = inner(
+                part[axis + near], cut, outer(start, kept[axis + far]),
+            )
+            if part[axis] < part[axis + 2]:
+                out.append(frame._page_rect(*part))
+        return out
+
+
+@dataclass(frozen=True)
 class RasterRules:
     """래스터 표의 괘선 — 셀 격자를 확정하지 못했거나 번역하지 않는 표에도 있다."""
 
@@ -515,6 +573,74 @@ class RasterRules:
     boxes: tuple
     # 분석 px → 페이지
     frame: "_Tilt"
+    # 표 둘레까지의 잉크에서 괘선을 뺀 것
+    ink: object = field(compare=False, repr=False)
+
+    @property
+    def tilted(self) -> bool:
+        return bool(self.frame.sin)
+
+    def edge_beside(self, table_rect, rect) -> TiltedEdge | None:
+        """기운 표와 그 옆 텍스트 블록 `rect` 사이의 경계. 어느 쪽 글자인지 가릴 수 없으면 None.
+
+        둘을 감싼 똑바른 상자는 겹치므로, 바로 세운 좌표에서 글자 띠마다 주인을 정한다. 표의 끝은
+        표의 상자와 괘선이 정하고, 그 너머의 띠는 블록의 것이다.
+        """
+        table = self.frame.leaning_box(table_rect)
+        tight, loose = self.frame.leaning_box(rect), self.frame.loose_box(rect)
+        gap, axis, after = max(
+            (gap, axis, after)
+            for axis in (1, 0)
+            for after, gap in (
+                (True, tight[axis] - table[axis + 2]), (False, table[axis] - tight[axis + 2]),
+            )
+        )
+        along = 1 - axis
+        low = max(0, int(max(table[along], tight[along])))
+        high = max(low, math.ceil(min(table[along + 2], tight[along + 2])))
+        ink = self.ink if axis == 1 else self.ink.T
+        size = len(ink)
+        inked = ink[:, low:high].sum(axis=1)
+        ends = [
+            box[axis + 2] if after else size - box[axis] for box in self.boxes
+            if box[along] < high and box[along + 2] > low
+        ]
+        if after:
+            end, own, own_loose = table[axis + 2], tight[axis], loose[axis]
+        else:
+            inked = inked[::-1]
+            end, own, own_loose = (
+                size - value for value in (table[axis], tight[axis + 2], loose[axis + 2])
+            )
+        rule_end = max(ends, default=-math.inf)
+        end = max(end, rule_end)
+        merge = (_BAND_MERGE_PT if axis == 1 else _LETTER_GAP_PT) * self.frame.zoom
+        bands: list[list[int]] = []
+        for start, stop in _runs(inked >= _MIN_PROJ_PX):
+            if bands and start - bands[-1][1] <= merge and not bands[-1][1] <= rule_end <= start:
+                bands[-1][1] = stop
+            else:
+                bands.append([start, stop])
+        cut, first = rule_end, None
+        for start, stop in bands:
+            if int(inked[start:stop].sum()) < _MIN_BAND_INK_PX:
+                continue
+            middle = (start + stop) / 2
+            if middle >= max(end, own_loose):
+                first = start
+                break
+            if middle >= own:
+                return None
+            cut = max(cut, stop)
+        if first is None:
+            cut = max(cut, end)
+            first = max(own, cut)
+        if cut - first > _MAX_TICK_PX:
+            return None                      # 괘선이 블록의 글자를 가로지른다
+        cut = (cut + first) / 2 if cut < first else cut
+        if after:
+            return TiltedEdge(self.frame, axis, after, cut, own_loose)
+        return TiltedEdge(self.frame, axis, after, size - cut, size - own_loose)
 
     def clear_of(self, piece, gap: float) -> list:
         """똑바른 덮개 `piece`에서 괘선과 그 둘레 `gap`pt를 뺀 조각들.
@@ -559,7 +685,8 @@ def raster_table_rules(page, table_rect) -> RasterRules | None:
     if pixels is None:
         return None
     boxes = _rule_boxes(pixels.hrule, horizontal=True) + _rule_boxes(pixels.vrule, horizontal=False)
-    return RasterRules(tuple(boxes), pixels.frame) if boxes else None
+    ink = (pixels.gray < pixels.background * _DARK_RATIO) & ~pixels.hrule & ~pixels.vrule
+    return RasterRules(tuple(boxes), pixels.frame, ink) if boxes else None
 
 
 def plan_tilted_cell(

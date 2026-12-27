@@ -182,7 +182,8 @@ class RasterTableGrid:
     # 셀 첫 줄의 원문 baseline — **표시 공간** y(pt). 한 줄 번역을 같은 행의 남는 영어와
     # 같은 높이에 앉힐 때 쓴다. 잉크가 없는 셀은 None.
     baselines: tuple = ()
-    # 기운 표에서만: 셀마다 기운 원문 잉크를 덮는 사각형들(`ink_rects`는 그 합의 상자다).
+    # 셀마다 원문 잉크를 덮는 사각형들 — 기운 글자를 따라가거나(`ink_rects`는 그 합의 상자다), 괘선에 닿은
+    # 디센더의 끝을 더 덮는다. 바른 표에서 `ink_rects` 하나로 다 덮이는 셀은 비어 있다.
     cover_rects: tuple = ()
     # 기운 표에서만: 바로 세운 좌표의 (x0, y0, x1, y1) 셀 상자와 그 좌표계.
     tilted_cells: tuple = ()
@@ -1172,26 +1173,27 @@ def _drawn_rows(gray, background: int, y0: int, y1: int, x0: float, x1: float) -
     return y0 + int(drawn[0]), y0 + int(drawn[-1]) + 1
 
 
-def _tick_boxes(gray, background: int, hrules, box, cover) -> list[tuple]:
+def _tick_boxes(gray, background: int, hrules, box, cover, *, straight: bool) -> list[tuple]:
     """셀 잉크 `box`가 아래 괘선에 닿았을 때, 덮개 `cover` 밑에 남는 디센더 끝마다 더 덮을 px 상자.
 
     글자 끝은 괘선의 옅은 가장자리 행에 섞여 있다. 덮개를 단어 폭으로 그 행까지 내리면 괘선이
     그만큼 가늘어지므로, 획이 있는 곳만 내린다. 글자 밑에서 끝나는 괘선은 그 자신이 획처럼 보이므로
-    건드리지 않는다.
+    건드리지 않는다. 바른 괘선의 상자에는 여백이 없다 — 1px 위에서 끝난 잉크도 옅은 끝은 괘선에 닿고,
+    괘선이 그려진 행은 가져가지 않는다.
     """
     import numpy as np
 
     left, right = math.ceil(cover[0]), int(cover[2])
     touched = [
         (y0, y1) for x0, y0, x1, y1 in hrules
-        if x0 <= box[0] and x1 >= box[2] and y0 <= box[3] and y1 > cover[3]
+        if x0 <= box[0] and x1 >= box[2] and y0 - straight <= box[3] and y1 > cover[3]
         and y0 + y1 > box[1] + box[3]
     ]
     if not touched or right <= left:
         return []
     y0, y1 = min(touched)
     depth = np.maximum(background - np.median(gray[y0:y1, left:right], axis=1), 0.0)
-    bottom, budget = float(y0), float(depth.sum()) * _TICK_RULE_SHARE
+    bottom, budget = float(y0), 0.0 if straight else float(depth.sum()) * _TICK_RULE_SHARE
     for row in depth.tolist():
         if row > budget:
             bottom += budget / row
@@ -1704,6 +1706,7 @@ def _estimate_grid(
                 if gap > -(ry1 - ry0)
             ])
         near = step if tilt is not None else 1.0
+        touched = tilt is not None           # 덮개 밑에 디센더의 끝이 남을 수 있는가
         for rx0, ry0, rx1, ry1 in hrules:
             if (
                 rx1 <= cover[0] or rx0 >= cover[2]
@@ -1716,10 +1719,14 @@ def _estimate_grid(
                     max(rx0, cover[0]), min(rx1, cover[2]),
                 )
             else:
+                drawn = ry0
                 ry0, ry1 = _with_edge_rows(
                     pixels.gray, pixels.background, ry0, ry1,
                     max(rx0, cover[0]), min(rx1, cover[2]), box[1], box[3],
                 )
+                if ry0 == drawn > center_y and rx0 <= box[0] and rx1 >= box[2]:
+                    # 디센더가 닿은 행도 괘선의 가장자리다 — 획만 따로 덮는다.
+                    ry0, touched = ry0 - 1, True
             if (ry0 + ry1) / 2 < center_y:
                 cover[1] = max(cover[1], float(ry1) + step)
             else:
@@ -1752,8 +1759,12 @@ def _estimate_grid(
         covers.append((
             int(cover[0]), int(cover[1]), math.ceil(cover[2]), math.ceil(cover[3]),
         ))
+        tick_boxes = _tick_boxes(
+            pixels.gray, pixels.background, hrules, box, cover, straight=tilt is None,
+        ) if touched else []
         if tilt is None:
             ink_rects.append(to_rect(*cover))
+            cover_rects.append(tuple(to_rect(*area) for area in (cover, *tick_boxes)) if tick_boxes else ())
         else:
             if strip_count + tilt.strip_count(cover, step) > _MAX_TABLE_STRIPS:
                 return None
@@ -1762,7 +1773,7 @@ def _estimate_grid(
             for strip in strips[1:]:
                 bounds.include_rect(strip)
             ink_rects.append(bounds)
-            for tick_box in _tick_boxes(pixels.gray, pixels.background, hrules, box, cover):
+            for tick_box in tick_boxes:
                 strips += tilt.strips(tick_box, step)
             cover_rects.append(strips)
             strip_count += len(strips)
@@ -1782,7 +1793,7 @@ def _estimate_grid(
         rules = tuple(to_rect(*box) for box in hrules + vrules)
         return RasterTableGrid(
             tuple(cell_rects), tuple(ink_rects), tuple(aligns), rules, font_pt,
-            tuple(baselines), cut_cells=frozenset(cut_cells),
+            tuple(baselines), tuple(cover_rects), cut_cells=frozenset(cut_cells),
             beside_marks=frozenset(beside_marks), glyphs=glyphs,
         )
     return RasterTableGrid(

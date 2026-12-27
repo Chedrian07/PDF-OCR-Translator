@@ -34,7 +34,8 @@ GitHub's private vulnerability reporting or another agreed private channel.
     fails at startup, and redirects are not followed. The `local-openai` and Ollama
     clients ignore `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` and system proxy settings, so a
     proxy configured for model downloads never receives page text, questions or the
-    local key.
+    local key. Translation requests to a loopback address or `host.docker.internal`
+    ignore them too.
 - Keep `.env`, private keys, certificates, job data, and model caches outside Git and the
   Docker build context. The supplied ignore files enforce the common cases. Unknown
   `.env` keys are reported by name only (never by value) in the server log and in the

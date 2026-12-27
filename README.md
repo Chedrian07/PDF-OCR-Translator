@@ -259,13 +259,16 @@ curl http://127.0.0.1:8080/v1/models                                  # 떠 있�
   보내고, `TRANSLATE_EXTRA_BODY`에서 thinking을 직접 정했거나 `TRANSLATE_REASONING_STYLE=none`이면
   보내지 않습니다. 공개 호스트 이름으로 띄웠다면 `TRANSLATE_REASONING=off`와
   `TRANSLATE_REASONING_STYLE=chat_template_kwargs`를 함께 적으세요.
-- `TRANSLATE_REASONING=off`를 직접 적으면 더 엄격합니다: 서버가 따르지 않고 계속 생각하면 출력 예산의
-  절반쯤에서 끊고 그 문단을 실패로 처리합니다. gpt-oss처럼 thinking을 끌 수 없는 모델은 비워 두세요.
+- `TRANSLATE_REASONING=off`를 직접 적었는데 서버가 따르지 않고 계속 생각하면 결과 화면과 `report.json`에
+  경고가 남습니다. 답을 한 번이라도 받은 뒤에는 본문 없이 16,384자 넘게 생각하는 문단을 끊고 나눠서
+  다시 시도하며, 그래도 안 되면 원문으로 둡니다.
 - 실측(mlx_lm.server + Qwen3.5-0.8B): 유닛당 0.18초·reasoning 0자 — 예전 방식은
   5.8초 동안 4,075자를 생각하다 잘렸습니다. 서버가 이 인자를 받고도 무시하면
   서버 쪽에서 끕니다: `mlx_lm.server --chat-template-args '{"enable_thinking":false}'`,
   oMLX·LM Studio는 모델별 thinking 설정 또는 비-thinking(Instruct) 모델.
 - `TRANSLATE_API_MODE`는 비워 두면 됩니다 — 로컬 주소에는 스트리밍이 되는 chat을 먼저 씁니다.
+  `TRANSLATE_EXTRA_BODY`에 `reasoning` 같은 Responses 전용 필드를 적었다면 `TRANSLATE_API_MODE=responses`로
+  고정하거나 chat용 필드(`reasoning_effort`)로 바꾸세요.
 - 루프백(`localhost`·`127.x.x.x`·`::1`)과 `host.docker.internal`로 가는 번역 요청은
   `HTTP_PROXY`·`HTTPS_PROXY`를 타지 않습니다.
 - `TRANSLATE_MAX_TOKENS_PARAM=none`은 쓰지 마세요 — mlx_lm은 `max_tokens`가 없으면 512토큰에서
@@ -290,7 +293,7 @@ OPENAI_API_KEY=
 # oMLX·LM Studio는 서버 /v1/models가 보고하는 id를 그대로 쓴다.
 OPENAI_MODEL=default_model
 # 비워 두면 로컬 주소에는 thinking 끄기(chat_template_kwargs enable_thinking=false)를 보내고,
-# 서버가 거부하면 뺀다. off로 적으면 끄기를 무시하는 서버의 긴 사고를 중간에 끊는다
+# 서버가 거부하면 뺀다. off로 적으면 서버가 따르지 않을 때 경고가 남는다
 TRANSLATE_REASONING=
 # reasoning 전달 방식 — auto는 루프백·사설 IP·단일 라벨·localhost·*.localhost·*.local·*.lan·
 # *.home.arpa·*.internal(host.docker.internal·host.containers.internal 포함)이면 chat_template_kwargs

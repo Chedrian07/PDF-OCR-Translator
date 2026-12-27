@@ -1823,10 +1823,12 @@ def test_merged_text_does_not_follow_the_alignment_of_its_first_column():
     rows = (("Voltage and typical gain", None), ("12", "Supply"), ("340", "Total"))
     grid = _grid_of(
         rows, (72, 150, 260), (200, 224, 248, 272), 0.0, right=(0,), rule_xs=(72, 260), grid=True,
+        cells={(1, 0), (1, 1), (2, 0), (2, 1)},
+        paint=lambda page: page.insert_text((124, 216), rows[0][0], fontsize=6),
     )
 
     assert grid is not None
-    assert grid.aligns[0] == 0 and grid.aligns[1] == 2, grid.aligns
+    assert grid.aligns[:2] == (0, 2), grid.aligns
 
 
 @pytest.mark.parametrize(

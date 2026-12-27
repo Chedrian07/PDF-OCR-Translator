@@ -1881,7 +1881,7 @@ def banned_ngram_tokens_ref(sequence: list[int], ngram_size: int, window: int) -
 | `backend-native` | 선택 모듈을 `uv pip install ../native`로 설치하고 `HAVE_NATIVE=True`를 확인한 뒤 `.venv/bin/python -m pytest`로 전체 스위트를 다시 실행한다. |
 | `backend-mlx-cpu` | pyproject `mlx` extra와 같은 버전의 Linux CPU 휠(`mlx[cpu]`)을 넣고 import·연산을 단언한 뒤 `OCR_MLX_CPU_TESTS=1`로 MLX 연산 테스트(§11 `make test-mlx`와 같은 파일)를 돌린다. 다른 잡에는 mlx가 없어 이 테스트들이 건너뛰어진다. Metal에서만 나는 결함·버퍼 풀·K/V 복사는 Mac에서 `make test-mlx`로 보고, 속도는 `scripts/benchmark_mlx.py`로 잰다 |
 | `lint` | `ruff check . ../services` — sidecar는 backend uv.lock에 고정된 ruff를 재사용 |
-| `dependency-audit` | backend `uv.lock`(배포 이미지와 같은 cpu extra)을 `uv export`로 풀어 `pip-audit==2.10.1 --strict`로 검사(torch `+cpu` 같은 로컬 버전 표기는 떼고 감사 — 안 떼면 조용히 빠진다). 수용 권고 9건(torch 2·transformers 7)은 이유 주석과 함께 `--ignore-vuln`, **2027-04-01**이 지나면 잡이 실패한다. 두 sidecar의 `requirements.lock`도 감사하고 `paddlepaddle==3.3.1`은 OSV로 본다. `make audit`(`scripts/dependency_audit.sh`)이 같은 검사를 로컬에서 돌린다(수용 목록·기한·pip-audit 버전이 같은지 계약 테스트가 본다) |
+| `dependency-audit` | backend `uv.lock`(배포 이미지와 같은 cpu extra)을 `uv export`로 풀어 `pip-audit==2.10.1 --strict`로 검사(torch `+cpu` 같은 로컬 버전 표기는 떼고 감사 — 안 떼면 조용히 빠진다). 수용 권고 11건(torch 2·transformers 8·pillow 1)은 이유 주석과 함께 `--ignore-vuln`, **2027-04-01**이 지나면 잡이 실패한다. 두 sidecar의 `requirements.lock`도 감사하고 `paddlepaddle==3.3.1`은 OSV로 본다. `make audit`(`scripts/dependency_audit.sh`)이 같은 검사를 로컬에서 돌린다(수용 목록·기한·pip-audit 버전이 같은지 계약 테스트가 본다) |
 | `frontend` | `node --test` 단위 테스트 |
 | `native` | C++ 빌드 + 패리티 pytest (`native/tests` — 모듈 자체의 의미론) |
 | `sidecar` | matrix(`ovisocr2`,`paddleocr_vl`) 파서/어댑터·수명주기 pytest + HTTP 계층(서비스 `requirements.lock`을 제약(`-c`)으로 걸어 웹 계층을 배포와 같은 버전으로 설치 — fastapi만 고정하면 starlette가 PyPI 최신으로 풀린다. 엔진 사망 503·폼 필드 상한) |

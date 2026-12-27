@@ -881,6 +881,11 @@ button.chip { appearance: none; font-family: inherit; cursor: pointer; }
 .result-notes-summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
 .result-notes-list { margin: 6px 0 4px; padding-left: 18px; display: grid; gap: 3px; color: var(--text-muted); }
 .result-notes-list .is-warn { color: var(--warn); } /* PDF 생성 리포트의 주의 문장 */
+/* 업로드 패널의 서버 안내 — 좁은 사이드바라 긴 키 이름·명령도 줄을 바꾸고, 여러 줄짜리
+   문장이 이어져 보이지 않게 점을 붙인다. */
+.config-warnings { margin-top: 8px; padding: 0; }
+.config-warnings .result-notes-summary { padding: 4px 4px 4px 0; color: var(--warn); }
+.config-warnings .result-notes-list { margin: 2px 0 0; list-style: disc; overflow-wrap: anywhere; }
 
 .tabs {
   display: flex;

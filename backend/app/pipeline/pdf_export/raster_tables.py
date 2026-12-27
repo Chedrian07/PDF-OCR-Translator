@@ -909,6 +909,8 @@ def _field_frames(shaded, dark, vrule, frame: _Tilt, fields):
             for rows in (slice(above + 1, b), slice(d, below)):
                 lines[rows, span] |= window[rows, span]
             lines[b:d, a:c] |= window[b:d, a:c]
+            if divider:
+                continue
             sides.append((a, above + 1, c, below, b, d))
             drawn = drawn or vrule[place][b:d, a:c].any(axis=1).mean() < 0.5
         if not drawn or not any(s[2] <= x for s in sides) or not any(s[0] >= x for s in sides):
@@ -1053,8 +1055,6 @@ def _rule_slope(shade) -> float:
 
 def _tilted_rules(dark, gray, background: int, length: int):
     """바로 세운 렌더에서 길이 `length`px 이상인 가로 괘선의 픽셀(위아래 1px 여백 포함).
-            if divider:
-                continue
 
     바로 세운 괘선은 두세 행에 번져 있어, 위아래로 1px 키운 잉크에서 긴 런을 찾는다.
     """

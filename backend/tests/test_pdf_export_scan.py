@@ -226,9 +226,10 @@ def test_scan_cover_uses_the_paper_colour_and_keeps_the_scan_image_untouched(tmp
     # 스캔 이미지는 원래 JPEG 스트림 그대로다(디코드·재인코딩 없음).
     assert export_filter == ("name", "/DCTDecode"), export_filter
     assert export_stream == source_stream
-    # 원본이 압축된 JPEG라 크기 비교도 의미가 있다 — 글꼴을 빼면 덮개와 번역문만큼만 는다.
+    # 원본이 압축된 JPEG라 크기 비교도 의미가 있다 — 글꼴과 그 글리프 표(글꼴 전체를 실어도 그 0.5%)를
+    # 빼면 덮개와 번역문만큼만 는다.
     grown = result.path.stat().st_size - (job_dir / "source.pdf").stat().st_size
-    assert font_bytes > 20_000 and grown - font_bytes < 20_000, (grown, font_bytes)
+    assert font_bytes > 20_000 and grown - font_bytes * 1.005 < 20_000, (grown, font_bytes)
 
 
 def test_kept_scan_block_is_an_obstacle_for_growing_translations(tmp_path):

@@ -1377,7 +1377,7 @@ auto·cpu·cuda·metal·mlx) 후 엔진 생성. CUDA/MPS/MLX 가용성 검증은
 | `OPENAI_API_KEY` | (없음) | **번역 전용** 프로바이더 API 키 (로컬 서버는 생략 가능). Q&A는 이 키를 쓰지 않는다 → `LLM_OPENAI_API_KEY` |
 | `OPENAI_MODEL` | (없음) | 번역 모델 ID. `OPENAI_BASE_URL`과 함께 있어야 번역 활성화 |
 | `TRANSLATE_MODEL` | `OPENAI_MODEL` | 번역 전용 모델 오버라이드 |
-| `TRANSLATE_API_MODE` | `auto` | `auto`\|`chat`\|`responses` (auto: responses 시도 → 미지원 시 chat) |
+| `TRANSLATE_API_MODE` | `auto` | `auto`\|`chat`\|`responses` (auto: 공개 호스트는 responses 시도 → 404/405/501이면 chat. 로컬 주소(`TRANSLATE_REASONING_STYLE`의 로컬 목록)는 chat 시도 → 실패하면 responses, §13) |
 | `TRANSLATE_CONCURRENCY` | `8` | 잡당 동시 번역 요청 수 (1–8) |
 | `TRANSLATE_GLOBAL_CONCURRENCY` | `TRANSLATE_CONCURRENCY` | 여러 잡을 합친 프로세스 전체 실제 번역 HTTP 상한 (1–8) |
 | `TRANSLATE_TIMEOUT_S` | `180` | 응답 읽기 타임아웃(초). 연결은 `min(10초, 이 값)`으로 별도 제한. 스트리밍(chat 기본)에서는 **토큰 사이 정지 시간** 상한, 비스트리밍(responses·`TRANSLATE_STREAM=0`)에서는 대기열+생성 전체 시간 상한. 읽기 타임아웃은 1번만 다시 시도하고, 그래도 넘으면 그 유닛을 분할 래더로 넘긴다(끝내 실패하면 `timeout` 사유로 원문을 둔다) |
@@ -1389,7 +1389,7 @@ auto·cpu·cuda·metal·mlx) 후 엔진 생성. CUDA/MPS/MLX 가용성 검증은
 | `TRANSLATE_REASONING_STYLE` | `auto` | `TRANSLATE_REASONING`을 보낼 필드: `auto`\|`openrouter`\|`chat_template_kwargs`\|`reasoning_effort`\|`none`. auto는 base URL로 고른다 — 루프백·사설 IP·단일 라벨·`localhost`·`*.localhost`·`*.local`·`*.lan`·`*.home.arpa`·`*.internal`(`host.docker.internal`·`host.containers.internal` 포함) → `chat_template_kwargs`(`enable_thinking`), `openrouter.ai` → `openrouter`(`reasoning.enabled/effort`), `api.openai.com`·`*.api.openai.com` → `reasoning_effort`(off=`none`), 그 밖 공개 호스트 → `openrouter`(종전) (§13) |
 | `TRANSLATE_EXTRA_BODY` | (빈 값) | 모든 번역 요청 본문에 병합할 JSON 객체(4,096자 이하, 객체 값은 한 단계 병합). `model`·`messages`·`input`·`instructions`·`stream`·`stream_options`·`n`·`max_tokens`·`max_completion_tokens`·`max_output_tokens`·`store`는 덮어쓸 수 없다 |
 | `OCR_CUDA_GRAPHS` | (CUDA on) | 디코드 스텝 CUDA Graph 캡처·리플레이 — 커널 launch 갭 제거. `0`으로 비활성. 실측(8p): 191s→57s, sm 33%→98% |
-| `TRANSLATE_REASONING` | (미전송) | reasoning 모델 제어: `off`\|`low`\|`medium`\|`high`\|`xhigh`(`max` 없음 — Q&A의 `LLM_REASONING_EFFORT`와 다르다). 전달 필드는 `TRANSLATE_REASONING_STYLE`. reasoning 모델은 `off` 권장 — 실측 유닛당 37s→1.7s, 출력 토큰 ~1/40. effort별 요청 max_tokens: 8192/10240/20480/40960/81920 (미설정=8192) |
+| `TRANSLATE_REASONING` | (빈 값) | 빈 값이면 공개 호스트에는 아무것도 보내지 않고, 로컬 주소에는 thinking 끄기를 기본으로 보낸다(거부하면 뺀다, §13). reasoning 모델 제어: `off`\|`low`\|`medium`\|`high`\|`xhigh`(`max` 없음 — Q&A의 `LLM_REASONING_EFFORT`와 다르다). 전달 필드는 `TRANSLATE_REASONING_STYLE`. reasoning 모델은 `off` 권장 — 실측 유닛당 37s→1.7s, 출력 토큰 ~1/40. effort별 요청 max_tokens: 8192/10240/20480/40960/81920 (미설정=8192) |
 | `TRANSLATE_CONTEXT` | `1` | 직전 유닛 꼬리를 번역 문맥으로 제공. `0`이면 비활성 |
 | `QA_RATE_LIMIT_PER_MIN` | `30` | `POST /qa`의 잡·IP별 60초 윈도우 상한 (0 이하=비활성, §5) |
 | `QA_MAX_CONCURRENT` | `4` | 동시 처리 중인 Q&A 요청 수 상한 — 초과 시 429 `Retry-After: 5` |
@@ -1953,7 +1953,8 @@ OCR로 얻은 **데이터 레이어**(`result.md` + `layout.json`)를 OpenAI 호
        - 잡당 최대 8 worker, 프로세스 전역 HTTP 세마포어 기본 8
          (`TRANSLATE_GLOBAL_CONCURRENCY`로 1–8 조정)
        - 같은 cache key는 single-flight로 결과·오류를 공유해 중복 과금/재시도를 차단
-       - auto 모드의 Responses→Chat capability probe도 동시 최초 호출끼리는 single-flight.
+       - auto 모드의 API 협상(공개 호스트 Responses→Chat, 로컬 주소 Chat→Responses)도
+         동시 최초 호출끼리는 single-flight.
          초기 협상이 일시 오류로 실패하면 후속 순차 호출은 재협상 가능. owner 유닛 고유의
          거부(400·413·422·빈 출력·잘림·시간 초과)는 대기자에게 복제하지 않고, 대기자는 각자
          자기 요청으로 협상한다(연결·인증·5xx 같은 전역 원인만 공유)
@@ -2216,6 +2217,26 @@ layout.{lang}.json                 blocks[].content만 교체된 layout.json (�
   나오면(콜드 실행) 잡은 thinking을 끄라는 안내와 함께 실패한다(로컬 서버면 `--chat-template-args`
   ·모델별 설정까지 안내). repair(태그만 바로잡기) 패스는 태그가 빠지거나 겹쳤고 출력이 루프도
   과다 길이도 아닐 때만 돈다.
+- **auto 협상**: 공개 호스트는 responses를 보내고 404/405/501이면 chat으로 고정한다. 로컬 주소는
+  chat이 먼저다 — oMLX·LM Studio는 responses에도 답하지만 그쪽으로 고정되면 SSE와 폭주 차단이
+  빠진다. 로컬 주소의 게이트웨이가 responses만 처리할 수도 있어 chat이 실패하면 responses를 한 번
+  보내고, 성공하면 responses로 고정한다. 취소·시간 초과·잘림·콘텐츠 정책 거부·401/403·연결 실패는
+  바로 올린다. 둘 다 실패하면 chat 오류를 보여 주되, chat이 404/405/501이고 responses는 다른 이유로
+  실패했으면 responses 오류를 보여 준다.
+- **로컬 서버의 기본 thinking 끄기**: `TRANSLATE_REASONING`이 비었고 로컬 주소이며 전달 방식이
+  `chat_template_kwargs`면 `from_env`가 `default_reasoning="off"`를 정한다(mlx_lm은 아무것도 없으면
+  Qwen 계열의 thinking을 켠다). `TRANSLATE_EXTRA_BODY`가 `chat_template_kwargs`·`reasoning`·
+  `reasoning_effort`·`enable_thinking`·`thinking` 중 하나를 정했으면 얹지 않는다. 사용자의 선택이
+  아니므로 `reasoning`·`request_variant`·캐시 키·state/report는 그대로다. 서버가 400/415/422나 이름
+  없는 500·연결 끊김으로 실패하거나 오류 본문이 `chat_template`·`enable_thinking`을 말하면 빼고 한 번
+  더 보내고, 그게 성공하거나 본문이 필드를 말했으면 그 클라이언트에서는 더 보내지 않는다(경고 로그
+  1회). 이 필드로 성공한 뒤에는 필드를 말하는 오류만 이를 뺀다.
+- **무시된 `off`**: 사용자가 `TRANSLATE_REASONING=off`를 적었는데 본문 없이 사고만 `max_tokens`의
+  2배 글자(16,384자)를 넘으면 스트림을 끊고, 본문이 빈 잘림은 2배 재시도를 하지 않는다. 기본값으로
+  보낸 끄기에는 적용하지 않는다 — gpt-oss처럼 끌 수 없는 모델도 느릴 뿐 번역은 한다.
+- **루프백은 프록시를 타지 않는다**: base URL 호스트가 `localhost`·`*.localhost`·127.0.0.0/8·`::1`·
+  `host.docker.internal`이면 `HTTP(S)_PROXY`·`.netrc`를 쓰지 않는다(CA 묶음 설정은 유지). 그 밖의
+  호스트는 환경 설정을 따른다.
 - **스트리밍**(chat 기본, `TRANSLATE_STREAM`): HTTP 교환은 도우미 스레드가 하고 워커는 0.1초마다
   취소를 확인한다 — 취소면 소켓을 끊어 서버 생성까지 멈춘다(실측 mlx_lm: 취소 1.52초 뒤 반환,
   서버는 BrokenPipe 뒤 토큰을 더 내지 않음). usage·finish_reason은 스트림에서 읽고 `: keepalive`
@@ -2241,9 +2262,12 @@ layout.{lang}.json                 blocks[].content만 교체된 layout.json (�
     LM Studio 분리 끔, vLLM parser 없음) content가 여는 태그 없이 사고로 시작해 `</think>` 전에는
     답과 가를 수 없다 — 그런 출력은 반복 루프만 보고, 길이는 완료 뒤 길이비 게이트가 판정한다
     (사고를 답으로 세어 끊던 때는 그 구성의 콜드 런 잡이 전부 실패했다).
-  - 스트림 중간 `{"error": …}` 이벤트와 `finish_reason: "error"`는 상태코드 정책을 따른다 —
+  - 스트림 중간 `{"error": …}` 이벤트, HTTP 200에 실린 `{"error": …}` 본문(oMLX는 헤더를 먼저
+    보낸다)과 `finish_reason: "error"`는 상태코드 정책을 따른다 —
     5xx·408·429·코드 없음은 5xx처럼 백오프 재시도, 400·413·422 또는 invalid_request·
-    context_length 유형과 콘텐츠 정책 거부(코드와 무관)는 유닛 거부, 401·403은 인증 오류. 부분 출력은 번역문으로 쓰지 않는다.
+    context_length·prefill_memory 유형과 콘텐츠 정책 거부(코드와 무관)는 유닛 거부, 401·403은 인증
+    오류. oMLX의 모델 언로드·관리자 중단(`Request aborted …`, code 없음)은 invalid_request 유형이어도
+    재시도한다. 부분 출력은 번역문으로 쓰지 않는다.
   - 연결 실패 문구는 원인 요약만 담고(`번역 API 연결 실패(연결 거부) — OPENAI_BASE_URL과 …`)
     URL·호스트·쿼리는 쿼리를 가린 서버 로그에만 남긴다(원인 사슬을 끊어 `logger.exception`의
     traceback에도 requests·urllib3 예외의 쿼리가 찍히지 않는다). 엔진이 쓰는 state.json `error`는

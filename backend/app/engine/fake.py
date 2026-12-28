@@ -89,7 +89,8 @@ class FakeEngine(OCREngine):
     # ── 내부 유틸 ──────────────────────────────────────────────
 
     def _emit(self, sink: StreamSink, text: str) -> None:
-        # 실제 스트리밍처럼 몇 조각으로 나눠 전달
+        # 실엔진처럼 후처리 전 원출력을 몇 조각으로 나눠 전달한다. 마크다운을 보내면 라이브
+        # 미리보기가 병합 전 그림 이름(images/page_0_0.jpg)을 요청해 404가 난다.
         step = max(1, len(text) // 4)
         for i in range(0, len(text), step):
             sink.on_text(text[i : i + step])
@@ -180,7 +181,7 @@ class FakeEngine(OCREngine):
                 raise JobCanceled()
             md, raw = self._fake_page(p, out_dir, i, f"page_{i}_0.jpg", f"result_with_boxes_{i}.jpg")
             sink.on_text("<PAGE>\n")
-            self._emit(sink, md)
+            self._emit(sink, raw)
             sink.on_text("\n")
             parts.append(md)
             raws.append(raw)
@@ -200,6 +201,6 @@ class FakeEngine(OCREngine):
         (out_dir / "images").mkdir(parents=True, exist_ok=True)
         md, raw = self._fake_page(image_path, out_dir, 0, "0.jpg", "result_with_boxes.jpg")
         self._write_raw_pages(out_dir, [raw])
-        self._emit(sink, md)
+        self._emit(sink, raw)
         time.sleep(self._delay)
         return md

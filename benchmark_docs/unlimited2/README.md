@@ -8,7 +8,8 @@ PDF-ID normalization was added. Use the committed files to reproduce exact byte 
 - `en-mixed.pdf`: English, table, inline equation, raster chart and picture, two pages.
 - `ko-report.pdf`: Korean/English, Hangul jamo, table, equation and vector chart.
 - `ko-table.pdf`: two Korean tables with 32 numeric cells, drawn with an embedded subset of
-  Droid Sans Fallback (Apache-2.0, shipped with PyMuPDF). No model has been measured on it yet.
+  Droid Sans Fallback (Apache-2.0, shipped with PyMuPDF). Unlimited-OCR-2 reads all 50 cells
+  correctly ([CUDA run on an RTX 5060 Ti](validation/2026-12-28/cuda.json)).
 - `scan.pdf`: deterministic rotation, contrast/noise and JPEG degradation of the Korean page.
 - `columns.pdf`: two columns with sixteen labelled reading-order landmarks.
 - `long-32.pdf`: thirty-two pages with unique physical page numbers and repeated mixed content.

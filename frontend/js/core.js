@@ -1319,7 +1319,7 @@ export const PDF_KEPT_LABELS = {
   outlined_text: '글자가 윤곽선·그림이라 지울 수 없음',
   page_user_unit: '페이지 배율(UserUnit) 미지원으로 건너뜀',
 };
-const PDF_PRESERVE_TYPE_LABELS = { ref_text: '참고문헌', header: '머리글', footer: '바닥글' };
+const PDF_PRESERVE_TYPE_LABELS = { ref_text: '참고문헌', header: '머리글', footer: '바닥글', page_number: '쪽 번호' };
 export const PDF_REPORT_MAX_WARNINGS = 50;
 
 // 보존 사유 키 → 한국어. 'preserve_type:<유형>'(원문 그대로 두는 블록 유형)과

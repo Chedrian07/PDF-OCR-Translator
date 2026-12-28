@@ -297,6 +297,15 @@ def test_build_reports_a_translated_block_of_an_unknown_type(tmp_path):
     assert "Original English sentence" in _pdf_text(result.path.read_bytes())
 
 
+def test_build_keeps_a_translated_page_number_without_a_warning(tmp_path):
+    """'Page 1 of 32' 같은 쪽 번호는 머리글·바닥글처럼 원문을 둔다 — 쪽마다 경고하지 않는다."""
+    job_dir = _unit_job(tmp_path, block_type="page_number", src_text="Page 1 of 32")
+    result = build_translated_pdf(job_dir, "ko")
+    assert (result.replaced, result.kept_reasons, result.warnings) == (
+        0, {"preserve_type:page_number": 1}, [],
+    )
+
+
 def test_build_does_not_report_an_untranslated_block_of_an_unknown_type(tmp_path):
     """번역하지 않은 블록(인식 불가 줄·그림)은 번역이 사라진 것이 아니다."""
     job_dir = _unit_job(tmp_path, block_type="unreadable")

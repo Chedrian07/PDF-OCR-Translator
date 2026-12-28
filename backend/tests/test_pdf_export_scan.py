@@ -11,12 +11,14 @@ from __future__ import annotations
 import io
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import fitz
 import pytest
 from PIL import Image, ImageDraw, ImageFont
 
-from app.pipeline.pdf_export import build_translated_pdf
+from app.pipeline.layout import estimate_font_size_cqw
+from app.pipeline.pdf_export import build, build_translated_pdf
 
 PAGE_W, PAGE_H = 595.0, 842.0
 SCAN_DPI = 150
@@ -1031,6 +1033,21 @@ def test_scan_paragraphs_of_one_size_get_one_translated_size(tmp_path):
     long_ = _hangul_span_sizes(result.path, fitz.Rect(60, 240, 540, 400))
     assert short and long_, (short, long_)
     assert max(short) == pytest.approx(max(long_), abs=0.3), (short, long_)
+
+
+@pytest.mark.parametrize("block_type", ["text", "cross_text", "append_text"])
+def test_parts_of_a_paragraph_across_pages_count_as_body_text(block_type):
+    """쪽을 넘어가는 문단의 조각도 본문이다 — 쪽 본문 크기에 들어가고, 그 크기를 넘지 않는다."""
+    body = {"type": block_type, "bbox": [100, 100, 900, 200], "content": "\n".join(LINES)}
+    part = {"type": block_type, "bbox": [100, 300, 900, 400], "content": LINES[0]}
+    ctx = SimpleNamespace(
+        analysis={}, oblocks=[body], block_rects=[fitz.Rect(60, 84, 535, 168)],
+        image_regions=[], aspect=PAGE_H / PAGE_W,
+    )
+    size = build._page_body_fs_cqw(ctx)
+    assert size > 0
+    assert estimate_font_size_cqw(part["bbox"], part["content"], ctx.aspect) > size
+    assert build._estimated_fs_cqw(ctx, block_type, part) == size
 
 
 def test_small_single_line_blocks_do_not_shrink_a_scanned_paragraph(tmp_path):

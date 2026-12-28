@@ -14,7 +14,7 @@ ARG TORCH_VARIANT=cpu
 FROM ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f AS uv
 
 # ── 1단계: 잠긴 웹 의존성 설치 ─────────────────────────
-FROM python:3.12-slim-bookworm@sha256:54c85f3c47607a77f32adec749d3c81d1348bf25833671f512b26a9b6d778cb3 AS builder
+FROM python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2 AS builder
 COPY --from=uv /uv /uvx /bin/
 
 # UV_COMPILE_BYTECODE: /venv를 빌드 시점에 .pyc로 컴파일한다 — 런타임 사용자(app)는 root
@@ -34,7 +34,7 @@ COPY backend/pyproject.toml backend/uv.lock ./
 RUN uv sync --locked --no-dev --no-install-project --extra "${TORCH_VARIANT}"
 
 # ── 2단계: 런타임 ──────────────────────────────────────────────
-FROM python:3.12-slim-bookworm@sha256:54c85f3c47607a77f32adec749d3c81d1348bf25833671f512b26a9b6d778cb3
+FROM python:3.12-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2
 
 # fonts-noto-cjk: 번역 PDF 내보내기(pdf_export._SYSTEM_FONT_CANDIDATES)의
 #   Noto Serif/Sans CJK — 없으면 PyMuPDF 내장 비임베드 Dotum 폴백으로

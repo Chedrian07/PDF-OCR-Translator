@@ -27,6 +27,7 @@ from .active_content import strip_active_content
 from .constants import (
     _BLOCK_GAP_PT,
     _BODY_LINEHEIGHTS,
+    _BODY_TYPES,
     _CAPTION_LINEHEIGHTS,
     _MAX_FONT_PT,
     _MAX_TABLE_CELLS,
@@ -2275,7 +2276,7 @@ def _estimated_fs_cqw(ctx: _PageContext, block_type: str, ob: dict) -> float | N
     블록 크기로 찍혀 있던 것이다. 본문(text)은 그 쪽 본문 크기(_page_body_fs_cqw)를 넘지 않게 해
     한 단락만 커 보이지 않게 한다 — 더 작은 블록(각주 등)은 그대로 작다."""
     own = estimate_font_size_cqw(ob.get("bbox"), str(ob.get("content") or ""), ctx.aspect)
-    if own is None or block_type != "text":
+    if own is None or block_type not in _BODY_TYPES:
         return own
     body = _page_body_fs_cqw(ctx)
     return min(own, body) if body else own
@@ -2293,7 +2294,7 @@ def _page_body_fs_cqw(ctx: _PageContext) -> float:
     samples: list[tuple[float, float]] = []
     for index, block in enumerate(ctx.oblocks):
         if (
-            not isinstance(block, dict) or str(block.get("type") or "") != "text"
+            not isinstance(block, dict) or str(block.get("type") or "") not in _BODY_TYPES
             or block.get("fs") or "image" in block
         ):
             continue
@@ -2887,6 +2888,12 @@ def _plan_page_targets(ctx: _PageContext, result: PdfExportResult):
             if block_type in _SPECIALIST_TYPES:
                 result.specialist_kept[block_type] = (
                     result.specialist_kept.get(block_type, 0) + 1
+                )
+            elif str(tb.get("content") or "").strip() != str(ob.get("content") or "").strip():
+                # 모델이 바뀌어 새 라벨이 나와도 번역이 조용히 사라지지 않게 남긴다.
+                result.keep(f"preserve_type:{block_type}")
+                result.warnings.append(
+                    f"p{ctx.pno}: 블록 {block_index + 1}은 모르는 종류({block_type})라 번역하고도 원문 보존"
                 )
             continue
         declared_vertical = (tb.get("vertical") or ob.get("vertical")) in _VERTICAL_SKIP

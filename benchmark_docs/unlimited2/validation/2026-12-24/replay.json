@@ -1,5 +1,5 @@
 {
-  "baseline": "Commit 3c4ef1d; its source and translated hashes equal the 2026-12-15 replay",
+  "baseline": "Commit 0943b3a; its source and translated hashes equal the 2026-12-15 replay",
   "input": "2026-10-31 frozen OCR at 100 DPI, offline deterministic translation",
   "change": "result.md marks title blocks as headings and puts a blank line between blocks that are not items of one list. The recorded pages have no title level, so every heading uses the default (##).",
   "checks": [

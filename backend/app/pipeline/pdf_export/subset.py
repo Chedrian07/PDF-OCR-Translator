@@ -168,7 +168,9 @@ def subset_font(src: str, chars: str, out_dir: Path) -> str | None:
 
     out = out_dir / f"{source.stem}.subset.otf"
     try:
-        font = TTFont(str(source), fontNumber=0, lazy=True)
+        # 상자 값은 원본 것을 그대로 둔다. 다시 계산하면 저장할 때마다 글리프 65,535개의 윤곽을
+        # 훑는다 — Noto CJK 둘에 내보내기마다 약 6초였고, 조판·픽셀은 같았다(논문 두 편 39쪽).
+        font = TTFont(str(source), fontNumber=0, lazy=True, recalcBBoxes=False)
         options = ft_subset.Options()
         # 글리프 번호를 원본 그대로 둔다. cmap에 없고 GSUB로만 닿는 글리프
         # (합자·문맥 대체)는 PyMuPDF가 ToUnicode를 역매핑할 때 기댈 곳이

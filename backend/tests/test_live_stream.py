@@ -11,6 +11,8 @@ import queue
 import re
 import threading
 
+import pytest
+
 from app.config import Settings
 from app.engine.base import RepetitiveOutputError
 from app.jobs import EventBroker, JobStore
@@ -113,6 +115,21 @@ def test_multi_stream_is_framed_one_segment_per_page(tmp_path):
     assert job.status == "done"
     assert_framing(stream_text(events), 4)
     assert ocr_pages(events) == [1, 2, 2, 3, 4, 4]
+
+
+@pytest.mark.parametrize(("mode", "per_chunk"), [("multi", 2), ("per_page", 1)])
+def test_fake_engine_streams_raw_output_like_the_real_engine(tmp_path, mode, per_chunk):
+    """가짜 엔진의 스트림에는 블록 태그가 있고 병합 전 그림 이름은 없다.
+
+    마크다운을 흘리던 때는 라이브 미리보기가 어디에도 없는 images/page_0_0.jpg를 요청했다.
+    변환이 미리보기 주기(600ms)보다 오래 걸리는 느린 러너에서만 브라우저 E2E가 404로 실패했다."""
+    job, _broker, events = run_with_events(
+        tmp_path, FlakyEngine(), pages=2, mode=mode, pages_per_chunk=per_chunk
+    )
+    assert job.status == "done"
+    text = stream_text(events)
+    assert text.count("<|det|>image [") == 2
+    assert "images/" not in text
 
 
 def test_per_page_mode_gets_server_injected_markers(tmp_path):

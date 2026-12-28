@@ -2329,6 +2329,8 @@ def _plan_text_block(
 ) -> _FlowCandidate | None:
     """일반 텍스트 블록의 flow 후보. 줄 단위로 확정되면 targets에 직접 넣는다."""
     source_raw = str(ob.get("content") or "")
+    if not source_raw.strip():
+        return None  # 자식 블록을 감싼 빈 컨테이너(list·other)다 — 옮기거나 남길 글이 없다
     old = _plain_text(source_raw)
 
     def _as_inserted(content: str) -> str:

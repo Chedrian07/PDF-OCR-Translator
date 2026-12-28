@@ -275,6 +275,18 @@ def test_build_replaces_the_text_blocks_of_the_current_model(tmp_path, block_typ
     assert "Original English sentence" not in text
 
 
+@pytest.mark.parametrize("block_type", ["list", "other"])
+def test_build_does_not_count_an_empty_container_as_kept_text(tmp_path, block_type):
+    """목록 항목을 감싼 빈 블록에는 남길 원문이 없다 — '번역문이 원문과 같음'으로 세지 않는다."""
+    job_dir = _unit_job(tmp_path)
+    for name in ("layout.json", "layout.ko.json"):
+        pages = json.loads((job_dir / name).read_text(encoding="utf-8"))
+        pages[0]["blocks"].insert(0, {"type": block_type, "bbox": [90, 90, 910, 310], "content": ""})
+        (job_dir / name).write_text(json.dumps(pages, ensure_ascii=False), encoding="utf-8")
+    result = build_translated_pdf(job_dir, "ko")
+    assert (result.replaced, result.kept, result.kept_reasons) == (1, 0, {})
+
+
 def test_build_reports_a_translated_block_of_an_unknown_type(tmp_path):
     """모르는 종류의 블록은 원문을 두되 조용히 넘기지 않는다 — 사유와 쪽이 리포트에 남는다."""
     result = build_translated_pdf(_unit_job(tmp_path, block_type="brand_new"), "ko")

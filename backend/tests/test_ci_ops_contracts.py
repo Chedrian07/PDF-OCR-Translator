@@ -17,6 +17,7 @@ import threading
 import tomllib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -1072,6 +1073,34 @@ def test_gpu_inventory_failure_or_ambiguous_uuid_never_chooses_first_gpu(monkeyp
     for bad in ("malformed", "0, Model A, 8192, 50, 610.0, 12.0, 0000:12:00.0, GPU-aaa"):
         monkeypatch.setattr(checker, "_run", lambda args: bad)
         assert checker.check_nvidia_smi() is None
+
+
+def test_engine_benchmark_measures_the_selected_gpu(monkeypatch):
+    """GPU가 둘일 때 첫 카드가 아니라 모델을 돌리는 카드(GPU_DEVICE)의 VRAM을 잰다."""
+    monkeypatch.syspath_prepend(str(SCRIPTS))
+    common = _load("_smoke_common")
+    rows = (
+        "0, Model A, 16384, 155, 610.0, 12.0, 0000:01:00.0, GPU-aaa\n"
+        "1, Model B, 16384, 11361, 610.0, 12.0, 0000:10:00.0, GPU-bbb"
+    )
+    asked = []
+
+    def run(argv, **_kwargs):
+        asked.append(argv[argv.index("-i") + 1])
+        return SimpleNamespace(returncode=0, stdout="11361\n")
+
+    monkeypatch.setattr(common.subprocess, "check_output", lambda *a, **kw: rows)
+    monkeypatch.setattr(common.subprocess, "run", run)
+    monkeypatch.delenv("BENCH_GPU", raising=False)
+    monkeypatch.setenv("GPU_DEVICE", "1")
+    with common.VramSampler(interval_s=60) as vram:
+        pass
+    assert (vram.available, vram.peak_mb, asked) == (True, 11361, ["GPU-bbb"])
+
+    monkeypatch.setenv("GPU_DEVICE", "9")  # 확인할 수 없는 카드 — 다른 카드로 대신하지 않는다
+    with common.VramSampler(interval_s=60) as vram:
+        pass
+    assert (vram.available, vram.peak_mb, len(asked)) == (False, 0, 1)
 
 
 def test_vram_sample_rejects_wrong_or_unverified_device(monkeypatch):

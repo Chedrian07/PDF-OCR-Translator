@@ -18,8 +18,9 @@ _REPLACEABLE_TYPES = _BODY_TYPES | {
 _SPECIALIST_TYPES = frozenset({"table", "equation", "algorithm"})
 # 참고문헌은 제목을 억지로 번역하면 저자명·학술지명·URL 사이에 서로 다른 문자 폭이
 # 섞여 원문보다 훨씬 불안정하게 줄바꿈된다. 학술 번역 관례대로 서지 항목은 원문
-# 조판을 그대로 보존한다(본문의 인용 번호와 참고문헌 제목은 계속 검색 가능).
-_PRESERVE_TYPES = frozenset({"ref_text", "header", "footer"})
+# 조판을 그대로 보존한다(본문의 인용 번호와 참고문헌 제목은 계속 검색 가능). 쪽마다 되풀이되는
+# 머리글·바닥글·쪽 번호("Page 1 of 32")도 원문을 둔다.
+_PRESERVE_TYPES = frozenset({"ref_text", "header", "footer", "page_number"})
 
 # 세로쓰기 블록은 회전 조합이 페이지 회전과 얽혀 배치가 어긋나기 쉽다 — 원본 유지.
 _VERTICAL_SKIP = ("up", "down")

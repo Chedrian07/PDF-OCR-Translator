@@ -1680,7 +1680,7 @@ auto·cpu·cuda·metal·mlx)과 엔진 이름(`unlimited2`, 테스트 전용 `fa
   OpenAI 호환 서버에 접근할 수 있게 한다. `backend/Dockerfile`: digest 고정 베이스 + `apt-get upgrade`,
   앱 코드는 **root 소유·읽기 전용**, 바이트코드 미리 컴파일, uvicorn `--timeout-graceful-shutdown 5`(열린
   SSE가 `docker stop`을 10초 SIGKILL로 끌고 가지 않게). `compose.ollama.yaml`의 Ollama는
-  `0.40.24@digest`로 고정한다(root로 돌며 캡은 건드리지 않았다).
+  `0.40.26@digest`로 고정한다(root로 돌며 캡은 건드리지 않았다).
 - **로그 로테이션·리소스 상한**: 전 서비스가 YAML 앵커 `x-logging`으로 json-file
   `max-size 10m × max-file 3`(서비스당 최대 30MB)을 쓴다 — `restart: unless-stopped`와
   겹쳐 장기 구동 호스트의 디스크를 조용히 채우던 문제 차단. 메모리 상한은

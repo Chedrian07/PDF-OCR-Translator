@@ -48,7 +48,9 @@ _MISSING_GLYPHS_SHOWN = 5
 # 19: 글자 뒤에 깔린 도형(페이지 배경·콜아웃·상자)을 그 안의 블록에는 장애물로 보지 않고 번역문을
 #     제 상자 안에 놓음, 원문 글자색·투명도를 번역문에 옮김. 양식 필드의 값·윤곽선으로 바뀐
 #     글자·UserUnit 배율 페이지는 원문을 남기고 필드 위에는 아무것도 놓지 않음. 조판 결과가 달라진다.
-PDF_EXPORT_FORMAT_VERSION = 19
+# 20: 쪽을 넘어가는 문단(cross_text·append_text)과 표 아래 제목 등(other)의 번역을 넣음. 19까지는 번역되고도
+#     원문으로 남았다.
+PDF_EXPORT_FORMAT_VERSION = 20
 
 
 class PdfExportError(RuntimeError):

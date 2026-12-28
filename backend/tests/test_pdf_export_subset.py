@@ -105,6 +105,20 @@ def test_subset_font_shrinks_and_preserves_glyph_coverage(tmp_path):
         )
 
 
+def test_subset_font_keeps_the_bounding_box_of_the_source(tmp_path):
+    """상자를 다시 계산하지 않는다 — 원본과 같은 값이고, 큰 글꼴에서 내보내기마다 수 초가 든다."""
+    from fontTools.ttLib import TTFont
+
+    source = _korean_font()
+    subset = subset_font(source, "가나다 ABC", tmp_path)
+    assert subset
+    box = ("xMin", "yMin", "xMax", "yMax")
+    with TTFont(source, fontNumber=0, lazy=True) as before, TTFont(subset, lazy=True) as after:
+        assert [getattr(after["head"], key) for key in box] == [
+            getattr(before["head"], key) for key in box
+        ]
+
+
 def test_subset_font_files_reuses_one_subset_per_source(tmp_path):
     fontfile = _korean_font()
     charset = drawable_charset([{"blocks": [{"content": KO_TEXT}]}])

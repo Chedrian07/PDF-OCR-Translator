@@ -5,9 +5,10 @@ backend REST API(업로드/폴링/결과)와 nvidia-smi VRAM 샘플러를 감싼
 
 from __future__ import annotations
 
+import csv
 import http.client
 import json
-import shutil
+import os
 import subprocess
 import threading
 import time
@@ -15,6 +16,8 @@ import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
+
+from check_cuda_environment import GPU_QUERY, gpu_device, gpu_inventory, select_gpu
 
 # 전송 계층에서 올 수 있는 예외 묶음. URLError·TimeoutError는 OSError의 서브클래스라
 # OSError 하나로 덮이지만, 서버가 응답 도중 끊는 경우(RemoteDisconnected·
@@ -132,20 +135,33 @@ def wait_model_loaded(base_url: str, timeout_s: float) -> dict:
     raise SmokeError(f"모델이 {timeout_s:.0f}s 안에 로드되지 않았습니다: {last}")
 
 
+def _measured_gpu() -> str | None:
+    """잴 카드의 UUID — BENCH_GPU, 없으면 GPU_DEVICE(셸·.env). 첫 카드를 재면 GPU가 둘인 PC에서
+    모델을 돌리지 않는 카드의 값이 나온다. 카드를 확인하지 못하면 재지 않는다(None)."""
+    override = os.environ.get("BENCH_GPU", "").strip()
+    try:
+        gpus = gpu_inventory(subprocess.check_output(GPU_QUERY, timeout=5, text=True))
+        return select_gpu(gpus, override or gpu_device(), nvidia_index=bool(override))["uuid"]
+    except (OSError, subprocess.SubprocessError, ValueError, OverflowError, csv.Error):
+        return None
+
+
 class VramSampler:
-    """nvidia-smi 폴링으로 peak VRAM(MB)을 기록한다. GPU가 없으면 no-op."""
+    """nvidia-smi 폴링으로 선택한 GPU의 peak VRAM(MB)을 기록한다. GPU가 없으면 no-op."""
 
     def __init__(self, interval_s: float = 1.0) -> None:
         self.interval_s = interval_s
         self.peak_mb = 0
-        self.available = shutil.which("nvidia-smi") is not None
+        self._uuid = _measured_gpu()
+        self.available = self._uuid is not None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
     def _sample(self) -> int:
         try:
             out = subprocess.run(
-                ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+                ["nvidia-smi", "-i", self._uuid, "--query-gpu=memory.used",
+                 "--format=csv,noheader,nounits"],
                 capture_output=True, text=True, timeout=5.0,
             )
             if out.returncode == 0 and out.stdout.strip():

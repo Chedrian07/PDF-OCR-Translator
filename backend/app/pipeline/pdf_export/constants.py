@@ -8,10 +8,13 @@ from __future__ import annotations
 # 번역 텍스트로 교체할 수 있는 블록 타입. 이 밖의 타입(image·equation·table·
 # algorithm 등)은 내용이 달라도 원본을 유지한다 — 표 HTML·수식 LaTeX를 평문으로
 # 밀어 넣으면 오히려 품질이 나빠진다.
-_REPLACEABLE_TYPES = frozenset({
-    "text", "title", "list", "caption", "image_caption", "table_caption",
-    "page_footnote", "footnote", "aside_text",
-})
+# Unlimited-OCR-2는 쪽을 넘어가는 문단의 앞·뒤 조각을 cross_text·append_text로, 표 아래 제목 등
+# 나머지 글을 other로 낸다. 빠져 있던 동안 그 문단은 번역되고도 PDF에 원문으로 남았다.
+_BODY_TYPES = frozenset({"text", "cross_text", "append_text"})
+_REPLACEABLE_TYPES = _BODY_TYPES | {
+    "title", "list", "caption", "image_caption", "table_caption",
+    "page_footnote", "footnote", "aside_text", "other",
+}
 _SPECIALIST_TYPES = frozenset({"table", "equation", "algorithm"})
 # 참고문헌은 제목을 억지로 번역하면 저자명·학술지명·URL 사이에 서로 다른 문자 폭이
 # 섞여 원문보다 훨씬 불안정하게 줄바꿈된다. 학술 번역 관례대로 서지 항목은 원문

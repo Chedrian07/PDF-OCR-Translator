@@ -15,6 +15,8 @@ export const THEME_KEY = 'uocr-theme';
 export const BOX_COLORS = {
   title: '#e5484d',
   text: '#4662d9',
+  cross_text: '#4662d9', // 쪽을 넘어가는 문단의 앞 조각
+  append_text: '#4662d9', // 그 뒤 조각
   image: '#2f9e6e',
   table: '#8e4ec6',
   formula: '#d97706',

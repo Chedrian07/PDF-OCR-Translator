@@ -117,7 +117,7 @@ Performance figures below were measured on an Apple M4 Max on a quiet machine on
 - Translated PDFs of documents with thousands of links are built much faster (20,000 links: from 59 to 8 seconds) and are up to 15 % smaller. They use object streams, so they are PDF 1.5 or later.
 - An export that runs out of memory says so and names `PDF_WORKER_MEM_LIMIT_MB` instead of reporting a damaged PDF, and large merged documents need less memory.
 - `GET /api/jobs/{id}/pdf/report` returns the build report, and the UI lists the reasons for preserved blocks and per-page warnings.
-- Builds run in separate worker processes without slowing OCR, and are faster. Export failures return a reason instead of 500, prebuilds that find no free slot wait their turn, and the PDFs of replaced translations are deleted.
+- Builds run in separate worker processes without slowing OCR, and are faster. With the Noto fonts of the image, each PDF takes about six seconds less to build. Export failures return a reason instead of 500, prebuilds that find no free slot wait their turn, and the PDFs of replaced translations are deleted.
 - Paragraphs that run over a page break and captions below tables are translated in the PDF. Unlimited-OCR-2 gives them their own block types, which the export did not know. Blocks of any other unknown type are now named in the report.
 - `PDF_EXPORT_FORMAT_VERSION` is now 20 (cached translated PDFs are rebuilt once) and `ENRICH_VERSION` 6.
 

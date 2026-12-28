@@ -264,6 +264,35 @@ def test_build_replaces_and_redacts(tmp_path):
     assert "Original English sentence" not in text  # 리댁션으로 원문 제거
 
 
+# Unlimited-OCR-2는 쪽을 넘어가는 문단의 앞·뒤 조각을 cross_text·append_text로, 표 아래 제목을
+# other로 낸다(sample/2504.19874v1.pdf 실측: 25쪽에 6·4·2개). 셋 다 글이라 번역본에 들어가야 한다.
+@pytest.mark.parametrize("block_type", ["cross_text", "append_text", "other"])
+def test_build_replaces_the_text_blocks_of_the_current_model(tmp_path, block_type):
+    result = build_translated_pdf(_unit_job(tmp_path, block_type=block_type), "ko")
+    assert (result.replaced, result.kept, result.warnings) == (1, 0, [])
+    text = _pdf_text(result.path.read_bytes())
+    assert KO_TEXT in text
+    assert "Original English sentence" not in text
+
+
+def test_build_reports_a_translated_block_of_an_unknown_type(tmp_path):
+    """모르는 종류의 블록은 원문을 두되 조용히 넘기지 않는다 — 사유와 쪽이 리포트에 남는다."""
+    result = build_translated_pdf(_unit_job(tmp_path, block_type="brand_new"), "ko")
+    assert result.replaced == 0
+    assert result.kept_reasons == {"preserve_type:brand_new": 1}
+    assert result.kept_pages == {1: 1}
+    assert len(result.warnings) == 1 and "brand_new" in result.warnings[0]
+    assert "Original English sentence" in _pdf_text(result.path.read_bytes())
+
+
+def test_build_does_not_report_an_untranslated_block_of_an_unknown_type(tmp_path):
+    """번역하지 않은 블록(인식 불가 줄·그림)은 번역이 사라진 것이 아니다."""
+    job_dir = _unit_job(tmp_path, block_type="unreadable")
+    (job_dir / "layout.ko.json").write_bytes((job_dir / "layout.json").read_bytes())
+    result = build_translated_pdf(job_dir, "ko")
+    assert (result.replaced, result.kept, result.warnings) == (0, 0, [])
+
+
 def test_build_dual_pdf_keeps_each_page_as_a_source_translation_pair(tmp_path):
     import fitz
 

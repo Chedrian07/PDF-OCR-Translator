@@ -1327,7 +1327,10 @@ layout/page_0001.jpg ...    # 레이아웃 박스 오버레이
   | `listing_line_unaligned` · `table_grid_untrusted` | 줄 위치를 맞추지 못함(그 줄만) · 표 격자를 믿을 수 없거나 스캔 표의 글자가 이웃 블록·괘선과 겹침 |
   | `figure_text` · `vertical` · `outlined_text` · `form_field` | 그림 위 글자 · 세로쓰기 · 윤곽선·그림 글자 · 양식 필드 |
   | `page_source_mismatch` · `page_user_unit` | 페이지째 건너뜀 — 다른 쪽 내용과 겹침 · `/UserUnit` 배율 |
-  | `preserve_type:<유형>` · `preserved:<사유>` | 번역하지 않는 블록 유형 · 번역 단계가 남긴 블록 |
+  | `preserve_type:<유형>` · `preserved:<사유>` | 교체하지 않는 블록 유형(모르는 유형이면 경고도 남긴다) · 번역 단계가 남긴 블록 |
+
+  글로 교체하는 유형은 `pdf_export/constants.py`의 `_REPLACEABLE_TYPES`다. Unlimited-OCR-2는 쪽을
+  넘어가는 문단의 앞·뒤 조각을 `cross_text`·`append_text`로, 표 아래 제목 등 나머지 글을 `other`로 낸다.
 - 단일·대조 PDF는 같은 번역 PDF 빌드에서 나오므로 리포트는 하나다. 프런트는 다운로드 뒤 이
   JSON으로 '스캔 원문 N개 블록 지움'을 포함한 토스트와 'PDF 생성 리포트 · 주의 N건' 목록을
   그린다.
@@ -2651,13 +2654,13 @@ translations/{lang}/runs/{run_id}/ 실행 하나의 산출물 — 게시된 뒤�
 
 이 리포에는 산출물 캐시를 무효화하는 **버전 상수가 셋** 있다. 오르면 기존 배포를 올린 뒤
 잡마다 1회씩 아래가 실제로 일어난다. **코드 변경 없이 조용히 일어나므로**, 모르면 "왜 갑자기
-느리고 청구서가 늘었나"가 된다. 0.1.0 이후 사이클에서는 `PDF_EXPORT_FORMAT_VERSION`(→ 19)과
+느리고 청구서가 늘었나"가 된다. 0.1.0 이후 사이클에서는 `PDF_EXPORT_FORMAT_VERSION`(→ 20)과
 `ENRICH_VERSION`(→ 6)이 올랐고 `PROMPT_V`는 그대로다(아래 '이번 업그레이드').
 
 | 상수 | 위치 | 현재 값 | 상향 시 무효화되는 것 | 비용 |
 |---|---|---|---|---|
 | `PROMPT_V` | `translate/types.py` | `"6"` | `translations/{lang}/units.json` **전체**(캐시 키 첫 재료) | **유료 API 전량 재호출** |
-| `PDF_EXPORT_FORMAT_VERSION` | `pipeline/pdf_export/report.py` | `19` | `export.{lang}.pdf`·`.dual.pdf`·`.report.json` | CPU (25쪽 0.33–1.0 s/쪽, CropBox 사본 5.7 s/쪽 — 조건별 실측은 OCR_BENCHMARK §번역 PDF 내보내기, 지금은 export 워커 프로세스) |
+| `PDF_EXPORT_FORMAT_VERSION` | `pipeline/pdf_export/report.py` | `20` | `export.{lang}.pdf`·`.dual.pdf`·`.report.json` | CPU (25쪽 0.33–1.0 s/쪽, CropBox 사본 5.7 s/쪽 — 조건별 실측은 OCR_BENCHMARK §번역 PDF 내보내기, 지금은 export 워커 프로세스) |
 | `ENRICH_VERSION` | `pipeline/pdf_fonts.py` | `6` | `layout.json`의 폰트 메타(`fonts_v`) → 뒤이어 export 캐시 | CPU (재조판) |
 
 표 밖의 `derived._BUILD_STAMP_VERSION`(지금 `2` — §5 `/pdf`의 빌드 스탬프 형식)도 오르면 단일판
@@ -2705,7 +2708,7 @@ translations/{lang}/runs/{run_id}/ 실행 하나의 산출물 — 게시된 뒤�
 - **멈춘 변환**: 0.1.0에서 오류나 취소로 끝난 변환도 다시 시도할 수 있지만 이어 쓸 기록이 없어 1쪽부터
   읽는다.
 
-- **내보내기 캐시 1회 재생성**: `PDF_EXPORT_FORMAT_VERSION` 19와 새 빌드 스탬프(§5 `/pdf` —
+- **내보내기 캐시 1회 재생성**: `PDF_EXPORT_FORMAT_VERSION` 20과 새 빌드 스탬프(§5 `/pdf` —
   옛 `export.{lang}.font.txt`는 스탬프가 아니라 무효), `archive.zip`의 내용 서명 때문에 잡마다
   번역 PDF·대조 PDF·ZIP을 한 번씩 다시 만든다. `ENRICH_VERSION` 6이라 layout 폰트 메타도 잡마다
   한 번 다시 주입된다(회전 페이지 수정).

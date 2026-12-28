@@ -1,0 +1,99 @@
+{
+  "date": "2026-12-28",
+  "gpu": "NVIDIA GeForce RTX 5060 Ti (16 GB)",
+  "commit": "3d8c332",
+  "runtime": "Docker Compose on Linux WSL2, ocr-cuda and unlimited-ocr2 images built from this commit, GPU_DEVICE=1, defaults otherwise",
+  "sampling": "nvidia-smi by full UUID. GPU-wide VRAM in MiB. One warmup and three measured runs, 200 DPI, 8 pages per chunk.",
+  "ready_after_start_s": 107,
+  "samples": {
+    "en-mixed": {
+      "pages": 2,
+      "median_ocr_s": 2.0,
+      "first_text_s": 0.35,
+      "peak_vram_mib": 10541,
+      "identical_runs": true,
+      "normalized_alphanumeric_cer": 0.0,
+      "correct_cells": "12/12",
+      "exact_numeric_cells": "4/4",
+      "figure_mean_iou": 0.9982
+    },
+    "ko-report": {
+      "pages": 1,
+      "median_ocr_s": 2.23,
+      "first_text_s": 0.21,
+      "peak_vram_mib": 10541,
+      "identical_runs": true,
+      "normalized_alphanumeric_cer": 0.066667,
+      "correct_cells": "12/12",
+      "exact_numeric_cells": "0/6",
+      "figure_mean_iou": 0.9822
+    },
+    "ko-table": {
+      "pages": 1,
+      "median_ocr_s": 2.22,
+      "first_text_s": 0.2,
+      "peak_vram_mib": 10541,
+      "identical_runs": true,
+      "normalized_alphanumeric_cer": 0.0,
+      "correct_cells": "50/50",
+      "exact_numeric_cells": "32/32",
+      "figure_mean_iou": null
+    },
+    "scan": {
+      "pages": 1,
+      "median_ocr_s": 2.24,
+      "first_text_s": 0.41,
+      "peak_vram_mib": 10541,
+      "identical_runs": true,
+      "normalized_alphanumeric_cer": 0.066667,
+      "correct_cells": "12/12",
+      "exact_numeric_cells": "0/6",
+      "figure_mean_iou": null
+    },
+    "columns": {
+      "pages": 1,
+      "median_ocr_s": 2.57,
+      "first_text_s": 0.2,
+      "peak_vram_mib": 10541,
+      "identical_runs": true,
+      "normalized_alphanumeric_cer": 0.0,
+      "correct_cells": "0/0",
+      "exact_numeric_cells": "0/0",
+      "figure_mean_iou": null
+    },
+    "long-32": {
+      "pages": 32,
+      "median_ocr_s": 33.16,
+      "first_text_s": 1.2,
+      "peak_vram_mib": 11361,
+      "identical_runs": true,
+      "normalized_alphanumeric_cer": 0.0,
+      "correct_cells": "192/192",
+      "exact_numeric_cells": "64/64",
+      "figure_mean_iou": 0.9982
+    }
+  },
+  "real_documents": {
+    "2504.19874v1.pdf": {
+      "pages": 25,
+      "process_s": 112.31,
+      "mean_page_recall": 0.9321,
+      "min_page_recall": 0.7778,
+      "empty_pages": [],
+      "placeholder_pages": [],
+      "loop_pages": [],
+      "warnings": 0
+    },
+    "unlimited-ocr-paper.pdf": {
+      "pages": 14,
+      "process_s": 58.54,
+      "mean_page_recall": 0.9733,
+      "min_page_recall": 0.8882,
+      "empty_pages": [],
+      "placeholder_pages": [],
+      "loop_pages": [],
+      "warnings": 0
+    }
+  },
+  "quality_compared_with_2026_10_31": "Same scores for all five documents measured then (RTX 5070 Ti)."
+}

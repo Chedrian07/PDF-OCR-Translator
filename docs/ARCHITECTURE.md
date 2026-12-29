@@ -2015,7 +2015,8 @@ def banned_ngram_tokens_ref(sequence: list[int], ngram_size: int, window: int) -
 
 | 잡 | 내용 |
 |---|---|
-| `backend` | `uv sync --locked --extra cpu` → 패키지·모델 고정값 확인(`verify_release.py`) → Noto CJK 설치 → `pytest --cov`(term+xml), coverage.xml 아티팩트 업로드 → 기록된 출력 재생(`replay_unlimited2.py --check`). **네이티브 미설치 = 순수 파이썬 폴백 경로** |
+| `backend` | `uv sync --locked --extra cpu` → 패키지·모델 고정값 확인(`verify_release.py`) → Noto CJK 설치 → `pytest --cov`. **네이티브 미설치 = 순수 파이썬 폴백 경로**. 한 잡으로는 59분이 걸려 matrix로 둘(`pdf-export-a-f`·`rest`)로 나눠 동시에 돌린다: 한쪽이 고르는 파일 패턴을 다른 쪽이 `--ignore-glob`으로 빼므로 빠지는 파일이 없다. 테스트는 하나씩 나눠 준다(`--dist load`) — 파일 단위로는 `test_pdf_export_backgrounds.py` 하나가 전체만큼 걸린다. 기록된 출력 재생(`replay_unlimited2.py --check`)은 `rest`에서만 돈다 |
+| `backend-coverage` | `backend` 두 부분이 모두 통과하면 커버리지 데이터를 합쳐 보고서와 coverage.xml 아티팩트(`backend-coverage`)를 낸다 |
 | `backend-native` | 선택 모듈을 `uv pip install ../native`로 설치하고 `HAVE_NATIVE=True`를 확인한 뒤 `.venv/bin/python -m pytest`로 전체 스위트를 다시 실행한다. |
 | `backend-mlx-cpu` | pyproject `mlx` extra와 같은 버전의 Linux CPU 휠(`mlx[cpu]`)을 넣고 import·연산을 단언한 뒤 `OCR_MLX_CPU_TESTS=1`로 MLX 연산 테스트(§11 `make test-mlx`와 같은 파일)를 돌린다. 다른 잡에는 mlx가 없어 이 테스트들이 건너뛰어진다. Metal에서만 나는 결함·버퍼 풀·K/V 복사는 Mac에서 `make test-mlx`로 보고, 속도는 `scripts/benchmark_mlx.py`로 잰다 |
 | `lint` | `ruff check . ../services` — backend uv.lock에 고정된 ruff |

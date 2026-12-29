@@ -34,7 +34,18 @@ permissions:
 # timeout-minutes는 멈춘 잡을 끊는 안전판이다(없으면 GitHub 기본 6시간) — 평소 시간의 몇 배로 둔다.
 # release.yml이 이 커밋의 CI를 90분까지 기다리므로 그보다 짧아야 한다.
 jobs:
+  # 전체 스위트를 둘로 나눠 동시에 돌린다 — 한 잡으로는 59분이 걸려 상한에 닿았다(2026-12-29). 시간의
+  # 87%가 test_pdf_export*.py라, 잰 시간이 반반(53:47)이 되게 그 안에서 a–f로 가른다. 한쪽이 고르는
+  # 패턴을 다른 쪽이 그대로 빼므로, 새 테스트 파일도 꼭 한쪽에서 돈다(tests/test_ci_ops_contracts.py).
   backend:
+    strategy:
+      fail-fast: false   # 한쪽이 실패해도 다른 쪽 결과를 본다
+      matrix:
+        include:
+          - part: pdf-export-a-f
+            tests: tests/test_pdf_export_[a-f]*.py
+          - part: rest
+            tests: --ignore-glob=tests/test_pdf_export_[a-f]*.py
     runs-on: ubuntu-latest
     timeout-minutes: 60
     defaults:
@@ -64,26 +75,66 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-noto-cjk
       # 커버리지는 게이트가 아니라 관측용 — pytest-cov는 lock을 건드리지 않도록
       # --with로 임시 설치한다(설정은 backend/pyproject.toml [tool.coverage.*]). pytest-xdist도 같다.
-      # --dist loadfile: 모듈 전역(PDF 슬롯·워커 풀)을 공유하는 한 파일의 테스트를 한 프로세스에 모은다.
+      # --dist load: 테스트를 하나씩 나눠 준다. 파일 단위(loadfile)로는 test_pdf_export_backgrounds.py
+      # 하나가 한 프로세스에서 전체만큼 걸려 잡을 나눠도 줄지 않는다. 모듈 전역(PDF 슬롯·예열)은
+      # conftest가 테스트마다 새로 만든다. 파일 단위 실행은 backend-native 잡이 계속 본다.
       # --durations: 러너에서 무엇이 느린지 로그에 남긴다.
+      # 이 잡의 수치는 절반뿐이라 보고서를 내지 않는다 — backend-coverage 잡이 둘을 합쳐 낸다.
       - name: pytest (+ coverage)
+        env:
+          COVERAGE_FILE: coverage-${{ matrix.part }}.data
         run: >-
           uv run --locked --with pytest-cov --with pytest-xdist
-          pytest -n auto --dist loadfile --durations=25
-          --cov --cov-report=term --cov-report=xml
+          pytest -n auto --dist load --durations=25
+          --cov --cov-report= ${{ matrix.tests }}
       # 녹화해 둔 실모델(v2) 출력을 후처리·병합·번역(mock)·내보내기에 다시 통과시켜 커밋된 기준
       # (benchmark_docs/unlimited2/replay/)과 비교한다 — FakeEngine·손으로 쓴 픽스처만으로는 실제
       # 출력의 변화가 잡히지 않는다. 모델·GPU·네트워크 불필요. pytest가 실패해도 돌린다.
       - name: Replay recorded Unlimited-OCR-2 output (no model)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.part == 'rest' }}
         timeout-minutes: 10
         run: .venv/bin/python ../scripts/replay_unlimited2.py --check
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
+        with:
+          name: backend-coverage-data-${{ matrix.part }}
+          path: backend/coverage-${{ matrix.part }}.data
+          if-no-files-found: error
+          retention-days: 30   # 실패한 잡만 다시 돌릴 수 있는 기간 — 먼저 지워지면 합칠 수 없다
+
+  # 나눠 잰 커버리지를 합친다. 둘 다 통과했을 때만 돈다 — 한쪽만으로 낸 수치는 전체로 오해된다.
+  backend-coverage:
+    needs: backend
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: backend-coverage-data-*
+          merge-multiple: true
+          path: backend
+      # 파일을 하나씩 적는다 — 하나라도 없으면 실패한다(glob은 한쪽만으로도 통과한다).
+      # 분기는 잰 것과 같은 Python으로 읽어야 맞는다 — uv run이 .python-version을 따른다.
+      - name: Combine coverage
+        run: |
+          coverage() { uv run --locked --only-group dev --with coverage coverage "$@"; }
+          coverage combine coverage-pdf-export-a-f.data coverage-rest.data
+          coverage report
+          coverage xml
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: backend-coverage
           path: backend/coverage.xml
-          if-no-files-found: ignore
+          if-no-files-found: error
 
   # 기본 Docker 이미지와 별도로 선택 설치 경로를 검증한다.
   backend-native:

@@ -6,6 +6,7 @@ compose 스레딩 누락은 컨테이너 배포 후에야, 빌드 핀 해제는 
 다른 하네스 판정 로직 테스트는 tests/test_verify_e2e_harness.py 에 있다.
 """
 
+import fnmatch
 import importlib.util
 import json
 import os
@@ -454,16 +455,62 @@ def test_every_ci_job_has_a_time_limit(ci):
 
 @pytest.mark.parametrize("name", ("backend", "backend-native"))
 def test_backend_jobs_run_the_whole_suite_in_parallel(ci, name):
-    """병렬화로 테스트가 빠지면 안 된다 — 경로·-k·-m 선택 없이 전체를 파일 단위로 나눈다.
+    """병렬화로 테스트가 빠지면 안 된다 — 경로·-k·-m 선택 없이 전체를 돌린다.
 
-    같은 파일의 테스트는 모듈 전역(PDF 슬롯 등)을 공유하므로 한 워커에 모은다(loadfile).
+    backend는 테스트마다 나눠 준다(load): 가장 긴 파일 하나가 한 프로세스에서 전체만큼 걸린다.
+    backend-native는 파일마다 나눠(loadfile) 같은 파일의 테스트를 한 프로세스에서 잇달아 돌린다.
     """
     script = _job_script(ci["jobs"][name])
     line = next(ln for ln in script.splitlines() if re.search(r"pytest .*--dist", ln))
-    args = line.rsplit("pytest ", 1)[1].split()
-    assert args[:5] == ["-n", "auto", "--dist", "loadfile", "--durations=25"], line
-    assert all(a.startswith("--cov") for a in args[5:]), f"일부만 고르는 인자: {line}"
+    args = line.replace("${{ matrix.tests }}", "PART").rsplit("pytest ", 1)[1].split()
+    dist = "load" if name == "backend" else "loadfile"
+    assert args[:5] == ["-n", "auto", "--dist", dist, "--durations=25"], line
+    # backend만 둘로 나뉜다 — 두 부분의 합이 전체인지는 아래 테스트가 본다
+    rest = [a for a in args[5:] if not a.startswith("--cov")]
+    assert rest == (["PART"] if name == "backend" else []), f"일부만 고르는 인자: {line}"
     assert "pytest-xdist" in script
+
+
+def test_backend_parts_cover_every_test_file_exactly_once(ci):
+    """나눠 돌려도 테스트가 빠지거나 두 번 돌면 안 된다 — 한쪽이 고르는 패턴을 다른 쪽이 그대로 뺀다."""
+    job = ci["jobs"]["backend"]
+    assert job["strategy"]["fail-fast"] is False
+    assert set(job["strategy"]["matrix"]) == {"include"}
+    parts = {p["part"]: p["tests"] for p in job["strategy"]["matrix"]["include"]}
+    assert len(parts) == len(job["strategy"]["matrix"]["include"]) == 2
+    ignore = "--ignore-glob="
+    [left_out] = [t.removeprefix(ignore) for t in parts.values() if t.startswith(ignore)]
+    [picked] = [t for t in parts.values() if not t.startswith(ignore)]
+    assert picked == left_out and re.fullmatch(r"tests/test_[\w*\[\]-]+\.py", picked), parts
+    # 셸의 glob과 pytest의 --ignore-glob이 같은 파일을 가리키고, 어느 쪽도 비지 않는다
+    backend = REPO / "backend"
+    every = set(backend.glob("tests/**/test_*.py"))
+    chosen = set(backend.glob(picked))
+    assert chosen == {f for f in every if fnmatch.fnmatch(str(f), str(backend / left_out))}
+    assert chosen and every - chosen
+
+
+def test_backend_coverage_is_reported_for_both_parts_together(ci):
+    """한쪽만의 수치는 전체로 오해된다 — 합치는 잡만 보고서를 낸다."""
+    job, combine = ci["jobs"]["backend"], ci["jobs"]["backend-coverage"]
+    assert "--cov --cov-report= " in _job_script(job)
+    upload = next(s for s in job["steps"] if "upload-artifact" in s.get("uses", ""))["with"]
+    download = next(s for s in combine["steps"] if "download-artifact" in s.get("uses", ""))["with"]
+    prefix = download["pattern"].removesuffix("*")
+    assert upload["name"] == prefix + "${{ matrix.part }}" and download["merge-multiple"] is True
+    data = next(s for s in job["steps"] if "--cov" in s.get("run", ""))["env"]["COVERAGE_FILE"]
+    assert upload["path"] == f"backend/{data}"
+    assert combine["needs"] == "backend" and "if" not in combine, "한쪽이 실패하면 합치지 않는다"
+    # 파일을 하나씩 적어야 한쪽이 없을 때 실패한다. 실패한 잡만 다시 돌리는 30일 동안 데이터가 남는다
+    names = [data.replace("${{ matrix.part }}", p["part"]) for p in job["strategy"]["matrix"]["include"]]
+    lines = _job_script(combine).splitlines()
+    at = lines.index("coverage combine " + " ".join(names))
+    assert lines[at + 1:at + 3] == ["coverage report", "coverage xml"]
+    assert upload["retention-days"] >= 30 and upload["if-no-files-found"] == "error"
+    assert combine["steps"][-1]["uses"].startswith("actions/upload-artifact@")
+    assert combine["steps"][-1]["with"] == {
+        "name": "backend-coverage", "path": "backend/coverage.xml", "if-no-files-found": "error",
+    }
 
 
 def test_recorded_model_output_is_replayed_on_every_push_and_pull_request(ci, monkeypatch):
@@ -480,7 +527,9 @@ def test_recorded_model_output_is_replayed_on_every_push_and_pull_request(ci, mo
     job, index = found[0]
     step = job["steps"][index]
     assert "if" not in job
-    assert step["if"] == "${{ !cancelled() }}", "pytest가 실패해도 재생 결과가 보여야 한다"
+    # pytest가 실패해도 재생 결과가 보여야 하고, 나뉜 잡 중 하나에서만 돈다
+    parts = [p["part"] for p in job["strategy"]["matrix"]["include"]]
+    assert step["if"] in {f"${{{{ !cancelled() && matrix.part == '{part}' }}}}" for part in parts}
     assert step["timeout-minutes"] <= 15
     # PDF 단계는 한글 폰트가 있어야 하고, 앞에서 설치한다
     assert any("fonts-noto-cjk" in str(s.get("run", "")) for s in job["steps"][:index])

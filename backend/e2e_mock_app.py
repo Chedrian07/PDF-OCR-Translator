@@ -6,6 +6,8 @@ frontend/tests/e2e/mock-full-flow.e2e.mjs만 명시적으로 기동한다.
 
 from __future__ import annotations
 
+import json
+
 from app.llm import GenerationResult
 from app.main import create_app
 
@@ -35,9 +37,21 @@ class MockOpenAIResponsesRouter:
         model: str | None, reasoning_effort: str, reasoning_summary: str,
         thinking: bool,
     ) -> GenerationResult:
-        del question, context, provider, reasoning_summary
+        del context, provider, reasoning_summary
+        content = "모의 Q&A 응답: 현재 페이지의 핵심을 확인하였다."
+        if "Return only valid JSON" in question:
+            quote = "Unlimited-OCR End-to-End Sample"
+            content = json.dumps({"claims": [
+                {"text": quote, "quote": quote, "page": 1, "category": "목적"},
+            ]})
+            if "single-choice" in question:
+                content = json.dumps({"items": [
+                    {"prompt": f"Select the source title ({i})", "options": ["Other", quote],
+                     "answer": 1, "hint": "Look at page one", "explanation": "The heading is the title.",
+                     "page": 1, "quote": quote} for i in range(5)
+                ]})
         return GenerationResult(
-            content="모의 Q&A 응답: 현재 페이지의 핵심을 확인하였다.",
+            content=content,
             model=model or "mock-responses",
             provider="openai-responses",
             reasoning_effort=reasoning_effort,

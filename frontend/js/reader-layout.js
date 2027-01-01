@@ -82,7 +82,7 @@ function restoreReading(anchor) {
 
 function update(change, save = true) {
   if (!state.viewerOpen || !prefs) return;
-  if (!id('viewer-source').hidden) {
+  if (!id('viewer-source').hidden || state.readerSync) {
     lastSource = (!save && state.readerLastFocus) || readerViewportFocus() || state.readerLastFocus;
   }
   if (!id('viewer-translation').hidden) lastRail = readingAnchor();

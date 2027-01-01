@@ -108,7 +108,7 @@ torch CPU와 로짓 상대오차 1e-5 수준으로 맞으므로, 엔진 간 회�
 │   │   ├── trusted_host.py · cross_site.py  # Host 검증 / 다른 사이트의 변경 요청 거절 (§14)
 │   │   ├── config.py           # 환경변수 설정(Settings) + .env 로더 + 알려진 env 키 레지스트리
 │   │   ├── api.py              # REST + SSE 라우트 + 남용 방어(레이트리밋·동시 상한, §5)
-│   │   ├── jobs.py             # Job/JobStore + 단일 워커 큐 + SSE 브로커 + TTL GC (§15)
+│   │   ├── jobs.py             # Job/JobStore + 단일 워커 큐 + SSE 브로커 + 휴지통 만료 정리 (§15)
 │   │   ├── storage.py          # 디스크에 확정하는 쓰기(fsync·원자적 교체)
 │   │   ├── owner_lock.py       # 잡 저장소 단일 소유자 flock (§4)
 │   │   ├── qa.py               # 페이지 텍스트 컨텍스트 추출 (result.md 페이지 인덱스, §17)
@@ -540,7 +540,7 @@ born-digital PDF에서는 PyMuPDF가 뽑는 텍스트가 **공짜 정답**이다
   실패 시 즉시 놓고, 버려진 앱은 수거될 때 놓는다(충돌 시 `gc.collect()` 후 1회 재시도).
   프로세스가 죽으면 커널이 회수하므로 stale 락 정리는 없다. 락 파일은 지우지 않는다
   (쥔 채 지우면 다음 소유자가 새 inode를 잠가 공존한다). `fcntl`이 없거나 flock을
-  지원하지 않는 파일시스템에서는 경고 후 보호 없이 진행한다.
+  지원하지 않는 파일시스템에서는 연구 DB를 열기 전에 기동을 중단한다.
   **같은 DATA_DIR에는 백엔드 프로세스가 하나만** 뜬다(§8).
 - **`app` 지연 생성**: `app.main`의 `app`은 PEP 562 지연 속성이다 — `uvicorn
   app.main:app`·`from app.main import app`이 처음 찾을 때만 기본 앱을 만든다.
@@ -1372,7 +1372,9 @@ layout/page_0001.jpg ...    # 레이아웃 박스 오버레이
 `records`는 Markdown과 발췌를 연결한다. `imports`는 로컬 기록을 복사하며 `export`는 MD와 CSV를 제공한다.
 
 `POST /documents/{document_id}/runs`는 Idempotency-Key를 요구한다. `GET /runs/{run_id}/events`는
-최신 스냅샷의 버전과 진행률을 발행한다. 재시작 시 미완료 실행을 중단하고 재개 요청을 기다린다.
+저장된 진행 이벤트와 종료 상태를 순서대로 발행한다. Last-Event-ID 이후부터 이어 받는다. 재시작 시 미완료 실행을 중단하고 재개 요청을 기다린다.
+동일한 문서·입력·모델 계산을 공유하며 각각의 구독을 독립적으로 취소할 수 있다.
+`/documents/{document_id}/threads`의 대화별로 입력 이력을 분리하고, 쪽 지정 요청에서는 이전 대화를 보내지 않는다.
 질문과 답변은 공용이며 개인 설정은 요청마다 받아 해시만 보관한다. 채점하지 않은 정답은
 회차 외부로 내보내지 않는다. 기본 정책은 외부 차단이며 서버가 공급자와 목적지를 확인한다.
 외부 번역과 기존 QA에도 같은 검사를 적용한다. 전송 리디렉션은 거부한다.
@@ -1860,7 +1862,10 @@ def banned_ngram_tokens_ref(sequence: list[int], ngram_size: int, window: int) -
   가드 파일이 없으면 KaTeX를 싣지 않아 원문 LaTeX로 둔다). `tests/katex-guard.test.mjs`가 두
   구현의 크기 묶기·style 상한·옵션·길이 상한과 20만 자 병적 입력의 선형 시간을 대조한다.
   `tests/katex-vendor.test.mjs`가 VERSION·번들 일치와 옵션 사용을 고정한다.
-- **리더 노트**(`notes.js`): 하이라이트·인용은 localStorage `uocr-reader-notes-<잡 id>`
+- **공용 연구 리더**는 `reader-layout.js`가 양쪽의 상대 위치를 복원하고 `research-panel.js`가
+  질문 폼을 전체 화면으로 옮긴다. `research-records.js`는 공용 기록·서지·퀴즈를 표시한다.
+  `library.js`는 연구 API를 호출하고 작업이 바뀔 때 문서 정책 표시를 초기화한다.
+- **기존 브라우저 노트**(`notes.js`): 하이라이트·인용은 localStorage `uocr-reader-notes-<잡 id>`
   (`{v, updated, items}`, 읽을 때마다 검증)에 잡당 200개까지 남는다. 넘으면 오래된 것부터 지우고
   알린다. 저장소는 같은 잡을 연 다른 탭과 공유한다 — 저장·삭제는 매번 최신 저장
   목록 위에 적용하고(read-modify-write), 다른 탭의 변경은 `storage` 이벤트로 목록과 하이라이트에

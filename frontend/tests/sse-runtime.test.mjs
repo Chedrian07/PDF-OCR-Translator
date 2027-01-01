@@ -270,7 +270,7 @@ test('번역 SSE도 첫 연결이 CLOSED면 즉시 상태 폴링으로 전환한
 
 const DELETED = { message: '삭제된 작업입니다', canceled: true, deleted: true };
 
-test('DELETE의 종료 SSE {deleted:true}는 취소 화면 대신 잡을 닫고 로컬 흔적을 지운다', async (t) => {
+test('DELETE의 종료 SSE {deleted:true}는 취소 화면 대신 잡을 닫고 복원용 기록을 보존한다', async (t) => {
   const { calls } = setup(t);
   const storage = installFakeStorage(t);
   storage.setItem(readerPosKey('job-a'), '7');
@@ -290,12 +290,12 @@ test('DELETE의 종료 SSE {deleted:true}는 취소 화면 대신 잡을 닫고 
   assert.equal(el.jobView.hidden, true);
   assert.notEqual(el.errorTitle.textContent, '취소됨', '취소 화면을 그리지 않는다');
   assert.deepEqual(state.jobs.map((j) => j.job_id), ['job-b']);
-  assert.equal(storage.getItem(readerPosKey('job-a')), null, '이어 읽기 위치 정리');
-  assert.equal(storage.getItem(readerNotesKey('job-a')), null, '인용·하이라이트 정리');
+  assert.equal(storage.getItem(readerPosKey('job-a')), '7', '이어 읽기 위치 보존');
+  assert.equal(storage.getItem(readerNotesKey('job-a')), '{"v":1,"items":[]}', '인용·하이라이트 보존');
   assert.equal(storage.getItem(readerPosKey('job-b')), '2', '다른 잡은 그대로');
   assert.equal(es.closed, true);
   assert.equal(state.es, null);
-  assert.match(el.toast.textContent, /삭제되었습니다/, '왜 닫혔는지 알린다');
+  assert.match(el.toast.textContent, /휴지통으로 이동했습니다/, '왜 닫혔는지 알린다');
   assert.ok(!calls.some((u) => u.startsWith('/api/jobs/job-a')), `사라진 산출물을 묻지 않는다: ${calls}`);
 });
 
@@ -320,7 +320,7 @@ test('이 탭이 지운 잡의 {deleted:true}가 DELETE 응답보다 먼저 와�
   assert.equal(el.emptyState.hidden, false);
   releaseDelete();
   await deleting;
-  assert.doesNotMatch(el.toast.textContent || '', /삭제되었습니다/);
+  assert.doesNotMatch(el.toast.textContent || '', /휴지통으로 이동했습니다/);
 });
 
 function cancelSetup(t, { cancelStatus, job }) {
@@ -410,7 +410,7 @@ test('SSE가 없는 완료 잡이 전체 목록에서 사라지면 상세 404를
   assert.ok(calls.includes('/api/jobs/job-a'), '사라진 열린 잡만 한 번 확인한다');
   assert.equal(state.currentJobId, null);
   assert.equal(el.emptyState.hidden, false);
-  assert.match(el.toast.textContent, /삭제되었습니다/);
+  assert.match(el.toast.textContent, /휴지통으로 이동했습니다/);
 });
 
 test('목록 창 밖(has_more)이거나 상세가 살아 있으면 열린 잡을 닫지 않는다', async (t) => {

@@ -33,6 +33,7 @@ let readerRange = null;
 // 저장]이 다른 언어 레일에서 고른 문장을 지금 언어로 저장했다(frontend-7).
 export function clearReaderSelection() {
   readerRange = null;
+  state.readerSelectionParts = null;
   if (!state.readerSelection) return;
   state.readerSelection = '';
   state.readerSelectionPage = state.readerPage;
@@ -87,7 +88,24 @@ export function captureReaderSelection() {
     const section = start && start.closest && start.closest('.reader-rail-page[data-page]');
     if (section) page = Number(section.dataset.page) || page;
   }
-  if (text && state.viewerOpen) selectedText(text, page, readerLangKey());
+  state.readerSelectionParts = null;
+  if (text && state.viewerOpen) {
+    // Keep a separate physical page and verbatim excerpt for each part of the range.
+    const sections = [...el.readerContent.querySelectorAll('.reader-rail-page[data-page]')]
+      .filter(node => range.intersectsNode(node));
+    if (sections.length > 1) {
+      const parts = sections.map(node => ({
+        page: Number(node.dataset.page),
+        quote: rangeReadableText(range, node).replace(/\s+/g, ' ').trim(),
+      })).filter(part => part.quote);
+      if (parts.length) {
+        page = parts[0].page;
+        text = parts.map(part => part.quote).join('\n\n');
+        state.readerSelectionParts = parts;
+      }
+    }
+    selectedText(text, page, readerLangKey(), state.readerSelectionParts);
+  }
   state.readerSelection = text;
   state.readerSelectionPage = page;
   state.readerSelectionLang = readerLangKey(); // 선택한 레일의 언어 — 저장 시점의 언어가 아니다
@@ -128,6 +146,7 @@ export function openReaderQa(prompt, page = state.readerPage) {
     const quote = state.readerSelection;
     questionPanel(quote && page === state.readerSelectionPage ? {
       page, lang, quote, translation_run_id: lang === 'ko' ? state.researchDocument?.translation_run_id : null,
+      parts: state.readerSelectionParts,
     } : null);
   } else activateTab('qa');
   // "선택 설명"은 일반 탭 자동 프리필과 달리 명시적 사용자 동작이다. 과거에
@@ -283,8 +302,8 @@ function joinReadable(parts) {
 
 // 선택 범위를 사람이 읽을 문장으로 — 카드 머리말·버튼은 빼고, KaTeX 수식은 렌더된 글자
 // 두 벌 대신 원래 TeX(\( … \) / \[ … \])로 한 번만 넣는다.
-export function rangeReadableText(range) {
-  const common = range.commonAncestorContainer;
+export function rangeReadableText(range, section = null) {
+  const common = section || range.commonAncestorContainer;
   const root = common.nodeType === 1 ? common : common.parentNode;
   if (!root) return '';
   const parts = [];

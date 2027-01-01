@@ -941,6 +941,9 @@ class JobStore:
 
     def purge_documents(self, protected):
         for jid in self.library.expired():
+            if not _JOB_DIR_NAME.fullmatch(jid):
+                self.library.finish_purge(jid, uncertain=True)
+                continue
             with self._lock:
                 job = self._jobs.get(jid)
                 if job and (not job.hidden or job.status in ("running", "queued")):
@@ -951,8 +954,9 @@ class JobStore:
             try:
                 if job:
                     self.delete_dir(job)
-                elif self._tombstone(jid).exists() and not self._delete_guard(jid).exists():
-                    self._purge(path)
+                elif path.exists() or self._tombstone(jid).exists():
+                    # Only _recover_deletions validates orphaned markers on restart.
+                    continue
             except DeleteUncertainError:
                 self.library.finish_purge(jid, uncertain=True)
                 continue

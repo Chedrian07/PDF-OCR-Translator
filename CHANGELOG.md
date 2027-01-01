@@ -4,12 +4,6 @@
 
 Upgrading from 0.1.0? Follow [0.1.0에서 업그레이드](README.md#010에서-업그레이드) in the README (written in Korean): stop every old service, back up the job volume, check `.env`, then start the new one.
 
-### Research library and reader
-
-- Added a resizable PDF, text and assistant workspace, shared reading positions, folders, tags and full-text search.
-- Added versioned evidence, scoped questions, summaries, glossary generation, image analysis, notes, quiz attempts, citation previews and scholarly lookups under `/api/research/v1`.
-- Added explicit model capability settings, cancellable analysis, event replay and checkpoint reuse.
-
 ### Breaking changes
 
 - External document transfers default to blocked, including existing jobs. Allow transfers per document before starting remote translation or QA.
@@ -43,6 +37,12 @@ Upgrading from 0.1.0? Follow [0.1.0에서 업그레이드](README.md#010에서-�
 - The per-job `MAX_LENGTH` budget warning is replaced by a single INFO note at startup.
 
 Performance figures below were measured on an Apple M4 Max on a quiet machine on 2026-10-02, with nothing else running but the desktop (see `docs/OCR_BENCHMARK.md`). They describe the previous model, `baidu/Unlimited-OCR`, unless an entry names Unlimited-OCR-2; those were measured on 2026-12-25 (the current MLX figures are in `docs/UNLIMITED_OCR_2.md`).
+
+### Research library and reader
+
+- Added a resizable PDF, text and assistant workspace, shared reading positions, folders, tags and full-text search.
+- Added versioned evidence, scoped questions, summaries, glossary generation, image analysis, notes, quiz attempts, citation previews and scholarly lookups under `/api/research/v1`.
+- Added explicit model capability settings, cancellable analysis, event replay and checkpoint reuse.
 
 ### Apple Silicon / MLX
 

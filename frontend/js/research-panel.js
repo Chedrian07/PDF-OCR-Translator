@@ -8,12 +8,24 @@ import { setReaderActiveBlock } from './reader-render.js';
 import { bindLayout, mountLayout, showAssistant, toggleReading } from './reader-layout.js';
 
 let current, section, attached, returning, activeRun, generation = 0, movement = 0;
+const threads = new Map();
 const settingsKey = 'research-settings-v1';
 const settings = () => safeParse(localGet(settingsKey)) || {};
 const labels = { chat: '질문', summary: '요약', glossary: '한영 용어 사전', highlight: '자동 강조',
   verify: '심층 검증', explain: '설명', selection_translation: '선택 번역', quiz: '퀴즈' };
 const id = () => Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
 const status = text => { byId('research-status').textContent = text; };
+
+export function selectedModel(pref, kind, provider, model) {
+  const choice = pref[kind + 'Model'];
+  if (!choice) return { provider, model };
+  const boundary = choice.indexOf('/');
+  return { provider: choice.slice(0, boundary), model: choice.slice(boundary + 1) };
+}
+
+function modelFor(kind) {
+  return selectedModel(settings(), kind, el.qaProvider.value, el.qaModel.value);
+}
 
 export function parsePages(value, total) {
   const pages = new Set();
@@ -62,16 +74,28 @@ function renderRun(doc, run) {
       evidence_ids: result.evidence_ids });
     showToast('공용 노트에 저장했습니다.');
   }), button('심층 검증', () => {
-    if (el.qaModel.value === run.model) throw Error('다른 검증 모델을 먼저 선택하세요.');
-    if (confirm(el.qaModel.value + '에 원답과 선택한 범위의 자료를 보내 검증할까요?')) {
-      return analyze('verify', { result_id: run.run_id, scope: { mode: 'pages', pages: coverage.used_pages }, selection: null });
+    const destination = modelFor('verify');
+    if (destination.model === run.model) throw Error('다른 검증 모델을 먼저 선택하세요.');
+    if (confirm(destination.provider + ' / ' + destination.model + '에 원답과 근거를 보내 검증할까요?')) {
+      return analyze('verify', { ...destination, result_id: run.run_id, scope: { mode: 'pages', pages: coverage.used_pages }, selection: null });
     }
   }));
   return card;
 }
 
 async function chat(doc, box) {
-  const rows = await api(pathFor(doc) + '/results');
+  const path = pathFor(doc);
+  const thread = threads.get(path) || 'main';
+  const [data, rows] = await Promise.all([api(path + '/threads'), api(path + '/results?thread_id=' + encodeURIComponent(thread))]);
+  const chooser = select('대화 기록', Object.fromEntries(data.items.map(t => [t.thread_id, t.title])), thread);
+  chooser.onchange = () => { threads.set(path, chooser.value); showSection('chat'); };
+  box.append(h('div', { class: 'research-row' }, chooser, button('새 대화', async () => {
+    const title = prompt('공용 대화 제목')?.trim();
+    if (!title) return;
+    const created = await api(path + '/threads', 'POST', { title });
+    threads.set(path, created.thread_id);
+    if (box.isConnected) showSection('chat');
+  })));
   const history = rows.items.filter(r => r.kind !== 'quiz');
   if (!history.length) {
     box.append(h('h3', { text: '논문에 질문하기' }),
@@ -80,7 +104,15 @@ async function chat(doc, box) {
       box.append(button(text, () => { el.qaInput.value = text; el.qaInput.focus(); }));
     }
   }
-  for (const row of history) box.append(renderRun(doc, row));
+  function append(data) {
+    for (const row of data.items) if (row.kind !== 'quiz') box.append(renderRun(doc, row));
+    if (data.next_cursor != null) box.append(button('이전 기록', async node => {
+      const prior = await api(path + '/results?thread_id=' + encodeURIComponent(thread) + '&cursor=' + data.next_cursor);
+      node.remove();
+      append(prior);
+    }));
+  }
+  append(rows);
 }
 
 function settingsPanel(box) {
@@ -177,16 +209,17 @@ async function analyze(kind, options = {}, resume = null) {
   if (!current || activeRun) throw Error('문서 준비 또는 진행 중인 분석이 끝날 때까지 기다려 주세요.');
   const doc = current, seq = generation;
   const pref = settings(), mode = byId('analysis-scope').value;
-  const choice = pref[kind + 'Model'];
-  const provider = choice ? choice.split('/')[0] : el.qaProvider.value;
-  const model = choice ? choice.slice(provider.length + 1) : el.qaModel.value;
+  const { provider, model } = modelFor(kind);
   const scope = mode === 'pages' ? { mode, pages: parsePages(byId('analysis-pages').value, doc.page_count) } :
     { mode, anchor_page: attached?.page || state.readerPage };
   const body = resume?.body || { revision_id: doc.revision_id, policy_version: doc.policy_version, kind,
-    provider, model, scope, selection: attached, question: kind === 'chat' ? el.qaInput.value.trim() : '',
+    provider, model, scope, thread_id: threads.get(pathFor(doc)) || 'main', selection: attached, question: kind === 'chat' ? el.qaInput.value.trim() : '',
     preferences: [pref.level, pref.interests, pref.style, pref[kind]].filter(Boolean).join('\n'), ...options };
   if (!body.model || !body.provider) throw Error('사용 가능한 모델을 먼저 선택하세요.');
   if (kind === 'chat' && !body.question) throw Error('질문을 입력하세요.');
+  if (body.trigger === 'local' && !['ollama', 'local-openai'].includes(body.provider)) {
+    throw Error('로컬 사전 분석에는 로컬 요약 모델이 필요합니다.');
+  }
   if (body.provider.startsWith('openai-') && !doc.external_allowed) throw Error('이 논문의 외부 전송이 차단되었습니다.');
   const url = resume ? '/runs/' + resume.run_id + '/resume' : pathFor(doc) + '/runs';
   status('분석 요청 중…');
@@ -300,7 +333,12 @@ function bindRegion() {
     if (!stage.classList.contains('drawing') || !node) return;
     ev.preventDefault();
     page = Number(node.dataset.page);
-    rect = node.querySelector('img').getBoundingClientRect();
+    const image = node.querySelector('img');
+    if (!image.naturalWidth) return;
+    const area = image.getBoundingClientRect();
+    const scale = Math.min(area.width / image.naturalWidth, area.height / image.naturalHeight);
+    const width = image.naturalWidth * scale, height = image.naturalHeight * scale;
+    rect = { left: area.left + (area.width - width) / 2, top: area.top + (area.height - height) / 2, width, height };
     start = point(ev);
     stage.setPointerCapture(ev.pointerId);
     outline = h('div', { class: 'crop' });
@@ -327,16 +365,20 @@ export function mountResearch(open, resume = false) {
   const target = open ? byId('assistant') : document.querySelector('[data-panel="qa"]');
   target.append(el.qaBodyWrap);
   el.qaInput.placeholder = open ? '논문에 질문하기…' : '현재 페이지에 대해 질문하기…';
-  if (!open) return;
+  if (!open) {
+    el.readerPageStage.classList.remove('drawing');
+    byId('select-region').setAttribute('aria-pressed', 'false');
+    return;
+  }
   initQaTab();
   showSection('chat');
   const jid = state.currentJobId, at = movement;
   (async () => {
     const job = await fetch('/api/jobs/' + jid).then(r => r.json());
     if (!job.document_id || seq !== generation) return;
-    await loadDocument(job);
-    if (seq !== generation) return;
-    current = state.researchDocument;
+    const doc = await loadDocument(job);
+    if (seq !== generation || !doc || doc.job_id !== state.currentJobId) return;
+    current = doc;
     if (resume && at === movement && current.position.revision_id === current.revision_id) {
       setReaderPage(current.position.page);
       remeasureReaderWithAnchor(current.position);
@@ -344,11 +386,13 @@ export function mountResearch(open, resume = false) {
     showSection(section);
     const pref = settings();
     if (pref.trigger && pref.trigger !== 'manual') {
-      const local = !el.qaProvider.value.startsWith('openai-');
-      if (pref.trigger === 'local' && !local) return;
+      if (!modelFor('summary').model) {
+        status('모델을 확인한 뒤 분석 탭에서 요약을 시작하세요.');
+        return;
+      }
       const pages = [state.readerPage - 1, state.readerPage, state.readerPage + 1].filter(p => p > 0 && p <= current.page_count);
       await analyze('summary', { scope: pref.trigger === 'nearby' ? { mode: 'pages', pages } : { mode: 'full' },
-        trigger: pref.trigger === 'nearby' ? 'nearby' : 'background', selection: null });
+        trigger: pref.trigger, selection: null });
     }
   })().catch(error => { if (seq === generation) onError(error); });
 }
@@ -379,6 +423,7 @@ export function bindResearch() {
   el.readerFindInput.addEventListener('input', () => {
     if (state.viewerOpen && byId('viewer-translation').hidden) toggleReading(true);
   });
+  el.readerContent.addEventListener('scroll', () => { byId('selection-menu').hidden = true; }, { passive: true });
   el.readerPageStage.addEventListener('mouseup', () => {
     const sel = window.getSelection();
     const block = sel.anchorNode?.parentElement?.closest('.reader-map-box');
@@ -401,6 +446,9 @@ export function bindResearch() {
       }
     }, 650);
   }
-  for (const event of ['wheel', 'touchmove', 'keydown', 'pointerup']) el.readerPagePane.addEventListener(event, moved, { passive: true });
+  for (const event of ['wheel', 'touchmove', 'keydown', 'pointerup']) {
+    el.readerPagePane.addEventListener(event, moved, { passive: true });
+    el.readerContent.addEventListener(event, () => { if (state.readerSync) moved(); }, { passive: true });
+  }
   for (const node of [el.readerPrev, el.readerNext, el.readerPageInput]) node.addEventListener(node === el.readerPageInput ? 'change' : 'click', moved);
 }

@@ -6,7 +6,7 @@ import { el, state } from './state.js';
 import { copyTextToClipboard, downloadTextFile, h, showToast } from './ui.js';
 import { loadReaderNotes, saveReaderNotes, storeReaderNotes } from './notes.js';
 import { prefillQaPageFromReader } from './qa.js';
-import { closeViewer } from './viewer.js';
+import { questionPanel, selectedText } from './research-panel.js';
 import { activateTab } from './tabs.js';
 import { readerLangKey } from './reader-document.js';
 import { setReaderPage } from './reader-scroll.js';
@@ -87,6 +87,7 @@ export function captureReaderSelection() {
     const section = start && start.closest && start.closest('.reader-rail-page[data-page]');
     if (section) page = Number(section.dataset.page) || page;
   }
+  if (text && state.viewerOpen) selectedText(text, page, readerLangKey());
   state.readerSelection = text;
   state.readerSelectionPage = page;
   state.readerSelectionLang = readerLangKey(); // 선택한 레일의 언어 — 저장 시점의 언어가 아니다
@@ -122,14 +123,17 @@ function captureSettledSelection() {
 }
 
 export function openReaderQa(prompt, page = state.readerPage) {
-  // 전체 화면 reader는 나머지 탭을 inert 처리한 modal이다. 먼저 modal을 닫아야
-  // QA 패널과 입력창이 다시 접근성/포커스 트리에 들어온다.
-  if (state.viewerOpen) closeViewer({ restoreFocus: false });
-  activateTab('qa');
+  if (state.viewerOpen) {
+    const lang = state.readerSelectionLang;
+    const quote = state.readerSelection;
+    questionPanel(quote && page === state.readerSelectionPage ? {
+      page, lang, quote, translation_run_id: lang === 'ko' ? state.researchDocument?.translation_run_id : null,
+    } : null);
+  } else activateTab('qa');
   // "선택 설명"은 일반 탭 자동 프리필과 달리 명시적 사용자 동작이다. 과거에
   // QA 페이지를 수정했어도 실제 선택이 속한 페이지를 강제로 사용한다.
   prefillQaPageFromReader(page, true);
-  el.qaInput.value = prompt;
+  if (!el.qaInput.value.trim()) el.qaInput.value = prompt;
   el.qaInput.focus();
 }
 

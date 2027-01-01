@@ -10,7 +10,7 @@ from typing import Literal
 
 from fastapi import HTTPException
 from PIL import Image
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ..api import _alignment_bbox, _job_page_separator, _read_steady
 from ..pipeline import artifacts, publication
@@ -32,6 +32,28 @@ class Selection(BaseModel):
     quote: str = Field(default="", max_length=12000)
     bbox: tuple[float, float, float, float] | None = None
     bbox_space: Literal[1000] = 1000
+
+
+class SelectionInput(BaseModel):
+    selection: Selection | None = None
+    selections: list[Selection] = Field(default_factory=list, max_length=100)
+
+    @model_validator(mode="after")
+    def consistent_selection(self):
+        if self.selections and self.selection:
+            raise ValueError("selection and selections are mutually exclusive")
+        if any(s.bbox or not s.quote.strip() for s in self.selections):
+            raise ValueError("Use a single selection for an image")
+        return self
+
+    @property
+    def excerpts(self):
+        return [self.selection] if self.selection else self.selections
+
+    def check_translation(self, doc):
+        for excerpt in self.excerpts:
+            if excerpt.lang == "ko":
+                check_version(doc["translation_run_id"], excerpt.translation_run_id)
 
 
 def normalize(text):

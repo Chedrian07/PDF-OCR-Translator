@@ -152,7 +152,7 @@ def main():
             default_responses_model=model,
             default_chat_model=model,
         )
-        with TestClient(app) as client:
+        with TestClient(app, base_url="http://127.0.0.1") as client:
             client.put(
                 path + "/policy", json=dict(external_allowed=True, policy_version=1)
             ).raise_for_status()

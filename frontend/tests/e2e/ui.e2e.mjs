@@ -146,12 +146,12 @@ const viewerStructure = await page.evaluate(() => {
   const root = document.getElementById('production-viewer');
   const visible = (selector) => {
     const node = root?.querySelector(selector);
-    return !!node && !node.hidden && getComputedStyle(node).display !== 'none';
+    return !!node && !node.hidden && getComputedStyle(node).visibility !== 'hidden' && node.getBoundingClientRect().width > 0;
   };
   return {
     open: !!root?.classList.contains('is-open'),
     bodyMode: document.body.classList.contains('viewer-mode'),
-    nav: visible('.viewer-column-nav'),
+    nav: visible('.viewer-column-nav'), assistant: visible('#assistant'),
     source: visible('.viewer-column-source'),
     translation: visible('.viewer-column-translation'),
     thumbnails: root?.querySelectorAll('[data-viewer-page]').length || 0,
@@ -163,8 +163,8 @@ check('프로덕션 뷰어: 명시적 열기 + body 모드', viewerStructure.ope
   JSON.stringify(viewerStructure));
 check('프로덕션 뷰어: 배경 앱 포커스·접근성 격리', viewerStructure.backgroundInert,
   JSON.stringify(viewerStructure));
-check('프로덕션 뷰어: navigator/source/translation 3열',
-  viewerStructure.nav && viewerStructure.source && viewerStructure.translation,
+check('프로덕션 뷰어: source/translation/assistant 3열',
+  !viewerStructure.nav && viewerStructure.assistant && viewerStructure.source && viewerStructure.translation,
   JSON.stringify(viewerStructure));
 check('프로덕션 뷰어: 다중 페이지 썸네일', viewerStructure.thumbnails >= 2,
   JSON.stringify(viewerStructure));
@@ -212,6 +212,7 @@ if (layoutCap !== 'figure_only') {
   }));
 }
 
+await page.click('#viewer-toggle-nav');
 await page.click('#production-viewer [data-viewer-page="2"]');
 await page.waitForFunction(() =>
   document.getElementById('reader-page')?.value === '2'
@@ -423,6 +424,8 @@ check('프로덕션 뷰어: 너비 맞춤 뒤 읽던 줄 보존',
   `${JSON.stringify(semanticAnchor)} → ${JSON.stringify(afterFit)}`);
 
 await page.click('#viewer-toggle-nav');
+check('Open the outline drawer', await page.isVisible('#viewer-navigation'));
+await page.click('#viewer-toggle-nav');
 await page.waitForTimeout(450);
 check('프로덕션 뷰어: navigator 접힘 상태', await page.evaluate(() => {
   const root = document.getElementById('production-viewer');
@@ -453,8 +456,6 @@ check('프로덕션 뷰어: translation rail 접기 뒤 읽던 줄 보존',
     && Math.abs(afterRail.fraction - semanticAnchor.fraction) < 0.02,
   `${JSON.stringify(semanticAnchor)} → ${JSON.stringify(afterRail)}`);
 // 후속 검증과 스크린샷은 전체 3열 상태로 남긴다.
-await page.click('#viewer-toggle-nav');
-await page.waitForTimeout(350);
 await page.click('#viewer-toggle-rail');
 await page.waitForTimeout(350);
 await page.$eval('#reader-content', (rail, style) => {
@@ -463,34 +464,33 @@ await page.$eval('#reader-content', (rail, style) => {
 }, readerRailStyle);
 await page.screenshot({ path: path.join(OUT, 'reader.png') });
 
-// 전체화면 toolbar에서 Q&A로 바로 이동: modal/inert를 먼저 해제하고
-// 현재 페이지를 보존한다. 이전에는 hidden QA에 포커스를 보내 무반응처럼 보였다.
+// Keep a single focused question form within the modal.
 const beforeQaJump = await readerSemanticFocus();
 await page.click('.reader-tools-wrap > summary');
 await page.click('#reader-summary');
-await page.waitForFunction(() => {
-  const qa = document.querySelector('.tab-panel[data-panel="qa"]');
-  return qa && !qa.hidden && !document.body.classList.contains('viewer-mode');
-});
+await page.waitForSelector('#production-viewer #qa-input:focus');
 const qaJump = await page.evaluate(() => {
   const qa = document.querySelector('.tab-panel[data-panel="qa"]');
   return {
     viewerOpen: document.getElementById('production-viewer')?.classList.contains('is-open'),
     bodyMode: document.body.classList.contains('viewer-mode'),
-    inert: qa?.inert === true,
+    inert: document.querySelector('.sidebar').inert && !qa.contains(document.activeElement),
+    forms: document.querySelectorAll('#qa-form').length,
     page: Number(document.getElementById('qa-page')?.value),
     prompt: document.getElementById('qa-input')?.value || '',
     focused: document.activeElement === document.getElementById('qa-input'),
   };
 });
-check('프로덕션 뷰어: 페이지 요약 → Q&A modal·inert 정상 해제',
-  !qaJump.viewerOpen && !qaJump.bodyMode && !qaJump.inert && qaJump.focused,
+check('프로덕션 뷰어: 페이지 요약 → Q&A 모달과 배경 격리 유지',
+  qaJump.viewerOpen && qaJump.bodyMode && qaJump.inert && qaJump.focused && qaJump.forms === 1,
   JSON.stringify(qaJump));
 check('프로덕션 뷰어: 페이지 요약 Q&A에 현재 페이지·프롬프트 전달',
   qaJump.page === beforeQaJump.page && qaJump.prompt.includes('핵심 주장'),
   JSON.stringify(qaJump));
 
-// reader가 hidden인 Q&A 탭에서 다시 전체화면을 열어도 읽던 줄로 복원.
+await page.click('#viewer-close');
+await page.click('button[data-tab="qa"]');
+check('Preserve the shared draft', await page.inputValue('#qa-input') === qaJump.prompt);
 await page.click('#viewer-open');
 await page.waitForSelector('#production-viewer.is-open');
 await page.waitForTimeout(450);
@@ -1474,6 +1474,11 @@ if (VERIFY_MOCK_LLM) {
   await page.unroute('**/api/jobs/*/pdf/report*', pdfReportRoute);
 
   await page.click('button[data-tab="qa"]');
+  const doc = (await (await fetch(BASE + '/api/jobs/' + jobId)).json()).document_id;
+  const policy = BASE + '/api/research/v1/documents/' + doc + '/policy';
+  const consent = await fetch(policy, { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...(await (await fetch(policy)).json()), external_allowed: true }) });
+  check('Grant consent for the mock remote QA provider', consent.ok);
   await page.waitForFunction(() => document.getElementById('qa-provider')?.value === 'openai-responses');
   await page.fill('#qa-input', '이 페이지의 핵심을 알려줘');
   await page.click('#qa-send');

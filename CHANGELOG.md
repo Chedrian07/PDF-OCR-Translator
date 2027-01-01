@@ -4,7 +4,17 @@
 
 Upgrading from 0.1.0? Follow [0.1.0에서 업그레이드](README.md#010에서-업그레이드) in the README (written in Korean): stop every old service, back up the job volume, check `.env`, then start the new one.
 
+### Research library and reader
+
+- Added a resizable PDF, text and assistant workspace, shared reading positions, folders, tags and full-text search.
+- Added versioned evidence, scoped questions, summaries, glossary generation, image analysis, notes, quiz attempts, citation previews and scholarly lookups under `/api/research/v1`.
+- Added explicit model capability settings, cancellable analysis, event replay and checkpoint reuse.
+
 ### Breaking changes
+
+- External document transfers default to blocked, including existing jobs. Allow transfers per document before starting remote translation or QA.
+- DELETE now moves a job to shared trash for 30 days. Active library documents are exempt from `JOB_TTL_DAYS`. Back up all of `jobs/`, including `.library/` and `.library-initialized`, before upgrading.
+- The backend requires an exclusive directory lock and SQLite FTS5. Automatic OCR sidecar calls only support local and bundled Compose endpoints. Translation redirects are rejected.
 
 - The only OCR model is `baidu/Unlimited-OCR-2` at a pinned revision, on CPU, Metal, MLX and CUDA. The first start downloads it into the new volume `hf-cache-v2`. The old volumes `hf-cache`, `ovis-hf-cache`, `paddle-hf-cache` and `paddle-x-cache` are no longer used and stay on disk until you remove them by hand.
 - The textlayer, OvisOCR2 and PaddleOCR-VL engines are gone, with the Compose services `ocr-ovis`, `ovisocr2`, `ocr-paddle` and `paddleocr-vl`, their profiles and the ports 8002 and 8003. Starting the new services does not stop the old containers, so stop everything from the old checkout first, without `-v`.

@@ -280,7 +280,7 @@ class Scheduler:
                 limit, cap["context_tokens"] - (cap["max_output_tokens"] or 2048)
             )
         budget = limit - analysis.size(prompt) - 256 - (2048 if image else 0)
-        parts = analysis.chunks(pages, budget)
+        parts = analysis.chunks(analysis.annotated(pages), budget)
         deps = [body.scope.mode, body.scope.pages, cap, body.result_id]
         if body.selection:
             deps.append(body.selection.model_dump())
@@ -343,9 +343,31 @@ class Scheduler:
                 check_version(
                     latest["translation_run_id"], body.selection.translation_run_id
                 )
+            for ref in refs:
+                page = one(
+                    db,
+                    "SELECT regions FROM pages WHERE document_id=? AND page=? AND lang='orig'",
+                    (did, ref["page"]),
+                )
+                matches = [
+                    b
+                    for b in json.loads(page["regions"])
+                    if ref["quote"] in analysis.normalize(b["text"])
+                ]
+                if len(matches) == 1 and ref["location"] == "exact":
+                    ref.update(block_id=matches[0]["block_id"], bbox=matches[0]["bbox"])
             ids = [save_evidence(db, did, ev) for ev in refs]
             if selection:
                 ids.insert(0, save_evidence(db, did, *selection))
+                if image:
+                    for row in rows:
+                        row["evidence_ids"].append(ids[0])
+                        # Exact image coordinates never certify model interpretation.
+                        if (
+                            row["value_check"] == "matched"
+                            and len(row["evidence_ids"]) == 1
+                        ):
+                            row["value_check"] = "needs_review"
             if items:
                 db.execute("INSERT INTO quizzes VALUES(?,?)", (rid, encode(items)))
             if body.kind == "highlight":

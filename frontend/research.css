@@ -167,7 +167,7 @@ body { font-size: 14px; }
 [data-mode="bottom"] #research-attachment canvas { width: 48px; }
 [data-mode="bottom"] #research-scope { grid-area: 3 / 2; align-self: end; }
 [data-mode="bottom"] #assistant #qa-body { grid-area: 4 / 2; padding-block: 4px 8px; gap: 4px; }
-[data-mode="bottom"] #assistant .qa-field { display: flex; flex-direction: row; align-items: center; }
+[data-mode="bottom"] #assistant .qa-field:nth-child(-n+2) { display: flex; flex-direction: row; align-items: center; }
 [data-mode="bottom"] #assistant .qa-controls select { flex: 1; min-width: 0; height: 32px; }
 [data-mode="bottom"] #research-scope { padding-block: 4px 0; }
 [data-mode="bottom"] #research-scope :is(select,button) { height: 32px; }

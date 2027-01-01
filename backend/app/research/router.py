@@ -187,6 +187,10 @@ def transition(request: Request, did: str, if_match: str = Header()):
     restore = request.url.path.endswith("/restore")
     with st.library.connect() as db:
         row = one(db, "SELECT * FROM documents WHERE document_id=?", (did,))
+        if row["state"] in ("purging", "recovery_required") or (
+            row["purge_after"] is not None and row["purge_after"] <= time.time()
+        ):
+            raise HTTPException(410, "복원 기한이 지났거나 복구가 필요한 자료입니다")
         if row["state"] == ("active" if restore else "trashed"):
             return public(db, row)
     if restore:
@@ -291,6 +295,8 @@ def search(
     document_id: str | None = None,
     fields: str = "",
     lang: str = "",
+    tag: str = "",
+    folder: str = "",
     cursor: int = Query(0, ge=0),
     limit: int = Query(30, ge=1, le=100),
 ):
@@ -302,17 +308,25 @@ def search(
         ids = [
             r[0]
             for r in db.execute(
-                "SELECT document_id FROM documents WHERE state='active' AND (? IS NULL OR document_id=?) ORDER BY updated DESC,document_id",
-                (document_id, document_id),
+                """SELECT document_id FROM documents d WHERE state='active'
+                    AND (? IS NULL OR document_id=?)
+                    AND (?='' OR EXISTS (SELECT 1 FROM membership m WHERE m.document_id=d.document_id AND m.label=?))
+                    AND (?='' OR EXISTS (SELECT 1 FROM membership m WHERE m.document_id=d.document_id AND m.label=?))
+                    ORDER BY updated DESC,document_id""",
+                (document_id, document_id, tag, tag, folder, folder),
             )
         ]
     results = []
     for did in ids:
         try:
             doc = refresh(st, did)
-        except HTTPException:
-            continue
+        except HTTPException as exc:
+            if exc.status_code == 404:
+                continue
+            # Metadata and notes remain searchable even with a damaged page index.
+            doc = None
         with st.library.connect() as db:
+            indexed = doc is not None
             doc = public(db, document(db, did))
 
             def add(field, body, page=None):
@@ -338,10 +352,11 @@ def search(
             for label in doc["labels"]:
                 add(label["kind"], label["name"])
             for r in db.execute(
-                "SELECT * FROM pages WHERE document_id=? ORDER BY page,lang", (did,)
+                """SELECT page,lang,body FROM pages WHERE document_id=? AND ?
+                   AND (?='' OR lang=?) ORDER BY page,lang""",
+                (did, indexed, lang, lang),
             ):
-                if not lang or r["lang"] == lang:
-                    add(r["lang"], r["body"], r["page"])
+                add(r["lang"], r["body"], r["page"])
             for r in db.execute(
                 "SELECT body_md FROM records WHERE document_id=? ORDER BY updated DESC",
                 (did,),

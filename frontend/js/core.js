@@ -627,16 +627,20 @@ const SEARCH_INLINE_TAGS = new Set(['a', 'abbr', 'b', 'cite', 'code', 'del', 'em
   'q', 's', 'small', 'span', 'strong', 'sub', 'sup', 'u']);
 
 // 서버가 만든 본문 조각에서 찾을 글자만 — 문서를 DOM으로 만들지 않아 긴 논문도 한 번에 훑는다.
-// 화면의 수식은 조판된 그림이라 TeX 명령은 뺀다.
-export function htmlSearchText(html) {
+// 발췌 시 원래 대소문자와 TeX를 보존한다. 기존 본문 검색에서는 수식을 건너뛴다.
+export function documentText(html, includeMath = true) {
   const text = String(html == null ? '' : html)
-    .replace(/<(div|span) class="math-(?:display|inline)"[^>]*>[^<]*<\/\1>/gi, SEARCH_BREAK)
+    .replace(/<(div|span) class="math-(?:display|inline)"[^>]*>([^<]*)<\/\1>/gi, (_, tag, tex) => includeMath ? tex : SEARCH_BREAK)
     .replace(/<\/?([a-z][a-z0-9]*)(?:"[^"]*"|'[^']*'|[^'">])*>/gi, (tag, name) => {
       const key = name.toLowerCase();
       if (key === 'br') return ' ';
       return SEARCH_INLINE_TAGS.has(key) ? '' : SEARCH_BREAK;
     });
-  return foldSearchText(decodeHtmlEntities(text));
+  return decodeHtmlEntities(text);
+}
+
+export function htmlSearchText(html) {
+  return foldSearchText(documentText(html, false));
 }
 
 export function searchMatches(text, needle) {
@@ -1067,11 +1071,11 @@ export function katexStyleOversized(style, limitEm = KATEX_MAX_BOX_EM) {
 
 /* ── 리더 인용·하이라이트 (순수 — tests/에서 검증) ────────────────────────────
  * 잡별 localStorage 저장 형식: {v:1, updated, items:[{id, kind, page, lang, text, at}]}.
- * kind는 'highlight' | 'citation' | 'answer'(질문 탭의 문답), lang은 그 메모를 만든 레일 언어('orig' | 'ko').
+ * kind는 'highlight' | 'citation' | 'answer'(문답) | 'memo'(직접 기록), lang은 그 메모를 만든 레일 언어('orig' | 'ko').
  * 저장소는 사용자가 손댈 수 있는 입력이다 — 읽을 때마다 검증·정리한다.
  */
-export const READER_NOTE_KINDS = ['highlight', 'citation', 'answer'];
-const NOTE_KIND_LABEL = { highlight: '하이라이트', citation: '인용', answer: '질문 답변' };
+export const READER_NOTE_KINDS = ['highlight', 'citation', 'answer', 'memo'];
+const NOTE_KIND_LABEL = { highlight: '하이라이트', citation: '인용', answer: '질문 답변', memo: '내 메모' };
 const NOTE_LANG_LABEL = { orig: '원문', ko: '한국어' };
 
 export function normalizeReaderNotes(raw) {
@@ -1083,7 +1087,7 @@ export function normalizeReaderNotes(raw) {
     const kind = READER_NOTE_KINDS.includes(item.kind) ? item.kind : '';
     // 문답은 줄바꿈이 뜻을 갖는다(목록·표). 본문에서 고른 문장은 한 줄로 만든다.
     const raw = String(item.text == null ? '' : item.text);
-    const text = (kind === 'answer' ? raw : raw.replace(/\s+/g, ' ')).trim()
+    const text = (kind === 'answer' || kind === 'memo' ? raw : raw.replace(/\s+/g, ' ')).trim()
       .slice(0, READER_NOTE_MAX_CHARS);
     const page = Math.floor(Number(item.page));
     const id = String(item.id == null ? '' : item.id);
@@ -1154,12 +1158,12 @@ export function readerNotesMarkdown(title, items) {
   const notes = normalizeReaderNotes(items).sort((a, b) => a.page - b.page || a.at - b.at);
   const lines = [`# ${String(title || '문서').trim() || '문서'} — 메모`, ''];
   if (!notes.length) lines.push('저장한 메모가 없습니다.', '');
-  for (const kind of ['citation', 'highlight', 'answer']) {
+  for (const kind of ['citation', 'highlight', 'answer', 'memo']) {
     const group = notes.filter((n) => n.kind === kind);
     if (!group.length) continue;
     lines.push(`## ${NOTE_KIND_LABEL[kind]} (${group.length})`, '');
     for (const n of group) {
-      const quote = kind === 'answer' ? n.text.split('\n') : [escapeMarkdownLineStart(n.text)];
+      const quote = kind === 'answer' ? n.text.split('\n') : n.text.split('\n').map(escapeMarkdownLineStart);
       lines.push(...quote.map((line) => `> ${line}`.trimEnd()), '', `— ${notePlace(n)}`, '');
     }
   }

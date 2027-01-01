@@ -339,7 +339,7 @@ def test_upload_of_a_bomb_is_a_400_and_leaves_no_job(client, settings, tmp_path)
     assert r.status_code == 400, r.text
     assert "Form XObject" in r.json()["detail"]
     assert client.get("/api/jobs").json()["jobs"] == []
-    assert not [p for p in settings.jobs_dir.iterdir() if p.is_dir()]  # 잡 디렉터리도 정리됐다
+    assert not [p for p in settings.jobs_dir.iterdir() if p.is_dir() and p.name != ".library"]  # 잡 디렉터리도 정리됐다
 
 
 def test_process_mode_probe_rejects_bombs_and_bounds_time(

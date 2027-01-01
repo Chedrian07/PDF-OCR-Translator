@@ -52,7 +52,7 @@ services:
       # 없어 허용 목록을 고정할 수 없다). 특정 호스트로 제한(DNS rebinding 방어
       # 복원)하려면 .env에 ALLOWED_HOSTS=localhost,127.0.0.1,<서버IP·도메인>
       ALLOWED_HOSTS: ${ALLOWED_HOSTS:-*}
-      JOB_TTL_DAYS: ${JOB_TTL_DAYS:-0}    # 0 = 잡 자동 삭제 비활성 (opt-in)
+      JOB_TTL_DAYS: ${JOB_TTL_DAYS:-0}    # 활성 연구 자료는 보존, 휴지통은 30일
       HF_TOKEN: ${HF_TOKEN:-}
       HF_HUB_OFFLINE: ${HF_HUB_OFFLINE:-0}   # 1 = 캐시에 받아 둔 모델만 쓴다
       OCR_CPU_THREADS: ${OCR_CPU_THREADS:-0}
@@ -97,6 +97,7 @@ services:
       # ⚠ 여기서 스레딩하지 않으면 .env에서 아무리 조여도 컨테이너는 코드 기본값을
       #   쓴다 — "조였다고 믿는" 상태가 유료 LLM 키 소진 방어에서 가장 위험하다.
       QA_RATE_LIMIT_PER_MIN: ${QA_RATE_LIMIT_PER_MIN:-30}
+      RESEARCH_MODELS: ${RESEARCH_MODELS:-}
       QA_MAX_CONCURRENT: ${QA_MAX_CONCURRENT:-4}
       TRANSLATE_RATE_LIMIT_PER_MIN: ${TRANSLATE_RATE_LIMIT_PER_MIN:-12}
       TRANSLATE_MAX_ACTIVE: ${TRANSLATE_MAX_ACTIVE:-4}
@@ -206,7 +207,7 @@ services:
       # 없어 허용 목록을 고정할 수 없다). 특정 호스트로 제한(DNS rebinding 방어
       # 복원)하려면 .env에 ALLOWED_HOSTS=localhost,127.0.0.1,<서버IP·도메인>
       ALLOWED_HOSTS: ${ALLOWED_HOSTS:-*}
-      JOB_TTL_DAYS: ${JOB_TTL_DAYS:-0}    # 0 = 잡 자동 삭제 비활성 (opt-in)
+      JOB_TTL_DAYS: ${JOB_TTL_DAYS:-0}    # 활성 연구 자료는 보존, 휴지통은 30일
       HF_TOKEN: ${HF_TOKEN:-}
       HF_HUB_OFFLINE: ${HF_HUB_OFFLINE:-0}   # 1 = 캐시에 받아 둔 모델만 쓴다
       # ── 한국어 번역 (OpenAI 호환 API) — 미설정 시 번역 기능만 비활성 ──
@@ -243,6 +244,7 @@ services:
       PDF_MAX_PAGE_CONTENT_MB: ${PDF_MAX_PAGE_CONTENT_MB:-64}
       PDF_MAX_PAGE_XOBJECT_CALLS: ${PDF_MAX_PAGE_XOBJECT_CALLS:-2000000}
       QA_RATE_LIMIT_PER_MIN: ${QA_RATE_LIMIT_PER_MIN:-30}
+      RESEARCH_MODELS: ${RESEARCH_MODELS:-}
       QA_MAX_CONCURRENT: ${QA_MAX_CONCURRENT:-4}
       TRANSLATE_RATE_LIMIT_PER_MIN: ${TRANSLATE_RATE_LIMIT_PER_MIN:-12}
       TRANSLATE_MAX_ACTIVE: ${TRANSLATE_MAX_ACTIVE:-4}

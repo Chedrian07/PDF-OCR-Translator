@@ -16,9 +16,13 @@ _image = ContextVar("research_image", default=None)
 
 def capabilities(provider, model):
     """Only the operator can attest a model's limits and image support."""
-    raw = json.loads(os.environ.get("RESEARCH_MODELS") or "{}").get(
-        f"{provider}/{model}", {}
-    )
+    try:
+        catalog = json.loads(os.environ.get("RESEARCH_MODELS") or "{}")
+        raw = catalog.get(f"{provider}/{model}", {})
+        if not isinstance(raw, dict):
+            raise ValueError
+    except (ValueError, AttributeError) as exc:
+        raise HTTPException(503, "RESEARCH_MODELS 설정을 확인하세요") from exc
     fields = (
         "max_input_tokens",
         "context_tokens",
@@ -28,10 +32,10 @@ def capabilities(provider, model):
     )
     result = {name: raw.get(name) for name in fields}
     if any(v is not None and (type(v) is not int or v <= 0) for v in result.values()):
-        raise ValueError("Invalid RESEARCH_MODELS limit")
+        raise HTTPException(503, "RESEARCH_MODELS 입력 한도를 확인하세요")
     return {
         **result,
-        "vision": raw.get("vision") is True if raw else None,
+        "vision": raw.get("vision") if type(raw.get("vision")) is bool else None,
         "source": "operator" if raw else None,
     }
 
@@ -57,7 +61,9 @@ def guard(library, did, remote, policy_version=None, epoch=None):
             row = document(db, did)
         if epoch is not None and row["epoch"] != epoch:
             raise HTTPException(409, "문서 상태가 변경되었습니다")
-        if remote or (url and not local(url)):
+        if not remote and url and not local(url):
+            raise HTTPException(403, "등록된 로컬 목적지가 아닙니다")
+        if remote:
             if not row["external_allowed"] or (
                 policy_version is not None and row["policy_version"] != policy_version
             ):

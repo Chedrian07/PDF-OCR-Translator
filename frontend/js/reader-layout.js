@@ -1,3 +1,4 @@
+import { READER_FOCUS_RATIO } from './constants.js';
 import { el, state } from './state.js';
 import { localGet, localSet, safeParse } from './ui.js';
 import { captureRailAnchor, readerViewportFocus, remeasureReaderWithAnchor, restoreRailAnchor } from './reader-scroll.js';
@@ -61,16 +62,32 @@ function render() {
     bottom ? h - 288 : w - 736, bottom);
 }
 
+function readingAnchor() {
+  state.readerRailIndexDirty = true;
+  const anchor = captureRailAnchor();
+  const height = state.readerRailEls.get(anchor?.page)?.getBoundingClientRect().height;
+  if (!height) return anchor;
+  return { ...anchor, fraction: (anchor.offset + el.readerContent.clientHeight * READER_FOCUS_RATIO) / height };
+}
+
+function restoreReading(anchor) {
+  if (!anchor || state.readerSync || id('viewer-translation').hidden) return;
+  const height = state.readerRailEls.get(anchor.page)?.getBoundingClientRect().height;
+  const offset = height && Number.isFinite(anchor.fraction)
+    ? height * anchor.fraction - el.readerContent.clientHeight * READER_FOCUS_RATIO : anchor.offset;
+  state.readerRailAnchor = { page: anchor.page, offset };
+  restoreRailAnchor(state.readerRailAnchor);
+}
+
 function update(change, save = true) {
   if (!state.viewerOpen || !prefs) return;
   if (!id('viewer-source').hidden) lastSource = readerViewportFocus() || state.readerLastFocus;
-  if (!id('viewer-translation').hidden) lastRail = captureRailAnchor();
+  if (!id('viewer-translation').hidden) lastRail = readingAnchor();
   change();
   render();
   if (save) localSet(key, JSON.stringify(prefs));
-  remeasureReaderWithAnchor(lastSource, () => {
-    if (!id('viewer-translation').hidden) restoreRailAnchor(lastRail);
-  });
+  restoreReading(lastRail);
+  remeasureReaderWithAnchor(lastSource, () => restoreReading(lastRail));
 }
 
 export function showAssistant(open = true) {

@@ -60,6 +60,7 @@ let loadSequence = 0;
 export function clearDocument() {
   loadSequence++;
   state.researchDocument = null;
+  state.sharedMarks = null;
   if (typeof document === 'undefined') return;
   for (const id of ['document-policy', 'research-policy']) {
     const node = byId(id);
@@ -89,12 +90,20 @@ export async function loadDocument(job) {
   const seq = ++loadSequence;
   const doc = await api(pathFor(job));
   if (state.currentJobId !== doc.job_id || seq !== loadSequence) return;
-  state.researchDocument = doc;
-  displayPolicy(doc);
-  lookupIdentifiers(doc).catch(error => {
-    if (state.researchDocument === doc) onError(error);
+  const prior = state.researchDocument;
+  const same = prior?.document_id === doc.document_id;
+  const sourceChanged = same && prior.revision_id !== doc.revision_id;
+  const translationChanged = same && prior.translation_run_id !== doc.translation_run_id;
+  const active = same ? Object.assign(prior, doc) : doc;
+  state.researchDocument = active;
+  displayPolicy(active);
+  if (sourceChanged || translationChanged) {
+    document.dispatchEvent(new CustomEvent('publicationchange', { detail: { active, sourceChanged, translationChanged } }));
+  }
+  if (!same || sourceChanged) lookupIdentifiers(active).catch(error => {
+    if (state.researchDocument === active) onError(error);
   });
-  return doc;
+  return active;
 }
 
 let labels = [], generation = 0;
@@ -130,7 +139,8 @@ function row(item) {
     const doc = await api(path);
     byId('library').close();
     const viewer = doc.revision_id && doc.workflow === 'reader' ? {
-      open: true, page: item.page || doc.position.page || 1, lang: item.field === 'ko' ? 'ko' : 'orig',
+      open: true, resume: !item.page,
+      page: item.page || (doc.position.revision_id === doc.revision_id && doc.position.page) || 1, lang: item.field === 'ko' ? 'ko' : 'orig',
     } : null;
     await openJob(doc.job_id, { reveal: true, viewer });
   };

@@ -94,14 +94,13 @@ def test_deleting_a_queued_job_closes_its_subscribers(slow_client, sample_pdf):
     finally:
         broker.unsubscribe(queued, subscriber)
     assert client.get(f"/api/jobs/{queued}").status_code == 404
-    assert not job_dir.exists()
+    assert (job_dir / "source.pdf").read_bytes() == sample_pdf
     assert wait_done(client, running, timeout=30)["status"] == "done"
     assert client.app.state.worker.is_alive()
 
 
 def test_deleting_a_running_job_cleans_up_and_keeps_the_worker(slow_client, sample_pdf):
-    """실행 중 잡 DELETE는 러너가 취소를 마감한 뒤 디렉터리를 지운다 — 워커는 살아남아
-    다음 잡을 처리한다(이 분기는 스위트에서 한 번도 실행되지 않았다)."""
+    """A trashed job keeps its files while the worker continues to process the queue."""
     client = slow_client
     running = _upload(client, sample_pdf)
     _wait_status(client, running, "running")
@@ -110,12 +109,7 @@ def test_deleting_a_running_job_cleans_up_and_keeps_the_worker(slow_client, samp
 
     assert client.delete(f"/api/jobs/{running}").status_code == 204
     assert wait_done(client, after, timeout=30)["status"] == "done"
-    deadline = time.monotonic() + 10
-    while time.monotonic() < deadline and (
-        job_dir.exists() or client.get(f"/api/jobs/{running}").status_code != 404
-    ):
-        time.sleep(0.02)
-    assert not job_dir.exists()
+    assert (job_dir / "source.pdf").read_bytes() == sample_pdf
     assert client.get(f"/api/jobs/{running}").status_code == 404
     assert running not in {j["job_id"] for j in client.get("/api/jobs").json()["jobs"]}
     assert client.app.state.worker.is_alive()
@@ -752,7 +746,7 @@ def test_readers_keep_using_the_jobs_separator_after_the_setting_changes(
                 )
 
         monkeypatch.setattr(client.app.state, "llm_router", _Router())
-        r = client.post(f"/api/jobs/{jid}/qa", json={"question": "요약?", "page": 3})
+        r = client.post(f"/api/jobs/{jid}/qa", json={"question": "요약?", "page": 3, "provider": "ollama"})
         assert r.status_code == 200, r.text
         assert asked["context"].startswith("[Page 3]")
         assert "<<<PAGE>>>" not in asked["context"]

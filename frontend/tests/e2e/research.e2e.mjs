@@ -221,6 +221,23 @@ try {
     assert.equal(notes.items[0].body_md, 'Detached image');
     assert.deepEqual(notes.items[0].evidence_ids, []);
     console.log('PASS home, integrated search, favorites, highlight filter and image detachment');
+    await second.evaluate(() => {
+      const node = page => document.querySelector('.reader-rail-page[data-page="' + page + '"]');
+      const start = [...node(1).querySelectorAll('.reader-map-target')].at(-1).lastChild;
+      const end = node(2).querySelector('.reader-map-target').firstChild;
+      const range = document.createRange();
+      range.setStart(start, Math.max(0, start.length - 12));
+      range.setEnd(end, Math.min(5, end.length));
+      window.getSelection().removeAllRanges();
+      window.getSelection().addRange(range);
+      document.getElementById('reader-content').dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+    });
+    const created = second.waitForResponse(r => r.url() === doc + '/records' && r.request().method() === 'POST');
+    await second.click('#selection-menu [data-action="citation"]');
+    const citation = await created;
+    assert.equal(citation.status(), 201);
+    assert.deepEqual((await citation.json()).evidence.map(ev => ev.page), [1, 2]);
+    console.log('PASS one citation crossing a physical page break binds two excerpts');
   }
   assert.deepEqual(errors, []);
   console.log('PASS viewport boundaries and no browser exceptions');

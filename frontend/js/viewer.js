@@ -12,6 +12,7 @@ import {
   renderReaderDocument, setReaderPage,
 } from './reader.js';
 import { activateTab } from './tabs.js';
+import { mountResearch } from './research-panel.js';
 
 export function syncViewerSearch() {
   try {
@@ -42,7 +43,7 @@ export function narrowViewer() {
 }
 
 export function navigateViewer(page) {
-  if (state.viewerOpen && narrowViewer()) {
+  if (state.viewerOpen) {
     state.viewerNavCollapsed = true;
     applyViewerPanelState();
     el.readerPagePane.focus({ preventScroll: true });
@@ -173,13 +174,14 @@ export function openViewer(options = {}) {
   );
   state.viewerReturnFocus = options.restore ? null : document.activeElement;
   const intent = state.viewerIntent || { open: false, page: state.readerPage, lang: 'orig' };
-  if (narrowViewer()) state.viewerNavCollapsed = true;
+  state.viewerNavCollapsed = true;
   state.viewerOpen = true;
   state.viewerIntent = { open: true, page: state.readerPage, lang: intent.lang };
   activateTab('reader');
   document.body.classList.add('viewer-mode');
-  setViewerBackgroundInert(true);
   el.viewerRoot.classList.add('is-open');
+  mountResearch(true, Boolean(intent.resume || !intent.open));
+  setViewerBackgroundInert(true);
   el.viewerRoot.setAttribute('role', 'dialog');
   el.viewerRoot.setAttribute('aria-modal', 'true');
   el.viewerRoot.setAttribute('aria-label', `${el.viewerFilename.textContent || '논문'} 읽기`);
@@ -205,6 +207,7 @@ export function closeViewer(options = {}) {
   state.viewerIntent = { open: false, page: 1, lang: 'orig' };
   if (typeof document !== 'undefined') document.body.classList.remove('viewer-mode');
   if (typeof document !== 'undefined') setViewerBackgroundInert(false);
+  if (wasOpen) mountResearch(false);
   if (el.viewerRoot) {
     el.viewerRoot.classList.remove('is-open');
     el.viewerRoot.setAttribute('role', 'tabpanel');

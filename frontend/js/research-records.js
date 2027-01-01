@@ -74,7 +74,7 @@ export function notesPanel(doc, box, visit, getSelection) {
     status.textContent = '저장 중…';
     try {
       if (editing && !copy) await api(path + '/' + editing.record_id, 'PATCH', { body_md }, version(editing));
-      else await api(path, 'POST', { body_md, selection: editing ? null : getSelection(), revision_id: doc.revision_id,
+      else await api(path, 'POST', { body_md, ...(editing ? {} : getSelection()), revision_id: doc.revision_id,
         evidence_ids: editing?.evidence_ids || [] });
       if (body_md === editor.value) {
         edit(null);

@@ -14,6 +14,7 @@ import { initQaForJob, showQaPlaceholder } from './qa.js';
 import { applyPdfExport, restoreReaderPosition } from './reader.js';
 import { applyViewerIntent } from './viewer.js';
 import { activateTab } from './tabs.js';
+import { loadDocument, onError } from './library.js';
 
 /* ============================ Result rendering ============================ */
 
@@ -38,6 +39,7 @@ export function applyWorkflowResult(job) {
 function applyResult(job) {
   const r = job.result || {};
   const base = baseName(job.filename);
+  if (job.document_id) loadDocument(job).catch(onError);
 
   // 결과를 새로 렌더할 때마다 번역 UI를 원문 상태로 리셋한다
   // (이전 잡의 ko 선택/EventSource 구독 정리 + 언어 속성 제거).

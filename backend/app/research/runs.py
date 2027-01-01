@@ -184,10 +184,7 @@ class Scheduler:
                 check_subscribers(db)
         async with self.slot:
             latest = await asyncio.to_thread(refresh, st, did)
-            if body.selection and body.selection.lang == "ko":
-                check_version(
-                    latest["translation_run_id"], body.selection.translation_run_id
-                )
+            body.check_translation(latest)
             with st.library.connect() as db:
                 check_subscribers(db)
                 cached = db.execute(
@@ -272,11 +269,11 @@ class Scheduler:
             pinned = json.loads(run["params"]).get("history")
             if pinned is not None:
                 history = pinned
-        selection = (
-            await asyncio.to_thread(prepare, st, doc, body.selection)
-            if body.selection
-            else None
-        )
+        selections = [
+            await asyncio.to_thread(prepare, st, doc, excerpt)
+            for excerpt in body.excerpts
+        ]
+        selection = selections[0] if body.selection else None
         cap = policy.capabilities(body.provider, body.model)
         image = None
         if selection and selection[1]:
@@ -294,8 +291,7 @@ class Scheduler:
         budget = limit - analysis.size(prompt) - 256 - (2048 if image else 0)
         parts = analysis.chunks(analysis.annotated(pages), budget)
         deps = [body.scope.mode, body.scope.pages, cap, body.result_id]
-        if body.selection:
-            deps.append(body.selection.model_dump())
+        deps.extend(s.model_dump() for s in body.excerpts)
         answers = []
         hits = []
         for i, part in enumerate(parts):
@@ -351,10 +347,7 @@ class Scheduler:
         await asyncio.to_thread(refresh, st, did)
         with st.library.connect(True) as db:
             latest, _ = current(db, rid)
-            if body.selection and body.selection.lang == "ko":
-                check_version(
-                    latest["translation_run_id"], body.selection.translation_run_id
-                )
+            body.check_translation(latest)
             for ref in refs:
                 page = one(
                     db,
@@ -369,8 +362,8 @@ class Scheduler:
                 if len(matches) == 1 and ref["location"] == "exact":
                     ref.update(block_id=matches[0]["block_id"], bbox=matches[0]["bbox"])
             ids = [save_evidence(db, did, ev) for ev in refs]
-            if selection:
-                ids.insert(0, save_evidence(db, did, *selection))
+            if selections:
+                ids[:0] = [save_evidence(db, did, *entry) for entry in selections]
                 if image:
                     for row in rows:
                         row["evidence_ids"].append(ids[0])
@@ -639,6 +632,7 @@ async def resume(
         ):
             raise HTTPException(409, "이 실행은 재개할 수 없습니다")
         params.pop("history", None)
+        params.setdefault("selections", [])
         check_version(params.pop("preferences_hash"), digest(body.preferences))
         if params != json.loads(body.model_dump_json(exclude={"preferences"})):
             raise HTTPException(409, "입력 조건이 달라졌습니다. 새 분석을 시작하세요.")

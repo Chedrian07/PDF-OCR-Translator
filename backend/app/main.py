@@ -33,7 +33,8 @@ from starlette.routing import Match, Mount
 from . import __version__
 from .api import router, _answer_head_on_get_routes
 from .research.db import Library
-from .research.router import router as research_router
+from .research.bibliography import router as research_router
+from .research.runs import Scheduler
 from .config import Settings
 from .cross_site import CrossSiteRequestMiddleware
 from .engine import JobCanceled, build_engine
@@ -565,6 +566,7 @@ def _assemble_app(settings: Settings, owner_lock: JobsDirLock) -> FastAPI:
             shutdown.requested = True
             _remove_shutdown_hooks(shutdown_hooks)
             gc_stop.set()
+            await _app.state.research.stop()
             with _app.state.translate_lock:
                 for task in _app.state.translate_tasks.values():
                     cancel = task.get("cancel")
@@ -654,6 +656,7 @@ def _assemble_app(settings: Settings, owner_lock: JobsDirLock) -> FastAPI:
     app.state.llm_router = build_router(settings)
 
     app.state.library = library
+    app.state.research = Scheduler(app.state)
 
     @app.exception_handler(sqlite3.Error)
     async def storage_error(request: Request, exc: sqlite3.Error):

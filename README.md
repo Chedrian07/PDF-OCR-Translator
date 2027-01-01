@@ -704,11 +704,28 @@ make test
 npm --prefix frontend run test:e2e-mock
 npm --prefix frontend run test:e2e-resilience
 npm --prefix frontend run test:e2e-markdown
+npm --prefix frontend run test:e2e-research
 E2E_BASE_URL=http://127.0.0.1:8001 npm --prefix frontend run test:e2e
 ```
 
 실제 설정된 번역 공급자까지 검증하려면 `npm --prefix frontend run test:e2e-live`를 사용합니다.
 인증 오류는 성공으로 세지 않고 별도로 기록합니다.
+
+연구 리더의 두 브라우저 시험은 임시 저장소와 합성 PDF를 사용합니다. 기본 연구 시험은 모의 모델을 사용합니다.
+실제 모델 시험은 명시적으로 실행할 때만 요청이 발생하며 외부 공급자 요금이 부과될 수 있습니다.
+운영 서버에서 번역용 자격증명을 질문용으로 자동 전환하는 기능은 없습니다.
+
+```bash
+# Local inference requires an already running server and an explicitly selected model.
+LLM_LOCAL_OPENAI_BASE_URL=http://127.0.0.1:8001/v1 LLM_LOCAL_OPENAI_MODEL=example npm --prefix frontend run test:e2e-research-live
+
+# Opt in to one remote request using the configured .env endpoint and a fixed synthetic PDF.
+npm --prefix frontend run test:e2e-research-live -- --configured-provider
+
+# The public paper must be at tmp/reader-rollout/evidence/P0-work/2604.02230v1.pdf.
+# The harness verifies its digest before sending any data to the configured provider.
+(cd backend && DISABLE_DOTENV=1 .venv/bin/python -m tools.verify_research --configured-provider --case compare --case matrix --case graph)
+```
 
 실모델 측정은 `scripts/benchmark_unlimited2.py`를 사용합니다. 모델 없는 테스트는
 실모델 품질·성능 검증을 대신하지 않습니다. Apple Silicon에서는 `make test-mlx`와 `make test-mlx-real`로

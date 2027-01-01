@@ -1,0 +1,406 @@
+import { el, state } from './state.js';
+import { h, localGet, localSet, safeParse, showToast } from './ui.js';
+import { initQaTab, prefillQaPageFromReader } from './qa.js';
+import { api, root, pathFor, button, byId, onError, loadDocument } from './library.js';
+import { notesPanel, quizPanel, referencePanel, evidenceButtons, select } from './research-records.js';
+import { captureRailAnchor, readerViewportFocus, remeasureReaderWithAnchor, restoreRailAnchor, setReaderPage } from './reader-scroll.js';
+import { setReaderActiveBlock } from './reader-render.js';
+import { bindLayout, mountLayout, showAssistant, toggleReading } from './reader-layout.js';
+
+let current, section, attached, returning, activeRun, generation = 0, movement = 0;
+const settingsKey = 'research-settings-v1';
+const settings = () => safeParse(localGet(settingsKey)) || {};
+const labels = { chat: '질문', summary: '요약', glossary: '한영 용어 사전', highlight: '자동 강조',
+  verify: '심층 검증', explain: '설명', selection_translation: '선택 번역', quiz: '퀴즈' };
+const id = () => Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
+const status = text => { byId('research-status').textContent = text; };
+
+export function parsePages(value, total) {
+  const pages = new Set();
+  for (const segment of value.split(',')) {
+    const pair = segment.trim().match(/^(\d+)(?:\s*-\s*(\d+))?$/);
+    const a = Number(pair?.[1]), b = Number(pair?.[2] || a);
+    if (!pair || a < 1 || b < a || b > total) throw Error('쪽 범위를 확인하세요. 예시 1, 5-7');
+    for (let n = a; n <= b; n++) pages.add(n);
+  }
+  return [...pages];
+}
+
+function visit(ev, card) {
+  if (!returning) returning = { source: readerViewportFocus() || state.readerLastFocus, rail: captureRailAnchor(), card };
+  byId('return-reading').hidden = false;
+  const grid = byId('assistant').parentElement;
+  if (grid.dataset.mode === 'sheet') showAssistant(false);
+  if (ev.location === 'previous_revision') showToast('이전 버전의 근거입니다. 원문을 다시 확인하세요.', 'warn');
+  setReaderPage(ev.page);
+  const block = ev.location === 'previous_revision' ? null : ev.block_id ||
+    state.readerAlignments.orig.get(ev.page)?.blocks.find(b => ev.quote && b.source.includes(ev.quote))?.id;
+  if (block && ev.location !== 'page_only') setReaderActiveBlock(block, 'box');
+}
+
+function renderRun(doc, run) {
+  const card = h('article', { class: 'answer' });
+  const result = run.result;
+  card.append(h('small', { text: labels[run.kind] + ' · ' + run.model + ' · ' + run.revision_id.slice(0, 12) }));
+  if (run.question) card.append(h('strong', { text: run.question }));
+  if (!result) {
+    card.append(h('p', { text: run.error || run.state }));
+    return card;
+  }
+  const coverage = result.coverage;
+  card.append(h('p', { class: 'coverage', text: '사용 ' + coverage.used_pages.length + '/' + coverage.page_count +
+    '쪽 · ' + coverage.used_pages.join(', ') + (coverage.missing_pages.length ? ' · 누락 ' + coverage.missing_pages.join(', ') : '') +
+    (result.image_used ? ' · 이미지 사용' : ' · 텍스트') + (result.cache_hit ? ' · 캐시' : '') }));
+  for (const claim of result.claims) {
+    const check = { matched: '내용 일치', mismatch: '수치 불일치', needs_review: '내용 확인 필요' }[claim.value_check];
+    card.append(h('p', { text: claim.text }), h('small', { text: check }),
+      evidenceButtons(doc, result.evidence.filter(ev => claim.evidence_ids.includes(ev.evidence_id)), visit));
+  }
+  card.append(evidenceButtons(doc, result.evidence.filter(ev => ev.has_image), visit));
+  if (result.answer) card.append(button('답변 저장', async () => {
+    await api(pathFor(doc) + '/records', 'POST', { kind: 'answer', body_md: [run.question, result.answer].join('\n\n'),
+      evidence_ids: result.evidence_ids });
+    showToast('공용 노트에 저장했습니다.');
+  }), button('심층 검증', () => {
+    if (el.qaModel.value === run.model) throw Error('다른 검증 모델을 먼저 선택하세요.');
+    if (confirm(el.qaModel.value + '에 원답과 선택한 범위의 자료를 보내 검증할까요?')) {
+      return analyze('verify', { result_id: run.run_id, scope: { mode: 'pages', pages: coverage.used_pages }, selection: null });
+    }
+  }));
+  return card;
+}
+
+async function chat(doc, box) {
+  const rows = await api(pathFor(doc) + '/results');
+  const history = rows.items.filter(r => r.kind !== 'quiz');
+  if (!history.length) {
+    box.append(h('h3', { text: '논문에 질문하기' }),
+      h('p', { text: '문장이나 그림을 선택해 물어보세요. 답변과 근거는 모든 접속자가 함께 봅니다.' }));
+    for (const text of ['연구의 핵심 기여는 무엇인가요?', '비교 실험과 한계를 설명해 주세요.']) {
+      box.append(button(text, () => { el.qaInput.value = text; el.qaInput.focus(); }));
+    }
+  }
+  for (const row of history) box.append(renderRun(doc, row));
+}
+
+function settingsPanel(box) {
+  const pref = settings();
+  const trigger = select('사전 분석', { manual: '요청할 때만', local: '로컬 사전 분석', nearby: '주변 쪽 우선', background: '전체 사전 분석' }, pref.trigger);
+  const font = select('본문 크기', { 15: '15px', 17: '17px', 20: '20px', 24: '24px' }, pref.font || 17);
+  box.append(h('h3', { text: '이 브라우저의 읽기 환경' }), font, trigger);
+  const fields = {};
+  for (const [name, label] of Object.entries({ level: '전문성', interests: '관심 분야', style: '응답 스타일' })) {
+    fields[name] = h('input', { value: pref[name] || '', maxlength: 200 });
+    box.append(h('label', {}, label, fields[name]));
+  }
+  const models = { '': '현재 모델' };
+  for (const p of state.qaCatalog?.providers || []) {
+    for (const model of p.models) models[p.id + '/' + model] = p.label + ' · ' + model;
+  }
+  for (const [kind, label] of Object.entries(labels)) {
+    fields[kind] = h('textarea', { rows: 2, maxlength: 800, placeholder: '추가 요청', 'aria-label': label + ' 추가 요청' });
+    fields[kind].value = pref[kind] || '';
+    fields[kind + 'Model'] = select(label + ' 모델', models, pref[kind + 'Model']);
+    box.append(h('details', {}, h('summary', { text: label }), fields[kind], fields[kind + 'Model']));
+  }
+  box.append(button('환경 저장', () => {
+    const values = Object.fromEntries(Object.entries(fields).map(([k, node]) => [k, node.value]));
+    localSet(settingsKey, JSON.stringify({ ...values, font: font.value, trigger: trigger.value }));
+    el.viewerRoot.style.setProperty('--reading-font', font.value + 'px');
+    status('저장했습니다. 사전 분석은 다음에 문서를 열 때 적용됩니다.');
+  }));
+}
+
+async function analysisPanel(doc, box) {
+  const style = select('요약 종류', { brief: '세 줄 요약', detailed: '상세 요약', sections: '절별 요약',
+    contributions: '주요 기여', limitations: '한계' });
+  box.append(h('h3', { text: '선택한 범위 분석' }), style,
+    button('요약 생성', () => analyze('summary', { style: style.value })),
+    button('용어 사전 생성', () => analyze('glossary')), button('자동 강조', () => analyze('highlight')),
+    h('h3', { text: state.readerPage + '쪽의 그림 · 표 · 수식' }));
+  const data = await api(pathFor(doc) + '/pages/' + state.readerPage + '/regions?revision_id=' + doc.revision_id);
+  const regions = data.items.filter(b => /image|figure|chart|diagram|table|formula|equation|math/.test(b.type));
+  for (const block of regions) box.append(button(block.type + ' · ' + block.block_id, () => {
+    attach({ page: data.page, bbox: block.bbox, lang: 'orig' });
+    questionPanel();
+  }));
+  if (!regions.length) box.append(h('p', { text: '감지된 영역이 없습니다. 원문에서 직접 영역을 선택할 수 있습니다.' }));
+}
+
+export function showSection(name) {
+  section = name;
+  const doc = current;
+  const box = h('div', { class: 'research-section' });
+  byId('research-output').replaceChildren(box);
+  for (const tab of byId('research-tabs').children) tab.setAttribute('aria-pressed', String(tab.dataset.section === name));
+  if (!doc) return;
+  const display = {
+    chat: () => chat(doc, box), records: () => notesPanel(doc, box, visit, attached),
+    settings: () => settingsPanel(box), analysis: () => analysisPanel(doc, box),
+    references: () => referencePanel(doc, box, visit), quiz: () => quizPanel(doc, box, analyze, visit),
+  };
+  Promise.resolve(display[name]()).catch(error => { if (box.isConnected) onError(error); });
+}
+
+function monitor(url, seq) {
+  return new Promise((resolve, reject) => {
+    const source = new EventSource(root + url + '/events');
+    let timer, finished = false;
+    function finish(value, error) {
+      if (finished) return;
+      finished = true;
+      source.close();
+      clearInterval(timer);
+      if (error) reject(error);
+      else resolve(value);
+    }
+    function report(value) {
+      if (seq !== generation) return finish();
+      const { completed, total } = value.progress || {};
+      if (total) status('분석 중 · ' + completed + ' / ' + total + ' 구간');
+    }
+    async function poll() {
+      if (seq !== generation) return finish();
+      try {
+        const value = await api(url);
+        if (['queued', 'running', 'verifying'].includes(value.state)) report(value);
+        else finish(value);
+      } catch (error) { if (error.status) finish(null, error); }
+    }
+    source.addEventListener('progress', ev => report(JSON.parse(ev.data)));
+    source.addEventListener('result', poll);
+    timer = setInterval(poll, 3500);
+  });
+}
+
+async function analyze(kind, options = {}, resume = null) {
+  if (!current || activeRun) throw Error('문서 준비 또는 진행 중인 분석이 끝날 때까지 기다려 주세요.');
+  const doc = current, seq = generation;
+  const pref = settings(), mode = byId('analysis-scope').value;
+  const choice = pref[kind + 'Model'];
+  const provider = choice ? choice.split('/')[0] : el.qaProvider.value;
+  const model = choice ? choice.slice(provider.length + 1) : el.qaModel.value;
+  const scope = mode === 'pages' ? { mode, pages: parsePages(byId('analysis-pages').value, doc.page_count) } :
+    { mode, anchor_page: attached?.page || state.readerPage };
+  const body = resume?.body || { revision_id: doc.revision_id, policy_version: doc.policy_version, kind,
+    provider, model, scope, selection: attached, question: kind === 'chat' ? el.qaInput.value.trim() : '',
+    preferences: [pref.level, pref.interests, pref.style, pref[kind]].filter(Boolean).join('\n'), ...options };
+  if (!body.model || !body.provider) throw Error('사용 가능한 모델을 먼저 선택하세요.');
+  if (kind === 'chat' && !body.question) throw Error('질문을 입력하세요.');
+  if (body.provider.startsWith('openai-') && !doc.external_allowed) throw Error('이 논문의 외부 전송이 차단되었습니다.');
+  const url = resume ? '/runs/' + resume.run_id + '/resume' : pathFor(doc) + '/runs';
+  status('분석 요청 중…');
+  activeRun = 'pending';
+  try {
+    const start = await api(url, 'POST', body, { 'Idempotency-Key': id() });
+    if (seq !== generation) return;
+    activeRun = '/runs/' + start.run_id;
+    byId('stop-analysis').hidden = false;
+    const value = start.result ? start : await monitor(activeRun, seq);
+    if (!value || seq !== generation) return;
+    status(value.error || ({ succeeded: '분석 완료', partial: '일부 완료 · 누락 근거를 확인하세요.', canceled: '취소했습니다.' }[value.state] || '분석이 중단되었습니다.'));
+    if (value.state !== 'succeeded') byId('research-status').append(button('재개', () => {
+      if (confirm('미완료 구간을 다시 호출하면 과금될 수 있습니다. 재개할까요?')) return analyze(kind, options, { run_id: value.run_id, body });
+    }));
+    if (value.result && kind === 'chat' && el.qaInput.value.trim() === body.question) el.qaInput.value = '';
+    if (value.result && kind !== 'quiz') showSection('chat');
+    return value;
+  } finally {
+    if (seq === generation) { activeRun = null; byId('stop-analysis').hidden = true; }
+  }
+}
+
+function attach(selection) {
+  attached = selection;
+  const node = byId('research-attachment');
+  node.hidden = !selection;
+  node.replaceChildren();
+  if (selection) {
+    node.append(h('span', { text: selection.page + '쪽 · ' + (selection.quote || '선택 이미지') }),
+      button('제거', () => attach(null)));
+    prefillQaPageFromReader(selection.page, true);
+    if (selection.bbox) {
+      const image = state.readerPageEls.get(selection.page)?.querySelector('img');
+      if (!image?.naturalWidth) return;
+      const canvas = h('canvas', { width: 144, height: 72 });
+      const [x,y,r,b] = selection.bbox;
+      canvas.getContext('2d').drawImage(image, x * image.naturalWidth / 1000, y * image.naturalHeight / 1000,
+        (r - x) * image.naturalWidth / 1000, (b - y) * image.naturalHeight / 1000, 0, 0, 144, 72);
+      node.prepend(canvas);
+    }
+  }
+}
+
+export function questionPanel(selection) {
+  if (!byId('assistant')) return;
+  if (selection) attach(selection);
+  showAssistant(true);
+  showSection('chat');
+  el.qaInput.focus({ preventScroll: true });
+}
+
+export function selectedText(text, page, lang) {
+  if (!state.viewerOpen || !current || !text) return;
+  const menu = byId('selection-menu');
+  const selection = { page, lang, quote: text, translation_run_id: lang === 'ko' ? current.translation_run_id : null };
+  const range = window.getSelection()?.rangeCount && window.getSelection().getRangeAt(0);
+  const rect = range?.getBoundingClientRect?.();
+  if (!rect) return;
+  menu.hidden = false;
+  menu.style.left = Math.max(4, Math.min(innerWidth - menu.offsetWidth - 4, rect.left)) + 'px';
+  menu.style.top = Math.max(4, Math.min(innerHeight - menu.offsetHeight - 4, rect.bottom + 4)) + 'px';
+  const doc = current;
+  menu.onclick = async ev => {
+    const kind = ev.target.dataset.action;
+    if (!kind || doc !== current) return;
+    menu.hidden = true;
+    attach(selection);
+    try {
+      if (['highlight', 'citation'].includes(kind)) {
+        await api(pathFor(doc) + '/records', 'POST', { kind, selection, revision_id: doc.revision_id, body_md: text });
+        showToast('공용 노트에 저장했습니다.');
+      } else if (kind === 'annotation') {
+        showAssistant();
+        showSection('records');
+      } else {
+        questionPanel();
+        if (kind !== 'chat') await analyze(kind);
+      }
+    } catch (error) { onError(error); }
+  };
+}
+
+function bindRegion() {
+  const stage = el.readerPageStage;
+  const toggle = byId('select-region');
+  let start, outline, page, rect;
+  function reset() {
+    stage.classList.remove('drawing');
+    toggle.setAttribute('aria-pressed', 'false');
+    start = null;
+    outline?.remove();
+  }
+  toggle.onclick = () => {
+    if (stage.classList.contains('drawing')) return reset();
+    stage.classList.add('drawing');
+    toggle.setAttribute('aria-pressed', 'true');
+    if (byId('assistant').parentElement.dataset.mode === 'sheet') showAssistant(false);
+  };
+  const point = ev => [ev.clientX - rect.left, ev.clientY - rect.top].map((n, i) =>
+    Math.round(1000 * Math.min(1, Math.max(0, n / (i ? rect.height : rect.width)))));
+  function draw(ev) {
+    const [x,y] = point(ev);
+    const box = [Math.min(x,start[0]), Math.min(y,start[1]), Math.max(x,start[0]), Math.max(y,start[1])];
+    Object.assign(outline.style, { left: box[0] / 10 + '%', top: box[1] / 10 + '%',
+      width: (box[2] - box[0]) / 10 + '%', height: (box[3] - box[1]) / 10 + '%' });
+    return box;
+  }
+  stage.addEventListener('pointerdown', ev => {
+    const node = ev.target.closest('.reader-page');
+    if (!stage.classList.contains('drawing') || !node) return;
+    ev.preventDefault();
+    page = Number(node.dataset.page);
+    rect = node.querySelector('img').getBoundingClientRect();
+    start = point(ev);
+    stage.setPointerCapture(ev.pointerId);
+    outline = h('div', { class: 'crop' });
+    node.append(outline);
+  });
+  stage.addEventListener('pointermove', ev => { if (start) draw(ev); });
+  stage.addEventListener('pointercancel', reset);
+  stage.addEventListener('pointerup', ev => {
+    if (!start) return;
+    const bbox = draw(ev);
+    reset();
+    if (bbox[2] > bbox[0] && bbox[3] > bbox[1]) questionPanel({ page, bbox, lang: 'orig' });
+  });
+}
+
+export function mountResearch(open, resume = false) {
+  if (!byId('assistant')) return;
+  const seq = ++generation;
+  mountLayout(open);
+  activeRun = current = returning = null;
+  byId('return-reading').hidden = byId('stop-analysis').hidden = true;
+  attach(null);
+  status('');
+  const target = open ? byId('assistant') : document.querySelector('[data-panel="qa"]');
+  target.append(el.qaBodyWrap);
+  el.qaInput.placeholder = open ? '논문에 질문하기…' : '현재 페이지에 대해 질문하기…';
+  if (!open) return;
+  initQaTab();
+  showSection('chat');
+  const jid = state.currentJobId, at = movement;
+  (async () => {
+    const job = await fetch('/api/jobs/' + jid).then(r => r.json());
+    if (!job.document_id || seq !== generation) return;
+    await loadDocument(job);
+    if (seq !== generation) return;
+    current = state.researchDocument;
+    if (resume && at === movement && current.position.revision_id === current.revision_id) {
+      setReaderPage(current.position.page);
+      remeasureReaderWithAnchor(current.position);
+    }
+    showSection(section);
+    const pref = settings();
+    if (pref.trigger && pref.trigger !== 'manual') {
+      const local = !el.qaProvider.value.startsWith('openai-');
+      if (pref.trigger === 'local' && !local) return;
+      const pages = [state.readerPage - 1, state.readerPage, state.readerPage + 1].filter(p => p > 0 && p <= current.page_count);
+      await analyze('summary', { scope: pref.trigger === 'nearby' ? { mode: 'pages', pages } : { mode: 'full' },
+        trigger: pref.trigger === 'nearby' ? 'nearby' : 'background', selection: null });
+    }
+  })().catch(error => { if (seq === generation) onError(error); });
+}
+
+export function submitResearch() {
+  analyze('chat').catch(onError);
+}
+
+export function bindResearch() {
+  bindLayout();
+  bindRegion();
+  el.viewerRoot.style.setProperty('--reading-font', (settings().font || 17) + 'px');
+  byId('analysis-scope').onchange = ev => { byId('analysis-pages').hidden = ev.target.value !== 'pages'; };
+  byId('research-tabs').onclick = ev => { if (ev.target.dataset.section) showSection(ev.target.dataset.section); };
+  byId('stop-analysis').onclick = () => api(activeRun + '/cancel', 'POST', {}).catch(onError);
+  byId('return-reading').onclick = () => {
+    const previous = returning;
+    returning = null;
+    byId('return-reading').hidden = true;
+    remeasureReaderWithAnchor(previous.source, () => {
+      restoreRailAnchor(previous.rail);
+      previous.card.focus({ preventScroll: true });
+    });
+  };
+  document.addEventListener('pointerdown', ev => {
+    if (!byId('selection-menu').contains(ev.target)) byId('selection-menu').hidden = true;
+  });
+  el.readerFindInput.addEventListener('input', () => {
+    if (state.viewerOpen && byId('viewer-translation').hidden) toggleReading(true);
+  });
+  el.readerPageStage.addEventListener('mouseup', () => {
+    const sel = window.getSelection();
+    const block = sel.anchorNode?.parentElement?.closest('.reader-map-box');
+    if (block && !sel.isCollapsed) selectedText(sel.toString(), Number(block.closest('.reader-page').dataset.page), 'orig');
+  });
+  let timer;
+  function moved() {
+    if (!current || returning) return;
+    movement++;
+    const doc = current;
+    clearTimeout(timer);
+    timer = setTimeout(async () => {
+      if (returning || doc !== current) return;
+      const anchor = readerViewportFocus() || { page: state.readerPage, fraction: 0 };
+      try {
+        doc.position = await api(pathFor(doc) + '/position', 'PUT', { ...anchor, revision_id: doc.revision_id, version: doc.position.version });
+      } catch (error) {
+        if (error.status === 409) doc.position = error.detail;
+        else onError(error);
+      }
+    }, 650);
+  }
+  for (const event of ['wheel', 'touchmove', 'keydown', 'pointerup']) el.readerPagePane.addEventListener(event, moved, { passive: true });
+  for (const node of [el.readerPrev, el.readerNext, el.readerPageInput]) node.addEventListener(node === el.readerPageInput ? 'change' : 'click', moved);
+}

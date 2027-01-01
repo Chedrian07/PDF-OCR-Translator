@@ -48,6 +48,7 @@ function render() {
   grid.style.gridTemplateRows = bottom && ai ? 'minmax(0,1fr) 8px ' + aiHeight + 'px' : 'minmax(0,1fr)';
   grid.style.gridTemplateAreas = '"' + areas.join(' ') + '"' + (bottom && ai ? ' ' + row('gap') + ' ' + row('ai') : '');
   grid.dataset.mode = mode;
+  grid.dataset.size = w + '/' + h;
   grid.style.setProperty('--reading-width', available + 'px');
   id('viewer-source').hidden = !source;
   id('viewer-translation').hidden = !rail;
@@ -81,12 +82,15 @@ function restoreReading(anchor) {
 
 function update(change, save = true) {
   if (!state.viewerOpen || !prefs) return;
-  if (!id('viewer-source').hidden) lastSource = readerViewportFocus() || state.readerLastFocus;
+  if (!id('viewer-source').hidden) {
+    lastSource = (!save && state.readerLastFocus) || readerViewportFocus() || state.readerLastFocus;
+  }
   if (!id('viewer-translation').hidden) lastRail = readingAnchor();
   change();
   render();
   if (save) localSet(key, JSON.stringify(prefs));
   restoreReading(lastRail);
+  if (lastSource) state.readerMeasureAnchor = lastSource;
   remeasureReaderWithAnchor(lastSource, () => restoreReading(lastRail));
 }
 
@@ -164,7 +168,10 @@ export function bindLayout() {
   id('toggle-ai').onclick = () => showAssistant(id('assistant').hidden);
   bindDivider(id('reading-divider'), false);
   bindDivider(id('ai-divider'), true);
-  observer = new ResizeObserver(() => update(() => {}, false));
+  observer = new ResizeObserver(entries => {
+    const grid = entries[0].target;
+    if (grid.dataset.size !== grid.clientWidth + '/' + grid.clientHeight) update(() => {}, false);
+  });
   window.visualViewport?.addEventListener('resize', () => {
     el.viewerRoot.style.setProperty('--visible-height', window.visualViewport.height + 'px');
   });

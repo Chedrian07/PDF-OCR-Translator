@@ -20,6 +20,7 @@ from fastapi.testclient import TestClient
 from app.config import Settings
 from app.llm import OpenAIClient
 from app.main import create_app
+from app.research.analysis import parse
 from app.pipeline.page_index import write_index
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -97,6 +98,11 @@ def verify(client, path, model, case, scope, question, kind="chat", bbox=None):
         )
     if case == "graph":
         report["axis_and_legend"] = all(k in answer for k in ("축", "범례"))
+    if not result:
+        report["failure_stage"] = (
+            "transport" if "모델 호출" in (data.get("error") or "") else "analysis"
+        )
+        report["progress"] = data["progress"]
     print(json.dumps(report), flush=True)
     if data["state"] != "succeeded":
         raise ValueError("No valid result")
@@ -152,6 +158,30 @@ def main():
             default_responses_model=model,
             default_chat_model=model,
         )
+        ask = app.state.llm_router.ask
+
+        async def inspect_response(**params):
+            reply = await ask(**params)
+            obj = parse(reply.content)
+            print(
+                json.dumps(
+                    {
+                        "response_length": len(reply.content),
+                        "structured": bool(obj),
+                        "claims": len(obj.get("claims") or []),
+                        "items": len(obj.get("items") or []),
+                        "usage": {
+                            k: v
+                            for k, v in (reply.usage or {}).items()
+                            if k in ("input_tokens", "output_tokens") and type(v) is int
+                        },
+                    }
+                ),
+                flush=True,
+            )
+            return reply
+
+        app.state.llm_router.ask = inspect_response
         with TestClient(app, base_url="http://127.0.0.1") as client:
             client.put(
                 path + "/policy", json=dict(external_allowed=True, policy_version=1)

@@ -798,7 +798,7 @@ def test_a_retry_waits_until_the_last_run_has_let_go(client, reader, monkeypatch
 
 # ── 삭제·재시작 ────────────────────────────────────────────────────────────
 @pytest.mark.parametrize("finished", [False, True])
-def test_deleting_a_job_during_its_retry_removes_everything(client, reader, finished):
+def test_trashing_a_job_during_its_retry_keeps_the_source(client, reader, finished):
     if finished:
         jid = _done_with_failures(client, reader, 6)
     else:
@@ -810,7 +810,7 @@ def test_deleting_a_job_during_its_retry_removes_everything(client, reader, fini
     assert _retry(client, jid).status_code == 404
     reader.release.set()
     _until(lambda: client.app.state.worker.current_job_id is None)
-    assert not _dir(client, jid).exists()
+    assert (_dir(client, jid) / "source.pdf").is_file()
     assert client.app.state.cancel_events == {}
 
 

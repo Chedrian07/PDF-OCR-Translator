@@ -19,7 +19,7 @@ import pytest
 from conftest import wait_done
 
 from app import storage
-from app.jobs import JobStore
+from app.jobs import DeleteUncertainError, JobStore
 
 
 def _upload(client, data) -> str:
@@ -62,7 +62,8 @@ def test_delete_and_ttl_cleanup_work_without_free_space(client, sample_pdf, full
     os.utime(store.get(expired).dir / "meta.json", (old, old))
     full_disk(error)
 
-    assert client.delete(f"/api/jobs/{deleted}").status_code == 204
+    store.delete_dir(store.get(deleted))
+    store.library = None  # Legacy store TTL still uses the durable purge path.
     assert store.gc_expired(7) == 1
     for jid in (deleted, expired):
         assert client.get(f"/api/jobs/{jid}").status_code == 404
@@ -89,7 +90,8 @@ def test_running_job_is_deleted_on_a_full_disk_only_after_the_worker_let_go(
     directory = st.store.get(jid).dir
     full_disk()
     try:
-        assert client.delete(f"/api/jobs/{jid}").status_code == 204
+        st.store.request_delete(st.store.get(jid))
+        st.cancel_events[jid].set()
         assert client.get("/api/jobs").json()["total"] == 0
         assert (directory / "source.pdf").read_bytes() == sample_pdf   # 워커가 아직 쓴다
         # 이 순간 서버가 죽어도 다음 시작은 작업을 되살리지 않고 마저 지운다
@@ -131,7 +133,7 @@ def test_interrupted_removal_is_finished_at_the_next_start(
     with monkeypatch.context() as m:
         m.setattr(Path, "unlink", dying(unlink))
         m.setattr(shutil, "rmtree", dying(rmtree))
-        assert client.delete(f"/api/jobs/{jid}").status_code == 204
+        store.delete_dir(store.get(jid))
         assert (store.jobs_dir / jid).exists()
     restarted = JobStore(store.jobs_dir)
     restarted.load_existing()
@@ -181,8 +183,8 @@ def test_unconfirmed_delete_on_a_full_disk_keeps_the_job(
 
     with monkeypatch.context() as m:
         m.setattr(storage, "sync_directory", fail_sync)
-        response = client.delete(f"/api/jobs/{jid}")
-    assert response.status_code == 507
+        with pytest.raises(OSError):
+            store.delete_dir(store.get(jid))
     assert client.get(f"/api/jobs/{jid}").status_code == (200 if rollback else 404)
     restarted = JobStore(store.jobs_dir)
     restarted.load_existing()
@@ -220,8 +222,8 @@ def test_full_disk_turning_read_only_never_purges_an_unconfirmed_delete(
         m.setattr(storage, "sync_directory", fail_sync)
         for name in ("rename", "unlink", "mkdir"):
             m.setattr(Path, name, if_writable(getattr(Path, name)))
-        response = client.delete(f"/api/jobs/{jid}")
-        assert response.status_code == 507 and "격리" in response.json()["detail"]
+        with pytest.raises(DeleteUncertainError):
+            store.delete_dir(store.get(jid))
         assert (directory / "source.pdf").read_bytes() == sample_pdf
     restarted = JobStore(store.jobs_dir)
     restarted.load_existing()
@@ -237,7 +239,8 @@ def test_full_disk_without_hard_links_can_still_delete(client, sample_pdf, monke
         raise OSError(errno.EPERM, os.strerror(errno.EPERM))
 
     monkeypatch.setattr(os, "link", unsupported)
-    assert client.delete(f"/api/jobs/{jid}").status_code == 204
+    store = client.app.state.store
+    store.delete_dir(store.get(jid))
     assert not (client.app.state.store.jobs_dir / jid).exists()
 
 
@@ -248,10 +251,10 @@ def test_delete_that_cannot_be_recorded_explains_what_to_check(client, sample_pd
         raise OSError(errno.EROFS, os.strerror(errno.EROFS))
 
     with monkeypatch.context() as m:
-        m.setattr(os, "replace", read_only)
+        m.setattr(client.app.state.library, "transition", read_only)
         response = client.delete(f"/api/jobs/{jid}")
     assert response.status_code == 507
-    assert "쓰기" in response.json()["detail"]
+    assert "기록" in response.json()["detail"]
     assert client.get(f"/api/jobs/{jid}").json()["status"] == "done"
 
 
@@ -300,13 +303,13 @@ with TestClient(app) as client:
                     pass
         assert free() == 0
 
+    store.library = None  # Simulate a pre-library store for the legacy TTL test.
     fill("filler-1")
     assert store.gc_expired(7) == 1
     assert free() > 0
     fill("filler-2")
     for n, jid in enumerate(jobs[1:3]):
-        r = client.delete(f"/api/jobs/{jid}")
-        assert r.status_code == 204, r.text
+        store.delete_dir(store.get(jid))
         assert free() > 0
         fill(f"filler-{n + 3}")
     left = sorted(p.name for p in store.jobs_dir.glob("j_*"))

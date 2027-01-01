@@ -17,6 +17,7 @@
   <!-- /assets는 이 디렉터리와 같다(main.py). 0.1.0을 연 브라우저에 남은 옛 파일을 피하려고 그
        버전에 없던 주소로 부른다 -->
   <link rel="stylesheet" href="./assets/styles.css">
+  <link rel="stylesheet" href="./assets/research.css">
   <link rel="stylesheet" href="./assets/vendor/katex/katex.min.css">
   <!-- 테마 부트스트랩 — 첫 페인트 전에 실행돼야 하므로 defer 없이 동기로 읽는다 -->
   <script src="./theme-init.js"></script>
@@ -31,10 +32,11 @@
           <path d="M9 13h6M9 17h4"/>
         </svg>
       </span>
-      <h1 class="app-title">PDF OCR Translator <span class="title-sep" aria-hidden="true">—</span> <span class="title-sub">PDF → HTML · 한국어 · Markdown</span></h1>
+      <h1 class="app-title">PDF OCR Translator <span class="title-sep" aria-hidden="true">—</span> <span class="title-sub">연구 라이브러리</span></h1>
     </div>
     <div class="header-right">
       <div id="health-badges" class="badges" aria-live="polite" aria-label="서버 상태"></div>
+      <button class="btn btn-small" type="button" id="library-open">라이브러리</button>
       <button id="theme-toggle" class="icon-btn" type="button" aria-label="테마 전환"></button>
     </div>
   </header>
@@ -133,6 +135,12 @@
         </div>
       </details>
 
+      <section class="panel research-home">
+        <h2>연구 자료</h2>
+        <p>모든 접속자가 같은 기록을 봅니다.</p>
+        <button type="button" id="library-search" class="btn btn-block">본문 · 노트 검색 및 휴지통</button>
+        <button type="button" id="document-policy" class="btn btn-block" hidden>외부 전송 설정</button>
+      </section>
       <!-- History -->
       <section class="panel history">
         <div class="panel-head">
@@ -401,6 +409,13 @@
                   <span>원문과 번역을 좌표로 연결해 읽습니다</span>
                 </div>
                 <button id="viewer-toggle-nav" class="btn btn-small viewer-only viewer-panel-toggle" type="button" aria-pressed="true" aria-controls="viewer-navigation">목차</button>
+                <button type="button" class="btn btn-small viewer-only" id="toggle-ai" aria-controls="assistant">AI</button>
+                <select class="btn btn-small viewer-only" id="reader-layout" aria-label="패널 배치">
+                  <option value="">배치</option><option value="right">AI 오른쪽</option>
+                  <option value="left">AI 왼쪽</option><option value="bottom">AI 아래</option>
+                  <option value="swap">읽기 순서 변경</option><option value="source">원문 접기 · 펼치기</option>
+                  <option value="reset">기본 배치</option>
+                </select>
                 <span class="reader-bar-label">PAGE</span>
                 <button id="reader-prev" class="pager-btn" type="button" aria-label="이전 페이지" disabled>◀</button>
                 <label class="reader-page-field">
@@ -462,7 +477,7 @@
                     <nav id="reader-outline" class="reader-outline" aria-label="문서 개요"></nav>
                   </details>
                 </aside>
-                <div class="viewer-column-source reader-document">
+                <div class="viewer-column-source reader-document" id="viewer-source">
                   <div class="reader-document-head">
                     <div>
                       <span class="reader-eyebrow">SOURCE COORDINATES</span>
@@ -476,6 +491,7 @@
                     <div id="reader-page-stage" class="reader-page-stage"></div>
                   </div>
                 </div>
+                <div id="reading-divider" class="divider" role="separator" tabindex="0" aria-label="원문 너비" aria-controls="viewer-source"></div>
                 <aside id="viewer-translation" class="viewer-column-translation reader-research" aria-label="번역문과 원문 위치 매핑">
                   <div class="reader-research-head">
                     <span class="reader-eyebrow">TRANSLATION RAIL</span>
@@ -517,6 +533,35 @@
                     </section>
                   </details>
                 </aside>
+                <div id="ai-divider" class="divider" role="separator" tabindex="0" aria-label="AI 패널 크기" aria-controls="assistant"></div>
+                <aside id="assistant" class="research" aria-label="AI 연구 도우미">
+                  <header><strong>AI Assistant</strong><button type="button" id="research-policy">외부 전송 설정</button></header>
+                  <nav aria-label="연구 도구" id="research-tabs">
+                    <button data-section="chat" aria-pressed="true">질문</button>
+                    <button data-section="analysis">분석</button>
+                    <button data-section="records">노트</button>
+                    <button data-section="quiz">퀴즈</button>
+                    <button data-section="references">인용</button>
+                    <button data-section="settings">설정</button>
+                  </nav>
+                  <section id="research-output" aria-label="연구 내용"></section>
+                  <div class="research-status" role="status" id="research-status"></div>
+                  <div id="research-attachment" hidden></div>
+                  <div class="research-row" id="research-scope">
+                    <select id="analysis-scope" aria-label="분석 범위">
+                      <option value="auto">자동 검색</option><option value="full">논문 전체</option><option value="pages">쪽 지정</option>
+                    </select>
+                    <input id="analysis-pages" type="text" placeholder="1, 5-7" aria-label="분석할 쪽" hidden>
+                    <button id="select-region" type="button" aria-pressed="false">영역 선택</button>
+                    <button id="return-reading" type="button" hidden>읽던 곳</button>
+                    <button id="stop-analysis" type="button" hidden>분석 취소</button>
+                  </div>
+                </aside>
+                <div id="selection-menu" class="research" role="group" aria-label="선택 도구" hidden>
+                  <button data-action="explain">설명</button><button data-action="selection_translation">번역</button>
+                  <button data-action="chat">질문</button><button data-action="highlight">강조</button>
+                  <button data-action="annotation">주석</button><button data-action="citation">인용</button>
+                </div>
               </div>
             </div>
             <div class="tab-panel" role="tabpanel" data-panel="preview" hidden>
@@ -593,6 +638,20 @@
     </main>
   </div>
 
+  <dialog id="library" class="research" aria-label="연구 라이브러리">
+    <header><strong>연구 라이브러리</strong><button id="library-close" type="button">닫기</button></header>
+    <p>모든 접속자가 같은 기록을 봅니다. 휴지통의 문서와 연구 기록은 30일 후 영구 삭제됩니다.</p>
+    <form id="library-filter" class="research-row">
+      <select id="library-state" aria-label="자료 보기">
+        <option value="active">최근 문서</option><option value="favorite">즐겨찾기</option>
+        <option value="trashed">휴지통</option><option value="search">통합 검색</option>
+      </select>
+      <select id="library-label" aria-label="분류"><option value="">전체 분류</option></select>
+      <input id="library-query" type="search" maxlength="200" placeholder="제목 · 본문 · 노트 검색" aria-label="검색어">
+      <button>검색</button>
+    </form>
+    <div id="library-list"></div>
+  </dialog>
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
   <script defer src="./assets/vendor/katex/katex.min.js"></script>

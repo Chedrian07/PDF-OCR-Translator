@@ -1,4 +1,5 @@
 import { h, setTrustedHtml, typesetMath, copyTextToClipboard } from './ui.js';
+import { setSharedHighlights } from './reader-notes.js';
 import { loadReaderNotes } from './notes.js';
 import { loadQaLog } from './qa-history.js';
 import { api, root, button, version, pathFor, onError } from './library.js';
@@ -17,13 +18,37 @@ export function evidenceButtons(doc, items, visit) {
     const label = ev.location === 'exact' ? '위치 일치' :
       ev.location === 'previous_revision' ? '이전 버전 · 재확인' : '쪽만 확인';
     box.append(button(ev.page + '쪽 · ' + label, node => visit(ev, node), { title: ev.quote }));
+    if (ev.quote) {
+      const details = h('details', {}, h('summary', { text: '발췌 보기' }), h('p', { text: ev.quote }));
+      if (ev.source_quote) details.append(h('p', { text: '원문 · ' + ev.source_quote }));
+      box.append(details);
+    }
     if (ev.has_image) box.append(h('img', { alt: '저장된 원문 영역',
       src: root + pathFor(doc) + '/evidence/' + ev.evidence_id + '?image=true' }));
   }
   return box;
 }
 
-export function notesPanel(doc, box, visit, selection) {
+let marksGeneration = 0;
+export async function refreshMarks(doc, filter = '') {
+  const seq = ++marksGeneration;
+  const records = [];
+  for (const kind of ['highlight', 'automatic']) {
+    if (kind === 'automatic' && filter === 'manual') continue;
+    let cursor = 0;
+    do {
+      const params = new URLSearchParams({ kind, cursor, limit: 100 });
+      if (kind === 'automatic' && filter) params.set('category', filter);
+      const page = await api(pathFor(doc) + '/records?' + params);
+      if (seq !== marksGeneration) return;
+      records.push(...page.items);
+      cursor = page.next_cursor;
+    } while (cursor != null);
+  }
+  setSharedHighlights(doc, records);
+}
+
+export function notesPanel(doc, box, visit, getSelection) {
   const base = pathFor(doc);
   const path = base + '/records';
   const editor = h('textarea', { rows: 4, placeholder: 'Markdown, 수식 또는 코드로 메모하기', 'aria-label': '연구 노트' });
@@ -49,7 +74,7 @@ export function notesPanel(doc, box, visit, selection) {
     status.textContent = '저장 중…';
     try {
       if (editing && !copy) await api(path + '/' + editing.record_id, 'PATCH', { body_md }, version(editing));
-      else await api(path, 'POST', { body_md, selection: editing ? null : selection, revision_id: doc.revision_id,
+      else await api(path, 'POST', { body_md, selection: editing ? null : getSelection(), revision_id: doc.revision_id,
         evidence_ids: editing?.evidence_ids || [] });
       if (body_md === editor.value) {
         edit(null);
@@ -76,6 +101,7 @@ export function notesPanel(doc, box, visit, selection) {
         button('편집', () => edit(item)), button(item.kind === 'automatic' ? '강조 해제' : '삭제', async () => {
           if (!confirm('모든 접속자의 공용 기록에서 삭제할까요?')) return;
           await api(path + '/' + item.record_id, 'DELETE', undefined, version(item));
+          if (['automatic', 'highlight'].includes(item.kind)) await refreshMarks(doc, category.value);
           await refresh();
         })));
     }
@@ -106,7 +132,8 @@ export function notesPanel(doc, box, visit, selection) {
     h('div', { class: 'research-row' }, ...['md', 'csv'].map(format =>
       h('a', { href: root + base + '/export?format=' + format, download: '', text: format.toUpperCase() + ' 내보내기' }))),
     legacy, list);
-  search.oninput = category.onchange = () => refresh().catch(onError);
+  search.oninput = () => refresh().catch(onError);
+  category.onchange = () => Promise.all([refreshMarks(doc, category.value), refresh()]).catch(onError);
   return refresh();
 }
 
@@ -136,14 +163,15 @@ export async function quizPanel(doc, box, run, visit) {
   }
   async function start(rid) {
     const attempt = await api(base + '/quizzes/' + rid + '/attempts', 'POST', {});
-    sessionStorage.setItem(base + '/quiz', attempt.attempt_id);
+    try { sessionStorage.setItem(base + '/quiz', attempt.attempt_id); } catch { /* Storage disabled. */ }
     render(attempt);
   }
   box.append(h('div', { class: 'research-row' }, count, difficulty, button('문제 생성', async () => {
     const result = await run('quiz', { count: Number(count.value), difficulty: difficulty.value });
     if (result?.result) await start(result.run_id);
   })), body);
-  const prior = sessionStorage.getItem(base + '/quiz');
+  let prior;
+  try { prior = sessionStorage.getItem(base + '/quiz'); } catch { /* Storage disabled. */ }
   if (prior) render(await api(base + '/attempts/' + prior));
   const history = await api(base + '/results?kind=quiz');
   for (const row of history.items.filter(i => i.result)) {

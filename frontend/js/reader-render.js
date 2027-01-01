@@ -388,6 +388,7 @@ export function renderPageOverlay(page) {
       'aria-label': `${page}페이지 ${index + 1}번 ${alignmentTypeLabel(block.type)}: ${block.source.slice(0, 90)}`,
       title: `${index + 1} · ${block.source.slice(0, 120)}`,
     });
+    box.appendChild(h("span", { class: "source-text", text: block.source, "aria-hidden": "true" }));
     box.style.left = `${block.rect.left}%`;
     box.style.top = `${block.rect.top}%`;
     box.style.width = `${block.rect.width}%`;

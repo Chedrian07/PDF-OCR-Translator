@@ -11,12 +11,37 @@ Do not open a public issue containing credentials, private PDFs, extracted page 
 provider responses. Report a vulnerability privately to the repository owner through
 GitHub's private vulnerability reporting or another agreed private channel.
 
+## Shared research data
+
+Every connected user can read and change shared documents, consent, notes, conversations,
+positions, practice records and citations. Keep the service behind an authenticated boundary
+if these belong to different users. A browser preference cannot restrict another visitor.
+
+- External transfer is initially blocked for each uploaded or imported job. Allowing transfer
+  permits remote translation, glossary work, questions, selected image crops and scholarly
+  lookups. Revocation stops new transfers. It cannot recall data already transmitted.
+- The operator must verify that registered local model endpoints do not relay requests to
+  another service. The server checks destinations and refuses redirects. Local preanalysis
+  refuses remote model overrides. Register verified image support and input limits in
+  `RESEARCH_MODELS`. The server treats missing image capability as unavailable.
+- DOI or arXiv metadata can trigger a Semantic Scholar lookup on allowed documents.
+  Title-only searches require confirmation. Review automatically extracted identifiers.
+- The result tab keeps single-page history in the current browser session. Reader conversations
+  are persistent. The library database holds excerpts, crops, notes, quiz answer keys and cached
+  responses. Treat its contents and backups with the same care as the source PDF.
+- Deleting a job hides the whole document for 30 days before permanent removal. Copies in
+  downloads, browser storage and independent backups have separate lifetimes. Stop all writers
+  before backing up the entire jobs directory, including hidden entries and SQLite side files.
+- The opt-in `tools.verify_research` harness uses the configured translation endpoint only for
+  an isolated, hash-checked public fixture. It exposes no HTTP listener. Production research
+  requests use the Q&A provider configuration.
+
 ## Deployment boundaries
 
 - OCR uses the pinned `baidu/Unlimited-OCR-2` model. CPU and Apple MPS use torch,
   Apple Silicon also supports MLX, and CUDA uses the SGLang service.
   The web backend sends page images to `OCR_SIDECAR_URL` on CUDA. Keep that
-  endpoint on a trusted internal network. Compose leaves its port unpublished.
+  endpoint on loopback, the Docker host or the bundled unlimited-ocr2 service. Compose leaves its port unpublished.
 - Translation and Q&A may send extracted text to the explicitly configured LLM provider.
   Review the provider and model before enabling these opt-in features. Requests to the
   Responses API (translation and Q&A) carry `store: false`.
@@ -36,7 +61,7 @@ GitHub's private vulnerability reporting or another agreed private channel.
     proxy configured for model downloads never receives page text, questions or the
     local key. The translation client also bypasses `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`
     for local hosts (loopback, private addresses, single-label and `.local`-style names),
-    redirects included; remote hosts keep using the environment proxy, and
+    and blocks redirects. Remote hosts keep using the environment proxy, and
     `REQUESTS_CA_BUNDLE` stays in effect.
 - Provider errors are scrubbed before they are stored or shown: connection errors carry no
   base URL or query string, `TRANSLATE_EXTRA_BODY` values are not written to job files,

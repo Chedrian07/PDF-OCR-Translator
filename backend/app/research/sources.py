@@ -124,7 +124,9 @@ def refresh(st, did):
         manifest = []
         for image in images:
             with image.open("rb") as stream:
-                manifest.append((image.name, hashlib.file_digest(stream, "sha256").hexdigest()))
+                manifest.append(
+                    (image.name, hashlib.file_digest(stream, "sha256").hexdigest())
+                )
         revision = "rev_" + digest(
             [did, original, source_regions, manifest, job.failed_pages]
         )
@@ -159,7 +161,10 @@ def refresh(st, did):
     if snapshot:
         revision, tr, count, stamp, rows, paths, published = snapshot
         with job.result_switch.steady(), st.library.connect(True) as db:
-            if signature(paths) != stamp or publication.pin(job, "ko").published != published:
+            if (
+                signature(paths) != stamp
+                or publication.pin(job, "ko").published != published
+            ):
                 raise HTTPException(409, "게시본이 변경되었습니다")
             current = document(db, did)
             if current["stamp"] not in (doc["stamp"], stamp):
@@ -202,9 +207,17 @@ def crop(path, box):
         raise HTTPException(409, "원본 쪽 이미지가 없습니다") from exc
 
 
+def check_source(current, expected, translated=False):
+    for field in ("epoch", "revision_id"):
+        check_version(current[field], expected[field])
+    if translated:
+        check_version(current["translation_run_id"], expected["translation_run_id"])
+
+
 def prepare(st, doc, selection):
     did = doc["document_id"]
     with st.library.connect() as db:
+        check_source(document(db, did), doc, selection.lang == "ko")
         row = one(
             db,
             "SELECT body,regions FROM pages WHERE document_id=? AND page=? AND lang=?",
@@ -232,8 +245,35 @@ def prepare(st, doc, selection):
         revision_id=doc["revision_id"],
         location="exact" if quote and text.count(quote) == 1 else "page_only",
     )
+    if quote and quote in text and text.count(quote) == 1:
+        start = text.index(quote)
+        data["context"] = text[max(0, start - 80) : start + len(quote) + 80]
+        candidates = [b for b in blocks if quote in normalize(b["text"])]
+        if not block and len(candidates) == 1:
+            block = candidates[0]
     if block:
-        data["bbox"] = block["bbox"]
+        data.update(block_id=block["block_id"], bbox=block["bbox"])
+        if selection.lang == "ko":
+            with st.library.connect() as db:
+                source = one(
+                    db,
+                    "SELECT regions FROM pages WHERE document_id=? AND page=? AND lang='orig'",
+                    (did, selection.page),
+                )
+                original = next(
+                    (
+                        b
+                        for b in json.loads(source["regions"])
+                        if b["block_id"] == block["block_id"]
+                        and b["type"] == block["type"]
+                        and b["bbox"] == block["bbox"]
+                    ),
+                    None,
+                )
+            if original:
+                data["source_quote"] = original["text"]
+            else:
+                data.update(block_id=None, bbox=None, location="page_only")
     image = None
     if selection.bbox:
         job = st.store.get(doc["job_id"])
@@ -241,6 +281,7 @@ def prepare(st, doc, selection):
             raise HTTPException(404)
         path = artifacts.page_image(artifacts.pages_dir(job.dir), selection.page)
         image = _read_steady(job, lambda: crop(path, selection.bbox))
+        check_source(refresh(st, did), doc, selection.lang == "ko")
         data.update(has_image=True, location="exact", bbox=selection.bbox)
     elif not quote:
         raise HTTPException(422, "발췌 또는 영역이 필요합니다")
@@ -285,12 +326,19 @@ def rank(db, did, query, anchor):
             )
         ):
             scores[row[0]] = scores.get(row[0], 0) + 1 / (60 + n)
+        symbols = re.findall(r"\b[A-Za-z0-9_.]+(?:\s*[-+*/=]\s*[A-Za-z0-9_.]+)+", query)
         for page, body in db.execute(
             "SELECT page,body FROM pages WHERE document_id=?", (did,)
         ):
             body = normalize(body).casefold()
             hits = sum(
                 3 if any(c.isdigit() for c in t) else 1 for t in terms if t in body
+            )
+            compact = re.sub(r"\s+", "", body)
+            hits += sum(
+                5
+                for symbol in symbols
+                if re.sub(r"\s+", "", symbol.casefold()) in compact
             )
             if hits:
                 scores[page] = scores.get(page, 0) + hits / 60

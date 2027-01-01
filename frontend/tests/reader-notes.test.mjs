@@ -264,7 +264,7 @@ test('Markdown 복사: 클립보드에 내보내기 문서를 넣는다', async 
   assert.match(el.toast.textContent, /Markdown으로 복사했습니다/);
 });
 
-test('잡을 삭제하면 그 잡의 인용·하이라이트 저장값도 지운다', async (t) => {
+test('휴지통 이동은 인용·하이라이트 저장값을 유지한다', async (t) => {
   const { doc, storage } = setupNotes(t);
   saveReaderNotes('job-z', [note()]);
   el.jobList = mount(doc, 'ul');
@@ -275,7 +275,7 @@ test('잡을 삭제하면 그 잡의 인용·하이라이트 저장값도 지운
     headers: { get: () => null }, text: async () => '{"jobs":[]}',
   }));
   await deleteJob('job-z');
-  assert.equal(storage.getItem(readerNotesKey('job-z')), null);
+  assert.equal(storedNotes(storage, 'job-z').length, 1);
 });
 
 /* ---------------- 런타임: 같은 잡을 연 다른 탭 (frontend-1) ---------------- */
@@ -503,15 +503,15 @@ test('자리를 다 비워도 저장하지 못하면 다른 문서의 메모를 
 });
 
 for (const [name, remote] of [['이 탭에서 지운', false], ['다른 곳에서 지운', true]]) {
-  test(`${name} 작업의 메모도 몇 개를 지웠는지 알린다`, (t) => {
+  test(`${name} 작업의 메모가 유지된다`, (t) => {
     const { doc } = setupNotes(t);
     for (const key of Object.keys(EL_IDS)) if (!el[key]) el[key] = mount(doc, 'div');
     el.qaSuggestions = [];
     saveReaderNotes('job-a', [note(), note({ id: 'n2', text: '둘' })]);
     closeDeletedJob('job-a', { remote });
-    assert.deepEqual(loadReaderNotes('job-a'), []);
-    assert.match(el.toast.textContent, /메모 2개를 .*지웠습니다/);
-    if (remote) assert.match(el.toast.textContent, /삭제되었습니다/);
+    assert.equal(loadReaderNotes('job-a').length, 2);
+    assert.doesNotMatch(el.toast.textContent, /지웠습니다/);
+    if (remote) assert.match(el.toast.textContent, /휴지통으로 이동했습니다/);
     el.toast.textContent = '';
     closeDeletedJob('job-b', { remote });
     assert.equal(el.toast.textContent, '', '메모가 없으면 알리지 않는다');

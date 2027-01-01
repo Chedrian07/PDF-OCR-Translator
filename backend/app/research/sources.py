@@ -1,5 +1,6 @@
 """Pin published artifacts, index physical pages and validate persistent citations."""
 
+import hashlib
 import io
 import json
 import math
@@ -120,8 +121,12 @@ def refresh(st, did):
         ):
             raise HTTPException(409, "원문 쪽 경계를 확인할 수 없습니다")
         source_regions = regions(layout)
+        manifest = []
+        for image in images:
+            with image.open("rb") as stream:
+                manifest.append((image.name, hashlib.file_digest(stream, "sha256").hexdigest()))
         revision = "rev_" + digest(
-            [did, original, source_regions, signature(images), job.failed_pages]
+            [did, original, source_regions, manifest, job.failed_pages]
         )
         rows = [
             (did, i, "orig", text, encode(source_regions.get(i, [])))
@@ -145,15 +150,17 @@ def refresh(st, did):
             or publication.pin(job, "ko").published != ko.published
         ):
             raise HTTPException(409, "게시본이 변경되었습니다. 다시 열어 주세요.")
-        return revision, translation, len(original), stamp, rows
+        return revision, translation, len(original), stamp, rows, paths, ko.published
 
     try:
         snapshot = _read_steady(job, load)
     except (ValueError, PageIndexError) as exc:
         raise HTTPException(409, "쪽 색인을 확인하세요") from exc
     if snapshot:
-        revision, tr, count, stamp, rows = snapshot
+        revision, tr, count, stamp, rows, paths, published = snapshot
         with job.result_switch.steady(), st.library.connect(True) as db:
+            if signature(paths) != stamp or publication.pin(job, "ko").published != published:
+                raise HTTPException(409, "게시본이 변경되었습니다")
             current = document(db, did)
             if current["stamp"] not in (doc["stamp"], stamp):
                 raise HTTPException(409, "원문이 갱신되었습니다")

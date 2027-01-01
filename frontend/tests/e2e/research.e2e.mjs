@@ -1,4 +1,5 @@
-// Isolated synthetic PDF. Live mode uses only the explicitly configured local QA model.
+// Isolated synthetic PDF. Remote mode requires both --live and --configured-provider.
+import { createHash, randomBytes } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
@@ -11,7 +12,14 @@ import { chromium } from 'playwright';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 const live = process.argv.includes('--live');
-if (live) {
+const configured = live && process.argv.includes('--configured-provider');
+const token = randomBytes(32).toString('hex');
+const headers = configured ? { 'x-research-fixture': token } : {};
+const request = (url, options = {}) => {
+  assert.equal(new URL(url).origin, base);
+  return fetch(url, { ...options, headers, redirect: 'error' });
+};
+if (live && !configured) {
   assert(process.env.LLM_LOCAL_OPENAI_MODEL && process.env.LLM_LOCAL_OPENAI_BASE_URL,
     'Set LLM_LOCAL_OPENAI_BASE_URL and LLM_LOCAL_OPENAI_MODEL for local inference');
 }
@@ -24,14 +32,17 @@ listener.close();
 await once(listener, 'close');
 const base = 'http://127.0.0.1:' + port;
 const child = spawn(path.join(root, 'backend/.venv/bin/python'), [
-  '-m', 'uvicorn', live ? 'app.main:app' : 'e2e_mock_app:app', '--app-dir', 'backend',
+  '-m', 'uvicorn', ...(configured ? ['e2e_research_app:create_research_fixture', '--factory'] :
+    [live ? 'app.main:app' : 'e2e_mock_app:app']), '--app-dir', 'backend',
   '--host', '127.0.0.1', '--port', port, '--timeout-graceful-shutdown', '3',
 ], {
   cwd: root, stdio: 'ignore',
   env: {
     ...process.env, DISABLE_DOTENV: '1', OCR_TEST_MODE: '1', OCR_ENGINE: 'fake',
     OCR_DEVICE: 'cpu', PRELOAD_MODEL: '0', FAKE_DELAY: '0', DATA_DIR: scratch,
-    ALLOWED_HOSTS: 'localhost,127.0.0.1', LLM_PROVIDER: live ? 'local-openai' : 'openai-responses',
+    E2E_RESEARCH_TOKEN: token,
+    ALLOWED_HOSTS: 'localhost,127.0.0.1', LLM_PROVIDER: configured ? 'openai-chat' : live ? 'local-openai' : 'openai-responses',
+    LLM_LOCAL_OPENAI_BASE_URL: live && !configured ? process.env.LLM_LOCAL_OPENAI_BASE_URL : '',
     LLM_OPENAI_API_KEY: '', OLLAMA_BASE_URL: 'http://127.0.0.1:9',
     OPENAI_BASE_URL: 'http://127.0.0.1:9', OPENAI_API_KEY: '', OPENAI_MODEL: '',
   },
@@ -41,27 +52,34 @@ let browser;
 try {
   for (let n = 0; n < 200; n++) {
     assert.equal(child.exitCode, null);
-    try { if ((await fetch(base + '/api/health')).ok) break; } catch { /* startup */ }
+    try { if ((await request(base + '/api/health')).ok) break; } catch { /* startup */ }
     await wait(100);
   }
   const form = new FormData();
-  form.append('file', new Blob([readFileSync(path.join(root, 'sample/sample.pdf'))], { type: 'application/pdf' }), 'paper.pdf');
-  const upload = await fetch(base + '/api/jobs', { method: 'POST', body: form });
+  const sample = readFileSync(path.join(root, 'sample/sample.pdf'));
+  assert.equal(createHash('sha256').update(sample).digest('hex'), '54a40a8c42a0b0cd3640a6fd7fac041935a31e990b56881fb77cf6e86bc2624c');
+  form.append('file', new Blob([sample], { type: 'application/pdf' }), 'paper.pdf');
+  const upload = await request(base + '/api/jobs', { method: 'POST', body: form });
   assert.equal(upload.status, 202);
   const jid = (await upload.json()).job_id;
   let job;
   for (let n = 0; n < 300; n++) {
-    job = await (await fetch(base + '/api/jobs/' + jid)).json();
+    job = await (await request(base + '/api/jobs/' + jid)).json();
     if (job.status === 'done') break;
     await wait(100);
   }
   assert.equal(job.status, 'done');
   const doc = base + '/api/research/v1/documents/' + job.document_id;
   const errors = [];
-  browser = await chromium.launch();
+  browser = await chromium.launch({ args: ['--disable-gpu'] });
   async function reader() {
     const page = await browser.newPage({ viewport: { width: 1366, height: 768 } });
     page.setDefaultTimeout(live ? 180000 : 12000);
+    if (configured) await page.route('**/*', route => {
+      const req = route.request();
+      if (new URL(req.url()).origin !== base) return route.abort();
+      return route.continue({ headers: { ...req.headers(), ...headers } });
+    });
     page.on('pageerror', err => errors.push(err.message));
     page.on('response', r => { if (r.status() >= 400) errors.push([r.status(), new URL(r.url()).pathname]); });
     await page.goto(base + '/#' + jid);
@@ -85,10 +103,10 @@ try {
   await page.selectOption('#reader-layout', 'left');
   assert.equal(await page.inputValue('#qa-input'), '첫 쪽에서 무엇을 설명하나요?');
   assert.match(await page.textContent('#research-attachment'), /1쪽/);
-  if (!live) {
+  if (!live || configured) {
     await page.click('#qa-send');
     assert.match(await page.textContent('#research-status'), /차단/);
-    assert.equal((await (await fetch(doc + '/results')).json()).items.length, 0);
+    assert.equal((await (await request(doc + '/results')).json()).items.length, 0);
     page.once('dialog', dialog => dialog.accept());
     await page.click('#research-policy');
     await page.waitForFunction(() => document.querySelector('#research-policy').textContent.includes('허용'));
@@ -97,11 +115,12 @@ try {
   await page.fill('#analysis-pages', '1');
   await page.click('#qa-send');
   await page.waitForSelector('#research-output article.answer');
-  const latest = (await (await fetch(doc + '/results')).json()).items[0];
+  const latest = (await (await request(doc + '/results')).json()).items[0];
   assert.equal(latest.state, 'succeeded');
+  if (configured) assert.equal(latest.provider, 'openai-chat');
   assert.deepEqual(latest.coverage.used_pages, [1]);
   assert(latest.result.answer);
-  if (!live) {
+  if (!live || configured) {
     await page.click('.citations button');
     await page.click('#return-reading');
   }
@@ -117,7 +136,7 @@ try {
   await second.fill('#research-output textarea', '## Shared memo\n\n$E = mc^2$');
   await second.getByRole('button', { name: '저장', exact: true }).click();
   await second.getByText('공용 노트에 저장했습니다.', { exact: true }).waitFor();
-  assert((await (await fetch(doc + '/export?format=md')).text()).includes('Shared memo'));
+  assert((await (await request(doc + '/export?format=md')).text()).includes('Shared memo'));
   console.log('PASS two independent contexts, shared evidence and Markdown export');
   if (!live) {
     await page.click('[data-section="quiz"]');

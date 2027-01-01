@@ -262,6 +262,10 @@ export function scrollRailToRange(range, page) {
 export function setReaderPage(n, behavior = readerScrollBehavior()) {
   if (!state.readerPages[readerLangKey()]) return; // 본문 로드 전 — 컨트롤 비활성 상태
   stopFollowingReaderFind();
+  // A direct navigation supersedes any pending layout restoration.
+  state.readerMeasureAnchor = null;
+  if (state.readerAnchorRaf) cancelAnimationFrame(state.readerAnchorRaf);
+  state.readerAnchorRaf = 0;
   const next = clampReaderPage(n, readerTotal());
   state.readerPage = next;
   state.readerLastFocus = { page: next, fraction: 0 };

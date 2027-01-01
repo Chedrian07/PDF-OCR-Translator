@@ -70,7 +70,10 @@ def _done_job(client, sample_pdf) -> str:
     )
     assert r.status_code == 202, r.text
     jid = r.json()["job_id"]
-    assert wait_done(client, jid)["status"] == "done"
+    job = wait_done(client, jid)
+    assert job["status"] == "done"
+    url = f"/api/research/v1/documents/{job['document_id']}/policy"
+    assert client.put(url, json={"external_allowed": True, "policy_version": 1}).status_code == 200
     return jid
 
 

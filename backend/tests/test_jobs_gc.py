@@ -332,7 +332,7 @@ def test_목록용_result_블록은_파일_URL을_생략한다(tmp_path):
 
 
 def test_startup_gc_task_wired(settings):
-    """JOB_TTL_DAYS>0면 시작 시 1회 GC가 돌아 만료 잡이 사라진다."""
+    """Only expired trash is eligible for collection at startup."""
     from fastapi.testclient import TestClient
 
     settings.job_ttl_days = 7
@@ -340,12 +340,17 @@ def test_startup_gc_task_wired(settings):
     old = _make_job(JobStore(settings.jobs_dir), "done", age_days=10)
 
     app = create_app(settings)
+    other = app.state.store.create("second.pdf", "multi", 200)
+    app.state.store.move_document(other.id)
+    with app.state.library.connect(True) as db:
+        db.execute("UPDATE documents SET purge_after=0 WHERE job_id=?", (other.id,))
     with TestClient(app) as client:
         deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline and old.dir.exists():
+        while time.monotonic() < deadline and other.dir.exists():
             time.sleep(0.02)
-        assert not old.dir.exists()
-        assert client.get(f"/api/jobs/{old.id}").status_code == 404
+        assert not other.dir.exists()
+        assert old.dir.exists()
+        assert client.get(f"/api/jobs/{old.id}").status_code == 200
 
 
 def test_startup_gc_disabled_by_default(settings):

@@ -2,7 +2,7 @@ import { el, state } from './state.js';
 import { h, localGet, localSet, safeParse, showToast } from './ui.js';
 import { initQaTab, prefillQaPageFromReader } from './qa.js';
 import { api, root, pathFor, button, byId, onError, loadDocument } from './library.js';
-import { notesPanel, quizPanel, referencePanel, evidenceButtons, select } from './research-records.js';
+import { refreshMarks, notesPanel, quizPanel, referencePanel, evidenceButtons, select } from './research-records.js';
 import { captureRailAnchor, readerViewportFocus, remeasureReaderWithAnchor, restoreRailAnchor, setReaderPage } from './reader-scroll.js';
 import { setReaderActiveBlock } from './reader-render.js';
 import { bindLayout, mountLayout, showAssistant, toggleReading } from './reader-layout.js';
@@ -57,6 +57,16 @@ function renderRun(doc, run) {
   if (run.question) card.append(h('strong', { text: run.question }));
   if (!result) {
     card.append(h('p', { text: run.error || run.state }));
+    if (['queued', 'running', 'verifying'].includes(run.state)) {
+      card.append(button('진행 상황 보기', async () => {
+        const seq = generation;
+        await monitor('/runs/' + run.run_id, seq);
+        if (seq === generation && card.isConnected) showSection('chat');
+      }), button('취소', async () => {
+        await api('/runs/' + run.run_id + '/cancel', 'POST', {});
+        if (card.isConnected) showSection('chat');
+      }));
+    }
     return card;
   }
   const coverage = result.coverage;
@@ -68,7 +78,8 @@ function renderRun(doc, run) {
     card.append(h('p', { text: claim.text }), h('small', { text: check }),
       evidenceButtons(doc, result.evidence.filter(ev => claim.evidence_ids.includes(ev.evidence_id)), visit));
   }
-  card.append(evidenceButtons(doc, result.evidence.filter(ev => ev.has_image), visit));
+  const cited = new Set(result.claims.flatMap(c => c.evidence_ids));
+  card.append(evidenceButtons(doc, result.evidence.filter(ev => !cited.has(ev.evidence_id)), visit));
   if (result.answer) card.append(button('답변 저장', async () => {
     await api(pathFor(doc) + '/records', 'POST', { kind: 'answer', body_md: [run.question, result.answer].join('\n\n'),
       evidence_ids: result.evidence_ids });
@@ -167,7 +178,7 @@ export function showSection(name) {
   for (const tab of byId('research-tabs').children) tab.setAttribute('aria-pressed', String(tab.dataset.section === name));
   if (!doc) return;
   const display = {
-    chat: () => chat(doc, box), records: () => notesPanel(doc, box, visit, attached),
+    chat: () => chat(doc, box), records: () => notesPanel(doc, box, visit, () => attached),
     settings: () => settingsPanel(box), analysis: () => analysisPanel(doc, box),
     references: () => referencePanel(doc, box, visit), quiz: () => quizPanel(doc, box, analyze, visit),
   };
@@ -206,8 +217,9 @@ function monitor(url, seq) {
 }
 
 async function analyze(kind, options = {}, resume = null) {
-  if (!current || activeRun) throw Error('문서 준비 또는 진행 중인 분석이 끝날 때까지 기다려 주세요.');
-  const doc = current, seq = generation;
+  const background = options.trigger && options.trigger !== 'manual';
+  if (!current || (!background && activeRun)) throw Error('문서 준비 또는 진행 중인 분석이 끝날 때까지 기다려 주세요.');
+  const doc = current, seq = generation, startSection = section;
   const pref = settings(), mode = byId('analysis-scope').value;
   const { provider, model } = modelFor(kind);
   const scope = mode === 'pages' ? { mode, pages: parsePages(byId('analysis-pages').value, doc.page_count) } :
@@ -222,11 +234,17 @@ async function analyze(kind, options = {}, resume = null) {
   }
   if (body.provider.startsWith('openai-') && !doc.external_allowed) throw Error('이 논문의 외부 전송이 차단되었습니다.');
   const url = resume ? '/runs/' + resume.run_id + '/resume' : pathFor(doc) + '/runs';
-  status('분석 요청 중…');
-  activeRun = 'pending';
+  if (!background) {
+    status('분석 요청 중…');
+    activeRun = 'pending';
+  }
   try {
     const start = await api(url, 'POST', body, { 'Idempotency-Key': id() });
     if (seq !== generation) return;
+    if (background) {
+      if (section === 'chat') showSection('chat');
+      return start;
+    }
     activeRun = '/runs/' + start.run_id;
     byId('stop-analysis').hidden = false;
     const value = start.result ? start : await monitor(activeRun, seq);
@@ -236,10 +254,11 @@ async function analyze(kind, options = {}, resume = null) {
       if (confirm('미완료 구간을 다시 호출하면 과금될 수 있습니다. 재개할까요?')) return analyze(kind, options, { run_id: value.run_id, body });
     }));
     if (value.result && kind === 'chat' && el.qaInput.value.trim() === body.question) el.qaInput.value = '';
-    if (value.result && kind !== 'quiz') showSection('chat');
+    if (value.result && kind === 'highlight') refreshMarks(doc).catch(onError);
+    if (value.result && kind !== 'quiz' && section === startSection) showSection('chat');
     return value;
   } finally {
-    if (seq === generation) { activeRun = null; byId('stop-analysis').hidden = true; }
+    if (!background && seq === generation) { activeRun = null; byId('stop-analysis').hidden = true; }
   }
 }
 
@@ -291,6 +310,7 @@ export function selectedText(text, page, lang) {
     try {
       if (['highlight', 'citation'].includes(kind)) {
         await api(pathFor(doc) + '/records', 'POST', { kind, selection, revision_id: doc.revision_id, body_md: text });
+        if (kind === 'highlight') await refreshMarks(doc);
         showToast('공용 노트에 저장했습니다.');
       } else if (kind === 'annotation') {
         showAssistant();
@@ -379,6 +399,7 @@ export function mountResearch(open, resume = false) {
     const doc = await loadDocument(job);
     if (seq !== generation || !doc || doc.job_id !== state.currentJobId) return;
     current = doc;
+    refreshMarks(doc).catch(onError);
     if (resume && at === movement && current.position.revision_id === current.revision_id) {
       setReaderPage(current.position.page);
       remeasureReaderWithAnchor(current.position);
@@ -404,6 +425,16 @@ export function submitResearch() {
 export function bindResearch() {
   bindLayout();
   bindRegion();
+  document.addEventListener('publicationchange', ev => {
+    const { active, sourceChanged, translationChanged } = ev.detail;
+    if (active !== current) return;
+    if (attached && (sourceChanged || (translationChanged && attached.lang === 'ko'))) {
+      attach(null);
+      status('게시본이 바뀌었습니다. 발췌를 다시 선택하세요.');
+    }
+    refreshMarks(active).catch(onError);
+    if (section === 'chat' || section === 'analysis') showSection(section);
+  });
   el.viewerRoot.style.setProperty('--reading-font', (settings().font || 17) + 'px');
   byId('analysis-scope').onchange = ev => { byId('analysis-pages').hidden = ev.target.value !== 'pages'; };
   byId('research-tabs').onclick = ev => { if (ev.target.dataset.section) showSection(ev.target.dataset.section); };

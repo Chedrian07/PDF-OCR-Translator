@@ -156,6 +156,12 @@ class SGLangEngine(OCREngine):
     def __init__(self, settings):
         self._settings = settings
         self.url = settings.sidecar_url or "http://127.0.0.1:10000"
+        # OCR starts before a document can be granted external consent.
+        endpoint = httpx.URL(self.url)
+        if (endpoint.scheme not in {"http", "https"} or endpoint.userinfo
+                or endpoint.host not in {"localhost", "127.0.0.1", "::1", "host.docker.internal", "unlimited-ocr2"}
+                or endpoint.query or endpoint.fragment):
+            raise ValueError("OCR_SIDECAR_URL must point to the local OCR service")
         self._loaded = False
         self._health = None
         # 한 번이라도 준비 확인에 성공했는지 — 그 전의 미준비는 정상 기동 과정(starting),

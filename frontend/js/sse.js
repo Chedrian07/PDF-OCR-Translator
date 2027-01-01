@@ -12,6 +12,7 @@ import {
 } from './jobs.js';
 import { renderError, renderPartialResult, renderRetry, showKeptResult } from './results.js';
 import { teardownTranslate } from './translate.js';
+import { clearDocument } from './library.js';
 import { teardownQa } from './qa.js';
 import { teardownReader } from './reader.js';
 
@@ -24,6 +25,7 @@ function clearOpeningTimer() {
 }
 
 export function teardownConnections() {
+  clearDocument();
   clearOpeningTimer();
   if (state.es) { try { state.es.close(); } catch (_) { /* ignore */ } state.es = null; }
   if (state.fallbackTimer) { clearInterval(state.fallbackTimer); state.fallbackTimer = 0; }

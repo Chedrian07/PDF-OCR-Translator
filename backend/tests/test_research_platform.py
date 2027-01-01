@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+import sqlite3
+import httpx
 import time
 from types import SimpleNamespace
 
@@ -354,3 +356,188 @@ def test_boundaries_and_negative_examples():
     for wrong in ("TN", "TN / (FN + TN)", "8.7% across 33 settings", "FN TN FP TP"):
         assert verify(wrong, PAGE) != "matched"
     assert not extract("Title\nReferences\nDOI:10.1234/other", "Title")["doi"]
+
+
+def test_replay_events_and_shared_cancellation(client, paper):
+    _, path, body = paper
+    engine = client.app.state.llm_router
+    engine.delay = 0.4
+    thread = client.post(path + "/threads", json={"title": "methods"}).json()
+    body["thread_id"] = thread["thread_id"]
+    first = submit(client, path, body)
+    second = submit(client, path, body, "duplicate")
+    for _ in range(100):
+        if (
+            engine.calls
+            and client.get(BASE + "/runs/" + second["run_id"]).json()["state"]
+            == "running"
+        ):
+            break
+        time.sleep(0.005)
+    assert (
+        client.post(BASE + "/runs/" + first["run_id"] + "/cancel").json()["state"]
+        == "canceled"
+    )
+    result = finish(client, second)
+    assert result["state"] == "succeeded"
+    assert len(engine.calls) == 1
+    events = client.get(result["events_url"], headers={"Last-Event-ID": "1"}).text
+    assert events.startswith("id: 2\n") and "event: result" in events
+    assert "event: progress" in events
+    assert (
+        len(
+            client.get(path + "/threads/" + body["thread_id"] + "/messages").json()[
+                "items"
+            ]
+        )
+        == 2
+    )
+    assert not client.get(path + "/threads/main/messages").json()["items"]
+    other = fixture(client.app.state, [PAGE])
+    other_path = BASE + "/documents/" + other.document_id
+    body["revision_id"] = client.get(other_path).json()["revision_id"]
+    submit(client, other_path, body, "different", 404)
+
+
+def test_never_cache_malformed_results(client, paper, monkeypatch):
+    _, path, body = paper
+    engine = client.app.state.llm_router
+    with monkeypatch.context() as patch:
+
+        async def bad(**kwargs):
+            return SimpleNamespace(content='{"claims":[')
+
+        patch.setattr(engine, "ask", bad)
+        assert finish(client, submit(client, path, body))["state"] == "failed"
+    assert finish(client, submit(client, path, body, "retry"))["state"] == "succeeded"
+    assert len(engine.calls) == 1
+
+
+def test_local_preanalysis_cannot_use_permitted_remote(client, paper):
+    _, path, body = paper
+    client.put(path + "/policy", json={"policy_version": 1, "external_allowed": True})
+    submit(
+        client,
+        path,
+        body
+        | dict(
+            kind="summary", trigger="local", provider="openai-chat", policy_version=2
+        ),
+        status=403,
+    )
+    assert not client.app.state.llm_router.calls
+
+
+def test_labels_and_lookup_consent(client, paper, monkeypatch):
+    _, path, _ = paper
+    calls = []
+
+    def limited(url, **kwargs):
+        calls.append((url, kwargs["params"]))
+        return httpx.Response(429, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx, "get", limited)
+    folder = client.post(BASE + "/folders", json=dict(name="One")).json()
+    child = client.post(
+        BASE + "/folders", json=dict(name="Child", parent=folder["id"])
+    ).json()
+    assert (
+        client.patch(
+            BASE + "/folders/" + folder["id"],
+            json=dict(name="Loop", parent=child["id"]),
+            headers={"If-Match": "1"},
+        ).status_code
+        == 409
+    )
+    assert (
+        client.patch(
+            path, json={"folder_ids": [folder["id"]]}, headers={"If-Match": "1"}
+        ).status_code
+        == 200
+    )
+    assert not client.get(
+        BASE + "/search", params=dict(q="8.7%", folder=child["id"])
+    ).json()["items"]
+    assert client.get(
+        BASE + "/search", params=dict(q="8.7%", folder=folder["id"])
+    ).json()["items"]
+    meta = client.patch(
+        path + "/metadata",
+        headers={"If-Match": "2"},
+        json={"title": "Public title", "year": "2025"},
+    ).json()
+    assert (
+        client.post(
+            path + "/lookups", json={"confirmed_title": meta["title"]}
+        ).status_code
+        == 403
+    )
+    client.put(path + "/policy", json={"policy_version": 1, "external_allowed": True})
+    assert (
+        client.post(path + "/lookups", json={"confirmed_title": "wrong"}).status_code
+        == 422
+    )
+    assert not calls
+    assert (
+        client.post(path + "/lookups", json={"confirmed_title": meta["title"]}).json()[
+            "status"
+        ]
+        == "limited"
+    )
+    assert calls[0][1] == dict(query="Public title", fields="title,year", limit=5)
+    assert client.get(path + "/metadata").json() == meta
+
+
+def test_registration_failure_preserves_original(client, sample_pdf, monkeypatch):
+    st = client.app.state
+
+    def fail(job):
+        raise OSError("full")
+
+    monkeypatch.setattr(st.library, "register", fail)
+    monkeypatch.setattr(st.store, "_quarantine", lambda root: None)
+    assert (
+        client.post(
+            "/api/jobs", files={"file": ("paper.pdf", sample_pdf, "application/pdf")}
+        ).status_code
+        == 507
+    )
+    [original] = list(st.store.jobs_dir.glob("j_*/source.pdf"))
+    assert original.read_bytes() == sample_pdf
+    assert not json.loads((original.parent / "meta.json").read_bytes())["submitted"]
+    assert not st.store.list()
+
+
+def test_schema_upgrade_and_missing_job_guard(tmp_path):
+    from app.research.db import _SCHEMA
+
+    root = tmp_path / ".library"
+    root.mkdir()
+    db = sqlite3.connect(root / "library.sqlite3")
+    db.executescript(_SCHEMA)
+    db.execute("INSERT INTO purge_journal VALUES('j_lost','deleted',0)")
+    db.commit()
+    db.close()
+    for _ in range(2):
+        library = Library(tmp_path)
+        job = SimpleNamespace(id="j_lost")
+        assert not library.register(job)
+        with library.connect() as db:
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+            assert not db.execute("SELECT * FROM documents").fetchall()
+
+
+def test_expired_trash_is_not_readable_by_repeat_transition(client, paper):
+    _, path, _ = paper
+    assert client.post(path + "/trash", headers={"If-Match": "1"}).status_code == 200
+    with client.app.state.library.connect(True) as db:
+        db.execute("UPDATE documents SET purge_after=0")
+    assert client.post(path + "/trash", headers={"If-Match": "1"}).status_code == 410
+
+
+def test_no_remote_ocr_before_consent(settings):
+    from app.engine.sglang import SGLangEngine
+
+    settings.sidecar_url = "https://example.invalid"
+    with pytest.raises(ValueError, match="OCR_SIDECAR_URL"):
+        SGLangEngine(settings)

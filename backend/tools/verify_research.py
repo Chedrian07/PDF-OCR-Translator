@@ -126,6 +126,7 @@ def main():
     )
     args = parser.parse_args()
     logging.disable(logging.CRITICAL)
+    os.environ["OCR_TEST_MODE"] = "1"  # Only the source extraction is a fixture.
     values = dotenv_values(ROOT / ".env", encoding="utf-8-sig")
     url = (values.get("OPENAI_BASE_URL") or "").rstrip("/")
     if url not in {"https://openrouter.ai/api/v1", "https://api.openai.com/v1"}:

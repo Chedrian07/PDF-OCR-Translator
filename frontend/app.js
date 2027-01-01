@@ -94,8 +94,8 @@ function init() {
   setupDropzone();
   setupWorkflowChoice();
   setupTabs();
-  bindLibrary();
-  bindResearch();
+  if (document.getElementById('library')) bindLibrary();
+  if (document.getElementById('assistant')) bindResearch();
 
   el.uploadBtn.addEventListener('click', handleUpload);
   el.jobSearch.addEventListener('input', onJobSearchInput);

@@ -185,6 +185,6 @@ body { font-size: 14px; }
 }
 @media (max-height: 540px) {
   [data-mode="sheet"] #assistant { inset: 0; overflow-y: auto; }
-  [data-mode="sheet"] #assistant header, [data-mode="sheet"] .qa-controls { display: none; }
+  [data-mode="sheet"] #assistant header, [data-mode="sheet"] #assistant .qa-controls { display: none; }
   [data-mode="sheet"] #assistant #research-output { min-height: 72px; }
 }

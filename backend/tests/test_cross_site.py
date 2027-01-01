@@ -75,7 +75,7 @@ def test_cross_site_upload_is_refused_before_the_body_is_read(settings, sample_p
     with _client(settings) as client:
         response = client.post("/api/jobs", headers={"Origin": EVIL}, **_pdf(sample_pdf))
         assert response.status_code == 403
-        assert [p.name for p in settings.jobs_dir.iterdir()] == [".owner.lock"]
+        assert {p.name for p in settings.jobs_dir.iterdir()} == {".owner.lock", ".library", ".library-initialized"}
 
 
 @pytest.fixture

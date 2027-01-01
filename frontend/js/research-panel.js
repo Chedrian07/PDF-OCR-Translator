@@ -55,6 +55,15 @@ function renderRun(doc, run) {
   const result = run.result;
   card.append(h('small', { text: labels[run.kind] + ' · ' + run.model + ' · ' + run.revision_id.slice(0, 12) }));
   if (run.question) card.append(h('strong', { text: run.question }));
+  if (run.resume_input) {
+    card.append(button('분석 재개', async () => {
+      const pref = settings();
+      const body = { ...run.resume_input,
+        preferences: [pref.level, pref.interests, pref.style, pref[run.kind]].filter(Boolean).join('\n') };
+      if (!confirm(body.provider + ' / ' + body.model + '에 미완료 구간을 다시 보내면 과금될 수 있습니다. 재개할까요?')) return;
+      return analyze(run.kind, {}, { run_id: run.run_id, version: run.version, body });
+    }));
+  }
   if (!result) {
     card.append(h('p', { text: run.error || run.state }));
     if (['queued', 'running', 'verifying'].includes(run.state)) {
@@ -222,8 +231,9 @@ async function analyze(kind, options = {}, resume = null) {
   const doc = current, seq = generation, startSection = section;
   const pref = settings(), mode = byId('analysis-scope').value;
   const { provider, model } = modelFor(kind);
-  const scope = mode === 'pages' ? { mode, pages: parsePages(byId('analysis-pages').value, doc.page_count) } :
-    { mode, anchor_page: attached?.page || state.readerPage };
+  const scope = resume?.body.scope || options.scope || (mode === 'pages'
+    ? { mode, pages: parsePages(byId('analysis-pages').value, doc.page_count) }
+    : { mode, anchor_page: attached?.page || state.readerPage });
   const body = resume?.body || { revision_id: doc.revision_id, policy_version: doc.policy_version, kind,
     provider, model, scope, thread_id: threads.get(pathFor(doc)) || 'main', selection: attached, question: kind === 'chat' ? el.qaInput.value.trim() : '',
     preferences: [pref.level, pref.interests, pref.style, pref[kind]].filter(Boolean).join('\n'), ...options };
@@ -239,7 +249,9 @@ async function analyze(kind, options = {}, resume = null) {
     activeRun = 'pending';
   }
   try {
-    const start = await api(url, 'POST', body, { 'Idempotency-Key': id() });
+    const headers = { 'Idempotency-Key': id() };
+    if (resume?.version) headers['If-Match'] = String(resume.version);
+    const start = await api(url, 'POST', body, headers);
     if (seq !== generation) return;
     if (background) {
       if (section === 'chat') showSection('chat');
@@ -274,11 +286,22 @@ function attach(selection) {
     if (selection.bbox) {
       const image = state.readerPageEls.get(selection.page)?.querySelector('img');
       if (!image?.naturalWidth) return;
-      const canvas = h('canvas', { width: 144, height: 72 });
       const [x,y,r,b] = selection.bbox;
+      const ratio = ((r - x) * image.naturalWidth) / ((b - y) * image.naturalHeight);
+      const width = Math.max(1, Math.round(Math.min(144, 72 * ratio)));
+      const height = Math.max(1, Math.round(Math.min(72, 144 / ratio)));
+      const canvas = h('canvas', { width, height });
       canvas.getContext('2d').drawImage(image, x * image.naturalWidth / 1000, y * image.naturalHeight / 1000,
-        (r - x) * image.naturalWidth / 1000, (b - y) * image.naturalHeight / 1000, 0, 0, 144, 72);
+        (r - x) * image.naturalWidth / 1000, (b - y) * image.naturalHeight / 1000, 0, 0, width, height);
       node.prepend(canvas);
+      node.append(button('영역 수정', () => {
+        const input = prompt('왼쪽, 위, 오른쪽, 아래 좌표를 0~1000으로 입력하세요.', selection.bbox.join(', '));
+        if (input === null) return;
+        const bbox = input.split(',').map(n => Number(n.trim()));
+        if (bbox.length !== 4 || bbox.some(n => !Number.isFinite(n) || n < 0 || n > 1000) ||
+            bbox[0] >= bbox[2] || bbox[1] >= bbox[3]) throw Error('영역 좌표를 확인하세요.');
+        attach({ ...selection, bbox });
+      }));
     }
   }
 }
@@ -344,8 +367,10 @@ function bindRegion() {
   function draw(ev) {
     const [x,y] = point(ev);
     const box = [Math.min(x,start[0]), Math.min(y,start[1]), Math.max(x,start[0]), Math.max(y,start[1])];
-    Object.assign(outline.style, { left: box[0] / 10 + '%', top: box[1] / 10 + '%',
-      width: (box[2] - box[0]) / 10 + '%', height: (box[3] - box[1]) / 10 + '%' });
+    const region = outline.parentElement.getBoundingClientRect();
+    Object.assign(outline.style, { left: rect.left - region.left + box[0] * rect.width / 1000 + 'px',
+      top: rect.top - region.top + box[1] * rect.height / 1000 + 'px',
+      width: (box[2] - box[0]) * rect.width / 1000 + 'px', height: (box[3] - box[1]) * rect.height / 1000 + 'px' });
     return box;
   }
   stage.addEventListener('pointerdown', ev => {

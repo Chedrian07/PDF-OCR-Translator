@@ -591,7 +591,7 @@ def _run_translate_thread(
                     cancel.set()
                     raise TranslateError(str(exc.detail)) from exc
             client.before_send = check
-            if policy.local(cfg.base_url):
+            if policy.local(cfg.base_url) and hasattr(client, "session"):
                 client.session.trust_env = False
         result = run_translation(
             job.dir, lang, cfg,

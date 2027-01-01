@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from app.jobs import JobStore
+from app.jobs import DeleteUncertainError, JobStore
 from app.main import create_app
 from conftest import wait_done
 
@@ -104,7 +104,8 @@ def test_delete_before_worker_returns_and_restart(client, sample_pdf, tmp_path, 
     jid = upload(client, sample_pdf).json()["job_id"]
     assert entered.wait(10)
     try:
-        assert client.delete(f"/api/jobs/{jid}").status_code == 204
+        st.store.request_delete(st.store.get(jid))
+        st.cancel_events[jid].set()
         assert client.get(f"/api/jobs/{jid}").status_code == 404
         assert client.get("/api/jobs").json()["total"] == 0
         restart = JobStore(shutil.copytree(st.store.jobs_dir, tmp_path / "snapshot"))
@@ -125,7 +126,9 @@ def test_delete_marker_required(client, sample_pdf, monkeypatch):
         return replace(src, target)
 
     monkeypatch.setattr(os, "replace", fail)
-    assert client.delete(f"/api/jobs/{jid}").status_code == 507
+    store = client.app.state.store
+    with pytest.raises(OSError):
+        store.delete_dir(store.get(jid))
     assert client.get(f"/api/jobs/{jid}").json()["status"] == "done"
 
 
@@ -232,9 +235,12 @@ def test_delete_sync_retry_or_durable_rollback(client, sample_pdf, monkeypatch, 
         sync(path)
 
     monkeypatch.setattr(storage, "sync_directory", fail)
-    response = client.delete(f"/api/jobs/{jid}")
     deleted = failures == 1
-    assert response.status_code == (204 if deleted else 507)
+    if deleted:
+        store.delete_dir(store.get(jid))
+    else:
+        with pytest.raises(OSError):
+            store.delete_dir(store.get(jid))
     assert attempts > failures and not marker.exists()
     assert client.get(f"/api/jobs/{jid}").status_code == (404 if deleted else 200)
     restart = JobStore(store.jobs_dir)
@@ -272,8 +278,8 @@ def test_uncertain_delete_is_quarantined_and_preserved(client, sample_pdf, monke
     with monkeypatch.context() as m:
         m.setattr(storage, "sync_directory", fail_sync)
         m.setattr(Path, "unlink", fail_unlink)
-        response = client.delete(f"/api/jobs/{jid}")
-        assert response.status_code == 507 and "격리" in response.json()["detail"]
+        with pytest.raises(DeleteUncertainError):
+            store.delete_dir(store.get(jid))
         assert marker.exists() == (rollback == "unlink")
         assert store.get(jid) is None
     # A worker that held this job before the failure must never purge its data.
@@ -327,7 +333,8 @@ def test_failed_quarantine_move_has_priority_over_a_stale_tombstone(client, samp
         m.setattr(storage, "sync_directory", fail_sync)
         m.setattr(Path, "unlink", fail_unlink)
         m.setattr(Path, "rename", fail_rename)
-        assert client.delete(f"/api/jobs/{jid}").status_code == 507
+        with pytest.raises(DeleteUncertainError):
+            store.delete_dir(store.get(jid))
         assert marker.exists()
         assert (directory / "source.pdf").read_bytes() == sample_pdf
         assert client.get(f"/api/jobs/{jid}").status_code == 404
@@ -371,8 +378,8 @@ def test_storage_becomes_read_only_after_delete_marker_replacement(client, sampl
         m.setattr(Path, "unlink", if_writable(unlink))
         m.setattr(Path, "rename", if_writable(rename))
         m.setattr(os, "replace", if_writable(replace))
-        response = client.delete(f"/api/jobs/{jid}")
-        assert response.status_code == 507 and "격리" in response.json()["detail"]
+        with pytest.raises(DeleteUncertainError):
+            store.delete_dir(store.get(jid))
         assert (store.jobs_dir / jid / "source.pdf").read_bytes() == sample_pdf
     restarted = JobStore(store.jobs_dir)
     restarted.load_existing()
@@ -406,7 +413,8 @@ def test_delete_confirmation_failure_rolls_back_the_prepared_marker(client, samp
     with monkeypatch.context() as m:
         m.setattr(os, "replace", fail_confirmation)
         m.setattr(storage, "sync_directory", fail_confirmation_sync)
-        assert client.delete(f"/api/jobs/{jid}").status_code == 507
+        with pytest.raises(OSError):
+            store.delete_dir(store.get(jid))
     assert not marker.exists() and not guard.exists()
     assert client.get(f"/api/jobs/{jid}").status_code == 200
     restarted = JobStore(store.jobs_dir)

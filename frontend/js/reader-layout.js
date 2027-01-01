@@ -55,6 +55,7 @@ function render() {
   id('toggle-ai').setAttribute('aria-expanded', String(ai));
   el.viewerToggleRail.textContent = small && rail ? '원문 PDF' : state.currentLang === 'ko' ? '번역문' : 'OCR 본문';
   el.viewerToggleRail.setAttribute('aria-expanded', String(rail));
+  el.viewerToggleRail.setAttribute('aria-pressed', String(rail));
   divider(id('reading-divider'), both, sourceWidth, 400, available - 320);
   divider(id('ai-divider'), ai && !small, bottom ? aiHeight : aiWidth, bottom ? 200 : 300,
     bottom ? h - 288 : w - 736, bottom);

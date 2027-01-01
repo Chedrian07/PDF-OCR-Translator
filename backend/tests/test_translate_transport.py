@@ -19,7 +19,7 @@ import pytest
 from app import storage
 from app.storage import BackgroundWriters
 from app.translate.client import OpenAICompatClient
-from app.translate.types import TranslateCancelled, TranslateConfig
+from app.translate.types import TranslateAPIError, TranslateCancelled, TranslateConfig
 
 _ANSWER = {"choices": [{"message": {"content": "번역"}, "finish_reason": "stop"}]}
 
@@ -116,14 +116,17 @@ def test_로컬_서버의_리디렉션도_프록시로_새지_않는다(proxy):
         def do_POST(self):  # noqa: N802
             if self.path.startswith("/old"):
                 self._payload()
+                self.server.seen.append((self.path, dict(self.headers)))
                 self._reply(307, {}, [("Location", "/v1/chat/completions")])
             else:
                 super().do_POST()
 
     with _serve(Moved) as (server, port):
         client = OpenAICompatClient(_cfg(f"http://127.0.0.1:{port}/old"))
-        assert client.complete("s", "u", max_tokens=10) == "번역"
+        with pytest.raises(TranslateAPIError, match="307"):
+            client.complete("s", "u", max_tokens=10)
     assert proxy.seen == []
+    assert [path for path, _ in server.seen] == ["/old/chat/completions"]
     assert "Proxy-Authorization" not in server.seen[0][1]
 
 

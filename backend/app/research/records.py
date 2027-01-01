@@ -11,7 +11,15 @@ from pydantic import BaseModel, Field
 
 from .db import check_version, digest, document, encode, key, one
 from .router import D, listing, router
-from .sources import Selection, evidence, normalize, prepare, refresh, save_evidence
+from .sources import (
+    SelectionInput,
+    check_source,
+    evidence,
+    normalize,
+    prepare,
+    refresh,
+    save_evidence,
+)
 
 
 @router.get(D + "/pages/{page}/regions")
@@ -50,14 +58,13 @@ class Note(BaseModel):
     body_md: str = Field(min_length=1, max_length=50000)
 
 
-class Record(Note):
+class Record(Note, SelectionInput):
     kind: Literal[
         "note", "citation", "annotation", "highlight", "answer", "automatic"
     ] = "note"
     category: str = Field(default="", max_length=80)
     evidence_ids: list[str] = Field(default_factory=list, max_length=100)
     revision_id: str | None = None
-    selection: Selection | None = None
 
 
 def unpack(db, doc, row):
@@ -89,23 +96,20 @@ def insert(db, doc, body, ids, import_key=None):
 @router.post(D + "/records", status_code=201)
 def create(request: Request, did: str, body: Record):
     st = request.app.state
-    selection = None
-    if body.selection:
+    selections = []
+    if body.excerpts:
         doc = refresh(st, did)
         check_version(doc["revision_id"], body.revision_id)
-        selection = prepare(st, doc, body.selection)
+        selections = [prepare(st, doc, excerpt) for excerpt in body.excerpts]
     with st.library.connect(True) as db:
         current = document(db, did)
         ids = list(dict.fromkeys(body.evidence_ids))
         for eid in ids:
             evidence(db, current, eid)
-        if selection:
-            check_version(current["revision_id"], body.revision_id)
-            if body.selection.lang == "ko":
-                check_version(
-                    current["translation_run_id"], body.selection.translation_run_id
-                )
-            ids.append(save_evidence(db, did, *selection))
+        if selections:
+            check_source(current, doc)
+            body.check_translation(current)
+            ids.extend(save_evidence(db, did, *entry) for entry in selections)
         return insert(db, current, body, ids)
 
 

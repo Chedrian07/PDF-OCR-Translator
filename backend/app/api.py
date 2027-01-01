@@ -40,7 +40,8 @@ from fastapi.responses import (
 
 from . import native_ops
 from .config import RENDER_DPI_MAX, RENDER_DPI_MIN
-from .jobs import DeleteUncertainError, SubscriberLimitError
+from .jobs import SubscriberLimitError
+from .research import policy
 from .pipeline import artifacts, derived, pdf_worker, publication
 from .pipeline.publication import output_dir
 from .storage import atomic_json
@@ -564,7 +565,7 @@ def _record_translate_interruption(st, job, lang: str, run_id: str) -> bool:
 def _run_translate_thread(
     st, job, lang: str, cfg: TranslateConfig,
     cancel: threading.Event, force: bool, page_separator: str, run_id: str,
-    retry_failed: bool = False,
+    retry_failed: bool = False, outbound=None,
 ) -> None:
     """번역 워커 스레드 본문. 진행/완료/오류를 브로커 채널로 중계하고 레지스트리를 정리한다.
     state.json은 run_translation(엔진)이 직접 기록한다 — 엔진 밖에서 난 실패로 'running'이
@@ -582,6 +583,16 @@ def _run_translate_thread(
         client = OpenAICompatClient(
             cfg, request_semaphore=st.translate_api_slots, transport_group=st.writers,
         )
+        if outbound is not None:
+            def check(url):
+                try:
+                    outbound(url)
+                except HTTPException as exc:
+                    cancel.set()
+                    raise TranslateError(str(exc.detail)) from exc
+            client.before_send = check
+            if policy.local(cfg.base_url):
+                client.session.trust_env = False
         result = run_translation(
             job.dir, lang, cfg,
             page_separator=page_separator,
@@ -842,8 +853,8 @@ class _JobAdmission:
             raise HTTPException(
                 507,
                 f"저장 공간이 부족해 새 작업을 받을 수 없습니다(남은 공간 "
-                f"{storage['free_bytes'] // (1024 * 1024)}MB). 오래된 작업을 삭제하거나 "
-                "서버의 JOB_TTL_DAYS로 자동 정리를 켠 뒤 다시 시도하세요",
+                f"{storage['free_bytes'] // (1024 * 1024)}MB). 휴지통은 30일간 보관되며 "
+                "JOB_TTL_DAYS는 연구 자료에 적용되지 않습니다. 서버 공간을 확보하세요",
             )
         with self._lock:
             arriving = getattr(self.st, "arriving_jobs", 0)
@@ -1124,6 +1135,9 @@ async def job_events(request: Request, job_id: str) -> StreamingResponse:
             return
         try:
             yield "retry: 3000\n\n"
+            if job.hidden:
+                yield _sse_format("error", {"message": "삭제된 작업입니다", "deleted": True})
+                return
             # 접속 시 스냅샷
             if job.status == "done":
                 yield _sse_format("done", {
@@ -1154,6 +1168,9 @@ async def job_events(request: Request, job_id: str) -> StreamingResponse:
                 item = await anyio.to_thread.run_sync(
                     functools.partial(_sse_poll, q), limiter=_SSE_LIMITER,
                 )
+                if job.hidden:
+                    yield _sse_format("error", {"message": "삭제된 작업입니다", "deleted": True})
+                    return
                 # 이 연결이 느려 브로커가 token을 버렸다면 누적 원문으로 되살린다.
                 # 조용히 넘기면 <PAGE> 마커나 <|det|> 절반이 사라져 라이브 뷰의
                 # 페이지 귀속이 이후 내내 어긋난다.
@@ -2695,14 +2712,17 @@ def _start_translation(request: Request, job, body: TranslateRequest) -> JSONRes
         if retried is not None:
             _require_same_cache_settings(retried, cfg)
 
+        remote = not policy.local(cfg.base_url)
+        doc = policy.guard(st.library, job.document_id, remote)()
+        outbound = policy.guard(st.library, job.document_id, remote, doc["policy_version"], doc["epoch"])
         run_id = uuid.uuid4().hex
         cancel = threading.Event()
         thread = threading.Thread(
             target=_run_translate_thread,
-            args=(st, job, lang, cfg, cancel, force, separator, run_id, body.retry_failed and not force),
+            args=(st, job, lang, cfg, cancel, force, separator, run_id, body.retry_failed and not force, outbound),
             name=f"translate-{job_id}-{lang}", daemon=True,
         )
-        st.translate_tasks[(job_id, lang)] = {"thread": thread, "cancel": cancel, "run_id": run_id}
+        st.translate_tasks[(job_id, lang)] = {"thread": thread, "cancel": cancel, "run_id": run_id, "remote": remote}
         # 재실행의 접수와 초기 상태 게시를 같은 락으로 묶는다. 워커가 초기 상태를
         # 쓰기 전까지 이전 done/error가 남으면 202 직후의 SSE가 즉시 종료된다.
         initial_state = {
@@ -2888,6 +2908,9 @@ async def translate_events(request: Request, job_id: str, lang: str = "ko") -> S
             return
         try:
             yield "retry: 3000\n\n"
+            if job.hidden:
+                yield _sse_format("error", {"message": "삭제된 작업입니다", "deleted": True})
+                return
             state = await anyio.to_thread.run_sync(
                 _read_steady, job, lambda: _verified_translate_state(request, job, lang),
             )
@@ -2917,6 +2940,9 @@ async def translate_events(request: Request, job_id: str, lang: str = "ko") -> S
                 item = await anyio.to_thread.run_sync(
                     functools.partial(_sse_poll, q), limiter=_SSE_LIMITER,
                 )
+                if job.hidden:
+                    yield _sse_format("error", {"message": "삭제된 작업입니다", "deleted": True})
+                    return
                 if item is None:
                     idle += 1
                     if idle >= 15:
@@ -2944,7 +2970,12 @@ async def llm_providers(request: Request) -> dict:
     """프로바이더 카탈로그 — LlmRouter.providers() 그대로 반환
     (default_provider/default_reasoning_effort/providers[]).
     Ollama 모델 목록은 /api/tags 라이브 조회(:cloud·remote_host 필터링 포함)."""
-    return await _state(request).llm_router.providers()
+    catalog = await _state(request).llm_router.providers()
+    for item in catalog["providers"]:
+        item["capabilities"] = {
+            model: policy.capabilities(item["id"], model) for model in item["models"]
+        }
+    return catalog
 
 
 # /api/providers가 광고하는 프로바이더 전부(local-openai 포함) — 단일 출처는
@@ -3041,16 +3072,19 @@ async def job_qa(request: Request, job_id: str, body: AskRequest) -> dict:
             headers={"Retry-After": "5"},
         )
     try:
-        result = await _ask_while_connected(
-            request, llm_router,
-            question=body.question,
-            context=context,
-            provider=provider,
-            model=model,
-            reasoning_effort=effort,
-            reasoning_summary=body.reasoning_summary,
-            thinking=body.thinking,
-        )
+        remote = policy.remote_provider(provider)
+        doc = policy.guard(st.library, job.document_id, remote)()
+        with policy.sending(policy.guard(st.library, job.document_id, remote, doc["policy_version"], doc["epoch"])):
+            result = await _ask_while_connected(
+                request, llm_router,
+                question=body.question,
+                context=context,
+                provider=provider,
+                model=model,
+                reasoning_effort=effort,
+                reasoning_summary=body.reasoning_summary,
+                thinking=body.thinking,
+            )
     except LlmError as e:
         raise HTTPException(_llm_error_status(str(e)), str(e)) from e
     finally:
@@ -3127,16 +3161,16 @@ async def render_preview(request: Request, job_id: str) -> HTMLResponse:
 @router.delete("/jobs/{job_id}", status_code=204)
 def delete_job(request: Request, job_id: str) -> Response:
     st = _state(request)
-    job = _get_job(request, job_id)
+    _get_job(request, job_id)
+    trash_job(st, job_id)
+    return Response(status_code=204)
+
+
+def trash_job(st, job_id, version=None):
     try:
-        st.store.request_delete(job)
-    except DeleteUncertainError:
-        # 일반 저장 실패와 달리 작업은 이미 격리됐다. 실행 중인 쓰기도 중단한다.
-        pass
+        st.store.move_document(job_id, version=version)
     except OSError as exc:
-        raise HTTPException(
-            507, "삭제 요청을 기록하지 못했습니다. 저장소에 쓰기가 가능한지 확인한 뒤 다시 시도하세요.",
-        ) from exc
+        raise HTTPException(507, "휴지통 상태를 기록할 수 없습니다") from exc
     except KeyError as exc:
         raise HTTPException(404, "잡을 찾을 수 없습니다") from exc
     ev = st.cancel_events.get(job_id)
@@ -3148,18 +3182,10 @@ def delete_job(request: Request, job_id: str) -> Response:
         for (jid, _lang), task in st.translate_tasks.items():
             if jid == job_id:
                 task["cancel"].set()
-    if job.delete_uncertain:
-        message = "삭제 결과를 확인할 수 없어 작업을 격리했습니다. 저장소와 .recovery를 확인하세요."
-        st.broker.publish(job_id, "error", {"message": message})
-        _forget_job_caches(job_id)
-        raise HTTPException(507, message)
     st.broker.publish(job_id, "error", {
         "message": "삭제된 작업입니다", "canceled": True, "deleted": True,
     })
-    if not job.claimed or job.status not in ("queued", "running"):
-        st.store.delete_dir(job)
     _forget_job_caches(job_id)
-    return Response(status_code=204)
 
 
 def _answer_head_on_get_routes(api_router: APIRouter) -> int:

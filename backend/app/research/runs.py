@@ -4,7 +4,8 @@ import asyncio
 import base64
 import json
 import time
-from fastapi import Header, HTTPException, Request
+from fastapi import Header, HTTPException, Request, Query
+from pydantic import BaseModel, Field
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from ..api import _abuse_guard, _client_key
@@ -92,6 +93,7 @@ class Scheduler:
         self.st = st
         self.tasks = {}
         self.manual = set()
+        self.flights = {}
         self.slot = asyncio.Lock()
 
     def start(self, rid, body):
@@ -106,21 +108,17 @@ class Scheduler:
         self.manual.discard(rid)
 
     async def stop(self):
-        tasks = list(self.tasks.values())
+        tasks = [*self.tasks.values(), *(entry[0] for entry in self.flights.values())]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def infer(self, rid, body, context, prompt, image, dependencies):
-        st = self.st
-        foreground = rid in self.manual
-        while not foreground and (
-            self.manual or st.worker.current_job_id or st.store.queue_positions()
-        ):
-            await asyncio.sleep(0.25)
+    async def infer(self, rid, body, context, prompt, image, dependencies, pages):
+        with self.st.library.connect() as db:
+            doc, _ = current(db, rid)
         fingerprint = digest(
             [
-                1,
+                2,
                 body.provider,
                 body.model,
                 body.kind,
@@ -130,10 +128,56 @@ class Scheduler:
                 dependencies,
             ]
         )
-        async with self.slot:
+        flight_key = (doc["document_id"], doc["epoch"], doc["revision_id"], fingerprint)
+        if flight_key not in self.flights:
+            subscribers = {rid}
+            task = asyncio.create_task(
+                self.compute(
+                    subscribers, doc, body, context, prompt, image, pages, fingerprint
+                )
+            )
+            self.flights[flight_key] = task, subscribers
+        task, subscribers = self.flights[flight_key]
+        subscribers.add(rid)
+        try:
+            return await asyncio.shield(task)
+        finally:
+            subscribers.discard(rid)
+            if not subscribers:
+                self.flights.pop(flight_key, None)
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+
+    async def compute(
+        self, subscribers, doc, body, context, prompt, image, pages, fingerprint
+    ):
+        st = self.st
+        did = doc["document_id"]
+
+        def check_subscribers(db):
+            for rid in subscribers:
+                try:
+                    current(db, rid)
+                    return
+                except HTTPException:
+                    continue
+            raise HTTPException(409, "더 이상 진행 중인 요청이 없습니다")
+
+        while not self.manual.intersection(subscribers) and (
+            self.manual or st.worker.current_job_id or st.store.queue_positions()
+        ):
+            await asyncio.sleep(0.25)
             with st.library.connect() as db:
-                doc, run = current(db, rid)
-                did = doc["document_id"]
+                check_subscribers(db)
+        async with self.slot:
+            latest = await asyncio.to_thread(refresh, st, did)
+            if body.selection and body.selection.lang == "ko":
+                check_version(
+                    latest["translation_run_id"], body.selection.translation_run_id
+                )
+            with st.library.connect() as db:
+                check_subscribers(db)
                 cached = db.execute(
                     "SELECT response FROM cache WHERE document_id=? AND fingerprint=?",
                     (did, fingerprint),
@@ -144,8 +188,8 @@ class Scheduler:
                 st.library,
                 did,
                 policy.remote_provider(body.provider),
-                run["policy_version"],
-                run["epoch"],
+                doc["policy_version"],
+                doc["epoch"],
             )
             guard = _abuse_guard(st, "qa")
             if not guard.acquire():
@@ -164,10 +208,13 @@ class Scheduler:
             finally:
                 guard.release()
             raw = reply.content.strip()
-            if not raw:
-                raise ValueError("empty response")
+            # Never checkpoint malformed responses or an unusable answer key.
+            if body.kind == "quiz":
+                analysis.quiz(raw, pages, body.count)
+            else:
+                analysis.claims(raw, pages, body.revision_id)
             with st.library.connect(True) as db:
-                current(db, rid)
+                check_subscribers(db)
                 db.execute(
                     "INSERT OR IGNORE INTO cache VALUES(?,?,?)", (did, fingerprint, raw)
                 )
@@ -208,7 +255,11 @@ class Scheduler:
         did = doc["document_id"]
         job = st.store.get(doc["job_id"])
         with st.library.connect() as db:
+            current(db, rid)
             pages, history, coverage = analysis.inputs(db, doc, body, job.failed_pages)
+            pinned = json.loads(run["params"]).get("history")
+            if pinned is not None:
+                history = pinned
         selection = (
             await asyncio.to_thread(prepare, st, doc, body.selection)
             if body.selection
@@ -239,7 +290,7 @@ class Scheduler:
             advance(
                 st, rid, "running", completed=i, total=len(parts), coverage=coverage
             )
-            raw, hit = await self.infer(rid, body, part, prompt, image, deps)
+            raw, hit = await self.infer(rid, body, part, prompt, image, deps, pages)
             answers.append(raw)
             hits.append(hit)
         # Hierarchical reduction keeps the original physical citations in each summary.
@@ -250,8 +301,11 @@ class Scheduler:
                 st, rid, "running", completed=len(parts), total=len(parts), merge=level
             )
             groups = []
+            merge_budget = budget - 96
             for text in answers:
-                if groups and analysis.size(groups[-1] + "\n" + text) <= budget:
+                if analysis.size(text) > merge_budget:
+                    raise HTTPException(413, "구간 응답이 통합 예산을 초과했습니다")
+                if groups and analysis.size(groups[-1] + "\n" + text) <= merge_budget:
                     groups[-1] += "\n" + text
                 else:
                     groups.append(text)
@@ -270,6 +324,7 @@ class Scheduler:
                     + "\nMerge these partial results and preserve physical page numbers and exact quotes.",
                     None,
                     deps,
+                    pages,
                 )
                 answers.append(raw)
                 hits.append(hit)
@@ -356,6 +411,8 @@ async def submit(request, did, body, token, parent=None):
     check_version(doc["revision_id"], body.revision_id)
     check_version(doc["policy_version"], body.policy_version)
     remote = policy.remote_provider(body.provider)
+    if remote and body.trigger == "local":
+        raise HTTPException(403, "로컬 사전 분석에 외부 모델을 사용할 수 없습니다")
     policy.guard(st.library, did, remote, body.policy_version)()
     if body.kind == "chat" and not body.question:
         raise HTTPException(422, "질문을 입력하세요")
@@ -386,8 +443,16 @@ async def submit(request, did, body, token, parent=None):
         current_doc = document(db, did)
         check_version(current_doc["epoch"], doc["epoch"])
         check_version(current_doc["revision_id"], doc["revision_id"])
-        analysis.inputs(db, doc, body, [])
+        _, history, _ = analysis.inputs(db, doc, body, [])
         params = body.model_dump(exclude={"preferences"})
+        if parent:
+            prior = one(
+                db,
+                "SELECT params FROM runs WHERE run_id=? AND document_id=?",
+                (parent, did),
+            )
+            history = json.loads(prior["params"]).get("history", history)
+        params["history"] = history
         params["preferences_hash"] = digest(body.preferences)
         db.execute(
             """INSERT INTO runs(run_id,document_id,revision_id,policy_version,epoch,kind,state,
@@ -431,24 +496,38 @@ def snapshot(request: Request, rid: str):
 async def events(
     request: Request, rid: str, last_event_id: int = Header(0)
 ) -> StreamingResponse:
-    snapshot(request, rid)
+    def read(cursor):
+        with request.app.state.library.connect() as db:
+            _, run = fetch(db, rid)
+            entries = db.execute(
+                "SELECT version,state,progress FROM run_events WHERE run_id=? AND version>? ORDER BY version LIMIT 64",
+                (rid, cursor),
+            ).fetchall()
+            return entries, run["state"] not in ACTIVE
+
+    initial = await asyncio.to_thread(read, last_event_id)
 
     async def stream():
         cursor = last_event_id
+        entries, terminal = initial
         while not request.app.state.shutdown.requested:
+            for entry in entries:
+                cursor = entry["version"]
+                event = "progress" if entry["state"] in ACTIVE else "result"
+                payload = dict(
+                    run_id=rid,
+                    state=entry["state"],
+                    progress=json.loads(entry["progress"]),
+                )
+                yield f"id: {cursor}\nevent: {event}\ndata: {encode(payload)}\n\n"
+            if len(entries) < 64:
+                if terminal:
+                    return
+                await asyncio.sleep(0.5)
             try:
-                data = await asyncio.to_thread(snapshot, request, rid)
+                entries, terminal = await asyncio.to_thread(read, cursor)
             except HTTPException:
                 return
-            terminal = data["state"] not in ACTIVE
-            if cursor != data["version"]:
-                cursor = data["version"]
-                event = "result" if terminal else "progress"
-                payload = {k: data[k] for k in ("run_id", "state", "progress")}
-                yield f"id: {cursor}\nevent: {event}\ndata: {encode(payload)}\n\n"
-            if terminal:
-                return
-            await asyncio.sleep(0.5)
 
     return StreamingResponse(
         stream(), media_type="text/event-stream", headers={"Cache-Control": "no-store"}
@@ -486,29 +565,74 @@ async def resume(
             or row["revision_id"] != doc["revision_id"]
         ):
             raise HTTPException(409, "이 실행은 재개할 수 없습니다")
+        params.pop("history", None)
         check_version(params.pop("preferences_hash"), digest(body.preferences))
         if params != json.loads(body.model_dump_json(exclude={"preferences"})):
             raise HTTPException(409, "입력 조건이 달라졌습니다. 새 분석을 시작하세요.")
     return await submit(request, doc["document_id"], body, idempotency_key, rid)
 
 
+class ThreadTitle(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+
+
+@router.post(D + "/threads", status_code=201)
+def new_thread(request: Request, did: str, body: ThreadTitle):
+    with request.app.state.library.connect(True) as db:
+        document(db, did)
+        tid = key("thread")
+        db.execute(
+            "INSERT INTO threads VALUES(?,?,?,?)", (tid, did, body.title, time.time())
+        )
+        return {"thread_id": tid, "title": body.title}
+
+
+@router.get(D + "/threads")
+def threads(request: Request, did: str, cursor: int = Query(0, ge=0)):
+    with request.app.state.library.connect() as db:
+        document(db, did)
+        rows = [dict(thread_id="main", title="기본 대화")]
+        rows.extend(
+            dict(r)
+            for r in db.execute(
+                "SELECT thread_id,title FROM threads WHERE document_id=? ORDER BY created DESC,thread_id",
+                (did,),
+            )
+        )
+        return listing(rows, cursor)
+
+
+@router.get(D + "/threads/{thread_id}/messages")
+def messages(request: Request, did: str, thread_id: str, cursor: int = Query(0, ge=0)):
+    return history(request, did, cursor, "chat", thread_id)
+
+
 @router.get(D + "/results")
 def history(
-    request: Request, did: str, cursor: int = 0, kind: str = "", thread_id: str = ""
+    request: Request,
+    did: str,
+    cursor: int = Query(0, ge=0),
+    kind: str = "",
+    thread_id: str = "",
 ):
     with request.app.state.library.connect() as db:
         doc = document(db, did)
-        rows = [
-            r
-            for r in db.execute(
-                "SELECT * FROM runs WHERE document_id=? ORDER BY created DESC", (did,)
+        if thread_id and thread_id != "main":
+            one(
+                db,
+                "SELECT thread_id FROM threads WHERE document_id=? AND thread_id=?",
+                (did, thread_id),
             )
-            if (not kind or r["kind"] == kind)
-            and (not thread_id or json.loads(r["params"])["thread_id"] == thread_id)
-        ]
-        page = listing(rows, cursor)
-        page["items"] = [public(db, doc, r) for r in page["items"]]
-        return page
+        rows = db.execute(
+            """SELECT * FROM runs WHERE document_id=? AND (?='' OR kind=?)
+            AND (?='' OR json_extract(params,'$.thread_id')=?)
+            ORDER BY created DESC,run_id LIMIT 31 OFFSET ?""",
+            (did, kind, kind, thread_id, thread_id, cursor),
+        ).fetchall()
+        return {
+            "items": [public(db, doc, r) for r in rows[:30]],
+            "next_cursor": cursor + 30 if len(rows) > 30 else None,
+        }
 
 
 @router.get(D + "/results/{rid}")

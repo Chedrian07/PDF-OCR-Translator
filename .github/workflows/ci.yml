@@ -376,6 +376,9 @@ jobs:
       - name: Browser lifecycle and failure recovery
         run: npm run test:e2e-resilience
         working-directory: frontend
+      - name: Shared research reader with isolated mock inference
+        run: npm run test:e2e-research
+        working-directory: frontend
       - name: Markdown ZIP E2E without model weights
         run: npm run test:e2e-markdown
         working-directory: frontend

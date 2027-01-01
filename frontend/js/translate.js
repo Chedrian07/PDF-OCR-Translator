@@ -4,6 +4,7 @@ import {
   rateLimitNotice, readableTranslation, ssePromoteDelay, translateErrorText, translateKeptSummary, translateUiStateFor, translateWarnings,
   withLangUrl,
 } from './core.js';
+import { loadDocument, onError } from './library.js';
 import { el, state } from './state.js';
 import {
   applyRetryLock, h, lockRetry, parseEventData, retryLockRemaining, safeParse, setDownload,
@@ -593,6 +594,7 @@ export function onTranslateDone(id, payload) {
   const previous = state.lastSuccess; // 다시 번역한 경우에만 있다
   state.translateState = 'done';
   state.lastSuccess = finishedSuccess(payload);
+  if (state.researchDocument?.job_id === id) loadDocument(state.researchDocument).catch(onError);
   showLangToggle();
   if (previous) {
     finishRetranslation(id, payload, previous);

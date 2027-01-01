@@ -7,7 +7,7 @@ import {
   rateLimitNotice, readableTranslation, resultChanged, statusLabel, warningSegments,
 } from './core.js';
 import { armTimers, el, state } from './state.js';
-import { h, isTerminal, localGet, localRemove, safeParse, showToast } from './ui.js';
+import { h, isTerminal, localGet, safeParse, showToast } from './ui.js';
 import {
   POLL_TIMEOUT_MS, apiDelete, apiGet, checkedJob, errorDetail, fetchJob, requestSignal,
 } from './api.js';
@@ -25,9 +25,7 @@ import {
 } from './reader.js';
 import { closeViewer, narrowViewer, openViewer } from './viewer.js';
 import { activateTab } from './tabs.js';
-import { forgetReaderNotes } from './notes.js';
 import { cancelJobDownloads } from './downloads.js';
-import { forgetQaForJob } from './qa.js';
 
 /* ============================ Job history ============================ */
 
@@ -514,7 +512,7 @@ export function openJobInViewer(id) {
   const saved = Math.floor(Number(localGet(readerPosKey(id))));
   const page = Number.isFinite(saved) && saved >= 1 ? saved : 1;
   const lang = state.viewerIntent && state.viewerIntent.lang === 'ko' ? 'ko' : 'orig';
-  const intent = { open: true, page, lang };
+  const intent = { open: true, page, lang, resume: true };
   if (state.opening && id === state.currentJobId) cancelOpen();
   if (id === state.currentJobId && state.displayedStatus === 'done') {
     state.viewerIntent = intent;
@@ -550,6 +548,7 @@ export function armDelete(btn, key, onConfirm) {
   const id = key.replace(/^header:/, '');
   const name = state.jobs.find((j) => j.job_id === id)?.filename || el.jobFilename?.textContent || id;
   btn.title = `‘${name}’ 삭제 확인 — 한 번 더 클릭하세요`;
+  showToast("문서와 공용 기록이 휴지통으로 이동하며 30일 후 영구 삭제됩니다.", "warn");
   if (btn === el.jobDelete) btn.textContent = `‘${name}’ 삭제 확인`;
   const t = setTimeout(() => {
     const e = armTimers.get(key);
@@ -597,17 +596,10 @@ export async function deleteJob(id) {
   refreshJobs();
 }
 
-// 잡이 서버에서 지워졌다(이 탭의 삭제, 또는 다른 탭·API의 삭제를 알린 SSE {deleted:true}).
-// 목록·이어 읽기 위치·인용 메모를 정리하고, 열려 있던 화면(라이브 뷰·결과·전체 화면 뷰어)과
-// 구독(SSE·폴링·번역·질문)을 닫는다. 예전에는 다른 곳의 삭제가 '취소됨' 화면으로 그려져
-// 이미 없는 부분 결과를 계속 요청했다. remote면(SSE로 안 경우) 이유를 한 줄 알린다.
-// (404처럼 서버 쪽 사정으로 안 보이는 경우는 일시적일 수 있어 이 경로를 쓰지 않는다 —
-// 메모는 남겨 둔다.)
+// Preserve local drafts, notes and position so a restore can reconnect them.
 export function closeDeletedJob(id, options = {}) {
   const wasOpen = state.currentJobId === id;
   removeJobFromList(id);
-  localRemove(readerPosKey(id)); // 이어읽기 위치도 함께 정리 (localStorage 누수 방지)
-  const notes = forgetReaderNotes(id); // 지운 잡의 메모도 함께 지운다
   if (wasOpen) {
     teardownConnections();
     state.currentJobId = null;
@@ -618,13 +610,10 @@ export function closeDeletedJob(id, options = {}) {
     showEmptyState();
     syncJobHash(null); // 삭제된 잡을 가리키는 해시 정리
   }
-  forgetQaForJob(id);
   cancelJobDownloads(id);
-  const messages = [
-    options.remote && wasOpen && !deletingJobs.has(id) && '열려 있던 작업이 삭제되었습니다.',
-    notes && `이 브라우저에 저장한 메모 ${notes}개를 함께 지웠습니다.`,
-  ].filter(Boolean);
-  if (messages.length) showToast(messages.join(' '), 'warn');
+  if (options.remote && wasOpen && !deletingJobs.has(id)) {
+    showToast('열려 있던 작업이 휴지통으로 이동했습니다.', 'warn');
+  }
 }
 
 /* ============================ View switching ============================ */
@@ -744,6 +733,11 @@ export async function openJob(id, options = {}) {
   if (id === state.currentJobId) {
     cancelOpen();
     if (options.reveal) revealJob(id);
+    if (options.viewer?.open && state.displayedStatus === 'done') {
+      state.viewerIntent = options.viewer;
+      state.readerPage = clampReaderPage(options.viewer.page, readerTotal());
+      openViewer({ restore: true });
+    }
     return;
   }
   const focused = document.activeElement;

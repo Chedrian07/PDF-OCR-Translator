@@ -85,7 +85,7 @@ function update(change, save = true) {
   if (!id('viewer-source').hidden || state.readerSync) {
     lastSource = (!save && state.readerLastFocus) || readerViewportFocus() || state.readerLastFocus;
   }
-  if (!id('viewer-translation').hidden) lastRail = readingAnchor();
+  if ((save || !lastRail) && !id('viewer-translation').hidden) lastRail = readingAnchor();
   change();
   render();
   if (save) localSet(key, JSON.stringify(prefs));
@@ -168,6 +168,11 @@ export function bindLayout() {
   id('toggle-ai').onclick = () => showAssistant(id('assistant').hidden);
   bindDivider(id('reading-divider'), false);
   bindDivider(id('ai-divider'), true);
+  el.readerContent.addEventListener('scroll', () => {
+    if (!state.viewerOpen || state.readerSync || !el.readerContent.clientWidth) return;
+    const grid = id('assistant').parentElement;
+    if (grid.dataset.size === grid.clientWidth + '/' + grid.clientHeight) lastRail = readingAnchor();
+  }, { passive: true });
   observer = new ResizeObserver(entries => {
     const grid = entries[0].target;
     if (grid.dataset.size !== grid.clientWidth + '/' + grid.clientHeight) update(() => {}, false);

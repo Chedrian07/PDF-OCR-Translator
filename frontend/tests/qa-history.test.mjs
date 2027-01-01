@@ -143,13 +143,13 @@ test('손상된 저장값은 버린다', (t) => {
   }
 });
 
-test('작업을 지우면 그 작업의 문답도 지운다', (t) => {
+test('휴지통 이동 뒤 브라우저 문답을 보존한다', (t) => {
   setup(t);
   recordQaAnswer('a', entry());
   recordQaAnswer('b', entry());
   closeDeletedJob('a');
   resetQaLogCache();
-  assert.deepEqual(loadQaLog('a'), []);
+  assert.equal(loadQaLog('a').length, 1);
   assert.equal(loadQaLog('b').length, 1);
 });
 

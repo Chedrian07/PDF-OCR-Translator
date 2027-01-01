@@ -52,6 +52,9 @@ import {
   readerViewportFocus, readerZoomBy, remeasureReaderWithAnchor, renderReaderPage,
   saveReaderCitation, setReaderActiveBlock, setReaderPage, setReaderSync, stepReaderFind,
 } from './js/reader.js';
+import { bindLibrary } from './js/library.js';
+import { bindResearch, submitResearch } from './js/research-panel.js';
+import { toggleReading } from './js/reader-layout.js';
 import { applyViewerPanelState, closeViewer, openViewer } from './js/viewer.js';
 import { setupTabs } from './js/tabs.js';
 import { setupWorkflowChoice } from './js/workflow.js';
@@ -91,6 +94,8 @@ function init() {
   setupDropzone();
   setupWorkflowChoice();
   setupTabs();
+  bindLibrary();
+  bindResearch();
 
   el.uploadBtn.addEventListener('click', handleUpload);
   el.jobSearch.addEventListener('input', onJobSearchInput);
@@ -154,13 +159,7 @@ function init() {
     applyViewerPanelState();
     remeasureReaderWithAnchor(anchor);
   });
-  el.viewerToggleRail.addEventListener('click', () => {
-    const anchor = readerViewportFocus() || state.readerLastFocus;
-    state.viewerRailCollapsed = !state.viewerRailCollapsed;
-    localSet('uocr-viewer-rail-collapsed', state.viewerRailCollapsed ? '1' : '0');
-    applyViewerPanelState();
-    remeasureReaderWithAnchor(anchor);
-  });
+  el.viewerToggleRail.addEventListener('click', () => toggleReading());
   el.viewerDlPdf.addEventListener('click', downloadPdfWithReport);
 
   // 질문(Q&A) 컨트롤 — 선택은 localStorage에 기억 (공급자별 모델 포함)
@@ -199,7 +198,8 @@ function init() {
   }
   el.qaForm.addEventListener('submit', (ev) => {
     ev.preventDefault();
-    submitQaQuestion();
+    if (state.viewerOpen) submitResearch();
+    else submitQaQuestion();
   });
 
   el.pagerPrev.addEventListener('click', () => pageNav(-1));
@@ -254,6 +254,7 @@ function init() {
   el.readerPageStage.addEventListener('load', onReaderStackLoad, true);
   el.readerPageStage.addEventListener('error', onReaderStackError, true);
   el.readerPageStage.addEventListener('click', (ev) => {
+    if (window.getSelection()?.isCollapsed === false) return;
     const block = ev.target.closest && ev.target.closest('.reader-map-box[data-block-id]');
     if (!block || !el.readerPageStage.contains(block)) return;
     setReaderActiveBlock(block.dataset.blockId, 'card');
@@ -281,6 +282,7 @@ function init() {
   document.addEventListener('mousedown', onSelectionMouse, true);
   document.addEventListener('mouseup', onSelectionMouse, true);
   el.readerContent.addEventListener('click', (ev) => {
+    if (window.getSelection()?.isCollapsed === false) return;
     const block = ev.target.closest && ev.target.closest('[data-block-id]');
     if (!block || !el.readerContent.contains(block)) return;
     setReaderActiveBlock(block.dataset.blockId, 'box');
@@ -322,7 +324,15 @@ function init() {
   }
   // 전체 화면 뷰어: Escape 닫기, 포커스 순환, 비대화형 표면에서 페이지/줌 단축키.
   window.addEventListener('keydown', (ev) => {
+    if (ev.isComposing || ev.defaultPrevented) return;
     if (state.viewerOpen && ev.key === 'Escape') {
+      const menu = document.getElementById('selection-menu');
+      if (!menu.hidden) { menu.hidden = true; return; }
+      if (el.readerPageStage.classList.contains('drawing')) {
+        document.getElementById('select-region').click();
+        return;
+      }
+      if (!state.viewerNavCollapsed) { el.viewerToggleNav.click(); el.viewerToggleNav.focus(); return; }
       ev.preventDefault();
       closeViewer();
       return;

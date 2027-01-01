@@ -970,7 +970,7 @@ async def _receive_upload(
     except OSError as exc:
         raise HTTPException(507, "PDF 또는 작업 정보를 저장하지 못했습니다") from exc
     finally:
-        if not job.submitted:
+        if not job.submitted and not job.registration_pending:
             shutil.rmtree(job.dir, ignore_errors=True)
 
     return {"job_id": job.id, "status": job.status}

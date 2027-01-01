@@ -684,6 +684,7 @@ class OpenAICompatClient:
         self._chat_first = url_is_local(self.base_url)
         self._request_semaphore = request_semaphore
         self._transport_group = transport_group
+        self.before_send: Callable[[str], None] | None = None
         self._cancel_check = cancel_check
         self._latched: str | None = None  # auto 확정 모드 (인스턴스 수명 동안 유지)
         self._mode_lock = threading.Lock()  # _latched/_mode_flight 상태만 짧게 보호
@@ -879,8 +880,10 @@ class OpenAICompatClient:
         """실제 POST + 본문 수신(스트리밍이면 SSE 조립). 응답 크기 상한을 강제한다."""
         _transfer_local.wait = box.get("header_wait")
         try:
+            if self.before_send:
+                self.before_send(url)
             resp = self.session.post(
-                url, json=payload, headers=headers, stream=True,
+                url, json=payload, headers=headers, stream=True, allow_redirects=False,
                 # (connect, read) — min은 timeout_s를 10초 미만으로 줄인 설정을 존중한다.
                 # stream=True라 read는 '바이트 사이 정지 시간' 상한이다.
                 timeout=(min(_CONNECT_TIMEOUT_S, self.cfg.timeout_s), self.cfg.timeout_s),

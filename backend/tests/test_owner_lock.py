@@ -132,14 +132,11 @@ def test_다른_uid가_만든_쓰기_불가_락_파일로도_보호한다(tmp_pa
         lock_file.chmod(0o644)
 
 
-def test_fcntl이_없는_플랫폼은_보호_없이_기존_동작(settings, monkeypatch):
+def test_library_requires_exclusive_ownership(settings, monkeypatch):
     monkeypatch.setattr(owner_lock_mod, "fcntl", None)
-
-    first = create_app(settings)
-    second = create_app(settings)  # 거부하지 않는다 (Windows 등)
-
-    assert not first.state.owner_lock.held
-    assert not second.state.owner_lock.held
+    with pytest.raises(RuntimeError, match="단일 소유권"):
+        create_app(settings)
+    assert not (settings.jobs_dir / ".library").exists()
 
 
 def test_flock을_지원하지_않는_파일시스템은_경고하고_진행한다(tmp_path, monkeypatch, caplog):

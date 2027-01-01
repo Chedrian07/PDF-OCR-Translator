@@ -988,12 +988,28 @@ def verify_security(job_id: str) -> None:
     status, prov, _ = req("GET", "/api/providers")
     info(f"/api/providers → {json.dumps(prov, ensure_ascii=False)[:300]}")
 
+    # Verify the two independent barriers on the isolated job.
+    status, job, _ = req("GET", f"/api/jobs/{job_id}")
+    if not check("Research document registered", status == 200 and job.get("document_id")):
+        return
+    policy = f"/api/research/v1/documents/{job['document_id']}/policy"
+    status, initial, _ = req("GET", policy)
+    check("New document blocks external requests", status == 200 and initial["external_allowed"] is False)
+    status, _, _ = req("POST", f"/api/jobs/{job_id}/qa",
+                       body={"page": 1, "question": "Test", "provider": "openai-responses"})
+    check("Remote QA is blocked before consent", status == 403, f"status={status}")
+    status, allowed, _ = req("PUT", policy, body={**initial, "external_allowed": True})
+    check("Grant consent to this public fixture", status == 200 and allowed["external_allowed"])
+
     # C-1: LLM_OPENAI_API_KEY 미설정 상태에서 번역 키가 Q&A로 새면 안 된다.
     status, js, _ = req("POST", f"/api/jobs/{job_id}/qa",
                         body={"page": 1, "question": "이 페이지의 주제는?",
                               "provider": "openai-responses"})
     check("C-1: LLM_OPENAI_API_KEY 미설정 시 Q&A가 번역 키로 실행되지 않음",
           status in (400, 422, 503), f"status={status} {str(js)[:200]}")
+
+    status, blocked, _ = req("PUT", policy, body={**allowed, "external_allowed": False})
+    check("Revoke fixture consent", status == 200 and not blocked["external_allowed"])
 
     # 경로 탈출 — 잡 디렉터리 밖/원본 PDF 서빙 금지
     for probe in ("../../../etc/passwd", "..%2f..%2fsource.pdf", "source.pdf",

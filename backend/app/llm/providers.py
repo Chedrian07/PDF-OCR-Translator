@@ -1,7 +1,7 @@
 """Localight에서 이식한 LLM 프로바이더 계층 — OpenAI Responses/Chat + 로컬 Ollama
 + 루프백 OpenAI 호환 서버(local-openai: oMLX·LM Studio·mlx_lm.server 등).
 
-httpx만 사용하는 자립 모듈(app.* 임포트 없음). 테스트는 transport 주입으로
+httpx로 전송 직전에 문서 정책을 확인한다. 테스트는 transport 주입으로
 httpx.MockTransport를 꽂는다 (tests/test_llm_providers.py가 계약을 고정).
 
 이식 시 지켜야 하는 계약:
@@ -26,6 +26,8 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 import httpx
+
+from ..research.policy import before_send
 
 
 ProviderId = Literal["openai-responses", "openai-chat", "ollama", "local-openai"]
@@ -209,7 +211,9 @@ class OpenAIClient:
                     "Content-Type": "application/json",
                 },
             ) as client:
-                response = await client.post(f"{self.base_url}{path}", json=payload)
+                url = f"{self.base_url}{path}"
+                before_send(url, payload, "responses" if path == "/responses" else "chat")
+                response = await client.post(url, json=payload)
                 response.raise_for_status()
         except httpx.HTTPStatusError as exc:
             raise LlmError(
@@ -395,7 +399,9 @@ class OllamaClient:
             async with httpx.AsyncClient(
                 timeout=600, transport=self.transport, trust_env=_LOCAL_TRUST_ENV,
             ) as client:
-                response = await client.post(f"{self.base_url}/api/chat", json=payload)
+                url = f"{self.base_url}/api/chat"
+                before_send(url, payload, "ollama")
+                response = await client.post(url, json=payload)
                 response.raise_for_status()
         except httpx.ConnectError as exc:
             raise LlmError("Ollama is not running. Start it with `ollama serve`.") from exc
@@ -533,7 +539,9 @@ class LocalOpenAIClient:
                 timeout=600, transport=self.transport, headers=self._headers(),
                 trust_env=_LOCAL_TRUST_ENV,
             ) as client:
-                response = await client.post(f"{self.base_url}/chat/completions", json=payload)
+                url = f"{self.base_url}/chat/completions"
+                before_send(url, payload, "chat")
+                response = await client.post(url, json=payload)
                 response.raise_for_status()
         except httpx.ConnectError as exc:
             # 문구는 /qa 응답으로 그대로 나간다 — 주소 대신 설정 이름만 안내한다(security-2).

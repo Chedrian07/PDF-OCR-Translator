@@ -48,6 +48,18 @@ def extract(first, title):
         if len(values) == 1:
             candidates[name] = values.pop()
     heading = re.search(r"(?m)^#\s+(.+)$", front)
+    year = re.search(
+        r"(?im)^(?:copyright|©|published|year|발행일)\s*:?\s*((?:19|20)\d\d)\b", front
+    )
+    if year:
+        candidates["year"] = year[1]
+    for name, labels in (
+        ("authors", "authors?|저자"),
+        ("venue", "journal|conference|학술지"),
+    ):
+        field = re.search(rf"(?im)^(?:{labels})[ \t]*:[ \t]*([^\n]+)", front)
+        if field:
+            candidates[name] = field[1].strip()[:200]
     return Metadata(
         title=heading[1][:512] if heading else title[:512], **candidates
     ).model_dump()
@@ -119,12 +131,70 @@ def clean(value):
     return re.sub(r"[{}\\]", "", value)
 
 
+def reference_list(pages):
+    """Resolve numeric groups and unambiguous surname/year references locally."""
+    numeric, names, references = {}, {}, []
+    reading = False
+    for page, body in pages:
+        parts = REFERENCES.split(body, maxsplit=1)
+        if not reading:
+            for group in re.findall(r"\[([\d, \-–]+)\]", parts[0]):
+                for pair in re.finditer(r"(\d{1,5})(?:\s*[-–]\s*(\d{1,5}))?", group):
+                    first, last = int(pair[1]), int(pair[2] or pair[1])
+                    for n in range(first, min(first + 100, last) + 1):
+                        numeric.setdefault(str(n), set()).add(page)
+            for name, year in re.findall(
+                r"\b([A-Z][A-Za-z'-]+)(?: et al\.)?[, (]+((?:19|20)\d\d[a-z]?)\b",
+                parts[0],
+            ):
+                names.setdefault((name, year), set()).add(page)
+        if len(parts) > 1:
+            reading = True
+        if not reading:
+            continue
+        for line in parts[-1].splitlines():
+            text = line.strip()
+            numbered = re.match(r"^(?:\[(\d+)\]|(\d+)\.)\s*(.+)$", text)
+            named = re.match(
+                r"^([A-Z][A-Za-z'-]+)(?:,| et al\.).{0,120}?\b((?:19|20)\d\d[a-z]?)\b",
+                text,
+            )
+            if numbered:
+                number = numbered[1] or numbered[2]
+                references.append(
+                    dict(
+                        number=number,
+                        text=numbered[3],
+                        page=page,
+                        mentions=sorted(numeric.get(number, ())),
+                    )
+                )
+            elif named:
+                key = (named[1], named[2])
+                references.append(
+                    dict(
+                        number=" ".join(key),
+                        text=text,
+                        page=page,
+                        mentions=sorted(names.get(key, ())),
+                    )
+                )
+            elif references and text and not text.isdigit():
+                references[-1]["text"] += " " + text
+    counts = {}
+    for ref in references:
+        counts[ref["number"]] = counts.get(ref["number"], 0) + 1
+    for ref in references:
+        if counts[ref["number"]] > 1:
+            ref.update(ambiguous=True, mentions=[])
+    return references
+
+
 @router.get(D + "/citations")
 def citations(
     request: Request, did: str, format: Literal["bibtex", "apa", "ieee"] = "bibtex"
 ):
     meta = info(request, did)
-    references = []
     with request.app.state.library.connect() as db:
         document(db, did)
         pages = list(
@@ -133,26 +203,7 @@ def citations(
                 (did,),
             )
         )
-    reading = False
-    mentions = {}
-    for page, body in pages:
-        parts = REFERENCES.split(body, maxsplit=1)
-        if not reading:
-            for group in re.findall(r"\[([\d, ]+)\]", parts[0]):
-                for n in re.findall(r"\d+", group):
-                    mentions.setdefault(n, set()).add(page)
-        if len(parts) > 1:
-            reading = True
-        if reading:
-            for num, text in re.findall(r"(?m)^\s*(?:\[(\d+)\])\s*(.+)$", parts[-1]):
-                references.append(
-                    dict(
-                        number=num,
-                        text=text,
-                        page=page,
-                        mentions=sorted(mentions.get(num, ())),
-                    )
-                )
+    references = reference_list(pages)
     return {
         "citation": citation(meta, format),
         "references": references,
@@ -213,20 +264,29 @@ def lookup(request: Request, did: str, body: Lookup):
         if body.confirmed_title != meta["title"]:
             raise HTTPException(422, "전송할 제목을 확인하세요")
         identifier = None
-    if not body.force and not body.candidate and cached.get("expires", 0) > time.time():
+    query_key = identifier or meta["title"]
+    if (
+        not body.force
+        and not body.candidate
+        and cached.get("query_key") == query_key
+        and cached.get("expires", 0) > time.time()
+    ):
         return cached
     _abuse_guard(st, "qa").check_rate(
         (f"lookup:{did}", f"lookup:{_client_key(request)}")
     )
     result = dict(
         provider="Semantic Scholar",
+        query_key=query_key,
         status="success",
         fetched=time.time(),
         expires=time.time() + 86400,
     )
 
     def get(url, **params):
-        check()
+        now = check()
+        check_version(now["version"], doc["version"])
+        check_version(now["revision_id"], doc["revision_id"])
         response = httpx.get(
             url, params=params, timeout=8, follow_redirects=False, trust_env=False
         )
@@ -245,6 +305,13 @@ def lookup(request: Request, did: str, body: Lookup):
     try:
         if identifier:
             path = quote(identifier, safe=":")
+            if not body.candidate:
+                resolved = get(GRAPH + path, fields="title,year,externalIds")
+                matches = sanitize([resolved])
+                if len(matches) != 1:
+                    raise ValueError("Unresolved identifier")
+                result["paper"] = matches[0]
+                path = matches[0]["paperId"]
             result["related"] = sanitize(
                 get(RECOMMEND + path, fields="title,year", limit=10)[
                     "recommendedPapers"
@@ -277,6 +344,7 @@ def lookup(request: Request, did: str, body: Lookup):
         latest = document(db, did)
         check_version(latest["epoch"], doc["epoch"])
         check_version(latest["version"], doc["version"])
+        check_version(latest["revision_id"], doc["revision_id"])
         db.execute(
             "UPDATE documents SET relations=? WHERE document_id=?",
             (encode(result), did),

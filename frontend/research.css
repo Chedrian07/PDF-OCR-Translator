@@ -90,6 +90,15 @@ body { font-size: 14px; }
 }
 #production-viewer.is-open.nav-collapsed .reader-navigation { display: none; }
 #production-viewer.is-open #viewer-source { grid-area: source; width: auto; min-width: 0; }
+/* A synchronized rail still needs measurable source bands when the PDF is folded. */
+#production-viewer.is-open #viewer-source[hidden] {
+  display: flex !important;
+  grid-area: auto;
+  position: absolute;
+  inset: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
 #production-viewer.is-open #viewer-translation { grid-area: rail; width: auto; min-width: 0; }
 #production-viewer.is-open .reader-research-head :is(p,.reader-map-legend),
 #production-viewer.is-open .reader-eyebrow { display: none; }

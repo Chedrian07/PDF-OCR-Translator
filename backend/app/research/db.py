@@ -79,6 +79,28 @@ PRAGMA user_version=1;
 """
 
 
+_EXECUTION_SCHEMA = """
+CREATE TABLE threads(
+ thread_id TEXT PRIMARY KEY, document_id TEXT NOT NULL REFERENCES documents ON DELETE CASCADE,
+ title TEXT NOT NULL, created REAL NOT NULL
+);
+CREATE TABLE run_events(
+ run_id TEXT NOT NULL REFERENCES runs ON DELETE CASCADE, version INTEGER NOT NULL,
+ state TEXT NOT NULL, progress TEXT NOT NULL, PRIMARY KEY(run_id,version)
+);
+INSERT INTO run_events SELECT run_id,version,state,progress FROM runs;
+CREATE TRIGGER run_start AFTER INSERT ON runs BEGIN
+ INSERT INTO run_events VALUES(new.run_id,new.version,new.state,new.progress);
+END;
+CREATE TRIGGER run_progress AFTER UPDATE OF version ON runs BEGIN
+ INSERT INTO run_events VALUES(new.run_id,new.version,new.state,new.progress);
+END;
+CREATE INDEX record_history ON records(document_id,updated);
+CREATE INDEX expiry ON documents(state,purge_after);
+PRAGMA user_version=2;
+"""
+
+
 def key(prefix):
     return f"{prefix}_{uuid.uuid4().hex}"
 
@@ -126,16 +148,19 @@ class Library:
         marker = root.parent / ".library-initialized"
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.path = root / "library.sqlite3"
-        if self.path.is_symlink() or (not self.path.exists() and (existing or marker.exists())):
+        if self.path.is_symlink() or (
+            not self.path.exists() and (existing or marker.exists())
+        ):
             raise OSError("연구 DB 복구가 필요합니다")
         fresh = not self.path.exists()
         with closing(sqlite3.connect(self.path)) as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if not fresh and version != 1:
+            if not fresh and version not in (1, 2):
                 raise OSError("지원되지 않는 연구 DB 버전입니다")
             db.execute("PRAGMA journal_mode=WAL")
-            if fresh:
-                db.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA + "COMMIT;")
+            if version < 2:
+                schema = (_SCHEMA if fresh else "") + _EXECUTION_SCHEMA
+                db.executescript("BEGIN IMMEDIATE;\n" + schema + "COMMIT;")
             if (
                 db.execute("PRAGMA quick_check").fetchone()[0] != "ok"
                 or db.execute("PRAGMA foreign_key_check").fetchone()
@@ -162,6 +187,33 @@ class Library:
     def register(self, job):
         try:
             with self.connect(True) as db:
+                journal = db.execute(
+                    "SELECT stage FROM purge_journal WHERE job_id=?", (job.id,)
+                ).fetchone()
+                if journal and journal[0] != "purging":
+                    # A partial restore cannot resurrect a previously deleted directory.
+                    db.execute(
+                        "UPDATE documents SET state='recovery_required' WHERE job_id=?",
+                        (job.id,),
+                    )
+                    return False
+                if journal:
+                    row = db.execute(
+                        "SELECT document_id FROM documents WHERE job_id=? AND state='purging'",
+                        (job.id,),
+                    ).fetchone()
+                    if not row:
+                        db.execute(
+                            "UPDATE purge_journal SET stage='recovery_required' WHERE job_id=?",
+                            (job.id,),
+                        )
+                        db.execute(
+                            "UPDATE documents SET state='recovery_required' WHERE job_id=?",
+                            (job.id,),
+                        )
+                        return False
+                    job.document_id = row[0]
+                    return False
                 db.execute(
                     """INSERT INTO documents(document_id,job_id,title,workflow,updated)
                     VALUES(?,?,?,?,?) ON CONFLICT(job_id) DO NOTHING""",

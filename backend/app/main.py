@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import signal
+import sqlite3
 import sys
 import threading
 from contextlib import asynccontextmanager
@@ -30,7 +31,9 @@ from starlette.datastructures import MutableHeaders
 from starlette.routing import Match, Mount
 
 from . import __version__
-from .api import router
+from .api import router, _answer_head_on_get_routes
+from .research.db import Library
+from .research.router import router as research_router
 from .config import Settings
 from .cross_site import CrossSiteRequestMiddleware
 from .engine import JobCanceled, build_engine
@@ -447,6 +450,9 @@ def _log_pdf_worker_config() -> None:
     )
 
 
+_answer_head_on_get_routes(research_router)
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or Settings.from_env()
     settings.jobs_dir.mkdir(parents=True, exist_ok=True)
@@ -462,7 +468,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
 
 def _assemble_app(settings: Settings, owner_lock: JobsDirLock) -> FastAPI:
-    store = JobStore(settings.jobs_dir)
+    if not owner_lock.held:
+        raise RuntimeError("연구 저장소의 단일 소유권을 확보할 수 없습니다")
+    library = Library(settings.jobs_dir)
+    store = JobStore(settings.jobs_dir, library)
     # 페이지 구분자를 기록하기 전에 만든 잡에는 지금 설정을 한 번 고정해 둔다(jobs.Job).
     restored = store.load_existing(default_page_separator=settings.page_separator)
     broker = EventBroker()
@@ -526,7 +535,7 @@ def _assemble_app(settings: Settings, owner_lock: JobsDirLock) -> FastAPI:
 
         while True:
             try:
-                await asyncio.to_thread(store.gc_expired, settings.job_ttl_days, _is_protected)
+                await asyncio.to_thread(store.purge_documents, _is_protected)
             except Exception:  # noqa: BLE001 — GC 실패가 다음 주기를 막지 않게
                 logger.exception("잡 GC 실패")
             try:
@@ -545,8 +554,8 @@ def _assemble_app(settings: Settings, owner_lock: JobsDirLock) -> FastAPI:
             if settings.preload_model and not engine.loaded:
                 preload = threading.Thread(target=_preload, name="model-preload", daemon=True)
                 preload.start()
-            # JOB_TTL_DAYS>0일 때만 기동 — 기본 0 = 사용자 데이터 자동 삭제 비활성(opt-in)
-            gc_task = asyncio.create_task(_gc_loop(_app)) if settings.job_ttl_days > 0 else None
+            # 활성 연구 자료는 보존하고 만료된 휴지통만 정리한다.
+            gc_task = asyncio.create_task(_gc_loop(_app))
             yield
         finally:
             # 예외로 끝난 수명에서도 워커가 새 잡을 맡지 않게 한다(아래 네이티브 정리 판단의 전제).
@@ -644,7 +653,16 @@ def _assemble_app(settings: Settings, owner_lock: JobsDirLock) -> FastAPI:
     # 걸러냈으므로 여기서는 조립만 한다 — 네트워크 호출 없음.
     app.state.llm_router = build_router(settings)
 
+    app.state.library = library
+
+    @app.exception_handler(sqlite3.Error)
+    async def storage_error(request: Request, exc: sqlite3.Error):
+        code = getattr(exc, "sqlite_errorcode", 0) & 255
+        return JSONResponse({"detail": "연구 저장소를 확인하세요. 변경 내용을 저장하지 못했습니다."},
+                            status_code=507 if code in (sqlite3.SQLITE_FULL, sqlite3.SQLITE_IOERR) else 503)
+
     app.include_router(router)
+    app.include_router(research_router)
     _answer_unmatched_api_paths(app)
 
     if frontend is not None:
@@ -672,7 +690,7 @@ def _answer_unmatched_api_paths(app: FastAPI) -> None:
     async def _unmatched_api_path(request: Request) -> JSONResponse:
         # API 라우터의 라우트를 직접 본다 — 앱은 포함한 라우터를 한 항목으로 감싸 두기도 한다
         allowed: set[str] = set()
-        for route in router.routes:
+        for route in (*router.routes, *research_router.routes):
             if isinstance(route, Mount):
                 continue
             match, _child = route.matches(request.scope)

@@ -8,7 +8,8 @@ from fastapi import Header, HTTPException, Request, Query
 from pydantic import BaseModel, Field
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from ..api import _abuse_guard, _client_key
+from ..api import _abuse_guard, _client_key, _require_sse_room, _SSE_BUSY_RETRY
+from ..jobs import SubscriberLimitError
 from ..llm import LlmError
 from . import analysis, policy
 from .analysis import Analysis
@@ -57,6 +58,17 @@ def public(db, doc, run):
             )
         }
     )
+    if (
+        run["state"] in ("failed", "partial", "interrupted", "canceled")
+        and run["revision_id"] == doc["revision_id"]
+        and run["policy_version"] == doc["policy_version"]
+    ):
+        # The browser must resupply matching personalization, never disclose its hash or history.
+        data["resume_input"] = {
+            name: params[name]
+            for name in Analysis.model_fields
+            if name in params and name != "preferences"
+        }
     data["progress"] = json.loads(run["progress"])
     data["events_url"] = "/api/research/v1/runs/" + run["run_id"] + "/events"
     if run["result"]:
@@ -376,7 +388,24 @@ class Scheduler:
                         claim["category"] in ("목적", "방법", "결과", "한계")
                         and claim["evidence_ids"]
                     ):
-                        quote = evidence(db, latest, claim["evidence_ids"][0])["quote"]
+                        source = evidence(db, latest, claim["evidence_ids"][0])
+                        quote = source["quote"]
+                        if not quote:
+                            continue
+                        mark_key = digest(
+                            [
+                                "automatic",
+                                body.revision_id,
+                                source["page"],
+                                quote,
+                                claim["category"],
+                            ]
+                        )
+                        if db.execute(
+                            "SELECT 1 FROM records WHERE document_id=? AND import_key=?",
+                            (did, mark_key),
+                        ).fetchone():
+                            continue
                         insert(
                             db,
                             latest,
@@ -386,6 +415,7 @@ class Scheduler:
                                 category=claim["category"],
                             ),
                             claim["evidence_ids"],
+                            import_key=mark_key,
                         )
             result = dict(
                 result_id=rid,
@@ -529,7 +559,23 @@ async def events(
 
     initial = await asyncio.to_thread(read, last_event_id)
 
+    broker = request.app.state.broker
+    channel = "research:" + rid
+    _require_sse_room(broker, channel)
+
     async def stream():
+        try:
+            slot = broker.subscribe(channel)
+        except SubscriberLimitError:
+            yield _SSE_BUSY_RETRY
+            return
+        try:
+            async for message in replay():
+                yield message
+        finally:
+            broker.unsubscribe(channel, slot)
+
+    async def replay():
         cursor = last_event_id
         entries, terminal = initial
         while not request.app.state.shutdown.requested:
@@ -557,11 +603,13 @@ async def events(
 
 
 @router.post(R + "/cancel")
-async def cancel(request: Request, rid: str):
+async def cancel(request: Request, rid: str, if_match: str | None = Header(None)):
     st = request.app.state
     with st.library.connect(True) as db:
         doc, row = fetch(db, rid)
         if row["state"] in ACTIVE:
+            if if_match is not None:
+                check_version(row["version"], if_match)
             db.execute(
                 "UPDATE runs SET state='canceled',version=version+1 WHERE run_id=?",
                 (rid,),
@@ -578,10 +626,13 @@ async def resume(
     rid: str,
     body: Analysis,
     idempotency_key: str = Header(min_length=1, max_length=128),
+    if_match: str | None = Header(None),
 ):
     with request.app.state.library.connect() as db:
         doc, row = fetch(db, rid)
         params = json.loads(row["params"])
+        if if_match is not None:
+            check_version(row["version"], if_match)
         if (
             row["state"] not in ("partial", "failed", "interrupted", "canceled")
             or row["revision_id"] != doc["revision_id"]

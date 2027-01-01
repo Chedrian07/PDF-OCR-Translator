@@ -43,7 +43,7 @@ class Analysis(BaseModel):
     preferences: str = Field(default="", max_length=2000)
     count: int = Field(default=5, ge=1, le=20)
     difficulty: Literal["easy", "medium", "hard"] = "medium"
-    trigger: Literal["manual", "nearby", "background"] = "manual"
+    trigger: Literal["manual", "local", "nearby", "background"] = "manual"
     result_id: str | None = None
 
 
@@ -79,6 +79,12 @@ def inputs(db, doc, body, failed):
         )
         if sel and sel.page not in wanted:
             wanted.insert(0, sel.page)
+    if body.thread_id != "main":
+        if not db.execute(
+            "SELECT 1 FROM threads WHERE document_id=? AND thread_id=?",
+            (did, body.thread_id),
+        ).fetchone():
+            raise HTTPException(404, "이 문서의 대화가 아닙니다")
     if body.kind == "verify":
         prior = db.execute(
             """SELECT params,result,revision_id FROM runs WHERE document_id=? AND run_id=?
@@ -204,12 +210,37 @@ def verify(text, quote):
     a, b = normalize(text), normalize(quote)
     if not b:
         return "needs_review"
+
+    # Compare formula order and indices without normalizing away operators.
+    def formula(s):
+        return re.sub(r"\s+", "", s.replace(r"\left", "").replace(r"\right", ""))
+
     if a == b:
         return "matched"
+    if any(c in b for c in ("/", r"\frac", "_", "^", "=")):
+        if formula(a) == formula(b):
+            return "matched"
+        if any(c in a for c in ("/", r"\frac", "_", "^", "=")) and formula(
+            a
+        ) not in formula(b):
+            return "mismatch"
+
+    def matrix(s):
+        return re.findall(r"\b(?:TP|FP|TN|FN)\b", s)
+
+    if matrix(b) and matrix(a) and matrix(a) != matrix(b):
+        return "mismatch"
 
     def numbers(s):
         return re.findall(r"(?<!\w)[+-]?\d+(?:[.,]\d+)*%?", s)
 
+    def units(s):
+        return re.findall(
+            r"(\d+(?:\.\d+)?)\s*(%p|%|kg|mg|mm|cm|ms|GHz|MHz|GB|MB|GiB|MiB|°C)", s
+        )
+
+    if any(x not in units(b) for x in units(a)):
+        return "mismatch"
     if any(n not in numbers(b) for n in numbers(a)):
         return "mismatch"
     return "needs_review"
@@ -265,11 +296,13 @@ def quiz(raw, pages, count):
 
 def claims(raw, pages, revision):
     items = parse(raw).get("claims")
-    if not items:
-        items = [{"text": raw}]
+    if not isinstance(items, list) or not items:
+        raise ValueError("missing structured claims")
     rows = []
     evidence = []
     for item in items:
+        if not isinstance(item, dict):
+            continue
         text = item.get("text")
         if not isinstance(text, str) or not text.strip():
             continue
@@ -299,6 +332,24 @@ def claims(raw, pages, revision):
                 )
             )
             status = verify(text, quote)
+            # A truncated formula or number can be an exact substring of a wrong claim.
+            if status == "matched":
+                source = normalize(pages[page])
+                start = source.index(quote)
+                before = source[:start].rstrip()
+                after = source[start + len(quote) :].lstrip()
+                if (
+                    location != "exact"
+                    or re.match(r"^[/=+^_%*]", after)
+                    or before.endswith(("/", "=", "+", "^", "_", "*"))
+                    or (
+                        quote[0].isdigit()
+                        and start
+                        and source[start - 1] in "0123456789."
+                    )
+                    or (quote[-1].isdigit() and re.match(r"^[.\d]", after))
+                ):
+                    status = "needs_review"
         rows.append(
             dict(
                 text=text,

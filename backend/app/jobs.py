@@ -166,6 +166,8 @@ class Job:
     # 여전히 queued라, '아직 아무도 맡지 않은 대기 잡'만 API가 즉시 취소할 수 있도록
     # 상태와 별도로 둔다 — JobStore.claim/try_cancel_queued가 같은 락에서 판정한다.
     claimed: bool = False
+    document_id: str | None = None
+    hidden: bool = False
     # 취소 이벤트를 세운 이유(런타임 전용). 서버 종료도 사용자 취소와 같은 이벤트로 일을 멈추므로
     # 이벤트만으로는 둘을 구분할 수 없다. 사용자 취소가 항상 이긴다. 종료 표시 없이 이벤트만
     # 서 있으면 사용자 취소로 본다.
@@ -332,6 +334,8 @@ class Job:
             "failed_pages": list(self.failed_pages),
             "retryable": not translating and self.retryable(),
         }
+        if self.document_id:
+            d["document_id"] = self.document_id
         # 선택 필드 — queued 잡에만 존재(계약). running/터미널 잡은 필드 자체가 없다.
         if queue_position is not None:
             d["queue_position"] = queue_position
@@ -400,7 +404,8 @@ def _search_key(text: str) -> str:
 
 
 class JobStore:
-    def __init__(self, jobs_dir: Path) -> None:
+    def __init__(self, jobs_dir: Path, library=None) -> None:
+        self.library = library
         self.jobs_dir = jobs_dir
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
         self._jobs: dict[str, Job] = {}
@@ -435,6 +440,8 @@ class JobStore:
             try:
                 with self._lock:
                     self.save(job)
+                    if self.library:
+                        self.library.register(job)
                     self._jobs[job_id] = job
             except OSError:
                 shutil.rmtree(job.dir, ignore_errors=True)
@@ -443,7 +450,8 @@ class JobStore:
 
     def get(self, job_id: str) -> Job | None:
         with self._lock:
-            return self._jobs.get(job_id)
+            job = self._jobs.get(job_id)
+            return job if job and not job.hidden else None
 
     def list(self, limit: int = 50) -> list[Job]:
         with self._lock:
@@ -453,7 +461,8 @@ class JobStore:
     def _newest_first(self) -> list[Job]:
         """목록 순서 — 다시 시도한 잡은 새로 접수한 것처럼 그 시각으로 줄 세운다(락 안에서 부른다)."""
         return sorted(
-            self._jobs.values(), key=lambda j: j.resubmitted_at or j.created_at, reverse=True,
+            (j for j in self._jobs.values() if not j.hidden),
+            key=lambda j: j.resubmitted_at or j.created_at, reverse=True,
         )
 
     def page(
@@ -488,7 +497,7 @@ class JobStore:
         """FIFO 순번은 목록 전체에서 한 번만 계산한다. 같은 키는 삽입 순서다."""
         with self._lock:
             queued = sorted(
-                (job for job in self._jobs.values() if job.status == "queued"),
+                (job for job in self._jobs.values() if not job.hidden and job.status == "queued"),
                 key=lambda j: j.submit_seq if j.submit_seq is not None else _UNSUBMITTED_SEQ,
             )
             return {job.id: pos for pos, job in enumerate(queued, 1)}
@@ -511,6 +520,12 @@ class JobStore:
                 job.dir.rename(target)
                 job.dir = target
                 storage.sync_directory(self.jobs_dir)
+                if self.library:
+                    try:
+                        self.library.register(job)
+                    except OSError:
+                        self._quarantine(target)
+                        raise
             self._count_submission(job, order)
             job.submitted = True
             self._jobs[job.id] = job
@@ -529,7 +544,7 @@ class JobStore:
 
         삭제된 잡이면 KeyError, 다시 시도할 수 없는 상태면 ValueError, 기록하지 못하면 OSError."""
         with self._lock:
-            if job.delete_requested or self._jobs.get(job.id) is not job:
+            if job.hidden or job.delete_requested or self._jobs.get(job.id) is not job:
                 raise KeyError(job.id)
             if not job.retryable():
                 raise ValueError("다시 시도할 수 없는 작업입니다")
@@ -552,7 +567,7 @@ class JobStore:
         try_cancel_queued와 같은 락에서 판정하므로 '취소'와 '실행 시작'이 동시에
         일어나도 정확히 한쪽만 이긴다."""
         with self._lock:
-            if job.status != "queued" or job.claimed or job.delete_requested:
+            if job.hidden or job.status != "queued" or job.claimed or job.delete_requested:
                 return False
             job.claimed = True
             return True
@@ -915,6 +930,37 @@ class JobStore:
                 continue
             self._purge(path)
 
+    def move_document(self, jid, restore=False, version=None):
+        with self._lock:
+            job = self._jobs[jid]
+            self.library.transition(job, restore, version)
+            job.hidden = not restore
+            if job.hidden:
+                self.try_cancel_queued(job, "휴지통으로 이동했습니다")
+            return job
+
+    def purge_documents(self, protected):
+        for jid in self.library.expired():
+            with self._lock:
+                job = self._jobs.get(jid)
+                if job and (not job.hidden or job.status in ("running", "queued")):
+                    continue
+            if protected(jid):
+                continue
+            path = self.jobs_dir / jid
+            try:
+                if job:
+                    self.delete_dir(job)
+                elif self._tombstone(jid).exists() and not self._delete_guard(jid).exists():
+                    self._purge(path)
+            except DeleteUncertainError:
+                self.library.finish_purge(jid, uncertain=True)
+                continue
+            if self._delete_guard(jid).exists() or any((self.jobs_dir / ".recovery").glob(jid + "*")):
+                self.library.finish_purge(jid, uncertain=True)
+            elif not path.exists() and not self._tombstone(jid).exists():
+                self.library.finish_purge(jid)
+
     def gc_expired(
         self, ttl_days: int, is_protected: "Callable[[str], bool] | None" = None
     ) -> int:
@@ -926,7 +972,7 @@ class JobStore:
         (번역 스레드 활성 등)는 삭제 직전에 잡별로 호출한다 — 스냅샷 방식이면 GC
         패스 도중 시작된 번역이 보호되지 않는다. 삭제는 DELETE 엔드포인트와 같은
         delete_dir 경로. 삭제 수 반환."""
-        if ttl_days <= 0:
+        if self.library is not None or ttl_days <= 0:
             return 0
         now = time.time()
         cutoff = now - ttl_days * 86400
@@ -1073,7 +1119,9 @@ class JobStore:
                     ),
                     retry=m["retry"] if isinstance(m.get("retry"), dict) else None,
                 )
-                resumable = job.status == "queued" and job.submitted and _source_intact(d)
+                if self.library:
+                    job.hidden = not self.library.register(job)
+                resumable = not job.hidden and job.status == "queued" and job.submitted and _source_intact(d)
             except (IsADirectoryError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
                 self._quarantine(d)
                 continue
@@ -1138,6 +1186,8 @@ class JobStore:
                 self._submit_seq += 1
                 job.submit_seq = self._submit_seq
                 self._last_submit_order = max(self._last_submit_order, order(job))
+        if self.library:
+            self.library.reconcile(set(self._jobs))
         return restored
 
 

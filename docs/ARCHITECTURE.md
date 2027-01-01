@@ -1360,16 +1360,22 @@ layout/page_0001.jpg ...    # 레이아웃 박스 오버레이
   프런트는 429를 실패로 세지 않고 `Retry-After`(1–300초, 없으면 30초)만큼 쉰다.
 
 ### DELETE /api/jobs/{id}
-- 실행 중이면 취소(cancel) 후 삭제, 완료면 디렉터리 삭제. 204
-- 507: 삭제를 기록하지 못해 지우지 않았거나, 기록 결과가 불확실해 작업을 열리지 않게 따로 두었다.
-  뒤의 경우는 운영자가 확인한다([서비스 구조](SERVICE_ARCHITECTURE.md#삭제-결과-확인)).
-- 구독자에게 `error {"message":"삭제된 작업입니다","canceled":true,"deleted":true}`를
-  발행한다(실행 중 잡은 runner가, 그 밖은 삭제 전에 API가). TTL GC도 같은 경로
-  (`JobStore.delete_dir`)라 삭제 요청 표시를 세운다.
-- 이 잡의 **실행 중 번역 스레드에도 cancel을 전파**한다 — 삭제된 디렉터리에
-  유료 API 호출·파일 기록이 계속되지 않게. 번역 엔진과 파생 빌드는 잡 디렉터리를 **다시
-  만들지 않는다**(`parents=True` 금지) — 빌드 도중 삭제됐으면 되살린 디렉터리를 지우고
-  실패한다. 번역은 `작업 디렉터리가 없습니다 — 삭제된 작업은 번역할 수 없습니다`로 끝난다.
+- 204와 삭제 SSE를 유지한다. OCR과 번역을 취소하고 공용 문서와 연결 기록을 휴지통에 넣는다.
+  이후 일반 경로는 404다. 30일 동안만 복원할 수 있다. 쓰기 실패는 507로 알린다.
+
+### 연구 API
+
+`/api/research/v1/documents`는 작업마다 독립된 문서 ID를 제공한다. 개별 문서를 열 때
+게시 원문과 한국어 성공본을 대조하고 SQLite의 페이지 및 FTS5 색인을 한 트랜잭션으로 교체한다.
+원본, 원문 레이아웃과 이미지 지문으로 버전을 구분한다. 근거 이미지는 문서에 종속된 DB BLOB이다.
+`position`과 `policy`는 본문 버전으로 수정한다. 문서·분류·노트에는 If-Match를 사용한다.
+`records`는 Markdown과 발췌를 연결한다. `imports`는 로컬 기록을 복사하며 `export`는 MD와 CSV를 제공한다.
+
+`POST /documents/{document_id}/runs`는 Idempotency-Key를 요구한다. `GET /runs/{run_id}/events`는
+최신 스냅샷의 버전과 진행률을 발행한다. 재시작 시 미완료 실행을 중단하고 재개 요청을 기다린다.
+질문과 답변은 공용이며 개인 설정은 요청마다 받아 해시만 보관한다. 채점하지 않은 정답은
+회차 외부로 내보내지 않는다. 기본 정책은 외부 차단이며 서버가 공급자와 목적지를 확인한다.
+외부 번역과 기존 QA에도 같은 검사를 적용한다. 전송 리디렉션은 거부한다.
 
 ## 6. 디바이스 백엔드
 
@@ -1520,6 +1526,7 @@ auto·cpu·cuda·metal·mlx)과 엔진 이름(`unlimited2`, 테스트 전용 `fa
 | `TRANSLATE_REASONING` | (빈 값) | 빈 값이면 공개 호스트에는 아무것도 보내지 않고, 로컬 주소에는 thinking 끄기를 기본으로 보낸다(거부하면 뺀다, §13). reasoning 모델 제어: `off`\|`low`\|`medium`\|`high`\|`xhigh`(`max` 없음 — Q&A의 `LLM_REASONING_EFFORT`와 다르다). 전달 필드는 `TRANSLATE_REASONING_STYLE`. reasoning 모델은 `off` 권장 — 실측 유닛당 37s→1.7s, 출력 토큰 ~1/40. effort별 요청 max_tokens: 8192/10240/20480/40960/81920 (미설정=8192) |
 | `TRANSLATE_CONTEXT` | `1` | 직전 유닛 꼬리를 번역 문맥으로 제공. `0`이면 비활성 |
 | `QA_RATE_LIMIT_PER_MIN` | `30` | `POST /qa`의 잡·IP별 60초 윈도우 상한 (0 이하=비활성, §5) |
+| `RESEARCH_MODELS` | 빈 값 | 공급자/모델별 서버 확인 입력 한도와 이미지 능력 JSON. 미등록 시 이미지 전송 차단 |
 | `QA_MAX_CONCURRENT` | `4` | 동시 처리 중인 Q&A 요청 수 상한 — 초과 시 429 `Retry-After: 5` |
 | `TRANSLATE_RATE_LIMIT_PER_MIN` | `12` | `POST /translate`의 잡·IP별 60초 윈도우 상한 (0 이하=비활성) |
 | `TRANSLATE_MAX_ACTIVE` | `4` | 동시에 실행 중인 번역 태스크 수 상한 — 초과 시 429 `Retry-After: 30` |
@@ -1553,7 +1560,7 @@ auto·cpu·cuda·metal·mlx)과 엔진 이름(`unlimited2`, 테스트 전용 `fa
 | `HF_TOKEN` | (빈 값) | (compose) 프라이빗 미러용 Hugging Face 토큰 — 런타임 env로만 전달(빌드 레이어 미포함). PDF 워커는 기동 때 지운다 |
 | `PYTORCH_ENABLE_MPS_FALLBACK` | `1` (macOS에서 torch 엔진 모듈이 첫 torch 임포트 전에 `setdefault`) | torch MPS 미구현 op의 CPU 폴백 — 안전망(§6) |
 | `CUDA_LAUNCH_BLOCKING` | (빈 값) | (compose → 모델 서비스) CUDA 디버깅용 동기 실행 — 운영에서는 비워 둔다 |
-| `JOB_TTL_DAYS` | `0` | 터미널 잡(done/error/canceled) 자동 GC 보존 일수(0 이상) — `0`=비활성(기본, opt-in). 시작 시 1회 + 6시간 주기 (§15) |
+| `JOB_TTL_DAYS` | `0` | 구형 설정 호환용. 공용 연구 문서 및 휴지통 기한에 영향 없음 |
 | `LLM_PROVIDER` | `openai-responses` | (Q&A) 기본 LLM 공급자: `openai-responses`\|`openai-chat`\|`ollama`\|`local-openai` (§17). `local-openai`는 `LLM_LOCAL_OPENAI_BASE_URL` 없이는 기동 실패 |
 | `LLM_REASONING_EFFORT` | `low` | (Q&A) 기본 reasoning effort: `default`\|`none`\|`minimal`\|`low`\|`medium`\|`high`\|`xhigh`\|`max` |
 | `LLM_OPENAI_BASE_URL` | `https://api.openai.com/v1` | (Q&A) 공식 `api.openai.com` 호스트만 허용 — 그 외 값은 기동 시 즉시 실패 (§17.3) |
@@ -2633,13 +2640,8 @@ translations/{lang}/runs/{run_id}/ 실행 하나의 산출물 — 게시된 뒤�
   (모델 원시 출력)를 삭제한다 — 필요 산출물은 병합(add_chunk) 시점에 이미
   `images/`·`layout/`·`result.md`·`layout.json`으로 이동/기록돼 있고, work/에는
   boxes.json·raw_pages.json·실패 청크 잔여물만 남아 잡마다 축적됐다.
-- **잡 TTL GC (`JOB_TTL_DAYS`, 기본 `0`=비활성)**: 로컬 도구에서 사용자 데이터
-  자동 삭제는 opt-in — 기본값에서는 잡이 무기한 보존되며 UI/`DELETE /api/jobs/{id}`로
-  수동 정리한다. N>0으로 설정하면 서버 시작 시 1회 + 6시간마다, 터미널 상태이고
-  meta.json mtime이 N일보다 오래된 잡을 DELETE 엔드포인트와 같은 경로
-  (`JobStore.delete_dir`)로 제거한다(삭제마다 `logger.info` 1줄).
-  마지막으로 번역한 시각(`translations/*/state.json`)이 더 늦으면 그 시각으로 센다.
-  queued/running 잡과 번역 스레드가 실행 중인 잡은 절대 삭제되지 않는다.
+- **휴지통 정리**는 기동 직후와 6시간마다 실행한다. 서버 기준 30일이 지나면 복원을 막고
+  삭제 저널과 영구 표식을 확정한다. 파일을 지운 뒤 연구 행을 정리한다. 불확실한 삭제는 복구 대상으로 격리한다.
 - **⚠ `output/` 추적 해제는 다른 클론에서 "파일 삭제"로 나타난다**: `fd478ce`가
   일회성 변환 산출물 40MB(6개 파일)를 `.gitignore` + `git rm -r --cached output/`으로
   뺐다. `--cached`는 **인덱스에서만** 지우지만 커밋에는 삭제로 기록되므로, 파일이

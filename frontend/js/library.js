@@ -37,16 +37,36 @@ export function button(text, fn, attrs = {}) {
   return node;
 }
 
-export async function changePolicy(doc) {
+export async function changePolicy(doc, fromReader = false) {
+  const valid = () => !fromReader || (state.currentJobId === doc.job_id && state.researchDocument === doc && !state.opening);
+  if (!valid()) return;
   const path = pathFor(doc) + '/policy';
   const current = await api(path);
+  if (!valid()) return;
   const allow = !current.external_allowed;
   const action = allow ? '논문 내용과 이미지를 외부 AI에 전송하고 공개 식별자로 학술 정보를 자동 조회할 수 있습니다.' :
     '새 외부 요청을 차단합니다. 이미 전송한 내용은 회수되지 않습니다.';
   if (!confirm(doc.title + '\n' + action + '\n모든 접속자에게 적용됩니다. 변경하시겠습니까?')) return;
   const policy = await api(path, 'PUT', { ...current, external_allowed: allow });
   Object.assign(doc, policy);
-  if (doc.job_id === state.currentJobId) displayPolicy(doc);
+  if (doc.job_id === state.currentJobId && state.researchDocument?.document_id === doc.document_id) {
+    Object.assign(state.researchDocument, policy);
+    displayPolicy(state.researchDocument);
+  }
+  if (allow) lookupIdentifiers(doc).catch(onError);
+}
+
+let loadSequence = 0;
+export function clearDocument() {
+  loadSequence++;
+  state.researchDocument = null;
+  if (typeof document === 'undefined') return;
+  for (const id of ['document-policy', 'research-policy']) {
+    const node = byId(id);
+    if (!node) continue;
+    node.hidden = true;
+    node.onclick = null;
+  }
 }
 
 function displayPolicy(doc) {
@@ -54,20 +74,27 @@ function displayPolicy(doc) {
     const node = byId(id);
     node.hidden = false;
     node.textContent = '외부 전송 ' + (doc.external_allowed ? '허용' : '차단');
-    node.onclick = () => changePolicy(doc).catch(onError);
+    node.onclick = () => changePolicy(doc, true).catch(onError);
   }
+}
+
+async function lookupIdentifiers(doc) {
+  if (!doc.external_allowed || !doc.revision_id) return;
+  const meta = await api(pathFor(doc) + '/metadata');
+  if (meta.doi || meta.arxiv) await api(pathFor(doc) + '/lookups', 'POST', {});
 }
 
 export async function loadDocument(job) {
   if (!job.document_id || !byId('document-policy')) return;
+  const seq = ++loadSequence;
   const doc = await api(pathFor(job));
-  if (state.currentJobId !== doc.job_id) return;
+  if (state.currentJobId !== doc.job_id || seq !== loadSequence) return;
   state.researchDocument = doc;
   displayPolicy(doc);
-  if (doc.external_allowed && doc.revision_id) {
-    const meta = await api(pathFor(doc) + '/metadata');
-    if (meta.doi || meta.arxiv) await api(pathFor(doc) + '/lookups', 'POST', {});
-  }
+  lookupIdentifiers(doc).catch(error => {
+    if (state.researchDocument === doc) onError(error);
+  });
+  return doc;
 }
 
 let labels = [], generation = 0;
@@ -143,6 +170,10 @@ async function list(cursor = 0) {
   const mode = byId('library-state').value;
   const q = byId('library-query').value.trim();
   const params = new URLSearchParams({ q, cursor });
+  if (mode === 'search' && !q) {
+    target.replaceChildren(h('p', { text: '검색어를 입력해 원문, 번역과 공용 기록을 찾으세요.' }));
+    return;
+  }
   const label = labels.find(l => l.id === byId('library-label').value);
   if (mode === 'trashed') params.set('state', mode);
   if (mode === 'favorite') params.set('favorite', 'true');
@@ -161,6 +192,29 @@ async function openLibrary() {
   if (!dialog.open) dialog.showModal();
   const select = byId('library-label');
   const prior = select.value;
+  if (!byId('manage-label')) {
+    select.after(button('분류 관리', async () => {
+      const label = labels.find(l => l.id === select.value);
+      if (!label) throw Error('먼저 변경할 폴더나 태그를 선택하세요.');
+      const name = prompt('공용 분류의 새 이름을 입력하세요. 비우면 분류를 삭제합니다.', label.name);
+      if (name == null) return;
+      const path = '/' + label.kind + '/' + label.id;
+      if (name.trim()) {
+        let parent = label.parent;
+        if (label.kind === 'folders') {
+          const folder = prompt('상위 폴더 이름을 입력하세요. 비우면 최상위로 이동합니다.',
+            labels.find(l => l.id === parent)?.name || '');
+          if (folder == null) return;
+          parent = labels.find(l => l.kind === 'folders' && l.name === folder.trim())?.id || null;
+          if (folder.trim() && !parent) throw Error('등록된 폴더 이름을 입력하세요.');
+        }
+        await api(path, 'PATCH', { name, parent }, version(label));
+      } else if (confirm('공용 분류 연결을 모두 해제할까요? 문서는 유지됩니다.')) {
+        await api(path, 'DELETE', undefined, version(label));
+      }
+      await openLibrary();
+    }, { id: 'manage-label' }));
+  }
   labels = (await Promise.all([api('/folders'), api('/tags')])).flatMap(data => data.items);
   select.replaceChildren(new Option('전체 분류', ''), ...labels.map(l => new Option((l.kind === 'tags' ? '#' : '') + l.name, l.id)));
   select.value = prior;

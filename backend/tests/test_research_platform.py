@@ -638,3 +638,33 @@ def test_model_passage_ids_cannot_reach_unseen_pages():
     assert len(refs) == 1
     assert rows[0]["value_check"] != "matched"
     assert not rows[1]["evidence_ids"] and not rows[2]["evidence_ids"]
+
+
+def test_cross_page_excerpts_are_atomic_and_scope_checked(client, paper):
+    _, path, body = paper
+    selections = [dict(page=1, quote="8.7%"), dict(page=2, quote="Outside this scope")]
+    payload = dict(
+        kind="citation",
+        body_md="excerpt",
+        revision_id=body["revision_id"],
+        selections=selections,
+    )
+    invalid = payload | dict(selections=[selections[0], dict(page=2, quote="missing")])
+    assert client.post(path + "/records", json=invalid).status_code == 409
+    assert not client.get(path + "/records").json()["items"]
+    item = client.post(path + "/records", json=payload).json()
+    assert [r["page"] for r in item["evidence"]] == [1, 2]
+    submit(client, path, body | {"selections": selections}, "outside", 422)
+    submit(
+        client,
+        path,
+        body | {"selection": selections[0], "selections": selections},
+        "both",
+        422,
+    )
+    assert not client.app.state.llm_router.calls
+    data = body | dict(selections=selections, scope=dict(mode="pages", pages=[2, 1]))
+    run = finish(client, submit(client, path, data))
+    assert run["state"] == "succeeded"
+    assert [r["page"] for r in run["result"]["evidence"]][:2] == [1, 2]
+    assert "Same. Same." not in client.app.state.llm_router.calls[0]["context"]

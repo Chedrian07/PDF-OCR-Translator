@@ -168,6 +168,7 @@ class Job:
     claimed: bool = False
     document_id: str | None = None
     hidden: bool = False
+    registration_pending: bool = False
     # 취소 이벤트를 세운 이유(런타임 전용). 서버 종료도 사용자 취소와 같은 이벤트로 일을 멈추므로
     # 이벤트만으로는 둘을 구분할 수 없다. 사용자 취소가 항상 이긴다. 종료 표시 없이 이벤트만
     # 서 있으면 사용자 취소로 본다.
@@ -514,18 +515,26 @@ class JobStore:
                 raise ValueError("더 이상 제출할 수 없는 작업입니다")
             order = self._next_submit_order()
             pending = dataclasses.replace(job, submitted=True, submit_order=order)
-            self.save(pending)
+            # A crash before registration must never requeue an unacknowledged PDF.
+            self.save(job if staged and self.library else pending)
             if staged:
                 target = self.jobs_dir / job.id
                 job.dir.rename(target)
                 job.dir = target
-                storage.sync_directory(self.jobs_dir)
                 if self.library:
+                    job.registration_pending = True
                     try:
-                        self.library.register(job)
+                        storage.sync_directory(self.jobs_dir)
+                        if not self.library.register(job):
+                            raise OSError("문서 등록 상태를 확인할 수 없습니다")
+                        pending.dir = target
+                        self.save(pending)
+                        job.registration_pending = False
                     except OSError:
                         self._quarantine(target)
                         raise
+                else:
+                    storage.sync_directory(self.jobs_dir)
             self._count_submission(job, order)
             job.submitted = True
             self._jobs[job.id] = job
@@ -936,7 +945,11 @@ class JobStore:
             self.library.transition(job, restore, version)
             job.hidden = not restore
             if job.hidden:
-                self.try_cancel_queued(job, "휴지통으로 이동했습니다")
+                # The DB already owns the transition. Always allow the API to signal cancellation.
+                try:
+                    self.try_cancel_queued(job, "휴지통으로 이동했습니다")
+                except OSError:
+                    logger.warning("대기 상태 저장 실패: %s", jid, exc_info=True)
             return job
 
     def purge_documents(self, protected):
@@ -1125,6 +1138,9 @@ class JobStore:
                 )
                 if self.library:
                     job.hidden = not self.library.register(job)
+                    if job.hidden and job.document_id is None:
+                        self._quarantine(d)
+                        continue
                 resumable = not job.hidden and job.status == "queued" and job.submitted and _source_intact(d)
             except (IsADirectoryError, ValueError, KeyError, TypeError, OverflowError, RecursionError):
                 self._quarantine(d)

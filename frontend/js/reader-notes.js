@@ -355,15 +355,41 @@ function markStoredText(root, text, noteId) {
 
 // 레일 페이지를 (다시) 그린 직후 그 페이지·언어의 저장된 하이라이트를 되살린다.
 export function applyStoredHighlights(page, body) {
-  const notes = state.readerNotes || [];
+  const shared = state.sharedMarks?.job === state.currentJobId ? state.sharedMarks.notes : [];
+  const notes = [...(state.readerNotes || []), ...shared];
   if (!body || !notes.length) return;
   const lang = readerLangKey();
   for (const note of notes) {
     if (note.kind !== 'highlight' || note.page !== page || note.lang !== lang) continue;
     const already = [...body.querySelectorAll('mark.reader-highlight')]
       .some((mark) => mark.dataset.noteId === note.id);
-    if (!already) markStoredText(body, note.text, note.id);
+    if (!already && markStoredText(body, note.text, note.id) && note.category) {
+      for (const mark of body.querySelectorAll('mark.reader-highlight')) {
+        if (mark.dataset.noteId === note.id) {
+          mark.dataset.category = note.category;
+          mark.title = note.category;
+        }
+      }
+    }
   }
+}
+
+export function setSharedHighlights(doc, records) {
+  if (state.currentJobId !== doc.job_id || !el.readerContent) return;
+  const notes = [];
+  for (const item of records) {
+    for (const ev of item.evidence) {
+      if (ev.location !== 'exact' || !ev.quote) continue;
+      notes.push({ id: 'shared-' + item.record_id, kind: 'highlight', page: ev.page,
+        text: ev.quote, lang: ev.lang, category: item.category });
+    }
+  }
+  state.sharedMarks = { job: doc.job_id, notes };
+  for (const mark of el.readerContent.querySelectorAll('mark[data-note-id^="shared-"]')) unwrapMark(mark);
+  for (const [page, section] of state.readerRailEls) {
+    if (section.dataset.mode) applyStoredHighlights(page, section.lastElementChild);
+  }
+  repaintReaderFind();
 }
 
 function unwrapMark(mark) {

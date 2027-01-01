@@ -27,6 +27,13 @@ function modelFor(kind) {
   return selectedModel(settings(), kind, el.qaProvider.value, el.qaModel.value);
 }
 
+export function selectionFields(attachment) {
+  if (!attachment) return { selection: null };
+  const { parts, ...single } = attachment;
+  if (!parts?.length) return { selection: single };
+  return { selections: parts.map(({ page, quote }) => ({ ...single, page, quote })) };
+}
+
 export function parsePages(value, total) {
   const pages = new Set();
   for (const segment of value.split(',')) {
@@ -187,7 +194,7 @@ export function showSection(name) {
   for (const tab of byId('research-tabs').children) tab.setAttribute('aria-pressed', String(tab.dataset.section === name));
   if (!doc) return;
   const display = {
-    chat: () => chat(doc, box), records: () => notesPanel(doc, box, visit, () => attached),
+    chat: () => chat(doc, box), records: () => notesPanel(doc, box, visit, () => selectionFields(attached)),
     settings: () => settingsPanel(box), analysis: () => analysisPanel(doc, box),
     references: () => referencePanel(doc, box, visit), quiz: () => quizPanel(doc, box, analyze, visit),
   };
@@ -235,7 +242,9 @@ async function analyze(kind, options = {}, resume = null) {
     ? { mode, pages: parsePages(byId('analysis-pages').value, doc.page_count) }
     : { mode, anchor_page: attached?.page || state.readerPage });
   const body = resume?.body || { revision_id: doc.revision_id, policy_version: doc.policy_version, kind,
-    provider, model, scope, thread_id: threads.get(pathFor(doc)) || 'main', selection: attached, question: kind === 'chat' ? el.qaInput.value.trim() : '',
+    provider, model, scope, thread_id: threads.get(pathFor(doc)) || 'main',
+    ...selectionFields(options.selection === undefined ? attached : options.selection),
+    question: kind === 'chat' ? el.qaInput.value.trim() : '',
     preferences: [pref.level, pref.interests, pref.style, pref[kind]].filter(Boolean).join('\n'), ...options };
   if (!body.model || !body.provider) throw Error('사용 가능한 모델을 먼저 선택하세요.');
   if (kind === 'chat' && !body.question) throw Error('질문을 입력하세요.');
@@ -280,7 +289,8 @@ function attach(selection) {
   node.hidden = !selection;
   node.replaceChildren();
   if (selection) {
-    node.append(h('span', { text: selection.page + '쪽 · ' + (selection.quote || '선택 이미지') }),
+    const pages = selection.parts?.map(part => part.page).join(', ') || selection.page;
+    node.append(h('span', { text: pages + '쪽 · ' + (selection.quote || '선택 이미지') }),
       button('제거', () => attach(null)));
     prefillQaPageFromReader(selection.page, true);
     if (selection.bbox) {
@@ -314,10 +324,10 @@ export function questionPanel(selection) {
   el.qaInput.focus({ preventScroll: true });
 }
 
-export function selectedText(text, page, lang) {
+export function selectedText(text, page, lang, parts = null) {
   if (!state.viewerOpen || !current || !text) return;
   const menu = byId('selection-menu');
-  const selection = { page, lang, quote: text, translation_run_id: lang === 'ko' ? current.translation_run_id : null };
+  const selection = { page, lang, parts, quote: text, translation_run_id: lang === 'ko' ? current.translation_run_id : null };
   const range = window.getSelection()?.rangeCount && window.getSelection().getRangeAt(0);
   const rect = range?.getBoundingClientRect?.();
   if (!rect) return;
@@ -332,7 +342,7 @@ export function selectedText(text, page, lang) {
     attach(selection);
     try {
       if (['highlight', 'citation'].includes(kind)) {
-        await api(pathFor(doc) + '/records', 'POST', { kind, selection, revision_id: doc.revision_id, body_md: text });
+        await api(pathFor(doc) + '/records', 'POST', { kind, ...selectionFields(selection), revision_id: doc.revision_id, body_md: text });
         if (kind === 'highlight') await refreshMarks(doc);
         showToast('공용 노트에 저장했습니다.');
       } else if (kind === 'annotation') {

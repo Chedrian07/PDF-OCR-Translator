@@ -139,6 +139,25 @@ try {
   assert((await (await request(doc + '/export?format=md')).text()).includes('Shared memo'));
   console.log('PASS two independent contexts, shared evidence and Markdown export');
   if (!live) {
+    await page.click('[data-section="records"]');
+    for (const tab of [page, second]) {
+      const item = tab.locator('#research-output article').filter({ hasText: 'Shared memo' });
+      await item.getByRole('button', { name: '편집' }).click();
+    }
+    await page.fill('#research-output textarea', 'Newer version');
+    await second.fill('#research-output textarea', 'Concurrent draft');
+    await page.getByRole('button', { name: '저장', exact: true }).click();
+    await page.getByText('공용 노트에 저장했습니다.', { exact: true }).waitFor();
+    const collision = second.waitForResponse(r => r.request().method() === 'PATCH' && r.status() === 409);
+    await second.getByRole('button', { name: '저장', exact: true }).click();
+    const response = await collision;
+    await second.locator('#research-output [role="status"]').filter({ hasText: 'Newer version' }).waitFor();
+    assert.equal(await second.inputValue('#research-output textarea'), 'Concurrent draft');
+    assert.deepEqual(errors.pop(), [409, new URL(response.url()).pathname]);
+    await second.getByRole('button', { name: '새 노트로 저장', exact: true }).click();
+    await second.locator('#research-output article').filter({ hasText: 'Concurrent draft' }).waitFor();
+    assert((await (await request(doc + '/export?format=csv')).text()).includes('Newer version'));
+    console.log('PASS concurrent edit conflict preserves the draft and the latest shared version');
     await page.click('[data-section="quiz"]');
     await page.getByRole('button', { name: '문제 생성' }).click();
     await page.waitForSelector('#research-output article:nth-of-type(5)');
@@ -166,9 +185,9 @@ try {
     await second.screenshot({ path: path.join(shots, 'research-home.png') });
     await second.click('#recent-all');
     await second.selectOption('#library-state', 'search');
-    await second.fill('#library-query', 'Shared memo');
+    await second.fill('#library-query', 'Concurrent draft');
     await second.press('#library-query', 'Enter');
-    await second.locator('#library-list article').filter({ hasText: 'Shared memo' }).waitFor();
+    await second.locator('#library-list article').filter({ hasText: 'Concurrent draft' }).waitFor();
     await second.fill('#library-query', '');
     await second.selectOption('#library-state', 'active');
     await second.getByRole('button', { name: '☆ 즐겨찾기' }).click();
@@ -192,7 +211,9 @@ try {
     await second.mouse.up();
     await second.waitForSelector('#research-attachment canvas');
     await second.click('[data-section="records"]');
-    await second.click('#research-attachment button');
+    second.once('dialog', dialog => dialog.accept('120, 150, 650, 260'));
+    await second.getByRole('button', { name: '영역 수정' }).click();
+    await second.getByRole('button', { name: '제거', exact: true }).click();
     await second.fill('#research-output textarea', 'Detached image');
     await second.getByRole('button', { name: '저장', exact: true }).click();
     await second.getByText('공용 노트에 저장했습니다.', { exact: true }).waitFor();

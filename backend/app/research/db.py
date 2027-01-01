@@ -122,9 +122,11 @@ class Library:
         root = jobs.absolute() / ".library"
         if root.is_symlink():
             raise OSError("연구 저장소 링크를 사용할 수 없습니다")
+        existing = root.exists()
+        marker = root.parent / ".library-initialized"
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.path = root / "library.sqlite3"
-        if self.path.is_symlink() or (not self.path.exists() and any(root.iterdir())):
+        if self.path.is_symlink() or (not self.path.exists() and (existing or marker.exists())):
             raise OSError("연구 DB 복구가 필요합니다")
         fresh = not self.path.exists()
         with closing(sqlite3.connect(self.path)) as db:
@@ -143,6 +145,8 @@ class Library:
                 "UPDATE runs SET state='interrupted',version=version+1 WHERE state IN ('queued','running','verifying')"
             )
             db.commit()
+        if not marker.exists():
+            marker.touch(mode=0o600)
 
     @contextmanager
     def connect(self, write=False):

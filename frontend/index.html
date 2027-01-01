@@ -13,7 +13,7 @@
   <meta name="referrer" content="same-origin">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>PDF OCR Translator — PDF 그대로 읽고 번역하기</title>
+  <title>PDF OCR Translator · 연구 라이브러리</title>
   <!-- /assets는 이 디렉터리와 같다(main.py). 0.1.0을 연 브라우저에 남은 옛 파일을 피하려고 그
        버전에 없던 주소로 부른다 -->
   <link rel="stylesheet" href="./assets/styles.css">
@@ -175,23 +175,27 @@
             <path d="M9 13h6M9 17h4"/>
           </svg>
         </span>
-        <h2 id="service-heading">PDF 구조를 그대로 읽고 번역하세요</h2>
+        <h2 id="service-heading">논문을 읽고 근거를 기록하세요</h2>
         <p id="service-description" class="es-desc">로컬 <strong>baidu/Unlimited-OCR-2</strong> 모델이 PDF를 실시간으로 분석하고, 원본 레이아웃을 보존한 HTML과 선택적 한국어 PDF까지 만듭니다.</p>
         <ul id="reader-features" class="es-features">
           <li>
             <span class="esf-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L3 14h7l-1 8 10-12h-7z"/></svg></span>
-            <span><strong>실시간 스트리밍</strong> — 모델이 생성하는 텍스트를 그대로 지켜보기</span>
+            <span><strong>읽기</strong>원문 PDF와 OCR 본문, 한국어 번역을 나란히 대조하세요.</span>
           </li>
           <li>
             <span class="esf-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg></span>
-            <span><strong>그림 자동 추출</strong> — 문서 속 figure를 잘라 이미지로 저장</span>
+            <span><strong>분석</strong>문장과 그림을 선택하고 답변의 근거로 이동하세요.</span>
           </li>
           <li>
             <span class="esf-ico" aria-hidden="true"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 9h18M9 21V9"/></svg></span>
-            <span><strong>레이아웃 시각화</strong> — 페이지별 검출 박스 오버레이 확인</span>
+            <span><strong>연구 노트</strong>발췌와 메모를 모아 Markdown과 CSV로 내보내세요.</span>
           </li>
         </ul>
-        <p class="es-hint">왼쪽에서 PDF를 끌어다 놓거나 선택해 시작하세요.</p>
+        <p class="es-hint">PDF를 선택하거나 업로드 영역에 끌어다 놓으세요.</p>
+        <section class="recent-papers research" id="recent-papers" hidden aria-labelledby="recent-heading">
+          <header><strong id="recent-heading">최근 문서</strong><button id="recent-all" type="button">전체 보기</button></header>
+          <div id="recent-list"></div>
+        </section>
       </div>
 
       <!-- Active job -->
@@ -271,7 +275,7 @@
               </div>
             </section>
             <section class="live-pane pane-raw" aria-label="모델 원시 출력 스트림">
-              <div class="lp-head">RAW OUTPUT</div>
+              <div class="lp-head">OCR 로그</div>
               <div id="stream-pane" class="lp-body stream-pane" role="log" aria-live="off" aria-label="모델 출력 실시간 스트림"></div>
             </section>
             <section class="live-pane pane-preview" aria-label="실시간 마크다운 미리보기">

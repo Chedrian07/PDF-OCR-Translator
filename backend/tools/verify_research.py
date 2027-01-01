@@ -9,6 +9,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
@@ -98,6 +99,16 @@ def verify(client, path, model, case, scope, question, kind="chat", bbox=None):
         )
     if case == "graph":
         report["axis_and_legend"] = all(k in answer for k in ("축", "범례"))
+        report["three_bar_values"] = all(
+            k in answer for k in ("0.807", "0.708", "0.687")
+        )
+    if case == "matrix":
+        compact = re.sub(r"\s+", "", answer.upper())
+        report["denominator"] = "TN/(TN+FN)" in compact
+        report["rows"] = all(
+            row in compact for row in ("ANSWERED=TN,FN", "ABSTAINED=FP,TP")
+        )
+        report["positive"] = "POSITIVE=ABSTENTION" in compact
     if not result:
         report["failure_stage"] = (
             "transport" if "모델 호출" in (data.get("error") or "") else "analysis"
@@ -108,6 +119,23 @@ def verify(client, path, model, case, scope, question, kind="chat", bbox=None):
         raise ValueError("No valid result")
     if scope["mode"] == "pages" and set(report["pages"]) != set(scope["pages"]):
         raise ValueError("Scope violation")
+    for metric in (
+        "denominator",
+        "rows",
+        "positive",
+        "three_bar_values",
+        "axis_and_legend",
+        "insufficient",
+    ):
+        if metric in report and not report[metric]:
+            raise ValueError("Fixture check failed: " + metric)
+    if not all(report.get("numeric_checks", {}).values()):
+        raise ValueError("Numeric check failed")
+    if (
+        case in ("auto", "compare", "full", "split", "glossary", "highlight")
+        and not report["citations"]
+    ):
+        raise ValueError("Missing citations")
     if bbox and not report["image"]:
         raise ValueError("Missing image")
 
@@ -122,6 +150,7 @@ def main():
             "compare",
             "restricted",
             "graph",
+            "matrix",
             "full",
             "split",
             "quiz",
@@ -194,9 +223,15 @@ def main():
                     dict(mode="pages", pages=[1]),
                     "What are the exact labels and bar values in Figure 4?",
                 ),
+                "matrix": (
+                    dict(mode="pages", pages=[6]),
+                    "Read the diagram and formula directly from the image. In your claim text include these literal fields, replacing the question marks with the values shown: POSITIVE=?, ANSWERED=?,?, ABSTAINED=?,?, RELIABLE_ACCURACY=?/(?+?). Use English field names and the cell symbols in left-to-right column order.",
+                    "explain",
+                    [100, 60, 500, 280],
+                ),
                 "graph": (
                     dict(mode="pages", pages=[6]),
-                    "Identify Figure 4's axes, legend and bars in the actual crop. Note values that cannot be read.",
+                    "Identify Figure 4's axes and legend. Include all three printed Trace Inversion bar values as decimals in domain order. Note unreadable values.",
                     "explain",
                     [500, 65, 908, 311],
                 ),
@@ -217,7 +252,7 @@ def main():
             for case in args.case or ["compare", "restricted", "graph"]:
                 limits = dict(
                     max_input_tokens=26000 if case == "split" else 90000,
-                    vision=case == "graph",
+                    vision=case in ("graph", "matrix"),
                     max_images=1,
                 )
                 os.environ["RESEARCH_MODELS"] = json.dumps(

@@ -194,6 +194,12 @@ try {
   passed('real-provider-authenticated');
 
   stage = 'browser-translation';
+  const policy = base + '/api/research/v1/documents/' + job.document_id + '/policy';
+  const permission = await context.request.put(policy, {
+    data: { external_allowed: true, policy_version: 1 },
+  });
+  assert(permission.ok(), 'Grant permission only for this isolated public test document');
+  passed('document-consent');
   const translationStart = Date.now();
   const translating = page.waitForResponse((r) => r.request().method() === 'POST'
     && new URL(r.url()).pathname === `/api/jobs/${id}/translate`);

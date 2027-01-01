@@ -12,7 +12,7 @@ from fastapi import HTTPException
 from PIL import Image
 
 from app.research.analysis import chunks, size, verify
-from app.research.bibliography import extract
+from app.research.bibliography import extract, reference_list
 from app.research.db import Library, RETENTION
 from app.research.policy import guard, sending, before_send
 from app.research.sources import crop
@@ -541,3 +541,100 @@ def test_no_remote_ocr_before_consent(settings):
     settings.sidecar_url = "https://example.invalid"
     with pytest.raises(ValueError, match="OCR_SIDECAR_URL"):
         SGLangEngine(settings)
+
+
+def test_resolve_groups_names_and_ambiguous_references():
+    refs = reference_list(
+        [
+            (1, "See [1, 3–5] and Lee et al. (2024)."),
+            (
+                2,
+                "2 References\n[1] First\n[4] Fourth\n[7] Seventh\nLee, R. 2024. Paper",
+            ),
+        ]
+    )
+    assert [r["mentions"] for r in refs] == [[1], [1], [], [1]]
+    ambiguous = reference_list(
+        [(1, "Park (2022)"), (2, "References\nPark, J. 2022. A\nPark, C. 2022. B")]
+    )
+    assert len(ambiguous) == 2
+    assert all(r["ambiguous"] and not r["mentions"] for r in ambiguous)
+
+
+def test_metadata_lookup_only_sends_identifier_and_rechecks_policy(
+    client, paper, monkeypatch
+):
+    _, path, _ = paper
+    allowed = client.put(
+        path + "/policy", json={"policy_version": 1, "external_allowed": True}
+    ).json()
+    assert allowed["policy_version"] == 2
+    meta = client.patch(
+        path + "/metadata",
+        json=dict(title="Never send", doi="10.1234/only"),
+        headers={"If-Match": "1"},
+    ).json()
+    calls = []
+
+    def respond(url, **kwargs):
+        calls.append(url)
+        assert "Never" not in url and "query" not in kwargs["params"]
+        assert not kwargs["follow_redirects"]
+        if "DOI:" in url:
+            data = {"title": "Found", "paperId": "a" * 40}
+        elif "/recommendations/" in url:
+            data = {"recommendedPapers": []}
+        else:
+            data = {"data": []}
+        return httpx.Response(200, json=data, request=httpx.Request("GET", url))
+
+    monkeypatch.setattr(httpx, "get", respond)
+    lookup = client.post(path + "/lookups", json={}).json()
+    assert len(calls) == 3 and lookup["status"] == "success"
+    assert lookup["related"] == lookup["citations"] == []
+    assert client.post(path + "/lookups", json={}).json() == lookup and len(calls) == 3
+    assert client.get(path + "/metadata").json() == meta
+
+    def revoke(url, **kwargs):
+        client.put(
+            path + "/policy", json={"policy_version": 2, "external_allowed": False}
+        )
+        return respond(url, **kwargs)
+
+    monkeypatch.setattr(httpx, "get", revoke)
+    assert client.post(path + "/lookups", json={"force": True}).status_code in (
+        403,
+        409,
+    )
+    assert len(calls) == 4
+
+
+def test_model_passage_ids_cannot_reach_unseen_pages():
+    from app.research.analysis import claims
+
+    rows, refs = claims(
+        json.dumps(
+            {
+                "claims": [
+                    {"text": "TN", "quote": "TN", "page": 1, "source_id": "p1s0"},
+                    {
+                        "text": "wrong page",
+                        "quote": "TN",
+                        "page": 1,
+                        "source_id": "p2s0",
+                    },
+                    {
+                        "text": "wrong source",
+                        "quote": "TN",
+                        "page": 1,
+                        "source_id": "p1s7",
+                    },
+                ]
+            }
+        ),
+        {1: "TN / (TN + FN)"},
+        "v1",
+    )
+    assert len(refs) == 1
+    assert rows[0]["value_check"] != "matched"
+    assert not rows[1]["evidence_ids"] and not rows[2]["evidence_ids"]

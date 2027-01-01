@@ -119,7 +119,7 @@ def interrupt(db, did):
 
 class Library:
     def __init__(self, jobs: Path):
-        root = jobs / ".library"
+        root = jobs.absolute() / ".library"
         if root.is_symlink():
             raise OSError("연구 저장소 링크를 사용할 수 없습니다")
         root.mkdir(mode=0o700, parents=True, exist_ok=True)

@@ -115,7 +115,7 @@ def test_the_finished_result_stays_available_during_a_page_retry(
     client.app.state.store.save_progress(client.app.state.store.get(jid))
     assert client.get(f"{url}/viewer-manifest").json()["artifact_revision"] == manifest["artifact_revision"]
     assert client.get(f"{url}/viewer/pages").json()["total"] == 4
-    answer = client.post(f"{url}/qa", json={"question": "무엇인가?", "page": 2})
+    answer = client.post(f"{url}/qa", json={"question": "무엇인가?", "page": 2, "provider": "ollama"})
     assert answer.status_code == 200, answer.text
     assert "page_0002" in router.ask_calls[-1]["context"]
     refused = client.post(f"{url}/translate", json={"force": True})

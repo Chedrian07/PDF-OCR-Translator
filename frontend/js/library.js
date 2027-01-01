@@ -231,7 +231,34 @@ async function openLibrary() {
   await list();
 }
 
+async function showRecent() {
+  const container = byId('recent-papers');
+  if (!container || byId('empty-state').hidden || document.hidden) return;
+  const data = await api('/documents?limit=5');
+  const papers = data.items.map(item => {
+    const paper = row(item);
+    const progress = item.position?.page && item.page_count
+      ? h('progress', { max: item.page_count, value: item.position.page, 'aria-label': '읽기 진도' })
+      : h('small', { text: item.workflow === 'reader' ? 'PDF' : 'ZIP' });
+    return h('div', { class: 'recent-item' },
+      h('span', { text: item.favorite ? '★' : '↗', 'aria-hidden': 'true' }),
+      paper.querySelector('.paper-title'), progress, paper.querySelector('p'));
+  });
+  byId('recent-list').replaceChildren(...papers);
+  container.hidden = !papers.length;
+}
+
 export function bindLibrary() {
+  const refresh = () => showRecent().catch(onError);
+  byId('recent-all').onclick = () => {
+    byId('library-state').value = 'active';
+    byId('library-query').value = byId('library-label').value = '';
+    openLibrary().catch(onError);
+  };
+  new MutationObserver(refresh).observe(byId('empty-state'), { attributes: true, attributeFilter: ['hidden'] });
+  byId('library').addEventListener('close', refresh);
+  document.addEventListener('visibilitychange', refresh);
+  refresh();
   byId('library-open').onclick = () => openLibrary().catch(onError);
   byId('library-search').onclick = () => {
     byId('library-state').value = 'search';

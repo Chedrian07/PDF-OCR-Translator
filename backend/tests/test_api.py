@@ -1115,7 +1115,7 @@ def _job_entries(jobs_dir: Path) -> list[str]:
     """jobs 디렉터리의 잡 항목 — 단일 소유자 락 파일(.owner.lock)은 잡이 아니다."""
     from app.owner_lock import LOCK_FILE_NAME
 
-    return [p.name for p in jobs_dir.iterdir() if p.name != LOCK_FILE_NAME]
+    return [p.name for p in jobs_dir.iterdir() if p.name not in (LOCK_FILE_NAME, ".library", ".library-initialized")]
 
 
 def test_upload_over_limit_rejected_before_spooling(tmp_path, sample_pdf, monkeypatch):

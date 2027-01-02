@@ -406,6 +406,9 @@ export function qaProviderHint(provider) {
     // 게이트웨이를 가리킬 수 있어 api.openai.com으로 재사용하면 자격증명이 샌다.
     return 'LLM_OPENAI_API_KEY가 설정되지 않았습니다. 서버 환경(.env)에 키를 추가한 뒤 다시 시도해 주세요.';
   }
+  if (id === 'openrouter') {
+    return 'OpenRouter 질문용 LLM_OPENROUTER_API_KEY와 LLM_OPENROUTER_MODEL을 함께 설정하세요.';
+  }
   if (id === 'ollama') {
     return '로컬 Ollama를 사용할 수 없습니다. ollama serve 실행 후 ollama pull qwen3:8b 로 모델을 준비해 주세요.';
   }
@@ -473,14 +476,20 @@ export function pickQaProvider(catalog, savedProvider) {
     : [];
   const byId = new Map(providers.map((p) => [p.id, p]));
   const preferred = [savedProvider, catalog && catalog.default_provider];
-  const intent = preferred.find((id) => byId.has(id));
-  if (intent && byId.get(intent).available) return intent;
-  const localOnly = Boolean(intent) && byId.get(intent).remote === false;
-  const allowed = (p) => Boolean(p && p.available) && (!localOnly || p.remote === false);
+  const known = id => byId.has(id) || ['local-openai', 'ollama', 'openrouter'].includes(id);
+  const intent = preferred.find(known);
+  if (intent && byId.get(intent)?.available) return intent;
+  // An operator can remove a local server from the catalog between sessions.
+  // A saved choice must never route to another remote service after removal.
+  const localOnly = intent && (byId.get(intent)?.remote === false ||
+    ['local-openai', 'ollama', 'openrouter'].includes(intent));
+  const allowed = p => Boolean(p?.available) && (p.remote === false ||
+    (!localOnly && (p.id !== 'openrouter' || !intent)));
   const preferredUsable = preferred.find((id) => allowed(byId.get(id)));
   if (preferredUsable) return preferredUsable;
   const fallback = providers.find(allowed);
   if (fallback) return fallback.id;
+  if (intent && !byId.has(intent)) return providers.find(p => p.remote === false)?.id || '';
   return intent || (providers[0] ? providers[0].id : '');
 }
 

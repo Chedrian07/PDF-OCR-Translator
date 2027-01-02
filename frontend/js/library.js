@@ -151,6 +151,20 @@ async function editLabels(doc, kind) {
   await openLibrary();
 }
 
+const fieldNames = { title: '제목', metadata: '서지', orig: '원문', ko: '번역', summary: '요약',
+  glossary: '용어 사전', notes: '노트·강조', folders: '폴더', tags: '태그' };
+
+function snippet(item) {
+  const title = [item.page && item.page + '쪽', fieldNames[item.field] || item.field,
+    item.previous_revision && '이전 버전'].filter(Boolean).join(' · ');
+  const text = h('p');
+  const at = item.match ? item.snippet.indexOf(item.match) : -1;
+  if (at >= 0) text.append(item.snippet.slice(0, at), h('mark', { text: item.match }),
+    item.snippet.slice(at + item.match.length));
+  else text.textContent = item.snippet;
+  return h('div', { class: 'search-snippet' }, h('small', { text: title }), text);
+}
+
 function row(item) {
   const path = pathFor(item);
   const card = h('article');
@@ -168,15 +182,19 @@ function row(item) {
   const read = async () => {
     const doc = await api(path);
     byId('library').close();
+    const hit = item.page && item.revision_id === doc.revision_id ? item.page : null;
     const viewer = doc.revision_id && doc.workflow === 'reader' ? {
-      open: true, resume: !item.page,
-      page: item.page || (doc.position.revision_id === doc.revision_id && doc.position.page) || 1, lang: item.field === 'ko' ? 'ko' : 'orig',
+      open: true, resume: !hit,
+      page: hit || (doc.position.revision_id === doc.revision_id && doc.position.page) || 1,
+      lang: item.field === 'ko' ? 'ko' : 'orig',
+      researchTarget: item.field ? { documentId: item.document_id, field: item.field,
+        recordId: item.record_id, runId: item.run_id } : null,
     } : null;
     await openJob(doc.job_id, { reveal: true, viewer });
   };
   card.append(button(item.title, read, { class: 'paper-title' }));
   if (item.snippet) {
-    card.append(h('p', { text: (page ? page + '쪽 · ' : '') + item.field + ' · ' + item.snippet }));
+    card.append(snippet(item));
     return card;
   }
   card.append(h('p', { text: [page ? page + ' / ' + item.page_count + '쪽' : '읽기 전',
@@ -210,6 +228,9 @@ async function list(cursor = 0) {
   const mode = byId('library-state').value;
   const q = byId('library-query').value.trim();
   const params = new URLSearchParams({ q, cursor });
+  const fields = byId('library-fields');
+  fields.hidden = mode !== 'search';
+  if (!fields.hidden && fields.value) params.set('fields', fields.value);
   if (mode === 'search' && !q) {
     target.replaceChildren(h('p', { text: '검색어를 입력해 원문, 번역과 공용 기록을 찾으세요.' }));
     return;
@@ -302,5 +323,5 @@ export function bindLibrary() {
   };
   byId('library-close').onclick = () => byId('library').close();
   byId('library-filter').onsubmit = ev => { ev.preventDefault(); list().catch(onError); };
-  for (const name of ['library-state', 'library-label']) byId(name).onchange = () => list().catch(onError);
+  for (const name of ['library-state', 'library-label', 'library-fields']) byId(name).onchange = () => list().catch(onError);
 }

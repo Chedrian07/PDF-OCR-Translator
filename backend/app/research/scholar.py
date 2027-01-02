@@ -147,6 +147,12 @@ class Scholar:
             "query_key": query_key,
             "attempted": now,
         }
+        timestamps = dict(cached.get("collection_times", {}))
+        if cached.get("fetched"):
+            for name in COLLECTIONS:
+                if name in cached:
+                    timestamps.setdefault(name, cached["fetched"])
+        result["collection_times"] = timestamps
         stale = set(cached.get("stale", []))
         failed = {}
         updated = set()
@@ -190,11 +196,12 @@ class Scholar:
                 if status == 404
                 else "failed"
             )
-            if field in cached:
+            if field in COLLECTIONS and field in cached:
                 stale.add(field)
 
         def update(field, items):
             result[field] = papers(items)
+            timestamps[field] = now
             updated.add(field)
             stale.discard(field)
 
@@ -227,6 +234,11 @@ class Scholar:
                     if not _matches(record, query):
                         raise ValueError("Paper identifier mismatch")
                     record = papers([record])[0]
+                    if (
+                        cached.get("paper")
+                        and record["paperId"] != cached["paper"]["paperId"]
+                    ):
+                        raise ValueError("Resolved paper changed unexpectedly")
                 pid = record["paperId"]
                 if not PAPER_ID.fullmatch(pid):
                     raise ValueError("Malformed paper ID")
@@ -268,7 +280,7 @@ class Scholar:
             result.update(
                 status="limited", retry_at=self.retry_at, expires=self.retry_at
             )
-        elif failed:
+        elif failed or stale:
             result.update(
                 status="partial" if updated else failed.get("paper", "failed"),
                 expires=now + 60,

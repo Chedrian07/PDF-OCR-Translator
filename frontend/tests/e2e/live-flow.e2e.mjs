@@ -195,10 +195,9 @@ try {
 
   stage = 'browser-translation';
   const policy = base + '/api/research/v1/documents/' + job.document_id + '/policy';
-  const permission = await context.request.put(policy, {
-    data: { external_allowed: true, policy_version: 1 },
-  });
-  assert(permission.ok(), 'Grant permission only for this isolated public test document');
+  const permission = await context.request.get(policy);
+  assert(permission.ok(), 'Read the permission on the isolated public fixture');
+  assert.deepEqual(await permission.json(), { external_allowed: true, policy_version: 1 });
   passed('document-consent');
   const translationStart = Date.now();
   const translating = page.waitForResponse((r) => r.request().method() === 'POST'

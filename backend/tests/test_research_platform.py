@@ -1,6 +1,8 @@
 """Research contract with isolated jobs, SQLite and controlled local inference."""
 
 import asyncio
+import csv
+import io
 import json
 import sqlite3
 import httpx
@@ -804,3 +806,51 @@ def test_library_search_metadata_quoted_pages_and_unique_paging(client):
     assert not search("8.7%", fields="title")["items"]
     client.app.state.store.move_document(job.id)
     assert not search("8.7%")["items"]
+
+
+def test_selective_legacy_import_and_filtered_exports(client, paper):
+    job, path, body = paper
+    original = {"local_id": "existing", "body_md": "Old quote", "kind": "note"}
+    old_id = client.post(path + "/imports", json=[original]).json()["items"][0][
+        "record_id"
+    ]
+    records = [
+        dict(local_id="legacy", page=1, lang="orig", kind="highlight", body_md="8.7%"),
+        dict(local_id="repeated", page=3, kind="citation", body_md="Same."),
+        dict(
+            local_id="qa-3",
+            page=2,
+            kind="answer",
+            body_md="=quoted\n\nAnswer",
+            history=True,
+        ),
+        dict(local_id="bad-page", page=100, body_md="Outside the document"),
+        dict(local_id="bad-revision", page=2, revision_id="old", body_md="Outdated"),
+        dict(original, page=2, kind="citation"),
+    ]
+    data = client.post(path + "/imports", json=records).json()
+    assert (data["imported"], data["duplicates"], data["failed"]) == (3, 1, 2)
+    assert data["items"][-1]["record_id"] == old_id
+    records[2]["local_id"] = "qa-1"
+    again = client.post(path + "/imports", json=records).json()
+    assert again["duplicates"] == 4 and again["imported"] == 0
+    items = client.get(path + "/records").json()["items"]
+    assert len(items) == 4
+    assert (
+        next(x for x in items if x["kind"] == "highlight")["evidence"][0]["location"]
+        == "exact"
+    )
+    assert (
+        next(x for x in items if x["kind"] == "citation")["evidence"][0]["location"]
+        == "page_only"
+    )
+    answer = client.get(
+        path + "/export", params={"format": "csv", "kind": "answer"}
+    ).text
+    rows = list(csv.DictReader(io.StringIO(answer)))
+    assert len(rows) == 1 and rows[0]["body_md"] == "'=quoted\n\nAnswer"
+    assert "2쪽" in rows[0]["sources"] and rows[0]["document_id"] == job.document_id
+    md = client.get(path + "/export", params={"q": "8.7%"}).text
+    assert "8.7%" in md and "Same." not in md and body["revision_id"] in md
+    assert not client.get(path + "/records?kind=automatic").json()["items"]
+    assert len(client.get(path + "/records?kind=manual").json()["items"]) == 4

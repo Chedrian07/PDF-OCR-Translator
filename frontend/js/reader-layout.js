@@ -7,6 +7,7 @@ const id = name => document.getElementById(name);
 const key = 'research-layout-v1';
 const defaults = { side: 'right', source: 40 / 72, ai: .28, height: .35, swap: false, hideSource: false, hideAI: false };
 let prefs, observer, sheet = false, mobileRail = false, lastSource, lastRail;
+let inspecting = false;
 
 const clamp = (v, low, high) => Math.max(low, Math.min(v, high));
 export function layoutMode(width, height, side) {
@@ -28,8 +29,8 @@ function render() {
   const mode = layoutMode(w, h, prefs.side);
   const small = mode === 'sheet', bottom = mode === 'bottom';
   const ai = small ? sheet : !prefs.hideAI;
-  const rail = small ? mobileRail : !state.viewerRailCollapsed;
-  const source = small ? !rail : !prefs.hideSource || !rail;
+  const rail = small ? mobileRail && !inspecting : !state.viewerRailCollapsed;
+  const source = small ? !rail : inspecting || !prefs.hideSource || !rail;
   const both = rail && source;
   const aiWidth = clamp((w - 16) * prefs.ai, 300, w - 736);
   const aiHeight = clamp((h - 8) * prefs.height, 200, h - 288);
@@ -94,6 +95,31 @@ function update(change, save = true) {
   remeasureReaderWithAnchor(lastSource, () => restoreReading(lastRail));
 }
 
+export function inspectSource() {
+  const before = {
+    source: id('viewer-source').hidden && !state.readerSync ? lastSource : readerViewportFocus() || state.readerLastFocus,
+    rail: id('viewer-translation').hidden ? lastRail : readingAnchor(),
+    sheet,
+  };
+  inspecting = true;
+  if (id('assistant').parentElement.dataset.mode === 'sheet') sheet = false;
+  render();
+  return before;
+}
+
+export function returnToReading(before, after) {
+  inspecting = false;
+  sheet = before.sheet;
+  lastRail = before.rail;
+  lastSource = before.source;
+  render();
+  state.readerMeasureAnchor = before.source;
+  remeasureReaderWithAnchor(before.source, () => {
+    restoreReading(before.rail);
+    after();
+  });
+}
+
 export function showAssistant(open = true) {
   update(() => {
     if (id('assistant').parentElement.dataset.mode === 'sheet') sheet = open;
@@ -104,6 +130,7 @@ export function showAssistant(open = true) {
 export function toggleReading(forceRail = false) {
   update(() => {
     if (id('assistant').parentElement.dataset.mode === 'sheet') {
+      inspecting = false;
       mobileRail = forceRail || !mobileRail;
       sheet = false;
     } else {
@@ -185,6 +212,7 @@ export function bindLayout() {
 export function mountLayout(open) {
   if (!prefs) return;
   const grid = id('assistant').parentElement;
+  inspecting = false;
   if (open) {
     lastSource = lastRail = null;
     sheet = mobileRail = false;

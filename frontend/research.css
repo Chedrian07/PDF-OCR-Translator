@@ -227,6 +227,9 @@ body { font-size: 14px; }
 [data-mode="bottom"] #research-scope :is(select,button) { height: 32px; }
 [data-mode="bottom"] #assistant #qa-input { min-height: 44px; height: 44px; }
 @media (max-width: 680px) {
+  .app-header { flex-wrap: wrap; row-gap: 6px; }
+  .app-header .header-left { flex: 1 1 6rem; }
+  .app-header .header-right { flex-wrap: wrap; justify-content: flex-end; margin-inline-start: auto; row-gap: 6px; }
   .app-header .app-title { text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
   #production-viewer.is-open .viewer-toolbar { padding: 4px; }
   #production-viewer.is-open #reader-layout { width: 64px; }

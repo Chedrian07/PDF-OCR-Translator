@@ -10,6 +10,37 @@ const issues = {
   quote_changed: '인용 문구와 실제 원문이 다름', no_evidence: '근거 미확인', visual: '이미지 판독 확인 필요',
 };
 
+export function pageRanges(pages) {
+  const sorted = [...new Set(pages)].sort((a, b) => a - b);
+  const ranges = [];
+  for (let i = 0; i < sorted.length; i++) {
+    const first = sorted[i];
+    while (sorted[i + 1] === sorted[i] + 1) i++;
+    ranges.push(first === sorted[i] ? String(first) : first + '–' + sorted[i]);
+  }
+  return ranges.join(', ');
+}
+
+export function renderCoverage(result, card, visit) {
+  const { used_pages: used, missing_pages: missing, page_count: total, mode } = result.coverage;
+  const kind = { auto: '자동 검색', pages: '쪽 지정', full: '전체 문서' }[mode] || '사용';
+  card.append(h('p', { class: 'coverage', text: kind + ' · ' + used.length + '/' + total +
+    '쪽 분석 · ' + pageRanges(used) + (missing.length ? ' · 확인 필요 ' + pageRanges(missing) + '쪽' : '') +
+    (result.image_used ? ' · 이미지 사용' : ' · 텍스트') + (result.cache_hit ? ' · 캐시' : '') }));
+  if (result.part_coverage?.length > 1) {
+    const title = result.parts + '개 구간 · 통합 ' + result.merge_steps + '회';
+    const details = h('details', { class: 'coverage' }, h('summary', { text: title }));
+    details.ontoggle = () => {
+      if (!details.open || details.childElementCount > 1) return;
+      for (const part of result.part_coverage) {
+        const label = part.index + ' · ' + pageRanges(part.pages) + '쪽' + (part.cache_hit ? ' · 재사용' : '');
+        details.append(button(label, b => visit({ page: part.pages[0], location: 'page_only' }, b)));
+      }
+    };
+    card.append(details);
+  }
+}
+
 export function reviewOptions(catalog, sourceModel, image, externalAllowed) {
   const options = {};
   for (const provider of catalog?.providers || []) {
@@ -43,7 +74,7 @@ export function reviewControls(doc, run, getCatalog, preferred, submit) {
     }
     const picker = select('검증 모델', { '': '다른 모델 선택', ...options }, Object.hasOwn(options, choice) ? choice : '');
     const pages = result.coverage.used_pages;
-    const description = '원답과 ' + pages.join(', ') + '쪽 근거' + (result.image_used ? ', 저장한 이미지 1개' : '');
+    const description = '원답과 ' + pageRanges(pages) + '쪽 근거' + (result.image_used ? ', 저장한 이미지 1개' : '');
     const start = button('검증 요청', async node => {
       const key = picker.value;
       if (!key || !Object.hasOwn(options, key)) return;

@@ -200,6 +200,7 @@ export const EL_IDS = {
   uploadModelNoticeText: 'upload-model-notice-text',
   uploadModelNoticeSpinner: 'upload-model-notice-spinner',
   uploadBtn: 'upload-btn',
+  uploadExternalAllowed: 'upload-external-allowed',
   uploadCancel: 'upload-cancel',
   uploadProgress: 'upload-progress',
   uploadProgressFill: 'upload-progress-fill',

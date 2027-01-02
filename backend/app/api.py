@@ -2714,7 +2714,7 @@ def _start_translation(request: Request, job, body: TranslateRequest) -> JSONRes
 
         remote = not policy.local(cfg.base_url)
         doc = policy.guard(st.library, job.document_id, remote)()
-        outbound = policy.guard(st.library, job.document_id, remote, doc["policy_version"], doc["epoch"])
+        outbound = policy.pinned(st.library, doc, remote)
         run_id = uuid.uuid4().hex
         cancel = threading.Event()
         thread = threading.Thread(
@@ -3077,7 +3077,7 @@ async def job_qa(request: Request, job_id: str, body: AskRequest) -> dict:
     try:
         remote = policy.remote_provider(provider)
         doc = policy.guard(st.library, job.document_id, remote)()
-        with policy.sending(policy.guard(st.library, job.document_id, remote, doc["policy_version"], doc["epoch"])):
+        with policy.sending(policy.pinned(st.library, doc, remote)):
             result = await _ask_while_connected(
                 request, llm_router, doc,
                 question=body.question,

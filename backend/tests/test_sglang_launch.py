@@ -25,6 +25,25 @@ def launcher(tmp_path, monkeypatch):
     return module
 
 
+@pytest.mark.parametrize("offline", [True, False])
+def test_pinned_snapshot_follows_hub_offline_mode(launcher, monkeypatch, offline):
+    calls = []
+
+    def snapshot(repo_id, **kwargs):
+        calls.append((repo_id, kwargs))
+        return "/pinned/snapshot"
+
+    monkeypatch.setattr(launcher.constants, "HF_HUB_OFFLINE", offline)
+    monkeypatch.setattr(launcher, "snapshot_download", snapshot)
+    args = launcher.command([])
+    assert args[args.index("--model-path") + 1] == "/pinned/snapshot"
+    assert calls == [(launcher.MODEL_ID, {
+        "revision": launcher.REVISION,
+        "allow_patterns": ["*.json", "*.safetensors", "*.py"],
+        "local_files_only": offline,
+    })]
+
+
 def test_launcher_enforces_disabled_grammar_and_private_cache(launcher):
     args = launcher.command([])
     assert args[args.index("--grammar-backend") + 1] == "none"
@@ -73,6 +92,8 @@ def test_launcher_allows_explicit_network_binding_without_arbitrary_forwarding(
 def test_ocr_process_and_spawned_workers_cannot_import_excluded_packages(launcher, tmp_path):
     """Exercise the deployed entry point with a stub model and no external calls."""
     (tmp_path / "huggingface_hub.py").write_text(
+        "from types import SimpleNamespace\n"
+        "constants = SimpleNamespace(HF_HUB_OFFLINE=True)\n"
         "def snapshot_download(*a, **kw): return '/pinned/snapshot'\n"
     )
     (tmp_path / "diskcache.py").write_text("installed = True\n")

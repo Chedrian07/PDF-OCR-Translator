@@ -3,7 +3,7 @@ import { h, localGet, localSet, safeParse, showToast } from './ui.js';
 import { initQaTab, prefillQaPageFromReader } from './qa.js';
 import { api, root, pathFor, button, byId, onError, loadDocument } from './library.js';
 import { refreshMarks, notesPanel, quizPanel, referencePanel, select } from './research-records.js';
-import { renderClaims, reviewControls } from './research-answers.js';
+import { renderClaims, renderCoverage, reviewControls } from './research-answers.js';
 import { cancelReaderJump, readerViewportFocus, remeasureReaderWithAnchor, setReaderPage } from './reader-scroll.js';
 import { setReaderActiveBlock } from './reader-render.js';
 import { bindLayout, inspectSource, mountLayout, returnToReading, showAssistant, toggleReading } from './reader-layout.js';
@@ -117,10 +117,8 @@ function renderRun(doc, run) {
     }
     return card;
   }
-  const coverage = result.coverage;
-  card.append(h('p', { class: 'coverage', text: '사용 ' + coverage.used_pages.length + '/' + coverage.page_count +
-    '쪽 · ' + coverage.used_pages.join(', ') + (coverage.missing_pages.length ? ' · 누락 ' + coverage.missing_pages.join(', ') : '') +
-    (result.image_used ? ' · 이미지 사용' : ' · 텍스트') + (result.cache_hit ? ' · 캐시' : '') }));
+  renderCoverage(result, card, (ev, button) => visit(run.revision_id === doc.revision_id
+    ? ev : { ...ev, location: 'previous_revision' }, button));
   renderClaims(doc, run, card, visit);
   if (result.suggestions?.length) {
     card.append(h('details', { class: 'follow-ups' }, h('summary', { text: '이어서 물어보기' }),
@@ -242,8 +240,10 @@ function monitor(url, seq) {
     }
     function report(value) {
       if (seq !== generation) return finish();
-      const { completed, total } = value.progress || {};
-      if (total) status('분석 중 · ' + completed + ' / ' + total + ' 구간');
+      const { completed, total, merge } = value.progress || {};
+      if (value.state === 'verifying') status('근거 확인 중…');
+      else if (merge) status('구간 통합 중 · ' + merge + '단계');
+      else if (total) status('분석 중 · ' + completed + ' / ' + total + ' 구간');
     }
     async function poll() {
       if (seq !== generation) return finish();

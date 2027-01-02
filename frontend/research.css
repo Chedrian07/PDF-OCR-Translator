@@ -40,6 +40,8 @@ body { font-size: 14px; }
   padding: 6px 8px;
   min-height: 32px;
 }
+/* Native menus in WebKit include their own vertical inset. */
+.research select { height: 32px; padding-block: 0; line-height: normal; text-overflow: ellipsis; }
 .research button { cursor: pointer; line-height: 1.4; }
 .research button:hover, .research button[aria-pressed="true"] {
   background: var(--accent-weak); color: var(--accent); border-color: var(--accent-ring);
@@ -198,6 +200,7 @@ body { font-size: 14px; }
 #assistant :is(.qa-log, .qa-hint, .qa-suggestions, .qa-thinking, .qa-field:nth-child(n+3)) { display: none; }
 #assistant .qa-controls { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; border: 0; padding: 0; background: none; }
 #assistant .qa-field { font-size: 11px; }
+#assistant .qa-field select { width: 100%; }
 #assistant .qa-form { align-items: stretch; }
 #assistant .qa-form textarea { flex: 1; resize: none; width: 100%; min-height: 52px; }
 #assistant #qa-send { background: var(--accent); color: var(--accent-fg); }

@@ -41,6 +41,8 @@ async function start() {
       ...process.env, DISABLE_DOTENV: '1', OCR_TEST_MODE: '1', OCR_ENGINE: 'fake',
       OCR_DEVICE: 'cpu', PRELOAD_MODEL: '0', FAKE_DELAY: '0.01', DATA_DIR: scratch,
       ALLOWED_HOSTS: 'localhost,127.0.0.1', LLM_PROVIDER: 'openai-responses',
+      LLM_OPENAI_API_KEY: '', LLM_LOCAL_OPENAI_BASE_URL: '', LLM_LOCAL_OPENAI_API_KEY: '',
+      LLM_OPENROUTER_API_KEY: '', LLM_OPENROUTER_MODEL: '',
       OPENAI_BASE_URL: 'http://127.0.0.1:9', OPENAI_API_KEY: 'mock', OPENAI_MODEL: 'mock',
     },
   });

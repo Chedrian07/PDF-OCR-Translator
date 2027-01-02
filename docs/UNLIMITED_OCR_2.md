@@ -153,6 +153,8 @@ Compose의 `hf-cache-v2`는 이전 볼륨과 분리된다. 로컬 Hub 캐시도 
 `unlimited-ocr2`에는 `/ready` 상태 검사(시작 유예 30분)가 있어 `docker compose --profile cuda ps`로
 모델이 준비됐는지 볼 수 있다. `OCR_SGLANG_MEM_LIMIT`·`OCR_SGLANG_PIDS_LIMIT`의 기본값 0은 제한
 없음이다. `.env`의 `HF_HUB_OFFLINE=1`은 웹과 모델 컨테이너에 모두 전달된다.
+오프라인 기동 시 실행기는 고정 리비전을 `local_files_only=True`로 불러온다.
+이 설정을 켜기 전에 해당 런타임의 캐시에 모델과 토크나이저가 모두 있어야 한다.
 
 `OCR_ENGINE=unlimited`, `ovisocr2`, `paddleocr_vl`, `textlayer`는 기동 오류다.
 구형 MoE/fast-decode/Tesseract 설정도 제거하고 `.env.example`로 옮겨야 한다. Docker에서는
@@ -275,6 +277,15 @@ E2E_BASE_URL=http://127.0.0.1:8001 npm run test:e2e
 
 저장소 루트의 `make replay`는 녹화한 실모델 출력을 제품 파이프라인에 다시 통과시켜 커밋한 기준과
 비교한다(GPU·네트워크 불필요, 한글 글꼴 필요). CI도 실행한다.
+
+준비된 로컬 CUDA 서버에서 실제 OCR과 모의 번역·질문을 조합하려면 저장소 루트에서 아래 명령을 순서대로 실행한다. `--cuda-ocr`는 연구 리더에서 합성 PDF를 인식한 뒤 실제 엔진·장치·공급자·로드 상태를 확인한다. CUDA 서버는 위 로컬 실행 절차에서 GPU 한 장을 선택해 기동한다.
+
+```bash
+export OCR_SIDECAR_URL=http://127.0.0.1:10000
+E2E_OCR_ENGINE=unlimited2 E2E_OCR_DEVICE=cuda npm --prefix frontend run test:e2e-mock
+E2E_OCR_ENGINE=unlimited2 E2E_OCR_DEVICE=cuda npm --prefix frontend run test:e2e-markdown
+npm --prefix frontend run test:e2e-research -- --cuda-ocr
+```
 
 실제 번역 공급자까지 쓰는 옵트인 브라우저 검증은 다음 명령이다. `.env`의 등록된
 `OPENAI_`/`TRANSLATE_` 설정만 격리된 테스트 백엔드에 전달하며, 공개 합성 문서를 쓴다.

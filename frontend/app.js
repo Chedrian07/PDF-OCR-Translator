@@ -29,7 +29,7 @@ import { el, grabEls, state } from './js/state.js';
 import { localGet, localSet, setupHeldEnterGuard, setupTheme, showToast } from './js/ui.js';
 import { loadHealth, setupHealthPolling } from './js/health.js';
 import {
-  onPageImgError, onPageImgLoad, onPreviewScroll, onStreamScroll, pageNav, updateLeftPane,
+  onPreviewScroll, onStreamScroll, pageNav, updateLeftPane,
 } from './js/live.js';
 import {
   armDelete, clearJobSearch, deleteJob, loadMoreJobs, onJobSearchInput, onJobSearchKey, openJob,
@@ -209,8 +209,7 @@ function init() {
     state.viewPage = state.ground.page;
     updateLeftPane();
   });
-  el.pageImg.addEventListener('load', onPageImgLoad);
-  el.pageImg.addEventListener('error', onPageImgError);
+  el.liveDetails.addEventListener('toggle', updateLeftPane);
 
   // 읽기(리더) 탭 컨트롤
   el.readerPrev.addEventListener('click', () => setReaderPage(state.readerPage - 1));
@@ -422,6 +421,7 @@ function init() {
   state.jobsTimer = setInterval(pollJobs, 5000); // 이전 갱신이 진행 중이면 그 틱은 건너뛴다
 
   document.addEventListener('visibilitychange', () => {
+    updateLeftPane();
     if (!document.hidden) refreshJobs();
   });
   window.addEventListener('beforeunload', teardownConnections);

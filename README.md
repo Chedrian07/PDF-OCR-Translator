@@ -711,8 +711,15 @@ npm --prefix frontend run test:e2e-research
 E2E_BASE_URL=http://127.0.0.1:8001 npm --prefix frontend run test:e2e
 ```
 
-실제 설정된 번역 공급자까지 검증하려면 `npm --prefix frontend run test:e2e-live`를 사용합니다.
-인증 오류는 성공으로 세지 않고 별도로 기록합니다.
+연구 E2E의 기본 브라우저는 Chromium입니다. Playwright에서 Firefox와 WebKit을 사용할 수 있는 환경이라면 같은 시나리오를 아래 명령으로 검사할 수 있습니다.
+
+```bash
+npm --prefix frontend run test:e2e-research -- --browser=firefox
+npm --prefix frontend run test:e2e-research -- --browser=webkit
+```
+
+실제 Unlimited-OCR-2와 모의 번역을 연결하려면 `E2E_OCR_ENGINE=unlimited2 E2E_OCR_DEVICE=cpu npm --prefix frontend run test:e2e-mock`을 사용합니다. 기본 합성 PDF 두 쪽을 처리합니다. 모델을 처음 불러올 때의 대기 한도는 900초이며 `E2E_TIMEOUT_S`로 조정할 수 있습니다.
+실제 설정된 번역 공급자까지 검증하려면 `E2E_OCR_DEVICE=cpu npm --prefix frontend run test:e2e-live`를 사용합니다. 인증 오류는 별도 실패로 기록합니다.
 
 연구 리더의 두 브라우저 시험은 임시 저장소와 합성 PDF를 사용합니다. 기본 연구 시험은 모의 모델을 사용합니다.
 실제 모델 시험은 명시적으로 실행할 때만 요청이 발생하며 외부 공급자 요금이 부과될 수 있습니다.

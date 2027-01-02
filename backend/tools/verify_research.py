@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PAPER = ROOT / "tmp/reader-rollout/evidence/P0-work/2604.02230v1.pdf"
 EXPECTED = "dd5be57296e8d149731724505c1c1ba3ef0a14c6d404d16a3d4fe8453da2572f"
 BASE = "/api/research/v1"
+FIGURE_DPI = 270
 
 
 def prepare(app):
@@ -34,11 +35,11 @@ def prepare(app):
     if hashlib.sha256(data).hexdigest() != EXPECTED:
         raise ValueError("Unexpected public fixture")
     sep = "\n\n---\n\n"
-    job = app.state.store.create(PAPER.name, "multi", 144, page_separator=sep)
+    job = app.state.store.create(PAPER.name, "multi", FIGURE_DPI, page_separator=sep)
     with pymupdf.open(stream=data, filetype="pdf") as pdf:
         pages = [p.get_text() for p in pdf]
         (job.dir / "pages").mkdir()
-        pdf[5].get_pixmap(dpi=144).save(job.dir / "pages/page_0006.png")
+        pdf[5].get_pixmap(dpi=FIGURE_DPI).save(job.dir / "pages/page_0006.png")
     path = job.dir / "result.md"
     path.write_text(sep.join(pages))
     write_index(path, pages, sep)
@@ -55,9 +56,9 @@ def graph_checks(answer, chart):
     def labels(items):
         return [re.sub(r"\s+", "", item).casefold() for item in items]
 
-    axes = labels(chart.get("x_labels", [])) == labels(
-        ["Maths & Knowledge", "Comprehension", "Biases & Safety"]
-    )
+    expected = labels(["Maths & Knowledge", "Comprehension", "Biases & Safety"])
+    received = labels(chart.get("x_labels", []))
+    axes = received == expected
     vertical = labels([chart.get("y_label", "")]) == ["abstainaccuracy"]
     legend = labels(chart.get("legend", [])) == labels(
         ["Probs", "AskCali", "Reflect", "Cooperate", "Compete", "Trace Inversion"]
@@ -70,6 +71,11 @@ def graph_checks(answer, chart):
     values = ["0.807", "0.708", "0.687"]
     return dict(
         horizontal_categories=axes,
+        category_checks=[
+            i < len(received) and received[i] == ref for i, ref in enumerate(expected)
+        ],
+        category_count=len(received),
+        figure_dpi=FIGURE_DPI,
         vertical_metric=vertical,
         legend_in_order=legend,
         axis_and_legend=axes
@@ -249,7 +255,7 @@ def main():
                 ),
                 "graph": (
                     dict(mode="pages", pages=[6]),
-                    "Read Figure 4 directly. In the claim text explicitly include 가로축, 세로축 and 범례 with their labels, and all three printed Trace Inversion bar values as decimals in domain order. Also fill the chart object with the original printed English labels, in order. Include only Trace Inversion in series. Note unreadable values.",
+                    "Read Figure 4 directly. In the claim text explicitly include 가로축, 세로축 and 범례 with their labels, and all three printed Trace Inversion bar values as decimals in domain order. Read each horizontal tick directly from the plot. Other tables may use different labels. Preserve the exact printed English spelling, plurals and punctuation in chart.x_labels and list the legend in printed order. Include only Trace Inversion in series. Note unreadable values.",
                     "explain",
                     [500, 65, 908, 311],
                 ),

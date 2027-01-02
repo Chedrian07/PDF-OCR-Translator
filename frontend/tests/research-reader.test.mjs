@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { layoutMode } from '../js/reader-layout.js';
 import { parsePages, selectedModel } from '../js/research-panel.js';
+import { reviewOptions } from '../js/research-answers.js';
 import { api, pathFor, version } from '../js/library.js';
 
 test('Reader modes use available width and height without altering desktop preferences', () => {
@@ -38,4 +39,19 @@ test('Record conflict exposes latest body without retrying a stale edit', async 
   await assert.rejects(api(pathFor(doc) + '/records/note', 'PATCH', { body_md: 'draft' }, version({ version: 3 })),
     err => err.status === 409 && err.detail.body_md === 'latest');
   assert.equal(request.mock.calls.length, 1);
+});
+
+test('Verification requires a different available model with permission for the same evidence', () => {
+  const catalog = { providers: [
+    { id: 'ollama', label: 'Local', available: true, remote: false, models: ['same', 'text', 'lab/vision'],
+      capabilities: { 'lab/vision': { vision: true } } },
+    { id: 'openai-chat', label: 'Remote', available: true, remote: true, models: ['same', 'image'],
+      capabilities: { same: { vision: true }, image: { vision: true } } },
+    { id: 'local-openai', label: 'Down', available: false, models: ['unavailable'] },
+  ] };
+  const local = { 'ollama/lab/vision': 'Local · lab/vision' };
+  assert.deepEqual(reviewOptions(catalog, 'same', true, false), local);
+  assert.deepEqual(reviewOptions(catalog, 'same', false, false), { 'ollama/text': 'Local · text', ...local });
+  assert.deepEqual(reviewOptions(catalog, 'same', true, true), { ...local, 'openai-chat/image': 'Remote · image' });
+  assert.deepEqual(reviewOptions(undefined, 'same', true, false), {});
 });

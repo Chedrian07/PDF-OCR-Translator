@@ -65,8 +65,14 @@ class Engine:
         return SimpleNamespace(content=json.dumps(data))
 
 
-def fixture(st, pages):
-    job = st.store.create("paper.pdf", "multi", 200, page_separator="\n\n---\n\n")
+def fixture(st, pages, *, external_allowed=True):
+    job = st.store.create(
+        "paper.pdf",
+        "multi",
+        200,
+        page_separator="\n\n---\n\n",
+        external_allowed=external_allowed,
+    )
     path = job.dir / "result.md"
     path.write_text(job.page_separator.join(pages))
     write_index(path, pages, job.page_separator)
@@ -82,7 +88,9 @@ def fixture(st, pages):
 def paper(client):
     st = client.app.state
     st.llm_router = Engine()
-    job = fixture(st, [PAGE, "Outside this scope", "Same. Same."])
+    job = fixture(
+        st, [PAGE, "Outside this scope", "Same. Same."], external_allowed=False
+    )
     path = BASE + "/documents/" + job.document_id
     doc = client.get(path).json()
     body = dict(
@@ -197,7 +205,7 @@ def test_shared_evidence_and_conflict(client, paper):
     assert len(client.get(path + "/records").json()["items"]) == 2
 
 
-def test_default_denial_and_revocation(client, paper, monkeypatch):
+def test_upload_opt_out_and_revocation(client, paper, monkeypatch):
     job, path, body = paper
     st = client.app.state
     submit(client, path, body | {"provider": "openai-chat"}, status=403)
@@ -561,7 +569,7 @@ def test_schema_upgrade_and_missing_job_guard(tmp_path):
         job = SimpleNamespace(id="j_lost")
         assert not library.register(job)
         with library.connect() as db:
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 3
             assert not db.execute("SELECT * FROM documents").fetchall()
 
 
@@ -854,3 +862,92 @@ def test_selective_legacy_import_and_filtered_exports(client, paper):
     assert "8.7%" in md and "Same." not in md and body["revision_id"] in md
     assert not client.get(path + "/records?kind=automatic").json()["items"]
     assert len(client.get(path + "/records?kind=manual").json()["items"]) == 4
+
+
+@pytest.mark.parametrize("workflow", ["reader", "markdown_zip"])
+@pytest.mark.parametrize("preference", [None, "true", "false"])
+def test_upload_transfer_policy_is_atomic_and_survives_restore(
+    client, sample_pdf, workflow, preference
+):
+    form = {"workflow": workflow}
+    if preference is not None:
+        form["external_allowed"] = preference
+    created = client.post(
+        "/api/jobs",
+        data=form,
+        files={"file": ("sample.pdf", sample_pdf, "application/pdf")},
+    )
+    assert created.status_code == 202
+    job = client.app.state.store.get(created.json()["job_id"])
+    path = BASE + "/documents/" + job.document_id
+    expected = dict(external_allowed=preference != "false", policy_version=1)
+    assert client.get(path + "/policy").json() == expected
+    assert client.delete("/api/jobs/" + job.id).status_code == 204
+    assert client.post(path + "/restore", headers={"If-Match": "2"}).status_code == 200
+    assert client.get(path + "/policy").json() == expected
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_previous_defaults_migrate_once_and_explicit_policies_are_preserved(
+    tmp_path, version
+):
+    from app.research.db import _SCHEMA, _EXECUTION_SCHEMA
+
+    root = tmp_path / ".library"
+    root.mkdir()
+    with sqlite3.connect(root / "library.sqlite3") as db:
+        db.executescript(
+            _SCHEMA.replace(
+                "external_allowed INTEGER NOT NULL DEFAULT 1",
+                "external_allowed INTEGER NOT NULL DEFAULT 0",
+            )
+        )
+        if version == 2:
+            db.executescript(_EXECUTION_SCHEMA)
+        db.executemany(
+            """INSERT INTO documents(document_id,job_id,title,workflow,updated,external_allowed,policy_version,state)
+        VALUES(?,?,'Public fixture','reader',1,?,?,?)""",
+            [
+                ("default", "a", 0, 1, "active"),
+                ("explicit", "b", 0, 3, "active"),
+                ("allowed", "c", 1, 2, "active"),
+                ("trash", "d", 0, 1, "trashed"),
+            ],
+        )
+    library = Library(tmp_path)
+
+    def policies(db):
+        return {
+            row[0]: tuple(row[1:])
+            for row in db.execute(
+                "SELECT document_id,external_allowed,policy_version,epoch,state FROM documents"
+            )
+        }
+
+    with library.connect(True) as db:
+        assert policies(db) == {
+            "default": (1, 2, 1, "active"),
+            "explicit": (0, 3, 0, "active"),
+            "allowed": (1, 2, 0, "active"),
+            "trash": (1, 2, 1, "trashed"),
+        }
+        db.execute(
+            """UPDATE documents SET external_allowed=0,policy_version=3 WHERE document_id='default'"""
+        )
+    directory = tmp_path / "e"
+    directory.mkdir()
+    job = SimpleNamespace(
+        id="e",
+        dir=directory,
+        workflow="reader",
+        filename="new",
+        initial_external_allowed=True,
+    )
+    assert library.register(job)
+    job.initial_external_allowed = False
+    assert library.register(job)
+    library = Library(tmp_path)
+    with library.connect() as db:
+        assert policies(db)["default"] == (0, 3, 1, "active")
+        assert policies(db)[job.document_id] == (1, 1, 0, "active")
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []

@@ -651,6 +651,12 @@
         <option value="trashed">휴지통</option><option value="search">통합 검색</option>
       </select>
       <select id="library-label" aria-label="분류"><option value="">전체 분류</option></select>
+      <select id="library-fields" aria-label="검색 범위" hidden>
+        <option value="">전체 자료</option><option value="title,metadata">제목·서지</option>
+        <option value="orig">원문</option><option value="ko">번역</option>
+        <option value="summary">요약</option><option value="glossary">용어 사전</option>
+        <option value="notes">노트·강조</option><option value="tags,folders">태그·폴더</option>
+      </select>
       <input id="library-query" type="search" maxlength="200" placeholder="제목 · 본문 · 노트 검색" aria-label="검색어">
       <button>검색</button>
     </form>

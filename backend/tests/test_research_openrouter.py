@@ -8,6 +8,7 @@ import pytest
 
 from app.config import Settings
 from app.llm import build_router, OpenRouterClient, LlmError
+from tools.research_provider import fixture_settings
 from test_research_platform import BASE, PAGE, finish, fixture, submit
 
 
@@ -154,3 +155,43 @@ def test_no_redirect_or_key_echo_in_rejected_result(status):
 def test_comma_separated_models_are_rejected():
     with pytest.raises(ValueError, match="one model"):
         OpenRouterClient(api_key="router-only", model="lab/first,lab/second")
+
+
+@pytest.mark.parametrize(
+    ("url", "provider"),
+    [
+        ("https://openrouter.ai/api/v1/", "openrouter"),
+        ("https://api.openai.com/v1", "openai-chat"),
+    ],
+)
+def test_isolated_adapter_preserves_only_its_configured_destination(
+    tmp_path, url, provider
+):
+    path = tmp_path / "fixture.env"
+    path.write_text(
+        f"OPENAI_BASE_URL={url}\nOPENAI_API_KEY=fixture-only\nOPENAI_MODEL=lab/current"
+    )
+    base = Settings(
+        engine="fake",
+        device="cpu",
+        preload_model=False,
+        data_dir=tmp_path,
+        llm_openai_api_key="ignored-key",
+        llm_openrouter_api_key="ignored-key",
+        llm_local_openai_api_key="ignored-key",
+        openai_api_key="ignored-key",
+    )
+    settings = fixture_settings(base, dotenv_path=path)
+    assert not settings.openai_api_key and not settings.llm_local_openai_api_key
+    assert settings.llm_provider == provider
+    assert (settings.llm_openrouter_api_key, settings.llm_openai_api_key) == (
+        ("fixture-only", "") if provider == "openrouter" else ("", "fixture-only")
+    )
+    assert build_router(settings).default_model(provider) == "lab/current"
+    with pytest.raises(ValueError, match="isolated CPU"):
+        fixture_settings(Settings(engine="unlimited2", device="cpu"), dotenv_path=path)
+    path.write_text(
+        "OPENAI_BASE_URL=https://example.invalid/v1\nOPENAI_API_KEY=fixture-only\nOPENAI_MODEL=lab/current"
+    )
+    with pytest.raises(ValueError, match="Unsupported test destination"):
+        fixture_settings(base, dotenv_path=path)

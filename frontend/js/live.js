@@ -37,8 +37,8 @@ export function resetLiveState() {
   state.viewPage = 1;
   state.followLive = true;
   state.pageBoxes = new Map();
-  state.imgFailed = false;
-  state.imgLastTry = 0;
+  cancelLiveImage();
+  state.overlayBoxes = null;
   state.cancelRequestedFor = null;
 
   el.streamPane.textContent = '';
@@ -48,6 +48,7 @@ export function resetLiveState() {
   el.pageImg.hidden = true;
   el.pageImg.removeAttribute('src');
   delete el.pageImg.dataset.url;
+  delete el.pageImg.dataset.page;
   el.pageNote.hidden = false;
   el.pageNote.textContent = '페이지 이미지 대기 중…';
   el.pagerLabel.textContent = '– / –';
@@ -135,11 +136,10 @@ export function restoreTokenReplay(d) {
   } else {
     el.livePreview.innerHTML = '';
   }
-  el.boxOverlay.textContent = '';
 
   groundPush(state.ground, d.text);
   flushStream(false);
-  drainGroundToUI(false);
+  collectGround(false);
 
   const total = Number(d.total_pages) || 0;
   if (total > state.ground.totalPages) state.ground.totalPages = total;
@@ -227,9 +227,9 @@ export function applyStreamReset(d) {
   state.ground.totalPages = total;
   state.ground.ocrSeen = true;
   state.pageBoxes = new Map();
-  el.boxOverlay.textContent = '';
   groundPush(state.ground, truncated);
-  drainGroundToUI(false);
+  collectGround(false);
+  renderOverlay();
   if (state.followLive) state.viewPage = state.ground.page;
   updateLeftPane();
 
@@ -311,34 +311,32 @@ export function onStreamScroll() {
 
 /* ============================ Grounding → left pane ============================ */
 
-export function drainGroundToUI(final) {
+// Replays and rewinds can span many pages. Collect first, then paint only
+// the final selection once its image is ready.
+function collectGround(final) {
   const events = groundDrain(state.ground, final);
-  if (!events.length) return;
-  let pageMoved = false;
-  for (const ev of events) {
-    if (ev.type === 'page') pageMoved = true;
-    else addBoxes(ev.page, ev.label, ev.boxes);
+  let moved = false;
+  for (const event of events) {
+    if (event.type === 'page') { moved = true; continue; }
+    let boxes = state.pageBoxes.get(event.page);
+    if (!boxes) { boxes = []; state.pageBoxes.set(event.page, boxes); }
+    for (const box of event.boxes) boxes.push({ ...box, label: event.label });
   }
-  if (pageMoved) {
+  return { moved, changed: events.length > 0 };
+}
+
+export function drainGroundToUI(final) {
+  const { moved, changed } = collectGround(final);
+  if (moved) {
     if (state.followLive) state.viewPage = state.ground.page;
     updateLeftPane();
+  } else if (changed) {
+    renderOverlay(true);
   }
 }
 
 export function labelColor(label) {
   return BOX_COLORS[normalizeLabel(label)] || BOX_FALLBACK_COLOR;
-}
-
-export function addBoxes(page, label, boxes) {
-  let arr = state.pageBoxes.get(page);
-  if (!arr) { arr = []; state.pageBoxes.set(page, arr); }
-  const labeled = boxes.map((b) => ({ label, x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2 }));
-  for (const b of labeled) arr.push(b);
-  if (page === state.viewPage) {
-    const frag = document.createDocumentFragment();
-    for (const b of labeled) frag.appendChild(makeBoxEl(b, true));
-    el.boxOverlay.appendChild(frag);
-  }
 }
 
 export function makeBoxEl(b, animate) {
@@ -358,44 +356,134 @@ export function pageImageUrl(id, n) {
   return livePageImageUrl(id, n);
 }
 
+// The displayed image owns its overlay. Keep just one detached image for
+// the requested page or, when following live, the next page.
+export function cancelLiveImage() {
+  const pending = state.livePageRequest;
+  if (!pending) return;
+  state.livePageRequest = null;
+  clearTimeout(pending.timer);
+  pending.image.onload = pending.image.onerror = null;
+  pending.image.removeAttribute('src');
+}
+
+const IMAGE_RETRY_MS = [300, 1000];
+
+function requestPage(page, ahead = false, attempt = 0) {
+  cancelLiveImage();
+  const id = state.currentJobId;
+  const url = pageImageUrl(id, page);
+  const image = document.createElement('img');
+  const pending = { page, url, image, ahead, attempt, ready: false, failedAt: null, timer: 0 };
+  state.livePageRequest = pending;
+  const current = () => state.livePageRequest === pending && state.currentJobId === id;
+  image.decoding = 'async';
+  image.fetchPriority = ahead ? 'low' : 'high';
+  image.onerror = () => {
+    if (!current()) return;
+    pending.failedAt = Date.now();
+    // A speculative failure must not hide the current page or start retries.
+    if (state.viewPage !== page) return;
+    if (attempt < IMAGE_RETRY_MS.length) {
+      pending.timer = setTimeout(() => {
+        if (current() && state.viewPage === page) requestPage(page, false, attempt + 1);
+      }, IMAGE_RETRY_MS[attempt]);
+    } else {
+      el.pageNote.hidden = false;
+      el.pageNote.textContent = `${page}페이지 이미지를 불러오지 못했습니다.`;
+    }
+  };
+  image.onload = async () => {
+    if (!current()) return;
+    try {
+      if (image.decode) await image.decode();
+    } catch {
+      if (current()) image.onerror();
+      return;
+    }
+    if (!current()) return;
+    image.onload = image.onerror = null;
+    pending.ready = true;
+    if (state.viewPage === page) updateLeftPane();
+  };
+  image.src = attempt ? `${url}?r=${Date.now()}` : url;
+}
+
+function showPage(pending) {
+  const { image, page, url } = pending;
+  state.livePageRequest = null;
+  image.id = el.pageImg.id;
+  image.alt = el.pageImg.alt;
+  image.dataset.url = url;
+  image.dataset.page = String(page);
+  // Move the decoded element itself. Assigning src on the visible image can
+  // keep the previous pixels on screen while the new boxes are already drawn.
+  el.pageImg.replaceWith(image);
+  el.pageImg = image;
+  el.pageNote.hidden = true;
+}
+
 export function updateLeftPane() {
   const id = state.currentJobId;
-  if (!id) return;
+  if (!id || el.liveDetails.hidden || el.liveDetails.open === false || document.hidden) {
+    cancelLiveImage();
+    return;
+  }
   const g = state.ground;
   const total = Math.max(g.totalPages || 0, g.page, 1);
   if (state.viewPage > total) state.viewPage = total;
-
-  el.pagerLabel.textContent = `${state.viewPage} / ${total}`;
-  el.pagerPrev.disabled = state.viewPage <= 1;
-  el.pagerNext.disabled = state.viewPage >= total;
+  const page = state.viewPage;
+  el.pagerPrev.disabled = page <= 1;
+  el.pagerNext.disabled = page >= total;
   el.followChip.hidden = state.followLive;
 
-  // render 단계의 progress는 페이지 수를 먼저 알리지만 pages/*.png 쓰기는 아직
-  // 진행 중일 수 있다. 첫 OCR 선언은 렌더 완료 뒤에 오므로 그 전에는 URL 자체를
-  // 붙이지 않아 정상적인 준비 시간을 404/콘솔 오류로 만들지 않는다.
+  // The render phase announces the page count before writing the PNGs.
   if (!g.ocrSeen) {
-    el.pageImg.hidden = true;
+    el.pagerLabel.textContent = `${page} / ${total}`;
     el.pageNote.hidden = false;
     el.pageNote.textContent = '페이지 이미지 준비 중…';
-    renderOverlay();
     return;
   }
 
-  const url = pageImageUrl(id, state.viewPage);
-  if (el.pageImg.dataset.url !== url) {
-    el.pageImg.dataset.url = url;
-    state.imgFailed = false;
-    el.pageImg.src = url; // visibility settled by the load/error handlers
+  const pending = state.livePageRequest;
+  if (el.pageImg.dataset.url !== pageImageUrl(id, page)) {
+    if (pending?.page === page && pending.ready) {
+      showPage(pending);
+    } else {
+      const from = el.pageImg.dataset.page;
+      el.pagerLabel.textContent = from ? `${from} → ${page} / ${total}` : `${page} / ${total}`;
+      if (pending?.page !== page || (pending.ahead && pending.failedAt !== null)) {
+        el.pageNote.hidden = !!from;
+        el.pageNote.textContent = `${page}페이지 이미지 준비 중…`;
+        requestPage(page, false, pending?.page === page ? 1 : 0);
+      } else if (pending.ahead) {
+        pending.ahead = false;
+        pending.image.fetchPriority = 'high';
+      }
+      return;
+    }
   }
+  el.pagerLabel.textContent = `${page} / ${total}`;
+  el.pageNote.hidden = true;
   renderOverlay();
+  const ahead = state.followLive && state.displayedStatus === 'running' && page < total
+    && !globalThis.navigator?.connection?.saveData;
+  if (!ahead) cancelLiveImage();
+  else if (state.livePageRequest?.page !== page + 1) requestPage(page + 1, true);
 }
 
-export function renderOverlay() {
-  el.boxOverlay.textContent = '';
-  const boxes = state.pageBoxes.get(state.viewPage);
-  if (!boxes || !boxes.length) return;
+export function renderOverlay(animate = false) {
+  if (el.pageImg.hidden) return;
+  const page = Number(el.pageImg.dataset.page);
+  const boxes = state.pageBoxes.get(page) || null;
+  if (state.overlayBoxes !== boxes) {
+    el.boxOverlay.textContent = '';
+    state.overlayBoxes = boxes;
+  }
+  const painted = el.boxOverlay.childNodes.length;
+  if (!boxes || boxes.length <= painted) return;
   const frag = document.createDocumentFragment();
-  for (const b of boxes) frag.appendChild(makeBoxEl(b, false));
+  for (let i = painted; i < boxes.length; i++) frag.appendChild(makeBoxEl(boxes[i], animate));
   el.boxOverlay.appendChild(frag);
 }
 
@@ -409,29 +497,11 @@ export function pageNav(dir) {
   updateLeftPane();
 }
 
-export function onPageImgLoad() {
-  state.imgFailed = false;
-  el.pageImg.hidden = false;
-  el.pageNote.hidden = true;
-}
-
-export function onPageImgError() {
-  if (!el.pageImg.dataset.url) return; // src was cleared on reset
-  state.imgFailed = true;
-  el.pageImg.hidden = true;
-  el.pageNote.hidden = false;
-  el.pageNote.textContent = '페이지 이미지 준비 중…';
-}
-
-// Page PNGs appear once the render phase finishes; retry quietly on progress.
+// If both automatic retries failed, allow a later progress event to recover.
 export function retryPageImageIfNeeded() {
-  if (!state.imgFailed) return;
-  const url = el.pageImg.dataset.url;
-  if (!url) return;
-  const now = Date.now();
-  if (now - state.imgLastTry < 1500) return;
-  state.imgLastTry = now;
-  el.pageImg.src = `${url}?r=${now}`; // cache-bust the failed attempt
+  const pending = state.livePageRequest;
+  if (!pending || pending.page !== state.viewPage || pending.failedAt === null || pending.timer) return;
+  if (Date.now() - pending.failedAt >= 5000) requestPage(pending.page, false, pending.attempt + 1);
 }
 
 /* ============================ Live rendered preview (right pane) ============================ */

@@ -6,7 +6,7 @@ Upgrading from 0.1.0? Follow [0.1.0에서 업그레이드](README.md#010에서-�
 
 ### Breaking changes
 
-- External document transfers default to blocked, including existing jobs. Allow transfers per document before starting remote translation or QA.
+- External document transfers are allowed by default. Upgrading also enables transfers for existing documents that kept the previous default, including those in the trash. Explicit blocks are preserved. Clear the upload checkbox or send `external_allowed=false` to block transfers from the moment a document is registered.
 - DELETE now moves a job to shared trash for 30 days. Active library documents are exempt from `JOB_TTL_DAYS`. Back up all of `jobs/`, including `.library/` and `.library-initialized`, before upgrading.
 - The backend requires an exclusive directory lock and SQLite FTS5. Automatic OCR sidecar calls only support local and bundled Compose endpoints. Translation redirects are rejected.
 

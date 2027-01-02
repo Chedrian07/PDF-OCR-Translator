@@ -2,7 +2,8 @@ import { el, state } from './state.js';
 import { h, localGet, localSet, safeParse, showToast } from './ui.js';
 import { initQaTab, prefillQaPageFromReader } from './qa.js';
 import { api, root, pathFor, button, byId, onError, loadDocument } from './library.js';
-import { refreshMarks, notesPanel, quizPanel, referencePanel, select } from './research-records.js';
+import { quizPanel } from './research-quiz.js';
+import { refreshMarks, notesPanel, referencePanel, select } from './research-records.js';
 import { renderClaims, renderCoverage, reviewControls } from './research-answers.js';
 import { cancelReaderJump, readerViewportFocus, remeasureReaderWithAnchor, setReaderPage } from './reader-scroll.js';
 import { setReaderActiveBlock } from './reader-render.js';
@@ -135,8 +136,15 @@ function renderRun(doc, run) {
   return card;
 }
 
-async function chat(doc, box) {
+async function chat(doc, box, runId) {
   const path = pathFor(doc);
+  if (runId) {
+    const row = await api(path + '/results/' + encodeURIComponent(runId));
+    if (!box.isConnected || row.kind === 'quiz') return;
+    threads.set(path, row.thread_id);
+    box.append(button('대화 전체 보기', () => showSection('chat')), renderRun(doc, row));
+    return;
+  }
   const thread = threads.get(path) || 'main';
   const [data, rows] = await Promise.all([api(path + '/threads'), api(path + '/results?thread_id=' + encodeURIComponent(thread))]);
   const chooser = select('대화 기록', Object.fromEntries(data.items.map(t => [t.thread_id, t.title])), thread);
@@ -211,7 +219,7 @@ async function analysisPanel(doc, box) {
   if (!regions.length) box.append(h('p', { text: '감지된 영역이 없습니다. 원문에서 직접 영역을 선택할 수 있습니다.' }));
 }
 
-export function showSection(name) {
+export function showSection(name, target = null) {
   section = name;
   const doc = current;
   const box = h('div', { class: 'research-section' });
@@ -219,7 +227,8 @@ export function showSection(name) {
   for (const tab of byId('research-tabs').children) tab.setAttribute('aria-pressed', String(tab.dataset.section === name));
   if (!doc) return;
   const display = {
-    chat: () => chat(doc, box), records: () => notesPanel(doc, box, visit, () => selectionFields(attached)),
+    chat: () => chat(doc, box, target?.runId),
+    records: () => notesPanel(doc, box, visit, () => selectionFields(attached), target?.recordId),
     settings: () => settingsPanel(box), analysis: () => analysisPanel(doc, box),
     references: () => referencePanel(doc, box, visit), quiz: () => quizPanel(doc, box, analyze, visit),
   };
@@ -436,7 +445,7 @@ function bindRegion() {
   });
 }
 
-export function mountResearch(open, resume = false) {
+export function mountResearch(open, resume = false, target = null) {
   if (!byId('assistant')) return;
   const seq = ++generation;
   mountLayout(open);
@@ -468,7 +477,15 @@ export function mountResearch(open, resume = false) {
       setReaderPage(current.position.page);
       remeasureReaderWithAnchor(current.position);
     }
-    showSection(section);
+    if (target?.documentId === doc.document_id && section === 'chat') {
+      if (target.recordId || target.runId || target.field === 'metadata') {
+        if (byId('assistant').hidden) showAssistant();
+        showSection(target.recordId ? 'records' : target.runId ? 'chat' : 'references', target);
+      } else {
+        if (target.field === 'ko' && byId('viewer-translation').hidden) toggleReading(true);
+        showSection(section);
+      }
+    } else showSection(section);
     const pref = settings();
     if (pref.trigger && pref.trigger !== 'manual') {
       if (!modelFor('summary').model) {

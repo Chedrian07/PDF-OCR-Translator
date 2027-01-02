@@ -106,7 +106,10 @@ try {
     window.getSelection().removeAllRanges();
     window.getSelection().addRange(range);
     node.dispatchEvent(new MouseEvent('mouseup', { bubbles: true }));
+    // An alignment or resize pass can fire a late scroll with the same selection in view.
+    document.getElementById('reader-content').dispatchEvent(new Event('scroll'));
   });
+  assert(await page.isVisible('#selection-menu'), 'A layout scroll must preserve the visible selection');
   await page.click('#selection-menu [data-action="chat"]');
   await page.selectOption('#reader-layout', 'left');
   assert.equal(await page.inputValue('#qa-input'), '첫 쪽에서 무엇을 설명하나요?');

@@ -21,7 +21,16 @@ def configured(monkeypatch):
     monkeypatch.setenv("LLM_PROVIDER", "openrouter")
     monkeypatch.setenv("OLLAMA_BASE_URL", "http://127.0.0.1:9")
     monkeypatch.setenv("LLM_LOCAL_OPENAI_BASE_URL", "")
+    monkeypatch.setenv("OCR_DEVICE", "cpu")
     return Settings.from_env()
+
+
+def isolated_router(settings):
+    router = build_router(settings)
+    router.ollama.transport = httpx.MockTransport(
+        lambda _: httpx.Response(200, json={"models": []})
+    )
+    return router
 
 
 @pytest.mark.parametrize("missing", ["LLM_OPENROUTER_API_KEY", "LLM_OPENROUTER_MODEL"])
@@ -31,7 +40,7 @@ def test_configuration_never_inherits_another_credential_or_model(monkeypatch, m
     with pytest.raises(ValueError, match="LLM_OPENROUTER"):
         Settings.from_env()
     monkeypatch.setenv("LLM_PROVIDER", "openai-chat")
-    router = build_router(Settings.from_env())
+    router = isolated_router(Settings.from_env())
     assert router.openrouter is None
     assert not router.configured("openrouter")
     assert router.default_model("openrouter") == ""
@@ -46,7 +55,7 @@ def test_qa_and_structured_analysis_use_only_the_explicit_route(client, monkeypa
         secret not in repr(settings)
         for secret in ("router-only", "openai-only", "translation-only")
     )
-    router = build_router(settings)
+    router = isolated_router(settings)
     assert router.configured("openrouter")
     assert router.openai.api_key == "openai-only"
     st = client.app.state

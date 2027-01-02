@@ -921,6 +921,7 @@ def _portable(monkeypatch, text: str, missing: str) -> str:
     # `샘플( ⊠ 8M개의 토큰)`). 폰트 서브셋 뒤에는 tofu 대신 빈칸이 돼 더 조용히
     # 사라지므로, 여기서 ASCII 물결표로 낮추는 것이 유일한 방어선이다.
     ("∼", "~"),
+    ("≈", "~="),
     # `\langle`·`\rangle`의 치환 결과 — AppleMyungjo·AppleSDGothicNeo에 없다(실측).
     # KS X 1001의 CJK 꺾쇠로 낮춘다.
     ("⟨", "〈"),
@@ -929,7 +930,7 @@ def _portable(monkeypatch, text: str, missing: str) -> str:
 def test_폰트에_없는_수학기호는_대체문자로_낮춘다(monkeypatch, char, expected):
     """2단계(_PORTABLE_SYMBOL_FALLBACKS) 없이는 구제되지 않는 문자들이다.
 
-    다섯 글자 모두 NFKD 분해가 자기 자신(또는 비ASCII)이라 3단계 분해 경로로는
+    이 기호들은 NFKD 분해가 자기 자신(또는 비ASCII)이라 3단계 분해 경로로는
     ASCII가 나오지 않는다 — 딕셔너리를 비우거나 매핑을 바꾸면 tofu가 되며 이
     테스트가 실패한다(복구 사고에서 수작업 복원된 바로 그 표).
     """
@@ -938,11 +939,16 @@ def test_폰트에_없는_수학기호는_대체문자로_낮춘다(monkeypatch,
     assert _portable(monkeypatch, f"1 {char} 2", missing="") == f"1 {char} 2"
 
 
-def test_기호_폴백표는_수학기호_8종을_모두_덮는다():
+def test_approximation_fallback_requires_both_ascii_glyphs(monkeypatch):
+    for missing in ("≈=", "≈~"):
+        assert _portable(monkeypatch, "1 ≈ 2", missing=missing) == "1 ≈ 2"
+
+
+def test_기호_폴백표는_수학기호_9종을_모두_덮는다():
     """표 자체를 고정한다 — 항목이 사라지면 조판이 조용히 tofu로 회귀한다."""
     assert _PORTABLE_SYMBOL_FALLBACKS == {
         "−": "-", "‐": "-", "‑": "-", "×": "x", "⁄": "/", "∼": "~",
-        "⟨": "〈", "⟩": "〉",
+        "≈": "~=", "⟨": "〈", "⟩": "〉",
     }
 
 

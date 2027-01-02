@@ -288,10 +288,13 @@ async function analyze(kind, options = {}, resume = null) {
     preferences: [pref.level, pref.interests, pref.style, pref[kind]].filter(Boolean).join('\n'), ...options };
   if (!body.model || !body.provider) throw Error('사용 가능한 모델을 먼저 선택하세요.');
   if (kind === 'chat' && !body.question) throw Error('질문을 입력하세요.');
-  if (body.trigger === 'local' && !['ollama', 'local-openai'].includes(body.provider)) {
-    throw Error('로컬 사전 분석에는 로컬 요약 모델이 필요합니다.');
+  const destination = state.qaCatalog?.providers.find(item => item.id === body.provider);
+  const local = destination?.remote === false && ['ollama', 'local-openai'].includes(body.provider);
+  if (body.trigger === 'local' && !local) throw Error('로컬 사전 분석에는 로컬 요약 모델이 필요합니다.');
+  if (!local && !doc.external_allowed) throw Error('이 논문의 외부 전송이 차단되었습니다.');
+  if (!destination?.available || !destination.models?.includes(body.model)) {
+    throw Error('선택한 모델을 사용할 수 없습니다. 공급자와 모델 설정을 확인하세요.');
   }
-  if (body.provider.startsWith('openai-') && !doc.external_allowed) throw Error('이 논문의 외부 전송이 차단되었습니다.');
   const url = resume ? '/runs/' + resume.run_id + '/resume' : pathFor(doc) + '/runs';
   if (!background) {
     status('분석 요청 중…');

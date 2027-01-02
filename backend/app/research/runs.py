@@ -272,10 +272,9 @@ class Scheduler:
         job = st.store.get(doc["job_id"])
         with st.library.connect() as db:
             current(db, rid)
-            pages, history, coverage = analysis.inputs(db, doc, body, job.failed_pages)
-            pinned = json.loads(run["params"]).get("history")
-            if pinned is not None and body.kind != "verify":
-                history = pinned
+            pages, history, coverage = analysis.inputs(
+                db, doc, body, job.failed_pages, json.loads(run["params"])
+            )
             prior = history[0] if body.kind == "verify" else None
             original = verification.original_crop(db, doc, prior) if prior else None
         selections = [
@@ -523,6 +522,7 @@ async def submit(request, did, body, token, parent=None):
     ):
         raise HTTPException(422, "현재 사용할 수 없는 모델입니다")
     rid = key("run")
+    failed = st.store.get(doc["job_id"]).failed_pages
     with st.library.connect(True) as db:
         replay = previous(db)
         if replay:
@@ -532,17 +532,22 @@ async def submit(request, did, body, token, parent=None):
         current_doc = document(db, did)
         check_version(current_doc["epoch"], doc["epoch"])
         check_version(current_doc["revision_id"], doc["revision_id"])
-        _, history, _ = analysis.inputs(db, doc, body, [])
         params = body.model_dump(exclude={"preferences"})
+        pinned = None
         if parent and body.kind != "verify":
             prior = one(
                 db,
                 "SELECT params FROM runs WHERE run_id=? AND document_id=?",
                 (parent, did),
             )
-            history = json.loads(prior["params"]).get("history", history)
+            pinned = json.loads(prior["params"])
+        _, history, coverage = analysis.inputs(db, doc, body, failed, pinned)
         if body.kind != "verify":
             params["history"] = history
+            if body.scope.mode == "auto":
+                params["auto_pages"] = (
+                    coverage["used_pages"] + coverage["missing_pages"]
+                )
         elif history[0]["translation_run_id"]:
             params["review_translation"] = history[0]["translation_run_id"]
         params["preferences_hash"] = digest(body.preferences)
@@ -679,6 +684,7 @@ async def resume(
         ):
             raise HTTPException(409, "이 실행은 재개할 수 없습니다")
         params.pop("history", None)
+        params.pop("auto_pages", None)
         params.pop("review_translation", None)
         params.setdefault("selections", [])
         check_version(params.pop("preferences_hash"), digest(body.preferences))

@@ -46,7 +46,9 @@ def waiting(client):
     job = fixture(st, [PAGE])
     path = BASE + "/documents/" + job.document_id
     assert permission(client, path, 1, True).status_code == 200
-    doc = client.get(path).json()
+    public = client.get(path).json()
+    assert "epoch" not in public
+    doc = policy.guard(st.library, job.document_id, True)()
     return engine, job, path, doc
 
 

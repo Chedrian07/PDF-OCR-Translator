@@ -49,7 +49,7 @@ export async function refreshMarks(doc, filter = '') {
   setSharedHighlights(doc, records);
 }
 
-export function notesPanel(doc, box, visit, getSelection) {
+export function notesPanel(doc, box, visit, getSelection, recordId = '') {
   const base = pathFor(doc);
   const path = base + '/records';
   const editor = h('textarea', { rows: 4, placeholder: 'Markdown, 수식 또는 코드로 메모하기', 'aria-label': '연구 노트' });
@@ -58,6 +58,11 @@ export function notesPanel(doc, box, visit, getSelection) {
   const search = h('input', { type: 'search', placeholder: '노트 검색', 'aria-label': '노트 검색' });
   const category = select('자동 강조 분류', { '': '전체', 목적: '목적', 방법: '방법', 결과: '결과', 한계: '한계', manual: '직접 저장' });
   const list = h('div');
+  const all = button('전체 노트 보기', () => {
+    recordId = '';
+    return refresh();
+  });
+  all.hidden = !recordId;
   let editing = null, seq = 0;
   function edit(item) {
     editing = item;
@@ -91,13 +96,16 @@ export function notesPanel(doc, box, visit, getSelection) {
   async function refresh(cursor = 0) {
     const generation = ++seq;
     const params = new URLSearchParams({ cursor, q: search.value, category: category.value === 'manual' ? '' : category.value });
+    if (recordId) params.set('record_id', recordId);
+    all.hidden = !recordId;
     const result = await api(path + '?' + params);
     if (generation !== seq) return;
     if (!cursor) list.replaceChildren();
+    if (recordId && !result.items.length) list.append(h('p', { text: '해당 기록이 삭제되었거나 변경되었습니다.' }));
     list.querySelector('.more')?.remove();
     for (const item of result.items) {
       if (category.value === 'manual' && item.kind === 'automatic') continue;
-      list.append(h('article', {}, h('small', { text: item.category || '직접 저장' }),
+      list.append(h('article', { 'data-record': item.record_id }, h('small', { text: item.category || '직접 저장' }),
         h('p', { text: item.body_md }), evidenceButtons(doc, item.evidence, visit),
         button('편집', () => edit(item)), button(item.kind === 'automatic' ? '강조 해제' : '삭제', async () => {
           if (!confirm('모든 접속자의 공용 기록에서 삭제할까요?')) return;
@@ -132,52 +140,13 @@ export function notesPanel(doc, box, visit, getSelection) {
     })), status, preview, h('div', { class: 'research-row' }, category, search),
     h('div', { class: 'research-row' }, ...['md', 'csv'].map(format =>
       h('a', { href: root + base + '/export?format=' + format, download: '', text: format.toUpperCase() + ' 내보내기' }))),
-    legacy, list);
-  search.oninput = () => refresh().catch(onError);
-  category.onchange = () => Promise.all([refreshMarks(doc, category.value), refresh()]).catch(onError);
+    legacy, all, list);
+  search.oninput = () => { recordId = ''; refresh().catch(onError); };
+  category.onchange = () => {
+    recordId = '';
+    Promise.all([refreshMarks(doc, category.value), refresh()]).catch(onError);
+  };
   return refresh();
-}
-
-export async function quizPanel(doc, box, run, visit) {
-  const base = pathFor(doc);
-  const count = h('input', { type: 'number', min: 1, max: 20, value: 5, 'aria-label': '문항 수' });
-  const difficulty = select('난이도', { easy: '기초', medium: '중급', hard: '심화' }, 'medium');
-  const body = h('div');
-  function render(attempt, wrong = false) {
-    const url = base + '/attempts/' + attempt.attempt_id;
-    body.replaceChildren(h('h3', { text: '점수 ' + attempt.score + ' / ' + attempt.total + ' · ' + attempt.answered + '문항 제출' }),
-      button(wrong ? '전체 보기' : '오답 복습', () => render(attempt, !wrong)),
-      button('다시 풀기', () => start(attempt.run_id)));
-    for (const item of attempt.items) {
-      if (wrong && item.correct !== false) continue;
-      const article = h('article', {}, h('strong', { text: item.prompt }));
-      for (const [i, option] of item.options.entries()) {
-        article.append(button((item.answer === i ? '✓ ' : '') + option, async () => {
-          render(await api(url + '/answers', 'POST', { item_id: item.id, choice: i }));
-        }, { disabled: item.choice != null, 'aria-pressed': String(item.choice === i) }));
-      }
-      if (item.choice == null) article.append(h('details', {}, h('summary', { text: '힌트' }), item.hint));
-      else article.append(h('p', { text: (item.correct ? '정답 · ' : '오답 · ') + item.explanation }),
-        button(item.page + '쪽 근거', node => visit(item, node), { title: item.quote }));
-      body.append(article);
-    }
-  }
-  async function start(rid) {
-    const attempt = await api(base + '/quizzes/' + rid + '/attempts', 'POST', {});
-    try { sessionStorage.setItem(base + '/quiz', attempt.attempt_id); } catch { /* Storage disabled. */ }
-    render(attempt);
-  }
-  box.append(h('div', { class: 'research-row' }, count, difficulty, button('문제 생성', async () => {
-    const result = await run('quiz', { count: Number(count.value), difficulty: difficulty.value });
-    if (result?.result) await start(result.run_id);
-  })), body);
-  let prior;
-  try { prior = sessionStorage.getItem(base + '/quiz'); } catch { /* Storage disabled. */ }
-  if (prior) render(await api(base + '/attempts/' + prior));
-  const history = await api(base + '/results?kind=quiz');
-  for (const row of history.items.filter(i => i.result)) {
-    box.append(button(row.result.quiz_count + '문항 · ' + new Date(row.created * 1000).toLocaleDateString(), () => start(row.run_id)));
-  }
 }
 
 const citationFields = {

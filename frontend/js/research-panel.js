@@ -2,6 +2,7 @@ import { el, state } from './state.js';
 import { h, localGet, localSet, safeParse, showToast } from './ui.js';
 import { initQaTab, prefillQaPageFromReader } from './qa.js';
 import { api, root, pathFor, button, byId, onError, loadDocument } from './library.js';
+import { ProgressWriter, bindProgress } from './reading-progress.js';
 import { quizPanel } from './research-quiz.js';
 import { refreshMarks, notesPanel, referencePanel, select } from './research-records.js';
 import { renderClaims, renderCoverage, reviewControls } from './research-answers.js';
@@ -9,7 +10,9 @@ import { cancelReaderJump, readerViewportFocus, remeasureReaderWithAnchor, setRe
 import { setReaderActiveBlock } from './reader-render.js';
 import { bindLayout, inspectSource, mountLayout, returnToReading, showAssistant, toggleReading } from './reader-layout.js';
 
-let current, section, attached, returning, activeRun, generation = 0, movement = 0;
+let current, section, attached, returning, activeRun, generation = 0, earlyMove;
+const progress = new WeakMap();
+const flushProgress = () => progress.get(current)?.flush();
 const threads = new Map();
 const settingsKey = 'research-settings-v1';
 const settings = () => safeParse(localGet(settingsKey)) || {};
@@ -49,6 +52,7 @@ export function parsePages(value, total) {
 
 function visit(ev, card) {
   if (!current || !card.isConnected) return;
+  flushProgress();
   const before = inspectSource();
   if (!returning) {
     const source = before.source || state.readerLastFocus || { page: state.readerPage, fraction: 0 };
@@ -447,6 +451,8 @@ function bindRegion() {
 
 export function mountResearch(open, resume = false, target = null) {
   if (!byId('assistant')) return;
+  flushProgress();
+  earlyMove = null;
   const seq = ++generation;
   mountLayout(open);
   activeRun = current = returning = null;
@@ -465,16 +471,20 @@ export function mountResearch(open, resume = false, target = null) {
   }
   initQaTab();
   showSection('chat');
-  const jid = state.currentJobId, at = movement;
+  const jid = state.currentJobId;
   (async () => {
     const job = await fetch('/api/jobs/' + jid).then(r => r.json());
     if (!job.document_id || seq !== generation) return;
     const doc = await loadDocument(job);
     if (seq !== generation || !doc || doc.job_id !== state.currentJobId) return;
     current = doc;
+    if (!progress.has(doc)) progress.set(doc, new ProgressWriter(doc, error => {
+      if (current === doc) onError(error);
+    }));
     refreshMarks(doc).catch(onError);
-    if (resume && at === movement && current.position.revision_id === current.revision_id) {
-      setReaderPage(current.position.page);
+    if (earlyMove) progress.get(doc).move(earlyMove);
+    else if (resume && current.position.revision_id === current.revision_id) {
+      setReaderPage(current.position.page, 'auto', false);
       remeasureReaderWithAnchor(current.position);
     }
     if (target?.documentId === doc.document_id && section === 'chat') {
@@ -548,26 +558,9 @@ export function bindResearch() {
     const block = sel.anchorNode?.parentElement?.closest('.reader-map-box');
     if (block && !sel.isCollapsed) selectedText(sel.toString(), Number(block.closest('.reader-page').dataset.page), 'orig');
   });
-  let timer;
-  function moved() {
-    if (!current || returning) return;
-    movement++;
-    const doc = current;
-    clearTimeout(timer);
-    timer = setTimeout(async () => {
-      if (returning || doc !== current) return;
-      const anchor = readerViewportFocus() || { page: state.readerPage, fraction: 0 };
-      try {
-        doc.position = await api(pathFor(doc) + '/position', 'PUT', { ...anchor, revision_id: doc.revision_id, version: doc.position.version });
-      } catch (error) {
-        if (error.status === 409) doc.position = error.detail;
-        else onError(error);
-      }
-    }, 650);
-  }
-  for (const event of ['wheel', 'touchmove', 'keydown', 'pointerup']) {
-    el.readerPagePane.addEventListener(event, moved, { passive: true });
-    el.readerContent.addEventListener(event, () => { if (state.readerSync) moved(); }, { passive: true });
-  }
-  for (const node of [el.readerPrev, el.readerNext, el.readerPageInput]) node.addEventListener(node === el.readerPageInput ? 'change' : 'click', moved);
+  bindProgress(anchor => {
+    if (returning) return;
+    if (current) progress.get(current).move(anchor);
+    else earlyMove = anchor;
+  }, flushProgress);
 }

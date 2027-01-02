@@ -49,8 +49,11 @@ export function parsePages(value, total) {
 function visit(ev, card) {
   if (!current || !card.isConnected) return;
   const before = inspectSource();
-  if (!returning) returning = { ...before, card };
-  state.inspectingEvidence = true;
+  if (!returning) {
+    const source = before.source || state.readerLastFocus || { page: state.readerPage, fraction: 0 };
+    returning = { ...before, source, card };
+    state.evidenceOrigin = source;
+  }
   byId('return-reading').hidden = false;
   el.readerPageStage.querySelector('.evidence-region')?.remove();
   const stale = ev.location === 'previous_revision';
@@ -438,7 +441,7 @@ export function mountResearch(open, resume = false) {
   const seq = ++generation;
   mountLayout(open);
   activeRun = current = returning = null;
-  state.inspectingEvidence = false;
+  state.evidenceOrigin = null;
   el.readerPageStage.querySelector('.evidence-region')?.remove();
   byId('return-reading').hidden = byId('stop-analysis').hidden = true;
   attach(null);
@@ -504,11 +507,13 @@ export function bindResearch() {
     const previous = returning;
     if (!previous) return;
     returning = null;
-    state.inspectingEvidence = false;
+    state.evidenceOrigin = null;
     cancelReaderJump();
     el.readerPageStage.querySelector('.evidence-region')?.remove();
     byId('return-reading').hidden = true;
     setReaderActiveBlock(null);
+    state.viewerIntent.page = state.readerPage = previous.source.page;
+    state.readerLastFocus = previous.source;
     returnToReading(previous, () => {
       const target = previous.card.isConnected ? previous.card : el.readerPagePane;
       target.focus({ preventScroll: true });

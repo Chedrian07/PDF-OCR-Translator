@@ -2997,7 +2997,7 @@ def _llm_error_status(message: str) -> int:
     return 400 if any(marker in message for marker in _LLM_INPUT_ERROR_MARKERS) else 503
 
 
-async def _ask_while_connected(request: Request, router, **kwargs):
+async def _ask_while_connected(request: Request, router, doc, **kwargs):
     # FastAPI has already read and validated the JSON body. There is no other
     # consumer of receive() here, so a disconnect can interrupt a header wait.
     async def disconnected():
@@ -3007,10 +3007,13 @@ async def _ask_while_connected(request: Request, router, **kwargs):
     if await request.is_disconnected():
         raise HTTPException(499, "질문 연결이 종료되었습니다")
     answer = asyncio.create_task(router.ask(**kwargs))
+    request.app.state.library.activity.track(doc, answer)
     listener = asyncio.create_task(disconnected())
     try:
         done, _ = await asyncio.wait((answer, listener), return_when=asyncio.FIRST_COMPLETED)
         if answer in done:
+            if answer.cancelled():
+                raise HTTPException(409, "문서나 전송 정책이 바뀌어 질문이 중단되었습니다")
             return answer.result()
         listener.result()
         raise HTTPException(499, "질문 연결이 종료되었습니다")
@@ -3076,7 +3079,7 @@ async def job_qa(request: Request, job_id: str, body: AskRequest) -> dict:
         doc = policy.guard(st.library, job.document_id, remote)()
         with policy.sending(policy.guard(st.library, job.document_id, remote, doc["policy_version"], doc["epoch"])):
             result = await _ask_while_connected(
-                request, llm_router,
+                request, llm_router, doc,
                 question=body.question,
                 context=context,
                 provider=provider,

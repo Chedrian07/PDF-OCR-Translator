@@ -238,6 +238,62 @@ try {
     assert.equal(citation.status(), 201);
     assert.deepEqual((await citation.json()).evidence.map(ev => ev.page), [1, 2]);
     console.log('PASS one citation crossing a physical page break binds two excerpts');
+
+    // A separate record for the same PDF must be discoverable with no external traffic.
+    const other = await (await request(base + '/api/jobs', { method: 'POST', body: form })).json();
+    for (let n = 0; n < 200; n++) {
+      const current = await (await request(base + '/api/jobs/' + other.job_id)).json();
+      if (current.status === 'done') break;
+      await wait(100);
+    }
+    let posts = 0;
+    for (const tab of [page, second]) {
+      await tab.route(doc + '/lookups', route => {
+        posts++;
+        return route.fulfill({ json: { status: 'limited' } });
+      });
+      await tab.click('[data-section="references"]');
+      await tab.locator('.local-papers a').first().waitFor();
+      assert.match(await tab.textContent('.local-papers'), /같은 논문 후보/);
+      await tab.click('.metadata-editor summary');
+    }
+    await second.locator('#assistant [data-auto-lookup]').uncheck();
+    assert(await page.locator('#assistant [data-auto-lookup]').isChecked());
+    await second.getByLabel('DOI', { exact: true }).fill('10.1234/example');
+    await second.getByRole('button', { name: '서지 저장' }).click();
+    await second.getByText('공용 서지를 저장했습니다.').waitFor();
+    await second.waitForFunction(() => document.querySelector('.citation-preview').textContent.includes('10.1234/example'));
+    await page.getByLabel('제목', { exact: true }).fill('A local draft');
+    const stale = page.waitForResponse(r => r.url() === doc + '/metadata' && r.status() === 409);
+    await page.getByRole('button', { name: '서지 저장' }).click();
+    const rejected = await stale;
+    await page.getByText('최신본 불러오기').waitFor();
+    assert.equal(await page.getByLabel('제목', { exact: true }).inputValue(), 'A local draft');
+    assert.deepEqual(errors.pop(), [409, new URL(rejected.url()).pathname]);
+    await page.getByText('최신본 불러오기').click();
+    assert.equal(await page.getByLabel('DOI', { exact: true }).inputValue(), '10.1234/example');
+    assert.equal(posts, 0);
+    await second.reload();
+    await second.waitForSelector('#research-output .answer');
+    await second.click('[data-section="references"]');
+    await second.locator('#assistant [data-auto-lookup]').waitFor();
+    assert(!(await second.locator('#assistant [data-auto-lookup]').isChecked()));
+    assert.equal(posts, 0);
+    await second.route(doc + '/relations', async route => {
+      const original = await (await route.fetch()).json();
+      await route.fulfill({ json: { ...original, status: 'limited', retry_at: Date.now()/1000 + 60,
+        stale: ['related'], related: [{ title: 'Cached paper', paperId: 'c'.repeat(40) }],
+        fetched: Date.now()/1000 - 3600 } });
+    });
+    await second.getByRole('button', { name: '관련 논문 조회' }).click();
+    await second.getByText('Cached paper').waitFor();
+    assert.match(await second.textContent('.external-papers'), /호출 제한/);
+    assert.match(await second.textContent('.external-papers'), /이전 결과/);
+    assert(await second.getByRole('button', { name: '외부 목록 새로고침' }).isDisabled());
+    assert.equal(posts, 1);
+    await second.locator('#paper-relations').scrollIntoViewIfNeeded();
+    await second.screenshot({ path: path.join(shots, 'research-discovery.png') });
+    console.log('PASS offline library links, independent lookup preference, metadata conflicts and stale results');
   }
   assert.deepEqual(errors, []);
   console.log('PASS viewport boundaries and no browser exceptions');

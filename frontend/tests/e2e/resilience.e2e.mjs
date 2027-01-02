@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright';
+import { checkLiveLayout } from './live-layout.mjs';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 const scratch = mkdtempSync(path.join(tmpdir(), 'uocr-browser-'));
@@ -99,6 +100,7 @@ const input = page.locator('#qa-input');
 try {
   await start();
   const a = await upload('A.pdf'), b = await upload('B.pdf');
+  await checkLiveLayout(browser, base, a);
   const first = base + '/api/jobs/' + a;
   const second = base + '/api/jobs/' + b;
   const alignment = gate();

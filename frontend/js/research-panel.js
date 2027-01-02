@@ -515,8 +515,10 @@ export function mountResearch(open, resume = false, target = null) {
       if (current === doc) onError(error);
     }));
     refreshMarks(doc).catch(onError);
-    if (earlyMove) progress.get(doc).move(earlyMove);
-    else if (resume && current.position.revision_id === current.revision_id) {
+    const writer = progress.get(doc);
+    const restore = writer.shouldResume(resume === 'library');
+    if (earlyMove) writer.move(earlyMove);
+    else if (resume && restore) {
       setReaderPage(current.position.page, 'auto', false);
       remeasureReaderWithAnchor(current.position);
     }

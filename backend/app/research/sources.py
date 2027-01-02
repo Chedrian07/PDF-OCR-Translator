@@ -4,7 +4,6 @@ import hashlib
 import io
 import json
 import math
-import re
 from typing import Literal
 
 from fastapi import HTTPException

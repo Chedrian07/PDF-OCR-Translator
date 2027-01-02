@@ -71,6 +71,7 @@ export function hideUploadError() {
 export function setUploading(on) {
   state.uploading = on;
   if (el.uploadCancel) el.uploadCancel.hidden = !on;
+  if (el.uploadExternalAllowed) el.uploadExternalAllowed.disabled = on;
   el.uploadBtn.disabled = on || !state.selectedFiles.length;
   el.uploadBtn.textContent = on ? '업로드 중…' : '변환 시작';
   el.dropzone.classList.toggle('disabled', on);
@@ -180,6 +181,7 @@ export async function handleUpload() {
   const selectionAtStart = state.selectedFiles;
   const mode = readMode();
   const workflow = readWorkflow();
+  const externalAllowed = el.uploadExternalAllowed?.checked ?? true;
   const dpi = readDpi();
   const failures = skipped.slice(); // {file, name, reason} — 뒤늦게 걸러진 파일도 요약에 포함
   const unknown = [];
@@ -207,6 +209,7 @@ export async function handleUpload() {
     form.append('file', file);
     form.append('mode', mode);
     form.append('workflow', workflow);
+    form.append('external_allowed', String(externalAllowed));
     form.append('dpi', String(dpi));
 
     let res;

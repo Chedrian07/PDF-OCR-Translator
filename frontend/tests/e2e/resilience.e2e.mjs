@@ -311,11 +311,9 @@ try {
   await page.evaluate(() => document.getElementById('reader-explain').click());
   assert.equal((await input.inputValue()).length, 2000);
   const doc = (await (await fetch(first)).json()).document_id;
-  const permission = await fetch(base + '/api/research/v1/documents/' + doc + '/policy', {
-    method: 'PUT', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ policy_version: 1, external_allowed: true }),
-  });
+  const permission = await fetch(base + '/api/research/v1/documents/' + doc + '/policy');
   assert.equal(permission.status, 200);
+  assert.equal((await permission.json()).external_allowed, true);
   const qa = page.waitForResponse((r) => r.url() === first + '/qa');
   await page.click('#qa-send');
   assert.equal((await qa).status(), 200);

@@ -5,7 +5,6 @@ import io
 import json
 import math
 import re
-import unicodedata
 from typing import Literal
 
 from fastapi import HTTPException
@@ -21,6 +20,8 @@ from ..pipeline.page_index import (
     read_pages,
 )
 from .db import check_version, digest, document, encode, key, one
+from .expressions import normalize as normalize
+from .retrieval import rank as rank
 
 
 class Selection(BaseModel):
@@ -54,11 +55,6 @@ class SelectionInput(BaseModel):
         for excerpt in self.excerpts:
             if excerpt.lang == "ko":
                 check_version(doc["translation_run_id"], excerpt.translation_run_id)
-
-
-def normalize(text):
-    text = re.sub(r"(?<=[a-zA-Z])-\s*\n\s*(?=[a-zA-Z])", "", text)
-    return " ".join(unicodedata.normalize("NFC", text).split())
 
 
 def regions(path):
@@ -331,39 +327,3 @@ def evidence(db, doc, eid):
     ):
         data["location"] = "previous_revision"
     return data
-
-
-def rank(db, did, query, anchor):
-    terms = list(
-        dict.fromkeys(re.findall(r"[\w]+(?:\.\d+)?%?", normalize(query).casefold()))
-    )[:24]
-    scores = {}
-    if terms:
-        match = " OR ".join('"' + t + '"' for t in terms)
-        for n, row in enumerate(
-            db.execute(
-                """SELECT page FROM page_fts JOIN pages p ON p.rowid=page_fts.rowid
-                WHERE page_fts MATCH ? AND document_id=? ORDER BY bm25(page_fts) LIMIT 60""",
-                (match, did),
-            )
-        ):
-            scores[row[0]] = scores.get(row[0], 0) + 1 / (60 + n)
-        symbols = re.findall(r"\b[A-Za-z0-9_.]+(?:\s*[-+*/=]\s*[A-Za-z0-9_.]+)+", query)
-        for page, body in db.execute(
-            "SELECT page,body FROM pages WHERE document_id=?", (did,)
-        ):
-            body = normalize(body).casefold()
-            hits = sum(
-                3 if any(c.isdigit() for c in t) else 1 for t in terms if t in body
-            )
-            compact = re.sub(r"\s+", "", body)
-            hits += sum(
-                5
-                for symbol in symbols
-                if re.sub(r"\s+", "", symbol.casefold()) in compact
-            )
-            if hits:
-                scores[page] = scores.get(page, 0) + hits / 60
-    if anchor:
-        scores[anchor] = scores.get(anchor, 0) + 1 / 60
-    return sorted(scores, key=scores.get, reverse=True)[:6]

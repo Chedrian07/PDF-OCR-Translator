@@ -2,7 +2,8 @@ import { h, setTrustedHtml, typesetMath, copyTextToClipboard } from './ui.js';
 import { setSharedHighlights } from './reader-notes.js';
 import { loadReaderNotes } from './notes.js';
 import { loadQaLog } from './qa-history.js';
-import { api, root, button, version, pathFor, onError } from './library.js';
+import { api, root, button, version, pathFor, onError, lookupIdentifiers, lookupPreferenceControl } from './library.js';
+import { buildViewerSearch } from './core.js';
 
 const drafts = new Map();
 export function select(label, values, selected) {
@@ -179,55 +180,211 @@ export async function quizPanel(doc, box, run, visit) {
   }
 }
 
+const citationFields = {
+  title: '제목', authors: '저자', venue: '학술지', year: '연도', doi: 'DOI', arxiv: 'arXiv',
+};
+const localGroups = {
+  internal_references: '이 논문이 인용한 자료',
+  internal_citations: '이 논문을 인용한 자료',
+  internal_related: '공통 용어가 있는 자료',
+  internal: '같은 논문 후보',
+};
+const externalGroups = { candidates: '제목 후보', related: '관련 논문', citations: '피인용 논문' };
+const lookupStates = {
+  unqueried: '미조회', success: '조회 완료', partial: '일부만 조회됨',
+  limited: '호출 제한', failed: '조회 실패', not_found: '식별자에 해당하는 논문 없음',
+};
+
+export function lookupStatus(data, now = Date.now()) {
+  const retry = Number(data.retry_at) * 1000;
+  if (data.blocked) return '외부 전송 차단 · 보관 자료만 표시합니다.';
+  if (retry > now) return '호출 제한 · ' + new Date(retry).toLocaleString() + ' 이후 다시 조회할 수 있습니다.';
+  if (data.status === 'limited') return '호출 제한 대기 종료 · 다시 조회할 수 있습니다.';
+  return lookupStates[data.status] || '조회 상태를 확인하세요.';
+}
+
+function localCards(data, visit) {
+  const area = h('section', { class: 'local-papers' }, h('h3', { text: '라이브러리에서 찾기' }));
+  let count = 0;
+  for (const [group, title] of Object.entries(localGroups)) {
+    const items = data[group] || [];
+    if (!items.length) continue;
+    count += items.length;
+    area.append(h('h4', { text: title + ' · ' + items.length }));
+    for (const item of items) {
+      const source = group === 'internal_citations' ? item.page : 1;
+      const href = buildViewerSearch('', { open: true, page: source }) + '#' + encodeURIComponent(item.job_id);
+      const match = { title: '제목 일치', arxiv: 'arXiv 일치', doi: 'DOI 일치' }[item.match];
+      const card = h('article', {}, h('a', {
+        text: item.title, href, target: '_blank', rel: 'noopener noreferrer',
+        'aria-label': item.title + ' · 새 탭에서 읽기',
+      }), h('small', { text: [item.year, match, item.terms?.join(' · ')].filter(Boolean).join(' · ') }));
+      if (group === 'internal_references') {
+        card.append(button(item.page + '쪽 출처', b => visit({ page: item.page }, b)));
+      }
+      area.append(card);
+    }
+  }
+  if (!count) area.append(h('p', { text: '보관한 문서에서 연결된 논문을 찾지 못했습니다.' }));
+  return area;
+}
+
+async function paperRelations(doc, panel, getMeta, visit) {
+  const base = pathFor(doc);
+  let sequence = 0;
+  let release;
+  async function load() {
+    const seq = ++sequence;
+    const data = await api(base + '/relations');
+    if (sequence !== seq || !panel.isConnected) return;
+    clearTimeout(release);
+    const area = h('section', { class: 'external-papers' },
+      h('h3', { text: 'Semantic Scholar' }), lookupPreferenceControl());
+    const note = h('p', { role: 'status', text: lookupStatus(data) });
+    const actions = [];
+    let busy = false;
+    const action = (text, payload) => {
+      const node = button(text, async () => {
+        if (busy || data.blocked || data.retry_at * 1000 > Date.now()) return;
+        const params = payload();
+        if (!params) return;
+        busy = true;
+        for (const control of actions) control.disabled = true;
+        note.textContent = '조회 중…';
+        try {
+          await api(base + '/lookups', 'POST', params);
+          await load();
+        } catch (err) {
+          note.textContent = err.message;
+          busy = false;
+          for (const control of actions) control.disabled = false;
+        }
+      });
+      node.disabled = data.blocked || data.retry_at * 1000 > Date.now();
+      actions.push(node);
+      return node;
+    };
+    const fetchButton = action(data.fetched ? '외부 목록 새로고침' : '관련 논문 조회', () => {
+      const meta = getMeta();
+      if (!meta) throw Error('수정한 서지를 먼저 저장하세요.');
+      if (meta.doi || meta.arxiv) return { force: true };
+      if (!confirm('다음 제목만 Semantic Scholar로 보낼까요?\n' + meta.title)) return null;
+      return { confirmed_title: meta.title, force: true };
+    });
+    area.append(note, fetchButton);
+    if (data.paper) area.append(h('p', { text: '조회한 논문 · ' + data.paper.title }));
+    for (const [name, label] of Object.entries(externalGroups)) {
+      const papers = data[name];
+      if (!papers) continue;
+      const saved = data.stale?.includes(name) ? '이전 결과 · ' : '';
+      const suffix = name === 'citations' && data.next_cursor ? '건 표시' : '건';
+      area.append(h('h4', { text: label + ' · ' + papers.length + suffix }));
+      const time = data.collection_times?.[name] || data.fetched;
+      if (time) area.append(h('small', { text: saved + new Date(time * 1000).toLocaleString() }));
+      for (const paper of papers) {
+        const title = [paper.title, paper.year].filter(Boolean).join(' · ');
+        if (name === 'candidates') area.append(action(title, () => ({ candidate: paper.paperId })));
+        else area.append(h('a', { text: title, href: 'https://www.semanticscholar.org/paper/' + paper.paperId,
+          target: '_blank', rel: 'noopener noreferrer' }));
+      }
+      if (name === 'citations' && data.next_cursor) {
+        area.append(action('피인용 논문 더 보기', () => ({ cursor: data.next_cursor })));
+      }
+    }
+    if (!data.blocked && data.retry_at * 1000 > Date.now()) {
+      release = setTimeout(() => {
+        if (!panel.isConnected || seq !== sequence) return;
+        note.textContent = lookupStatus(data);
+        for (const control of actions) control.disabled = false;
+      }, Math.min(2147483647, data.retry_at * 1000 - Date.now() + 100));
+    }
+    panel.replaceChildren(localCards(data, visit), area);
+  }
+  panel.addEventListener('refresh', () => load().catch(onError));
+  return load();
+}
+
+const metadataDrafts = new Map();
+
 export async function referencePanel(doc, box, visit) {
   const base = pathFor(doc);
   let meta = await api(base + '/metadata');
   const fields = {};
-  const citation = h('p');
+  const citation = h('p', { class: 'citation-preview' });
   const format = select('인용 형식', { bibtex: 'BibTeX', apa: 'APA', ieee: 'IEEE' });
-  const refs = h('div'), related = h('div');
+  const refs = h('div'), related = h('div', { id: 'paper-relations', class: 'paper-relations' });
+  const notice = h('small', { role: 'status' });
+  const missing = h('small');
+  const editor = h('details', { class: 'metadata-editor' }, h('summary', { text: '서지 확인 및 편집' }));
+  const values = () => Object.fromEntries(Object.entries(fields).map(([k, node]) => [k, node.value.trim()]));
+  const draft = metadataDrafts.get(base);
+  const dirty = () => Object.entries(values()).some(([k, v]) => meta[k] !== v);
+  function remember() {
+    if (dirty()) metadataDrafts.set(base, { version: metadataDrafts.get(base)?.version || meta.version, fields: values() });
+    else metadataDrafts.delete(base);
+  }
+  let previewId = 0;
   async function preview() {
+    const seq = ++previewId;
     const data = await api(base + '/citations?format=' + format.value);
+    if (seq !== previewId) return;
     citation.textContent = data.citation;
-    refs.replaceChildren(h('h3', { text: '참고문헌' }));
-    if (data.missing.length) refs.prepend(h('small', { text: '미확인 · ' + data.missing.join(', ') }));
+    missing.textContent = data.missing.length ? '미확인 · ' + data.missing.map(k => citationFields[k]).join(', ') : '';
+    refs.replaceChildren(h('h3', { text: '참고문헌 · ' + data.references.length }));
     for (const ref of data.references) {
       refs.append(h('article', {}, button('[' + ref.number + '] ' + ref.text, b => visit(ref, b)),
+        ref.ambiguous ? h('small', { text: '같은 표기가 여러 번 나타납니다. 원문을 확인하세요.' }) : null,
         ...ref.mentions.map(page => button(page + '쪽 인용', b => visit({ page }, b)))));
     }
   }
-  async function relations() {
-    const data = await api(base + '/relations');
-    const statuses = { unqueried: '미조회', success: '조회 완료', partial: '일부 실패', limited: '호출 제한', failed: '조회 실패' };
-    related.replaceChildren(h('p', { text: (data.blocked ? '외부 전송 차단 · ' : '') + statuses[data.status] +
-      (data.fetched ? ' · Semantic Scholar · ' + new Date(data.fetched * 1000).toLocaleString() : '') }));
-    for (const [name, label] of Object.entries({ internal: '보관 논문', candidates: '제목 후보', related: '관련 논문', citations: '피인용 논문' })) {
-      if (!data[name]) continue;
-      related.append(h('h4', { text: label + ' · ' + data[name].length }));
-      for (const paper of data[name]) {
-        if (name === 'candidates') related.append(button(paper.title, async () => {
-          await api(base + '/lookups', 'POST', { candidate: paper.paperId });
-          await relations();
-        }));
-        else related.append(h('a', { text: paper.title, href: name === 'internal' ? '/#' + paper.job_id :
-          'https://www.semanticscholar.org/paper/' + paper.paperId, target: '_blank', rel: 'noopener noreferrer' }));
-      }
+  for (const [field, label] of Object.entries(citationFields)) {
+    fields[field] = h('input', { value: draft?.fields[field] ?? meta[field] });
+    fields[field].oninput = remember;
+    editor.append(h('label', {}, label, fields[field]));
+  }
+  editor.open = !!draft;
+  const conflict = h('div');
+  const showConflict = () => {
+    notice.textContent = '서지가 변경되었습니다. 아래 최신본과 입력한 초안을 비교하세요.';
+    conflict.replaceChildren(h('p', { text: Object.entries(citationFields)
+      .map(([k, label]) => label + ' · ' + (meta[k] || '미확인')).join('\n') }),
+      button('최신본 불러오기', () => {
+        for (const [key, node] of Object.entries(fields)) node.value = meta[key];
+        remember();
+        conflict.replaceChildren();
+        notice.textContent = '최신본을 불러왔습니다.';
+      }), button('초안으로 계속 편집', () => {
+        metadataDrafts.set(base, { version: meta.version, fields: values() });
+        conflict.replaceChildren();
+        notice.textContent = '변경 사항을 확인한 뒤 저장하세요.';
+      }));
+  };
+  if (draft && draft.version !== meta.version) showConflict();
+  const save = button('서지 저장', async node => {
+    if (conflict.childElementCount) return;
+    const body = values();
+    node.disabled = true;
+    try {
+      meta = await api(base + '/metadata', 'PATCH', body, version(meta));
+      doc.version = meta.version;
+      metadataDrafts.delete(base);
+      remember();
+      notice.textContent = '공용 서지를 저장했습니다.';
+      await preview();
+      related.dispatchEvent(new Event('refresh'));
+      lookupIdentifiers(doc, meta).catch(onError);
+    } catch (err) {
+      if (err.status !== 409) throw err;
+      meta = await api(base + '/metadata');
+      showConflict();
+    } finally {
+      node.disabled = false;
     }
-  }
-  for (const [field, label] of Object.entries({ title: '제목', authors: '저자', venue: '학술지', year: '연도', doi: 'DOI', arxiv: 'arXiv' })) {
-    fields[field] = h('input', { value: meta[field] });
-    box.append(h('label', {}, label, fields[field]));
-  }
+  });
+  editor.append(save, notice, conflict);
   format.onchange = () => preview().catch(onError);
-  box.append(button('서지 저장', async () => {
-    const body = Object.fromEntries(Object.entries(fields).map(([k, node]) => [k, node.value]));
-    meta = await api(base + '/metadata', 'PATCH', body, version(meta));
-    await preview();
-    await relations();
-  }), format, button('복사', () => copyTextToClipboard(citation.textContent)), citation, button('관련 논문 조회', async () => {
-    if (!meta.doi && !meta.arxiv && !confirm('이 제목을 Semantic Scholar로 보낼까요?\n' + meta.title)) return;
-    await api(base + '/lookups', 'POST', { confirmed_title: meta.title, force: true });
-    await relations();
-  }), related, refs);
-  await Promise.all([preview(), relations()]);
+  box.append(h('h3', { text: '이 논문 인용' }), editor,
+    h('div', { class: 'research-row' }, format, button('인용 복사', () => copyTextToClipboard(citation.textContent))),
+    missing, citation, related, refs);
+  await Promise.all([preview(), paperRelations(doc, related, () => dirty() ? null : meta, visit)]);
 }

@@ -37,6 +37,12 @@ _GROUNDING_START = re.compile(r"<\|ref\|>|<\|det\|>|<PAGE>")
 _GROUNDING_PREFIX = re.compile(
     r"(?:(?:<\|ref\|>[^<]*<\|/ref\|>)?<\|det\|>[^<]*<\|/det\|>)*"
 )
+# Only numeric box headers can be published before the rest of the line.
+# The more permissive grounding prefix above also matches text resembling a tag.
+_LAYOUT_HEADER = re.compile(
+    r"[ \t]*(?:<\|ref\|>[\w-]+<\|/ref\|><\|det\|>|<\|det\|>[ \t]*[\w-]+)"
+    r"[ \t]*\[[\d, \t\[\]]+\][ \t]*<\|/det\|>"
+)
 _CODE_LINE = re.compile(
     r"(?:^|<\|/det\|>)\s*(?:const|let|var|def|class|return|import|from|export|using"
     r"|if|elif|else|while|for|function|int|float|double|bool|auto|val|fun)\b"
@@ -259,6 +265,7 @@ class MathDelimiterStream:
     def __init__(self, sink):
         self.sink = sink
         self.pending = ""
+        self.sent_prefix = 0
         self.page_pending = ""
         self.long_line = False
         self.fence = None
@@ -298,14 +305,27 @@ class MathDelimiterStream:
                 or len(self.pending) + len(piece.rstrip("\n")) > _MAX_LINE
             ):
                 self.disabled = True
-                self.sink.on_text(self.pending + piece)
-                self.pending = ""
+                self._emit_line(self.pending + piece)
                 self.long_line = not complete
+            elif complete:
+                self._emit_line(self._line(self.pending + piece))
             else:
                 self.pending += piece
-                if complete:
-                    self.sink.on_text(self._line(self.pending))
-                    self.pending = ""
+                # Keep the header in pending for code fences, math inference and
+                # the length limit. The overlay need not wait for a line break.
+                if ">" in piece:
+                    while header := _LAYOUT_HEADER.match(
+                        self.pending, self.sent_prefix
+                    ):
+                        self.sink.on_text(header[0])
+                        self.sent_prefix = header.end()
+
+    def _emit_line(self, line: str):
+        remainder = line[self.sent_prefix :]
+        self.pending = ""
+        self.sent_prefix = 0
+        if remainder:
+            self.sink.on_text(remainder)
 
     def end(self):
         self._on_page_text(self.page_pending)
@@ -314,8 +334,7 @@ class MathDelimiterStream:
 
     def _end_page(self):
         if self.pending:
-            self.sink.on_text(self._line(self.pending))
-            self.pending = ""
+            self._emit_line(self._line(self.pending))
 
     def _line(self, line: str) -> str:
         if self.disabled:

@@ -11,6 +11,14 @@ export class ProgressWriter {
     this.request = request;
   }
 
+  shouldResume(force = false) {
+    const { position, revision_id } = this.doc;
+    const changed = this.seenVersion !== position.version || this.seenRevision !== revision_id;
+    this.seenVersion = position.version;
+    this.seenRevision = revision_id;
+    return position.revision_id === revision_id && (force || changed);
+  }
+
   move(anchor) {
     this.pending = { ...anchor, revision_id: this.doc.revision_id };
     clearTimeout(this.timer);
@@ -30,7 +38,11 @@ export class ProgressWriter {
     this.saving = true;
     try {
       const latest = await this.request(pathFor(doc) + '/position', 'PUT', { ...pending, version: previous.version });
-      if (doc.revision_id === pending.revision_id && latest.version > doc.position.version) doc.position = latest;
+      if (doc.revision_id === pending.revision_id && latest.version >= doc.position.version) {
+        doc.position = latest;
+        this.seenVersion = latest.version;
+        this.seenRevision = latest.revision_id;
+      }
     } catch (error) {
       if (error.status === 409 && Number.isInteger(error.detail?.version)) {
         this.pending = null;
@@ -70,7 +82,8 @@ export function bindProgress(onMove, flush) {
     if (anchor) onMove(anchor);
   }, { passive: true });
   el.readerPagePane.addEventListener('readingpage', event => {
-    armedUntil = 0;
+    // Save a page immediately on exit, then refine it as the requested jump settles.
+    armedUntil = performance.now() + 800;
     if (enabled()) onMove({ page: event.detail, fraction: 0 });
   });
   window.addEventListener('pagehide', flush);

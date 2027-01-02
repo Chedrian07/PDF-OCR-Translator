@@ -8,11 +8,14 @@ CPU·Metal은 torch, Apple Silicon 기본 경로는 MLX입니다.
 
 1. PDF를 올리고 **읽기 · 번역**을 선택합니다. 변환이 끝나면 전체 화면에서 원문과 OCR 본문을 함께 읽을 수 있습니다. **배치**에서 순서를 바꾸고 경계선을 끌거나 방향키로 크기를 조절합니다. 좁은 화면에서는 OCR 본문과 PDF를 전환하고 **AI**로 질문창을 엽니다.
 2. 문장을 선택하면 설명·번역·질문·강조·주석·인용 도구가 열립니다. **영역 선택**은 원본 이미지의 일부를 첨부합니다. 이미지 지원을 확인한 모델만 `RESEARCH_MODELS`에 등록하세요. 예시는 [.env.example](.env.example)에 있습니다.
-3. AI 패널에서 자동 검색, 논문 전체 또는 **쪽 지정**을 고릅니다. 예를 들어 `1, 5-7`은 네 쪽만 사용합니다. 근거를 누르면 원문으로 이동하고 **읽던 곳**으로 돌아옵니다. 내용 확인이 필요한 수치와 수식은 원문에서 대조하세요.
-4. **분석**에서 요약·용어·자동 강조를 만들고 **퀴즈**에서 답을 제출하면 해설이 공개됩니다. **노트**에서는 Markdown 편집, 기존 브라우저 기록의 선택적 복사, Markdown·CSV 내보내기를 지원합니다. **인용**에서 서지를 확인한 뒤 인용 형식을 선택하세요.
-5. **라이브러리**에서 폴더·태그와 즐겨찾기를 관리하고 원문·번역·노트를 통합 검색합니다. 휴지통에서 문서와 연구 기록을 30일간 복원할 수 있습니다.
+3. AI 패널에서 자동 검색, 논문 전체 또는 **쪽 지정**을 고릅니다. 예를 들어 `1, 5-7`은 네 쪽만 사용하며 이전 문답은 제외합니다. 긴 문서는 사용한 구간과 누락된 쪽을 표시합니다. 근거를 누른 뒤 **읽던 곳**을 선택하면 양쪽 읽기 위치와 근거를 열었던 버튼으로 돌아갑니다. 그래프 표의 축·범례·수치는 첨부한 원본과 대조하세요.
+   **심층 검증**은 원답과 다른 모델을 고르고 전송 범위를 확인한 뒤 별도로 요청합니다. 원본 이미지가 있는 답변은 이미지 지원이 확인된 모델만 선택할 수 있습니다. 최초 답변은 그대로 남습니다.
+4. **분석**에서 요약·용어·자동 강조를 만듭니다. **퀴즈**에서 답을 제출하면 해당 문항의 해설이 공개됩니다. **공용 풀이 기록**에서 다른 브라우저의 회차를 이어 풀거나 오답만 볼 수 있습니다. **다시 풀기**는 점수를 별도 회차에 기록합니다. **노트**에서는 Markdown 편집, 기존 브라우저 기록의 선택적 복사, Markdown·CSV 내보내기를 지원합니다. **인용**에서 서지를 확인한 뒤 인용 형식을 선택하세요.
+5. **라이브러리**에서 폴더·태그와 즐겨찾기를 관리하고 제목·서지, 원문, 번역, 요약, 용어 사전, 노트·강조, 태그·폴더로 검색 범위를 좁힙니다. 결과 제목을 누르면 해당 쪽이나 기록이 열립니다. 휴지통에서 문서와 연구 기록을 30일간 복원할 수 있습니다.
 
-**모든 접속자가 같은 문서·진도·연구 기록·전송 정책을 공유합니다.** 새 문서와 이전 문서 모두 외부 전송이 기본 차단됩니다. 외부 번역이나 원격 AI가 필요하면 대상 문서의 **외부 전송 차단** 버튼에서 변경 범위를 확인하세요. 허용하면 DOI·arXiv 식별자로 Semantic Scholar를 조회할 수 있습니다. 제목만 있는 경우 전송 전에 확인합니다. 개인화와 화면 배치는 브라우저별로 저장되고 미전송 초안은 탭 메모리에 남습니다.
+**모든 접속자가 같은 문서·진도·연구 기록·전송 정책을 공유합니다.** 새 문서와 이전 문서 모두 외부 전송이 기본 차단됩니다. 외부 번역이나 원격 AI가 필요하면 대상 문서의 **외부 전송 차단** 버튼에서 변경 범위를 확인하세요. 허용한 문서에서는 DOI·arXiv 식별자로 Semantic Scholar를 조회할 수 있습니다. 제목만 있는 경우 전송 전에 확인합니다. 개인화와 화면 배치는 브라우저별로 저장되고 미전송 초안은 탭 메모리에 남습니다.
+
+**Semantic Scholar 키는 필요하지 않습니다.** 내부 인용 연결, 중복 후보와 관련 논문, 수동 서지 편집 및 인용 복사는 외부 학술 조회 없이 사용할 수 있습니다. 라이브러리 또는 인용 탭에서 **허용된 논문의 DOI·arXiv ID 자동 조회**를 해제하면 이 브라우저의 자동 조회가 꺼집니다. 외부에서 요청을 제한하면 재시도 가능 시점과 이전 결과를 표시합니다.
 
 ### 업그레이드 전 확인
 
@@ -636,18 +639,19 @@ docker compose -f docker-compose.yml -f compose.font.yaml up -d --build ocr-cpu
 ## 페이지 Q&A (AI에게 묻기)
 
 변환된 문서를 보면서 결과 화면의 **'질문' 탭**으로 현재 페이지 내용에 대해
-AI에게 물을 수 있습니다 (Localight에서 이식). 공급자는 넷 중 선택
-(`LLM_PROVIDER`, 기본 `openai-responses`):
+AI에게 물을 수 있습니다. `LLM_PROVIDER`로 기본 공급자를 선택합니다. 초기값은 `openai-responses`입니다.
 
 | 공급자 | 엔드포인트 | Reasoning/Thinking |
 | --- | --- | --- |
 | `openai-responses` | `/v1/responses` | `reasoning.effort`, 선택적 `reasoning.summary` |
 | `openai-chat` | `/v1/chat/completions` | `reasoning_effort` |
+| `openrouter` | [OpenRouter Chat Completions](https://openrouter.ai/docs/api/api-reference/chat/create-a-chat-completion) | 모델이 지원하는 `reasoning_effort` |
 | `ollama` | `/api/chat` | `think: false/true/low/medium/high` |
 | `local-openai` | 로컬 OpenAI 호환 서버의 `/v1/chat/completions` | `chat_template_kwargs.enable_thinking` |
 
 - API: `GET /api/providers`(공급자·모델 목록) · `POST /api/jobs/{id}/qa`(페이지 질의).
   활성 여부는 `GET /api/health`의 `qa_available`·`llm_default_provider`로 확인합니다.
+- **OpenRouter**를 사용하려면 `.env`에 `LLM_OPENROUTER_API_KEY`와 `LLM_OPENROUTER_MODEL`을 함께 지정합니다. 모델 ID는 한 개만 허용합니다. 기본 공급자로 선택하려면 `LLM_PROVIDER=openrouter`를 지정합니다. [전용 인증 키](https://openrouter.ai/docs/api_reference/authentication)는 `https://openrouter.ai/api/v1/chat/completions`로만 전달합니다. 번역용 `OPENAI_*`나 공식 OpenAI의 `LLM_OPENAI_*` 설정이 이 주소와 키를 바꾸지 않습니다.
 - OpenAI 인증은 **Q&A 전용 `LLM_OPENAI_API_KEY`**를 씁니다 — 번역용 `OPENAI_API_KEY`는
   폴백으로도 재사용하지 않습니다. `LLM_OPENAI_BASE_URL`이 공식 `https://api.openai.com`
   호스트로 고정돼 있어, OpenRouter·로컬 게이트웨이용 번역 키를 공유하면 그 키가 무관한
@@ -655,8 +659,7 @@ AI에게 물을 수 있습니다 (Localight에서 이식). 공급자는 넷 중 
   `docker compose up -d`로 재기동하면 됩니다(compose가 두 웹 서비스에 전달 — 로컬
   `make dev`는 Ctrl+C 뒤 다시 실행).
   미설정이면 `openai-*` 공급자는 `/api/providers`에서 `available:false`,
-  `/api/health`의 `qa_available`도 false가 되고 UI가 키 설정을 안내합니다 — Ollama
-  공급자는 이 키 없이 동작합니다.
+  기본 공급자가 공식 OpenAI일 때 `/api/health`의 `qa_available`도 false가 됩니다. Ollama는 이 키 없이 동작합니다.
 - **`local-openai`**: oMLX·LM Studio·mlx_lm.server 같은 로컬 OpenAI 호환 서버로 묻습니다.
   `LLM_LOCAL_OPENAI_BASE_URL`(루프백 `127.0.0.1`·`localhost`·`::1` 또는
   `host.docker.internal`만 허용 — 그 밖은 기동 실패)과 `LLM_LOCAL_OPENAI_MODEL`(서버
@@ -713,7 +716,7 @@ E2E_BASE_URL=http://127.0.0.1:8001 npm --prefix frontend run test:e2e
 
 연구 리더의 두 브라우저 시험은 임시 저장소와 합성 PDF를 사용합니다. 기본 연구 시험은 모의 모델을 사용합니다.
 실제 모델 시험은 명시적으로 실행할 때만 요청이 발생하며 외부 공급자 요금이 부과될 수 있습니다.
-운영 서버에서 번역용 자격증명을 질문용으로 자동 전환하는 기능은 없습니다.
+운영 서버에서 번역용 자격증명을 질문용으로 자동 전환하는 기능은 없습니다. `--configured-provider`를 지정한 격리 시험만 `.env`의 `OPENAI_BASE_URL`·`OPENAI_MODEL`·`OPENAI_API_KEY`로 공개 자료를 전송합니다. 목적지는 공식 OpenAI 또는 OpenRouter의 지정된 주소로 제한합니다. 다른 모델을 쓰는 심층 검증은 모의 공급자 시험에 포함됩니다.
 
 ```bash
 # Local inference requires an already running server and an explicitly selected model.

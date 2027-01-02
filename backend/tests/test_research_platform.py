@@ -237,6 +237,7 @@ def test_quiz_answers_never_in_public_history(client, paper):
     assert len(a["items"]) == 5
     for route in (
         path + "/results",
+        path + "/attempts",
         run["events_url"],
         path + "/export",
         BASE + "/search?q=secret",
@@ -254,7 +255,35 @@ def test_quiz_answers_never_in_public_history(client, paper):
         client.post(answer, json={"item_id": item["id"], "choice": 0}).status_code
         == 409
     )
-    assert client.post(url).json()["answered"] == 0
+    retry = client.post(url).json()
+    assert retry["answered"] == retry["score"] == 0
+    assert retry["attempt_id"] != a["attempt_id"]
+    assert all(
+        "answer" not in item and "explanation" not in item for item in retry["items"]
+    )
+    first = client.get(path + "/attempts?limit=1").json()
+    assert first["items"] == [{k: v for k, v in retry.items() if k != "items"}]
+    assert first["next_cursor"] == 1
+    second = client.get(path + "/attempts?limit=1&cursor=1").json()
+    assert second["items"][0]["score"] == 4
+    assert second["items"][0]["answered"] == 5
+    assert second["next_cursor"] is None
+    assert "secret explanation" not in json.dumps(second)
+    assert (
+        client.post(
+            path + "/attempts/" + retry["attempt_id"] + "/answers",
+            json={"item_id": item["id"], "choice": True},
+        ).status_code
+        == 422
+    )
+    other = fixture(client.app.state, ["different document"])
+    other_url = BASE + "/documents/" + other.document_id + "/attempts"
+    assert client.get(other_url).json()["items"] == []
+    assert client.get(other_url + "/" + a["attempt_id"]).status_code == 404
+    client.app.state.store.move_document(paper[0].id)
+    assert client.get(path + "/attempts").status_code == 404
+    client.app.state.store.move_document(paper[0].id, True)
+    assert client.get(path + "/attempts/" + a["attempt_id"]).json()["score"] == 4
 
 
 def test_checkpointed_long_analysis_and_cancel(client, monkeypatch):
@@ -731,3 +760,47 @@ def test_reocr_refreshes_only_affected_segments_and_their_merge(client, monkeypa
         ]["location"]
         == "previous_revision"
     )
+
+
+def test_library_search_metadata_quoted_pages_and_unique_paging(client):
+    job = fixture(
+        client.app.state,
+        [
+            "# Scientific results\nAuthors: Ada Example\nDOI: 10.1234/abc",
+            "Rates were 18.7% then 8.7%p.",
+            "Outcome 8.7 % and TN / (TN + FN)",
+        ],
+    )
+    path = BASE + "/documents/" + job.document_id
+    doc = client.get(path).json()
+
+    def search(q, **values):
+        response = client.get(BASE + "/search", params={"q": q, **values})
+        assert response.status_code == 200
+        return response.json()
+
+    assert search("Ada Example", fields="metadata")["items"][0]["field"] == "metadata"
+    assert not search("authors", fields="metadata")["items"]
+    first = search("8.7%")["items"]
+    assert [(item["page"], item["match"]) for item in first] == [(3, "8.7 %")]
+    assert search("TN/(TN+FN)")["items"][0]["page"] == 3
+    record = client.post(
+        path + "/records",
+        json=dict(
+            body_md="Important 8.7%",
+            revision_id=doc["revision_id"],
+            selection=dict(page=3, quote="Outcome"),
+        ),
+    ).json()
+    result = search("8.7%", limit=1)
+    assert result["items"] == first and result["next_cursor"] == 1
+    result = search("8.7%", cursor=1, limit=1)
+    item = result["items"][0]
+    assert item["page"] == 3 and item["record_id"] == record["record_id"]
+    assert item["field"] == "notes" and result["next_cursor"] is None
+    assert client.get(
+        path + "/records", params={"record_id": item["record_id"]}
+    ).json()["items"] == [record]
+    assert not search("8.7%", fields="title")["items"]
+    client.app.state.store.move_document(job.id)
+    assert not search("8.7%")["items"]

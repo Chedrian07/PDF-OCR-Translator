@@ -275,6 +275,12 @@ try {
     const mode = width <= 900 ? 'sheet' : width < 1200 ? 'bottom' : 'right';
     await second.waitForSelector('.reader-grid[data-mode="' + mode + '"]');
     assert(await second.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+    assert(await second.evaluate(() => {
+      const rects = ['reader-prev', 'reader-page', 'reader-next'].map(id =>
+        document.getElementById(id).getBoundingClientRect());
+      const mids = rects.map(rect => rect.y + rect.height / 2);
+      return Math.max(...mids) - Math.min(...mids) <= 1 && rects.every(rect => rect.left >= -1 && rect.right <= innerWidth + 1);
+    }), 'Page controls must remain together at ' + width);
   }
   if (!live) {
     await second.click('#viewer-close');

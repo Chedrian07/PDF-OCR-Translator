@@ -169,6 +169,8 @@ class Job:
     document_id: str | None = None
     hidden: bool = False
     registration_pending: bool = False
+    # Only used for the initial insert. Subsequent permissions live in the library.
+    initial_external_allowed: bool = True
     # 취소 이벤트를 세운 이유(런타임 전용). 서버 종료도 사용자 취소와 같은 이벤트로 일을 멈추므로
     # 이벤트만으로는 둘을 구분할 수 없다. 사용자 취소가 항상 이긴다. 종료 표시 없이 이벤트만
     # 서 있으면 사용자 취소로 본다.
@@ -423,6 +425,7 @@ class JobStore:
     def create(
         self, filename: str, mode: str, dpi: int, engine_info: dict | None = None,
         page_separator: str | None = None, workflow: str = "reader", *, staged: bool = False,
+        external_allowed: bool = True,
     ) -> Job:
         job_id = f"j_{uuid.uuid4().hex[:12]}"
         job_dir = self.jobs_dir / (f".incoming-{job_id}" if staged else job_id)
@@ -430,6 +433,7 @@ class JobStore:
         job = Job(
             id=job_id, filename=filename, mode=mode, dpi=dpi, dir=job_dir,
             page_separator=page_separator, workflow=workflow,
+            initial_external_allowed=external_allowed,
         )
         if engine_info:
             job.engine = engine_info.get("engine")

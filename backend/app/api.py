@@ -884,6 +884,7 @@ async def create_job(
     mode: str = Form("multi"),
     workflow: str = Form("reader"),
     dpi: int | None = Form(None),
+    external_allowed: bool = Form(True),
 ) -> dict:
     st = _state(request)
     settings = st.settings
@@ -903,13 +904,14 @@ async def create_job(
     try:
         # 디스크·저장소 락을 만지므로 이벤트 루프 밖에서 — 취소돼도 finally가 자리를 돌려준다
         await anyio.to_thread.run_sync(admission.acquire, _client_key(request))
-        return await _receive_upload(request, file, filename, mode, dpi, workflow)
+        return await _receive_upload(request, file, filename, mode, dpi, workflow, external_allowed)
     finally:
         admission.release()
 
 
 async def _receive_upload(
     request: Request, file: UploadFile, filename: str, mode: str, dpi: int, workflow: str,
+    external_allowed: bool,
 ) -> dict:
     """접수한 업로드를 저장·검증하고 대기열에 넣는다."""
     st = _state(request)
@@ -920,6 +922,7 @@ async def _receive_upload(
     try:
         job = st.store.create(
             filename=filename, mode=mode, dpi=dpi, workflow=workflow, staged=True,
+            external_allowed=external_allowed,
             engine_info={
                 "engine": st.engine.name,
                 "model_id": caps.model_id or settings.model_id,

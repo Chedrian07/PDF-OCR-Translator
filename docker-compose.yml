@@ -131,6 +131,8 @@ services:
       # 없으면 컨테이너 배포에서 openai-* 공급자가 항상 available:false가 된다
       # (컨테이너 안에는 .env가 없어 dotenv 폴백도 없다).
       LLM_OPENAI_API_KEY: ${LLM_OPENAI_API_KEY:-}
+      LLM_OPENROUTER_API_KEY: ${LLM_OPENROUTER_API_KEY:-}
+      LLM_OPENROUTER_MODEL: ${LLM_OPENROUTER_MODEL:-}
       LLM_OPENAI_RESPONSES_MODELS: ${LLM_OPENAI_RESPONSES_MODELS:-gpt-5.6-luna,gpt-5.6-terra,gpt-5.6-sol}
       LLM_OPENAI_CHAT_MODELS: ${LLM_OPENAI_CHAT_MODELS:-chat-latest,gpt-5.6-luna,gpt-5.6-terra}
       LLM_OPENAI_RESPONSES_MODEL: ${LLM_OPENAI_RESPONSES_MODEL:-gpt-5.6-luna}
@@ -268,6 +270,8 @@ services:
       # 없으면 컨테이너 배포에서 openai-* 공급자가 항상 available:false가 된다
       # (컨테이너 안에는 .env가 없어 dotenv 폴백도 없다).
       LLM_OPENAI_API_KEY: ${LLM_OPENAI_API_KEY:-}
+      LLM_OPENROUTER_API_KEY: ${LLM_OPENROUTER_API_KEY:-}
+      LLM_OPENROUTER_MODEL: ${LLM_OPENROUTER_MODEL:-}
       LLM_OPENAI_RESPONSES_MODELS: ${LLM_OPENAI_RESPONSES_MODELS:-gpt-5.6-luna,gpt-5.6-terra,gpt-5.6-sol}
       LLM_OPENAI_CHAT_MODELS: ${LLM_OPENAI_CHAT_MODELS:-chat-latest,gpt-5.6-luna,gpt-5.6-terra}
       LLM_OPENAI_RESPONSES_MODEL: ${LLM_OPENAI_RESPONSES_MODEL:-gpt-5.6-luna}

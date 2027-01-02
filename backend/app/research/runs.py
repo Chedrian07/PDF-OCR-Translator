@@ -11,7 +11,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from ..api import _abuse_guard, _client_key, _require_sse_room, _SSE_BUSY_RETRY
 from ..jobs import SubscriberLimitError
 from ..llm import LlmError
-from . import analysis, policy, verification
+from . import analysis, policy, segments, verification
 from .analysis import Analysis
 from .db import check_version, digest, document, encode, key, one
 from .records import insert, Record
@@ -134,12 +134,14 @@ class Scheduler:
             doc, _ = current(db, rid)
         fingerprint = digest(
             [
-                2,
+                3,
                 body.provider,
                 body.model,
                 body.kind,
                 prompt,
-                context,
+                context.text,
+                context.sources,
+                context.quotes,
                 image,
                 dependencies,
             ]
@@ -211,7 +213,7 @@ class Scheduler:
                 with policy.sending(check, image):
                     reply = await st.llm_router.ask(
                         question=prompt,
-                        context=context,
+                        context=context.text,
                         provider=body.provider,
                         model=body.model,
                         reasoning_effort="default",
@@ -223,9 +225,9 @@ class Scheduler:
             raw = reply.content.strip()
             # Never checkpoint malformed responses or an unusable answer key.
             if body.kind == "quiz":
-                analysis.quiz(raw, pages, body.count)
+                analysis.quiz(raw, pages, body.count, context)
             else:
-                analysis.claims(raw, pages, body.revision_id)
+                analysis.claims(raw, pages, body.revision_id, context)
             with st.library.connect(True) as db:
                 check_subscribers(db)
                 db.execute(
@@ -295,7 +297,7 @@ class Scheduler:
                 limit, cap["context_tokens"] - (cap["max_output_tokens"] or 2048)
             )
         budget = limit - analysis.size(prompt) - 256 - (2048 if image else 0)
-        parts = analysis.chunks(analysis.annotated(pages), budget)
+        parts = await asyncio.to_thread(segments.windows, pages, budget)
         deps = [body.scope.mode, sorted(set(body.scope.pages)), cap, body.result_id]
         if prior and prior["translation_run_id"]:
             deps.append(prior["translation_run_id"])
@@ -307,7 +309,7 @@ class Scheduler:
                 st, rid, "running", completed=i, total=len(parts), coverage=coverage
             )
             raw, hit = await self.infer(rid, body, part, prompt, image, deps, pages)
-            answers.append(raw)
+            answers.append((raw, part))
             hits.append(hit)
         # Hierarchical reduction keeps the original physical citations in each summary.
         level = 0
@@ -318,13 +320,18 @@ class Scheduler:
             )
             groups = []
             merge_budget = budget - 96
-            for text in answers:
-                if analysis.size(text) > merge_budget:
+            for raw, source in answers:
+                merged = analysis.merge_input(raw, source, pages, body.kind)
+                if analysis.size(merged.text) > merge_budget:
                     raise HTTPException(413, "구간 응답이 통합 예산을 초과했습니다")
-                if groups and analysis.size(groups[-1] + "\n" + text) <= merge_budget:
-                    groups[-1] += "\n" + text
+                if (
+                    groups
+                    and analysis.size(groups[-1].text + "\n" + merged.text)
+                    <= merge_budget
+                ):
+                    groups[-1].extend(merged)
                 else:
-                    groups.append(text)
+                    groups.append(merged)
             if len(groups) >= len(answers):
                 raise HTTPException(
                     413,
@@ -342,16 +349,16 @@ class Scheduler:
                     deps,
                     pages,
                 )
-                answers.append(raw)
+                answers.append((raw, group))
                 hits.append(hit)
         advance(st, rid, "verifying", completed=len(parts), total=len(parts))
-        raw = answers[0]
+        raw, source = answers[0]
         items = []
         if body.kind == "quiz":
-            items = analysis.quiz(raw, pages, body.count)
+            items = analysis.quiz(raw, pages, body.count, source)
             rows, refs = [], []
         else:
-            rows, refs = analysis.claims(raw, pages, body.revision_id)
+            rows, refs = analysis.claims(raw, pages, body.revision_id, source)
         await asyncio.to_thread(refresh, st, did)
         with st.library.connect(True) as db:
             latest, _ = current(db, rid)
@@ -429,6 +436,11 @@ class Scheduler:
                 cache_hit=all(hits),
                 image_used=bool(image),
                 parts=len(parts),
+                part_coverage=[
+                    dict(index=i + 1, pages=list(part.quotes), cache_hit=hits[i])
+                    for i, part in enumerate(parts)
+                ],
+                merge_steps=len(hits) - len(parts),
                 quiz_count=len(items),
                 suggestions=analysis.suggestions(raw) if body.kind == "chat" else [],
                 comparison=verification.comparison(prior, rows) if prior else None,

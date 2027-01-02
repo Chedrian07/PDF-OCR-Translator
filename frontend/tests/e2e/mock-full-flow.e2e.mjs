@@ -148,7 +148,9 @@ const backend = spawn(PYTHON, [
     OPENAI_API_KEY: 'mock-only', OPENAI_MODEL: 'mock-translate',
     TRANSLATE_API_MODE: 'responses', TRANSLATE_CONCURRENCY: '1',
     TRANSLATE_MAX_RETRIES: '0', TRANSLATE_CONTEXT: '0',
-    LLM_PROVIDER: 'openai-responses',
+    LLM_PROVIDER: 'openai-responses', LLM_OPENAI_API_KEY: '',
+    LLM_LOCAL_OPENAI_BASE_URL: '', LLM_LOCAL_OPENAI_API_KEY: '',
+    LLM_OPENROUTER_API_KEY: '', LLM_OPENROUTER_MODEL: '',
   },
   stdio: ['ignore', 'pipe', 'pipe'],
 });

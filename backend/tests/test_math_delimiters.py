@@ -238,6 +238,66 @@ def test_stream_is_invariant_across_every_boundary_and_character_deltas(source):
     assert sink.text == expected
 
 
+@pytest.mark.parametrize(
+    "header",
+    [
+        "<BLOCK>text[1, 2, 30, 40]<FORK>",
+        "<BLOCK>title<LEVEL2>[4,6,997,70]<FORK>",
+        "<|ref|>text<|/ref|><|det|>[[1,2,3,4],[10,20,30,40]]<|/det|>",
+        "<|det|>text [1, 2, 30, 40]<|/det|>",
+    ],
+)
+def test_complete_layout_header_precedes_the_line_and_is_not_repeated(header):
+    sink = Sink()
+    stream = BlockStream(sink)
+    stream.on_text("<PAGE>")
+    for char in header[:-1]:
+        stream.on_text(char)
+    assert sink.text == "<PAGE>"
+    stream.on_text(header[-1] + "y = ")
+    early = "<PAGE>" + normalize_blocks(header)
+    assert sink.text == early
+    stream.on_text("x^2")
+    stream.end()
+    assert sink.text == early + r"\(y = x^2\)"
+
+
+def test_early_layout_does_not_break_code_fences_long_lines_or_page_resets():
+    sink = Sink()
+    stream = BlockStream(sink)
+    code = "<BLOCK>code[1,2,30,40]<FORK>"
+    text = "<BLOCK>text[2,40,30,90]<FORK>"
+    formula = "y = x^2"
+    pieces = [
+        "<PAGE>",
+        code,
+        formula,
+        "\n",
+        text,
+        "~~~python\n",
+        formula,
+        "\n~~~\n",
+        text,
+        "a" * 4100,
+        "\n",
+        formula,
+        "<PA",
+        "GE>",
+        text,
+        formula,
+        "\n",
+        text,
+    ]
+    for part in pieces:
+        stream.on_text(part)
+        if part in (code, text):
+            assert sink.text.endswith(normalize_blocks(part))
+    stream.end()
+    expected = normalize_blocks("".join(pieces))
+    last = "<PAGE>" + normalize_blocks(text)
+    assert sink.text == expected.replace(last + formula, last + r"\(y = x^2\)")
+
+
 def test_long_lines_are_bounded_and_pass_through():
     sink = Sink()
     stream = MathDelimiterStream(sink)

@@ -23,17 +23,17 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 import httpx
 
 from ..research.policy import before_send
 
 
-ProviderId = Literal["openai-responses", "openai-chat", "ollama", "local-openai"]
+ProviderId = Literal["openai-responses", "openai-chat", "ollama", "local-openai", "openrouter"]
 # POST /qa가 받는 공급자 id의 단일 출처 — api.py의 허용 목록이 이 값을 쓰게 한다.
-QA_PROVIDER_IDS: tuple[str, ...] = ("openai-responses", "openai-chat", "ollama", "local-openai")
-_REMOTE_PROVIDERS = frozenset({"openai-responses", "openai-chat"})
+QA_PROVIDER_IDS: tuple[str, ...] = get_args(ProviderId)
+_REMOTE_PROVIDERS = frozenset({"openai-responses", "openai-chat", "openrouter"})
 # 로컬 서버 기본 생성 상한 — mlx_lm.server 기본(--max-tokens 512)은 답변을 자른다.
 LOCAL_MAX_TOKENS = 8192
 _THINK_OPEN_RE = re.compile(r"^\s*<think>")
@@ -158,6 +158,10 @@ def _chat_text(data: dict, provider: str, api_key: str = "") -> str:
 class OpenAIClient:
     """Direct client for the OpenAI Responses and Chat Completions APIs."""
 
+    supported = ("openai-responses", "openai-chat")
+    service = "OpenAI"
+    credential = "LLM_OPENAI_API_KEY"
+
     def __init__(
         self,
         *,
@@ -200,7 +204,7 @@ class OpenAIClient:
     ) -> dict[str, Any]:
         if not self.configured:
             raise LlmError(
-                "LLM_OPENAI_API_KEY is not configured. Add it to the host environment or Docker .env file."
+                f"{self.credential} is not configured. Add it to the host environment or Docker .env file."
             )
         try:
             async with httpx.AsyncClient(
@@ -217,11 +221,11 @@ class OpenAIClient:
                 response.raise_for_status()
         except httpx.HTTPStatusError as exc:
             raise LlmError(
-                f"OpenAI API rejected the request: {_api_error(exc.response, self.api_key)}"
+                f"{self.service} API rejected the request: {_api_error(exc.response, self.api_key)}"
             ) from exc
         except httpx.HTTPError as exc:
             raise LlmError(
-                f"OpenAI API request failed: {_redact(str(exc), self.api_key)}"
+                f"{self.service} API request failed: {_redact(str(exc), self.api_key)}"
             ) from exc
         return _response_object(response)
 
@@ -261,8 +265,8 @@ class OpenAIClient:
         reasoning_summary: ReasoningSummary,
         thinking: bool,
     ) -> GenerationResult:
-        if provider not in {"openai-responses", "openai-chat"}:
-            raise LlmError(f"Unsupported OpenAI provider: {provider}")
+        if provider not in self.supported:
+            raise LlmError(f"Unsupported {self.service} provider: {provider}")
         selected_model = model or self.default_model(provider)
         # 요청 model을 그대로 업스트림에 넘기면 LLM_OPENAI_*_MODELS 허용목록이
         # 실효가 없다 — Ollama의 온디바이스 재검증과 같은 자리에서 차단한다.
@@ -318,6 +322,26 @@ class OpenAIClient:
             thinking_requested=thinking,
             reasoning_summary=summary,
             usage=data.get("usage") or {},
+        )
+
+
+class OpenRouterClient(OpenAIClient):
+    """Single-model Chat Completions client with a fixed origin and dedicated key."""
+
+    supported = ("openrouter",)
+    service = "OpenRouter"
+    credential = "LLM_OPENROUTER_API_KEY"
+
+    def __init__(
+        self, *, api_key: str, model: str, transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        model = model.strip()
+        if not model or len(model) > 200 or "," in model:
+            raise ValueError("LLM_OPENROUTER_MODEL must name one model")
+        super().__init__(
+            api_key=api_key, base_url="https://openrouter.ai/api/v1",
+            responses_models=(), chat_models=(model,),
+            default_responses_model="", default_chat_model=model, transport=transport,
         )
 
 
@@ -583,14 +607,18 @@ class LlmRouter:
         default_provider: ProviderId,
         default_reasoning_effort: ReasoningEffort,
         local_openai: LocalOpenAIClient | None = None,
+        openrouter: OpenRouterClient | None = None,
     ) -> None:
         self.openai = openai
+        self.openrouter = openrouter
         self.ollama = ollama
         self.local_openai = local_openai
         self.default_provider = default_provider
         self.default_reasoning_effort = default_reasoning_effort
 
     def default_model(self, provider: ProviderId) -> str:
+        if provider == "openrouter":
+            return self.openrouter.default_chat_model if self.openrouter else ""
         if provider.startswith("openai-"):
             return self.openai.default_model(provider)
         if provider == "local-openai":
@@ -602,6 +630,8 @@ class LlmRouter:
 
         ollama는 데몬 기동 여부를 동기로 알 수 없어 True — 실시간 가용성은 providers().
         """
+        if provider == "openrouter":
+            return self.openrouter is not None and self.openrouter.configured
         if provider.startswith("openai-"):
             return self.openai.configured
         if provider == "local-openai":
@@ -643,6 +673,15 @@ class LlmRouter:
                 },
                 # 구성됐을 때만 광고한다 — 미구성 배포의 선택지를 늘리지 않는다.
                 *([await self._local_openai_entry()] if self.configured("local-openai") else []),
+                *([{
+                    "id": "openrouter",
+                    "label": "OpenRouter",
+                    "available": True,
+                    "remote": True,
+                    "supports_reasoning_summary": False,
+                    "models": [self.default_model("openrouter")],
+                    "default_model": self.default_model("openrouter"),
+                }] if self.configured("openrouter") else []),
             ],
         }
 
@@ -671,8 +710,11 @@ class LlmRouter:
         thinking: bool,
     ) -> GenerationResult:
         selected_provider = provider or self.default_provider
-        if selected_provider.startswith("openai-"):
-            return await self.openai.generate(
+        if selected_provider in _REMOTE_PROVIDERS:
+            client = self.openrouter if selected_provider == "openrouter" else self.openai
+            if client is None:
+                raise LlmError("LLM_OPENROUTER_API_KEY and LLM_OPENROUTER_MODEL are not configured.")
+            return await client.generate(
                 provider=selected_provider,
                 model=model,
                 system=system,

@@ -10,6 +10,7 @@ from fastapi import HTTPException, Header, Query, Request, Response
 from pydantic import BaseModel, Field
 
 from .db import check_version, digest, document, encode, key, one
+from .expressions import literal
 from .router import D, listing, router
 from .sources import (
     SelectionInput,
@@ -117,7 +118,8 @@ def create(request: Request, did: str, body: Record):
 def records(
     request: Request,
     did: str,
-    q: str = "",
+    q: str = Query("", max_length=2000),
+    record_id: str = "",
     kind: str = "",
     category: str = "",
     cursor: int = Query(0, ge=0),
@@ -125,14 +127,16 @@ def records(
 ):
     with request.app.state.library.connect() as db:
         doc = document(db, did)
+        query = normalize(q)
+        pattern = literal(query) if query else None
         rows = [
             r
             for r in db.execute(
                 """SELECT * FROM records WHERE document_id=? AND (?='' OR kind=?)
-                AND (?='' OR category=?) ORDER BY updated DESC,record_id""",
-                (did, kind, kind, category, category),
+                AND (?='' OR category=?) AND (?='' OR record_id=?) ORDER BY updated DESC,record_id""",
+                (did, kind, kind, category, category, record_id, record_id),
             )
-            if normalize(q).casefold() in normalize(r["body_md"]).casefold()
+            if not pattern or pattern.search(normalize(r["body_md"]))
         ]
         result = listing(rows, cursor, limit)
         result["items"] = [unpack(db, doc, r) for r in result["items"]]
@@ -229,14 +233,51 @@ def export(request: Request, did: str, format: Literal["md", "csv"] = "md"):
     )
 
 
+_ATTEMPTS = """SELECT a.attempt_id,a.run_id,a.answers,q.items,r.created,r.revision_id,
+    json_extract(r.params, '$.difficulty') difficulty FROM attempts a
+    JOIN quizzes q USING(run_id) JOIN runs r USING(run_id) WHERE r.document_id=?"""
+
+
+def _score(doc, row, questions, answers):
+    return {
+        "attempt_id": row["attempt_id"],
+        "run_id": row["run_id"],
+        "quiz_created": row["created"],
+        "difficulty": row["difficulty"],
+        "revision_id": row["revision_id"],
+        "previous_revision": row["revision_id"] != doc["revision_id"],
+        "score": sum(answers.get(q["id"]) == q["answer"] for q in questions),
+        "answered": len(answers),
+        "total": len(questions),
+    }
+
+
+@router.get(D + "/attempts")
+def attempts(
+    request: Request,
+    did: str,
+    cursor: int = Query(0, ge=0),
+    limit: int = Query(15, ge=1, le=50),
+):
+    """List progress without returning questions, choices, hints or answer keys."""
+    with request.app.state.library.connect() as db:
+        doc = document(db, did)
+        rows = db.execute(
+            _ATTEMPTS + " ORDER BY a.rowid DESC LIMIT ? OFFSET ?",
+            (did, limit + 1, cursor),
+        ).fetchall()
+        return {
+            "items": [
+                _score(doc, row, json.loads(row["items"]), json.loads(row["answers"]))
+                for row in rows[:limit]
+            ],
+            "next_cursor": cursor + limit if len(rows) > limit else None,
+        }
+
+
 def attempt(db, did, aid):
-    document(db, did)
-    row = one(
-        db,
-        """SELECT a.*,q.items FROM attempts a JOIN quizzes q USING(run_id)
-           JOIN runs r USING(run_id) WHERE a.attempt_id=? AND r.document_id=?""",
-        (aid, did),
-    )
+    doc = document(db, did)
+    row = one(db, _ATTEMPTS + " AND a.attempt_id=?", (did, aid))
     questions = json.loads(row["items"])
     answers = json.loads(row["answers"])
     public = []
@@ -252,14 +293,7 @@ def attempt(db, did, aid):
                 quote=q["quote"],
             )
         public.append(item)
-    return {
-        "attempt_id": aid,
-        "run_id": row["run_id"],
-        "items": public,
-        "score": sum(bool(q.get("correct")) for q in public),
-        "answered": len(answers),
-        "total": len(public),
-    }
+    return {**_score(doc, row, questions, answers), "items": public}
 
 
 @router.post(D + "/quizzes/{qid}/attempts", status_code=201)
@@ -284,7 +318,7 @@ def review(request: Request, did: str, aid: str):
 
 class Answer(BaseModel):
     item_id: str
-    choice: int = Field(ge=0)
+    choice: int = Field(ge=0, strict=True)
 
 
 @router.post(D + "/attempts/{aid}/answers")

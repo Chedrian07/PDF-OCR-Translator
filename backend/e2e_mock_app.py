@@ -27,7 +27,7 @@ class MockOpenAIResponsesRouter:
                 "available": True,
                 "remote": True,
                 "supports_reasoning_summary": True,
-                "models": ["mock-responses"],
+                "models": ["mock-responses", "mock-review"],
                 "default_model": "mock-responses",
             }],
         }
@@ -41,9 +41,12 @@ class MockOpenAIResponsesRouter:
         content = "모의 Q&A 응답: 현재 페이지의 핵심을 확인하였다."
         if "Return only valid JSON" in question:
             quote = "Unlimited-OCR End-to-End Sample"
-            content = json.dumps({"claims": [
-                {"text": quote, "quote": quote, "page": 1, "category": "목적"},
-            ]})
+            claim = {"text": quote, "quote": quote, "page": 1, "category": "목적"}
+            if "Independently check" in question:
+                claim.update(claim_number=1, verdict="agree")
+            elif "Build a glossary" in question:
+                claim.update(term_en="Unlimited-OCR", term_ko="무제한 문자 인식", abbreviation="OCR")
+            content = json.dumps({"claims": [claim], "suggestions": ["How was OCR evaluated?"]})
             if "single-choice" in question:
                 content = json.dumps({"items": [
                     {"prompt": f"Select the source title ({i})", "options": ["Other", quote],

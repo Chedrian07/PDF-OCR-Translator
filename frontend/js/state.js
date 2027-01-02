@@ -51,8 +51,8 @@ export const state = {
   viewPage: 1,          // page shown in the left pane
   followLive: true,
   pageBoxes: new Map(), // pageNo -> [{label,x1,y1,x2,y2}]
-  imgFailed: false,
-  imgLastTry: 0,
+  livePageRequest: null, // at most one incoming image, either selected or one page ahead
+  overlayBoxes: null,    // list painted on the visible image, distinct from a pending page
   // live rendered preview (right pane)
   liveGen: 0,
   previewDirty: false,

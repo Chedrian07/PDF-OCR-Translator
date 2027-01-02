@@ -16,6 +16,9 @@ const browsers = { chromium, firefox, webkit };
 assert(Object.hasOwn(browsers, browserName), 'Select chromium, firefox or webkit');
 const live = process.argv.includes('--live');
 const configured = live && process.argv.includes('--configured-provider');
+const cuda = process.argv.includes('--cuda-ocr');
+assert(!cuda || !configured, 'The configured-provider fixture requires synthetic CPU OCR');
+if (cuda) assert(process.env.OCR_SIDECAR_URL, 'Set OCR_SIDECAR_URL to the ready local CUDA service');
 const token = randomBytes(32).toString('hex');
 const headers = configured ? { 'x-research-fixture': token } : {};
 const request = (url, options = {}) => {
@@ -41,8 +44,9 @@ const child = spawn(path.join(root, 'backend/.venv/bin/python'), [
 ], {
   cwd: root, stdio: 'ignore',
   env: {
-    ...process.env, DISABLE_DOTENV: '1', OCR_TEST_MODE: '1', OCR_ENGINE: 'fake',
-    OCR_DEVICE: 'cpu', PRELOAD_MODEL: '0', FAKE_DELAY: '0', DATA_DIR: scratch,
+    ...process.env, DISABLE_DOTENV: '1', OCR_TEST_MODE: '1', OCR_ENGINE: cuda ? 'unlimited2' : 'fake',
+    OCR_DEVICE: cuda ? 'cuda' : 'cpu', PRELOAD_MODEL: '0', FAKE_DELAY: '0', DATA_DIR: scratch,
+    OCR_SIDECAR_URL: cuda ? process.env.OCR_SIDECAR_URL : '',
     E2E_RESEARCH_TOKEN: token,
     ALLOWED_HOSTS: 'localhost,127.0.0.1', LLM_PROVIDER: configured ? 'openai-chat' : live ? 'local-openai' : 'openai-responses',
     LLM_LOCAL_OPENAI_BASE_URL: live && !configured ? process.env.LLM_LOCAL_OPENAI_BASE_URL : '',
@@ -69,13 +73,27 @@ try {
   const upload = await request(base + '/api/jobs', { method: 'POST', body: form });
   assert.equal(upload.status, 202);
   const jid = (await upload.json()).job_id;
-  let job;
-  for (let n = 0; n < 300; n++) {
-    job = await (await request(base + '/api/jobs/' + jid)).json();
-    if (job.status === 'done') break;
-    await wait(100);
+  async function completed(id) {
+    const deadline = Date.now() + (cuda ? 180000 : 30000);
+    while (Date.now() < deadline) {
+      const response = await request(base + '/api/jobs/' + id);
+      assert.equal(response.status, 200);
+      const job = await response.json();
+      if (job.status === 'done') return job;
+      assert(!['error', 'canceled'].includes(job.status), 'OCR must complete successfully');
+      await wait(100);
+    }
+    assert.fail('Timed out waiting for OCR results');
   }
-  assert.equal(job.status, 'done');
+  const job = await completed(jid);
+  if (cuda) {
+    const health = await (await request(base + '/api/health')).json();
+    assert.equal(health.engine, 'unlimited2');
+    assert.equal(health.provider, 'sglang');
+    assert.equal(health.device, 'cuda');
+    assert.equal(health.model_loaded, true);
+    console.log('PASS real CUDA OCR through SGLang');
+  }
   const doc = base + '/api/research/v1/documents/' + job.document_id;
   const errors = [];
   browser = await browsers[browserName].launch(browserName === 'chromium' ? { args: ['--disable-gpu'] } : {});
@@ -452,11 +470,7 @@ try {
 
     // A separate record for the same PDF must be discoverable with no external traffic.
     const other = await (await request(base + '/api/jobs', { method: 'POST', body: form })).json();
-    for (let n = 0; n < 200; n++) {
-      const current = await (await request(base + '/api/jobs/' + other.job_id)).json();
-      if (current.status === 'done') break;
-      await wait(100);
-    }
+    await completed(other.job_id);
     let posts = 0;
     for (const tab of [page, second]) {
       await tab.route(doc + '/lookups', route => {

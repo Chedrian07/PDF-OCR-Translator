@@ -201,13 +201,7 @@ class Scheduler:
                 ).fetchone()
                 if cached:
                     return cached[0], True
-            check = policy.guard(
-                st.library,
-                did,
-                policy.remote_provider(body.provider),
-                doc["policy_version"],
-                doc["epoch"],
-            )
+            check = policy.pinned(st.library, doc, policy.remote_provider(body.provider))
             guard = _abuse_guard(st, "qa")
             if not guard.acquire():
                 raise HTTPException(429, "모델이 사용 중입니다")

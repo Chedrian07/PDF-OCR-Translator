@@ -1,15 +1,11 @@
 """Single-request browser fixture. Excluded from the deployed backend."""
 
 import os
-from pathlib import Path
 from secrets import compare_digest
 
-from dotenv import dotenv_values
-
-from app.llm import OpenAIClient
+from app.config import Settings
 from app.main import create_app
-
-ROOT = Path(__file__).resolve().parents[1]
+from tools.research_provider import fixture_settings, isolate_discovery
 
 
 def create_research_fixture():
@@ -20,22 +16,13 @@ def create_research_fixture():
         or os.environ.get("OCR_ENGINE") != "fake"
     ):
         raise ValueError("An isolated browser test is required")
-    values = dotenv_values(ROOT / ".env", encoding="utf-8-sig")
-    url = values["OPENAI_BASE_URL"].rstrip("/")
-    if url not in ("https://openrouter.ai/api/v1", "https://api.openai.com/v1"):
-        raise ValueError("Unsupported test destination")
-    model = values["OPENAI_MODEL"]
-    app = create_app()
+    settings = fixture_settings(Settings.from_env())
+    app = create_app(settings)
     app.state.engine.english_pages = frozenset({"page_0001"})
     router = app.state.llm_router
-    router.openai = OpenAIClient(
-        api_key=values["OPENAI_API_KEY"],
-        base_url=url,
-        responses_models=(),
-        chat_models=(model,),
-        default_responses_model=model,
-        default_chat_model=model,
-    )
+    isolate_discovery(router)
+    provider = settings.llm_provider
+    model = router.default_model(provider)
     ask = router.ask
     used = False
 
@@ -43,7 +30,7 @@ def create_research_fixture():
         nonlocal used
         if (
             used
-            or params["provider"] != "openai-chat"
+            or params["provider"] != provider
             or params["model"] != model
             or "Unlimited-OCR End-to-End Sample" not in params["context"]
             or not params["question"].endswith("첫 쪽에서 무엇을 설명하나요?")

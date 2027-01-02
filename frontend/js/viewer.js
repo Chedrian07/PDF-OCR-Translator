@@ -182,7 +182,7 @@ export function openViewer(options = {}) {
   activateTab('reader');
   document.body.classList.add('viewer-mode');
   el.viewerRoot.classList.add('is-open');
-  mountResearch(true, Boolean(intent.resume || !intent.open), intent.researchTarget);
+  mountResearch(true, intent.resume ? 'library' : !intent.open, intent.researchTarget);
   setViewerBackgroundInert(true);
   el.viewerRoot.setAttribute('role', 'dialog');
   el.viewerRoot.setAttribute('aria-modal', 'true');

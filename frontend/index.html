@@ -421,14 +421,16 @@
                   <option value="swap">읽기 순서 변경</option><option value="source">원문 접기 · 펼치기</option>
                   <option value="reset">기본 배치</option>
                 </select>
-                <span class="reader-bar-label">PAGE</span>
-                <button id="reader-prev" class="pager-btn" type="button" aria-label="이전 페이지" disabled>◀</button>
-                <label class="reader-page-field">
-                  <input id="reader-page" type="number" min="1" step="1" value="1" inputmode="numeric" aria-label="페이지 번호">
-                  <span class="reader-page-sep muted" aria-hidden="true">/</span>
-                  <span id="reader-total" class="reader-total" aria-live="polite">–</span>
-                </label>
-                <button id="reader-next" class="pager-btn" type="button" aria-label="다음 페이지" disabled>▶</button>
+                <div class="reader-pager" role="group" aria-label="페이지 이동">
+                  <span class="reader-bar-label">PAGE</span>
+                  <button id="reader-prev" class="pager-btn" type="button" aria-label="이전 페이지" disabled>◀</button>
+                  <label class="reader-page-field">
+                    <input id="reader-page" type="number" min="1" step="1" value="1" inputmode="numeric" aria-label="페이지 번호">
+                    <span class="reader-page-sep muted" aria-hidden="true">/</span>
+                    <span id="reader-total" class="reader-total" aria-live="polite">–</span>
+                  </label>
+                  <button id="reader-next" class="pager-btn" type="button" aria-label="다음 페이지" disabled>▶</button>
+                </div>
                 <span class="reader-divider" aria-hidden="true"></span>
                 <button id="reader-zoom-out" class="btn btn-small" type="button" aria-label="페이지 축소">−</button>
                 <button id="reader-zoom-in" class="btn btn-small" type="button" aria-label="페이지 확대">＋</button>

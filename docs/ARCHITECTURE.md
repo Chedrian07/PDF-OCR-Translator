@@ -721,7 +721,9 @@ layout/page_0001.jpg ...    # 레이아웃 박스 오버레이
 
 ### POST /api/jobs — PDF 업로드
 - `multipart/form-data`: `file`(필수, PDF), `mode`(`multi`|`per_page`, 기본 `multi`),
-  `dpi`(`RENDER_DPI_MIN`–`RENDER_DPI_MAX`, 기본 72–400, 생략하면 `RENDER_DPI`), `workflow`(`reader`|`markdown_zip`, 기본 `reader`).
+  `dpi`(`RENDER_DPI_MIN`–`RENDER_DPI_MAX`, 기본 72–400, 생략하면 `RENDER_DPI`), `workflow`(`reader`|`markdown_zip`, 기본 `reader`),
+  `external_allowed`(불리언, 기본 `true`). `false`를 보내면 문서 등록 시점부터 외부 전송을 차단한다.
+  파일 공개와 문서 등록 사이에 중단되면 `meta.json`의 초기 차단 설정으로 복구한다. 등록된 문서의 정책은 DB에서 읽는다.
   `workflow`는 화면의 서비스 종류이며 OCR 처리 `mode`와 독립적이다. 작업 메타·목록·상세에
   저장하고, 필드가 없는 이전 작업은 `reader`로 복원한다. 두 종류 모두 번역 없이 OCR을 완료한다.
   페이지 상한은 서버의 `MAX_PAGES`로 일괄 적용한다.
@@ -1375,7 +1377,7 @@ layout/page_0001.jpg ...    # 레이아웃 박스 오버레이
 동일한 문서·입력·모델 계산을 공유하며 각각의 구독을 독립적으로 취소할 수 있다.
 `/documents/{document_id}/threads`의 대화별로 입력 이력을 분리하고, 쪽 지정 요청에서는 이전 대화를 보내지 않는다.
 질문과 답변은 공용이며 개인 설정은 요청마다 받아 해시만 보관한다. 채점하지 않은 정답은
-회차 외부로 내보내지 않는다. 기본 정책은 외부 차단이며 서버가 공급자와 목적지를 확인한다.
+회차 외부로 내보내지 않는다. 외부 전송의 기본값은 허용이다. 서버는 전송 직전에 문서 정책, 공급자와 목적지를 확인한다.
 외부 번역과 기존 QA에도 같은 검사를 적용한다. 전송 리디렉션은 거부한다.
 
 - `GET /search`의 `fields`에는 `title,metadata,orig,ko,summary,glossary,notes,tags,folders`를 쉼표로 구분해 지정한다. 일치한 텍스트와 앞뒤 문맥, 연결 가능한 현재 쪽, 노트 또는 실행 ID를 반환한다. `records?record_id=…`와 `results/{run_id}`로 해당 기록을 연다.

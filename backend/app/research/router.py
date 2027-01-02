@@ -140,6 +140,7 @@ def consent(request: Request, did: str, body: Policy):
             (body.external_allowed, did),
         )
         interrupt(db, did)
+    st.library.activity.interrupt(did, row["epoch"])
     if not body.external_allowed:
         with st.translate_lock:
             for (jid, _), task in st.translate_tasks.items():

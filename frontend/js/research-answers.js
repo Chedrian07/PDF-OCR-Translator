@@ -1,0 +1,110 @@
+import { h } from './ui.js';
+import { button } from './library.js';
+import { mathTextNodes } from './reader-render.js';
+import { evidenceButtons, select } from './research-records.js';
+
+const verdicts = { agree: '동의', disagree: '반론', uncertain: '판단 유보' };
+const issues = {
+  number: '수치·비교 범위', unit: '단위', cells: '행렬 기호·순서', formula: '수식',
+  fragment: '중복 또는 불완전한 발췌', interpretation: '해석 대조 필요',
+  quote_changed: '인용 문구와 실제 원문이 다름', no_evidence: '근거 미확인', visual: '이미지 판독 확인 필요',
+};
+
+export function reviewOptions(catalog, sourceModel, image, externalAllowed) {
+  const options = {};
+  for (const provider of catalog?.providers || []) {
+    if (!provider.available || (provider.remote && !externalAllowed)) continue;
+    for (const model of provider.models || []) {
+      if (model === sourceModel || (image && !provider.capabilities?.[model]?.vision)) continue;
+      options[provider.id + '/' + model] = provider.label + ' · ' + model;
+    }
+  }
+  return options;
+}
+
+export function reviewControls(doc, run, getCatalog, preferred, submit) {
+  const panel = h('details', { class: 'verify-options' }, h('summary', { text: '심층 검증' }));
+  const result = run.result;
+  const content = h('div');
+  panel.append(content);
+  panel.ontoggle = () => {
+    if (!panel.open) return;
+    if (doc.revision_id !== run.revision_id || result.evidence.some(item => item.location === 'previous_revision')) {
+      content.replaceChildren(h('p', { text: '게시본이 변경되어 새 분석이 필요합니다.' }));
+      return;
+    }
+    const options = reviewOptions(getCatalog(), run.model, result.image_used, doc.external_allowed);
+    const choice = preferred.provider + '/' + preferred.model;
+    if (!Object.keys(options).length) {
+      content.replaceChildren(h('p', { text: result.image_used
+        ? '원답과 다른 이미지 지원 모델이 필요합니다.'
+        : '이 문서에 사용할 수 있는 다른 모델이 필요합니다.' }));
+      return;
+    }
+    const picker = select('검증 모델', { '': '다른 모델 선택', ...options }, Object.hasOwn(options, choice) ? choice : '');
+    const pages = result.coverage.used_pages;
+    const description = '원답과 ' + pages.join(', ') + '쪽 근거' + (result.image_used ? ', 저장한 이미지 1개' : '');
+    const start = button('검증 요청', async node => {
+      const key = picker.value;
+      if (!key || !Object.hasOwn(options, key)) return;
+      const split = key.indexOf('/');
+      if (!confirm(options[key] + '에 ' + description + '를 보낼까요? 추가 비용이 발생할 수 있습니다.')) return;
+      node.disabled = true;
+      try {
+        await submit('verify', { provider: key.slice(0, split), model: key.slice(split + 1),
+          result_id: run.run_id, scope: { mode: 'pages', pages }, selection: null });
+      } finally {
+        node.disabled = false;
+      }
+    });
+    start.disabled = !picker.value;
+    picker.onchange = () => { start.disabled = !picker.value; };
+    content.replaceChildren(h('small', { text: '전송 범위 · ' + description }), picker, start);
+  };
+  return panel;
+}
+
+export function renderClaims(doc, run, card, visit) {
+  const result = run.result;
+  if (result.comparison) {
+    const summary = h('details', { open: true, class: 'verification-summary' },
+      h('summary', { text: '원답과 비교 · ' + result.comparison.model }));
+    for (const item of result.comparison.claims) {
+      summary.append(h('div', { class: 'claim-comparison', 'data-verdict': item.verdict },
+        h('strong', { text: item.claim_number + ' · ' + verdicts[item.verdict] }),
+        h('p', {}, ...mathTextNodes(item.original))));
+    }
+    card.append(summary);
+  }
+  const shownImages = new Set();
+  const cited = new Set();
+  for (const claim of result.claims) {
+    const part = h('div', { class: 'answer-claim', 'data-check': claim.value_check });
+    if (claim.term) {
+      const term = claim.term;
+      const name = [term.english, term.korean, term.abbreviation].filter(Boolean).join(' · ');
+      part.append(h('strong', { text: name }));
+      if (run.revision_id === doc.revision_id) {
+        part.append(button('범위 내 첫 등장 · ' + term.first_page + '쪽', b => visit({
+          page: term.first_page, quote: term.first_quote,
+        }, b)));
+      }
+    }
+    if (claim.category) part.append(h('small', { text: claim.category }));
+    if (claim.claim_number) part.append(h('strong', { text: '주장 ' + claim.claim_number + ' 검토' }));
+    const status = { matched: '내용 일치', mismatch: '불일치', needs_review: '확인 필요' }[claim.value_check];
+    const details = (claim.issues || []).map(code => issues[code]).filter(Boolean);
+    const references = result.evidence.filter(ev => {
+      if (!claim.evidence_ids.includes(ev.evidence_id)) return false;
+      cited.add(ev.evidence_id);
+      if (ev.has_image && shownImages.has(ev.evidence_id)) return false;
+      if (ev.has_image) shownImages.add(ev.evidence_id);
+      return true;
+    });
+    part.append(h('p', {}, ...mathTextNodes(claim.text)),
+      h('small', { class: 'claim-check', text: [status, ...details].join(' · ') }),
+      evidenceButtons(doc, references, visit));
+    card.append(part);
+  }
+  card.append(evidenceButtons(doc, result.evidence.filter(ev => !cited.has(ev.evidence_id)), visit));
+}

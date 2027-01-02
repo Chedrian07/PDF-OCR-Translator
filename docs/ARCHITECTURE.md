@@ -1379,6 +1379,13 @@ layout/page_0001.jpg ...    # 레이아웃 박스 오버레이
 회차 외부로 내보내지 않는다. 기본 정책은 외부 차단이며 서버가 공급자와 목적지를 확인한다.
 외부 번역과 기존 QA에도 같은 검사를 적용한다. 전송 리디렉션은 거부한다.
 
+- `GET /search`의 `fields`에는 `title,metadata,orig,ko,summary,glossary,notes,tags,folders`를 쉼표로 구분해 지정한다. 일치한 텍스트와 앞뒤 문맥, 연결 가능한 현재 쪽, 노트 또는 실행 ID를 반환한다. `records?record_id=…`와 `results/{run_id}`로 해당 기록을 연다.
+- `retrieval.py`는 원문·번역 FTS5 순위에 현재 버전 용어 사전과 수치·수식 일치 순위를 합친다. 자동 검색의 후보는 최대 여섯 쪽이며 직접 선택한 발췌는 별도로 포함한다. 쪽 지정에서는 이전 대화가 제외된다. 자동 검색 후보와 허용된 대화 이력은 요청할 때 고정한다.
+- `segments.py`는 쪽과 문장 ID를 포함해 UTF-8 바이트 한도를 계산한다. 표를 행 단위로 나눌 때 머리와 단위·주석을 되풀이한다. 한 행이나 수식조차 담기지 않으면 분석을 중단한다. 각 응답과 통합 단계에서 실제 입력에 있던 인용만 근거로 연결한다. `part_coverage`에는 구간마다 사용한 쪽과 재사용 여부를 반환한다. 하위 구간 지문이 바뀌면 해당 통합 계산도 무효화한다.
+- 그래프의 축·범례·값은 이미지가 실제 포함된 분석에서 가져와 원문 대조가 필요한 관찰로 표시한다. 심층 검증은 다른 모델을 지정한 직접 요청에 한해 원답과 같은 범위·저장 이미지로 수행한다. 원답과 검증은 독립된 실행이다.
+- `GET /documents/{document_id}/attempts`는 회차별 점수·진행도와 버전만 공개한다. `/attempts/{attempt_id}`에서 제출한 문항의 해설과 정답을 볼 수 있다. 새 회차에서 같은 문항을 다시 풀 수 있다.
+- 정책 변경·휴지통 이동·게시 원문 교체가 확정되면 해당 실행을 중단하고 대기 중인 호출을 취소한다. 취소 전에 전송한 내용과 이미 발생한 비용은 회수할 수 없다. 재시작 후 미완료 실행은 직접 재개한다.
+
 ## 6. 디바이스 백엔드
 
 모델은 `baidu/Unlimited-OCR-2` 하나다. 엔진이 지켜야 할 것은
@@ -1563,7 +1570,9 @@ auto·cpu·cuda·metal·mlx)과 엔진 이름(`unlimited2`, 테스트 전용 `fa
 | `PYTORCH_ENABLE_MPS_FALLBACK` | `1` (macOS에서 torch 엔진 모듈이 첫 torch 임포트 전에 `setdefault`) | torch MPS 미구현 op의 CPU 폴백 — 안전망(§6) |
 | `CUDA_LAUNCH_BLOCKING` | (빈 값) | (compose → 모델 서비스) CUDA 디버깅용 동기 실행 — 운영에서는 비워 둔다 |
 | `JOB_TTL_DAYS` | `0` | 구형 설정 호환용. 공용 연구 문서 및 휴지통 기한에 영향 없음 |
-| `LLM_PROVIDER` | `openai-responses` | (Q&A) 기본 LLM 공급자: `openai-responses`\|`openai-chat`\|`ollama`\|`local-openai` (§17). `local-openai`는 `LLM_LOCAL_OPENAI_BASE_URL` 없이는 기동 실패 |
+| `LLM_PROVIDER` | `openai-responses` | (Q&A) 기본 공급자는 `openai-responses`, `openai-chat`, `openrouter`, `ollama`, `local-openai` 중 선택한다. `local-openai`는 로컬 주소가 필요하고 `openrouter`는 아래 전용 설정 두 개가 필요하다 (§17) |
+| `LLM_OPENROUTER_API_KEY` | (없음) | 선택적인 OpenRouter 질문·연구 전용 키. 번역·공식 OpenAI 키의 자동 대체 없음 |
+| `LLM_OPENROUTER_MODEL` | (없음) | 허용할 모델 ID 한 개. 키와 함께 지정해야 공급자 목록에 표시된다 |
 | `LLM_REASONING_EFFORT` | `low` | (Q&A) 기본 reasoning effort: `default`\|`none`\|`minimal`\|`low`\|`medium`\|`high`\|`xhigh`\|`max` |
 | `LLM_OPENAI_BASE_URL` | `https://api.openai.com/v1` | (Q&A) 공식 `api.openai.com` 호스트만 허용 — 그 외 값은 기동 시 즉시 실패 (§17.3) |
 | `LLM_OPENAI_API_KEY` | (없음) | **(Q&A 전용 OpenAI 키 — 번역용 `OPENAI_API_KEY`와 분리, 폴백 없음.)** 위 base URL이 공식 호스트로 고정돼 있어, 제3자 게이트웨이용 `OPENAI_API_KEY`를 재사용하면 그 키가 `api.openai.com`으로 전송된다. 미설정 시 `openai-*` 공급자는 `available:false`이고 `qa_available:false` (§17.3) |
@@ -1863,7 +1872,9 @@ def banned_ngram_tokens_ref(sequence: list[int], ngram_size: int, window: int) -
   구현의 크기 묶기·style 상한·옵션·길이 상한과 20만 자 병적 입력의 선형 시간을 대조한다.
   `tests/katex-vendor.test.mjs`가 VERSION·번들 일치와 옵션 사용을 고정한다.
 - **공용 연구 리더**는 `reader-layout.js`가 양쪽의 상대 위치를 복원하고 `research-panel.js`가
-  질문 폼을 전체 화면으로 옮긴다. `research-records.js`는 공용 기록·서지·퀴즈를 표시한다.
+  질문 폼을 전체 화면으로 옮긴다. `reading-progress.js`는 입력으로 변경된 진도를 저장한다.
+  `research-records.js`는 공용 기록·서지, `research-quiz.js`는 회차별 퀴즈를 표시한다.
+  `research-answers.js`가 주장과 출처, 그래프 판독과 별도 검증 결과를 표시한다.
   `library.js`는 연구 API를 호출하고 작업이 바뀔 때 문서 정책 표시를 초기화한다.
 - **기존 브라우저 노트**(`notes.js`): 하이라이트·인용은 localStorage `uocr-reader-notes-<잡 id>`
   (`{v, updated, items}`, 읽을 때마다 검증)에 잡당 200개까지 남는다. 넘으면 오래된 것부터 지우고
@@ -2767,8 +2778,7 @@ Unlimited-OCR-2 하나로 줄이면서 엔진, 읽기 순서 모듈(`reading_ord
 
 결과 화면의 **'질문' 탭**에서 현재 페이지 내용에 대해 AI에게 질문한다.
 Localight의 공급자 계층을 `app/llm/`(providers.py + validate.py)로 이식했다 —
-httpx만 사용하는 자립 모듈(app.* 임포트 없음, lazy import 원칙과 무관하게 torch
-의존성 0)로, 계약은 `tests/test_llm_providers.py`가 고정한다.
+httpx로 요청을 보내기 직전에 연구 문서의 전송 정책을 검사한다. torch에 직접 의존하지 않으며 요청과 응답 계약은 `tests/test_llm_providers.py`가 고정한다.
 
 ### 17.1 공급자 (`LLM_PROVIDER`)
 
@@ -2776,6 +2786,7 @@ httpx만 사용하는 자립 모듈(app.* 임포트 없음, lazy import 원칙�
 | --- | --- | --- |
 | `openai-responses` | `{LLM_OPENAI_BASE_URL}/responses` | thinking이고 effort≠`default`일 때만 중첩 `reasoning {effort, summary}` |
 | `openai-chat` | `{LLM_OPENAI_BASE_URL}/chat/completions` | 최상위 `reasoning_effort` + system 프롬프트는 role `developer` (중첩 reasoning 객체 금지) |
+| `openrouter` | `https://openrouter.ai/api/v1/chat/completions` | 설정된 단일 모델을 사용하며 선택한 `reasoning_effort`를 전달한다 |
 | `ollama` | `{OLLAMA_BASE_URL}/api/chat` | `think` 매핑: thinking=False→`false`, effort∈{low,medium,high}→effort, 그 외 `true` |
 | `local-openai` | `{LLM_LOCAL_OPENAI_BASE_URL}/chat/completions` | `chat_template_kwargs.enable_thinking`(+ thinking이면 `reasoning_effort`), role `system`, `max_tokens` 8192. think 태그·reasoning 필드는 버린다. `finish_reason=length`면 잘린 답·원시 사고를 돌려주지 않고 503(`answer was cut off at max_tokens` — thinking 끄기 안내) |
 
@@ -2821,8 +2832,8 @@ UI가 서버(oMLX·LM Studio·mlx_lm.server)를 켜고 `LLM_LOCAL_OPENAI_BASE_UR
 
 ### 17.3 보안 (Localight 프라이버시 약속 승계)
 
-- **전송 최소화**: 외부로는 현재 페이지에서 추출된 텍스트만 전송 — 원본 PDF·페이지
-  이미지는 전송하지 않는다.
+- 결과 화면의 단일 쪽 질문에는 선택한 쪽의 텍스트와 질문을 보낸다. 연구 리더에서는 선택한 범위의 원문과 발췌, 허용된 이전 대화와 해당 기능의 개인화 지시도 사용한다. 이미지 지원 모델에 영역을 첨부한 경우 원본 페이지에서 해당 영역을 잘라 보낸다.
+- `OpenRouterClient`는 [Chat Completions 주소](https://openrouter.ai/docs/api/api-reference/chat/create-a-chat-completion)와 별도 인증 키를 사용한다. 일반 서버는 번역 설정을 읽어 질문 모델을 자동으로 구성하지 않는다. 격리 시험에서만 명시적 `--configured-provider`와 공개 표본을 사용한다.
 - **store:false**: OpenAI 두 경로(/responses, /chat/completions) 모두 `store: false`.
 - **URL allowlist** (`app/llm/validate.py` — `Settings.from_env()`가 호출하므로
   잘못된 값은 기동 시점에 즉시 실패):
@@ -2841,8 +2852,8 @@ UI가 서버(oMLX·LM Studio·mlx_lm.server)를 켜고 `LLM_LOCAL_OPENAI_BASE_UR
 - **Q&A 전용 키 (`LLM_OPENAI_API_KEY`) — 번역 키와 분리, 폴백 없음**:
   `LLM_OPENAI_BASE_URL`이 공식 `api.openai.com`으로 고정돼 있으므로, OpenRouter·로컬
   게이트웨이용 `OPENAI_API_KEY`를 폴백으로 재사용하면 **그 키가 제3자에게 전송된다**
-  (자격증명 유출). `build_router()`는 `settings.llm_openai_api_key`만 읽고,
-  미설정이면 `openai-*` 공급자는 `available:false`·`qa_available:false`로 광고되며
+  (자격증명 유출). `build_router()`는 공식 OpenAI 클라이언트에 `settings.llm_openai_api_key`만 전달한다.
+  미설정이면 `openai-*` 공급자는 `available:false`이고 이 중 하나가 기본일 때 `qa_available:false`로 표시되며
   호출 시 `LLM_OPENAI_API_KEY is not configured…` 오류를 낸다.
   compose는 두 웹 서비스 모두에 이 키를 넘긴다(§8).
 - **`:cloud`/`remote_host` 모델 이중 차단**: 이런 모델은 프롬프트를 외부로 보낼 수

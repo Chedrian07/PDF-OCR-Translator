@@ -193,7 +193,8 @@ try {
     assert.equal(new URL(page.url()).searchParams.get('page'), '2');
     await page.click('#return-reading');
     await first.waitFor();
-    await page.waitForFunction(() => document.activeElement.textContent.includes('범위 내 첫 등장'));
+    await page.waitForFunction(() =>
+      document.activeElement.matches('button') && document.activeElement.textContent === '범위 내 첫 등장 · 1쪽');
     assert.equal(await page.inputValue('#reader-page'), '2');
     assert.equal(await page.inputValue('#qa-input'), draft);
     await page.setViewportSize({ width: 1366, height: 768 });
@@ -256,6 +257,11 @@ try {
     await second.click('#library-close');
     await second.click('#recent-list .paper-title');
     await second.waitForSelector('#assistant .answer');
+    await second.waitForFunction(() => document.querySelector('#reader-page').value === '2');
+    const restored = second.waitForResponse(r => r.url() === doc + '/position' && r.request().method() === 'PUT');
+    await second.click('#reader-prev');
+    assert.equal((await (await restored).json()).page, 1);
+    console.log('PASS second browser resumes the saved position and updates shared progress');
     await second.click('[data-section="analysis"]');
     await second.getByRole('button', { name: '자동 강조', exact: true }).click();
     await second.waitForSelector('#reader-content mark[data-category]');

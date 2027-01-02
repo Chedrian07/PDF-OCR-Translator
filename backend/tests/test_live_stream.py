@@ -397,6 +397,41 @@ def _drain(q) -> list[tuple[str, object]]:
             return out
 
 
+def test_layout_closers_bypass_text_coalescing_on_a_quiet_stream(tmp_path, monkeypatch):
+    from app.engine.postprocess import BlockStream, normalize_blocks
+
+    monkeypatch.setattr("app.pipeline.runner.time.monotonic", lambda: 1.0)
+    sink, q = _sink_with_events(tmp_path)
+    sink.set_chunk(1, num_pages=2)
+    stream = BlockStream(sink)
+    first = "<BLOCK>title[1,2,30,40]<FORK>"
+    stream.on_text("<PAGE>" + first + "Title")
+    expected = PAGE_MARKER + normalize_blocks(first)
+    assert published_text(_drain(q)) == expected
+
+    stream.on_text("\nPlain text\n")
+    assert not _drain(q)
+    second = "<BLOCK>text[1,40,30,80]<FORK>"
+    stream.on_text(second)
+    assert published_text(_drain(q)) == "Title\nPlain text\n" + normalize_blocks(second)
+    stream.on_text("End<PAGE>" + first)
+    assert published_text(_drain(q)) == "End" + expected
+    stream.end()
+    sink.finish_chunk()
+    assert not _drain(q)
+
+
+def test_split_inline_box_is_published_on_the_closing_token(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.pipeline.runner.time.monotonic", lambda: 1.0)
+    sink, q = _sink_with_events(tmp_path)
+    sink.set_chunk(1, expect_markers=False)
+    marker = "<|det|>text [1,2,30,40]<|/det|>"
+    sink.on_text(marker[:-1])
+    assert published_text(_drain(q)) == ""
+    sink.on_text(">")
+    assert published_text(_drain(q)) == PAGE_MARKER + marker
+
+
 def test_rewind_to_a_mid_chunk_page_actually_rewinds(tmp_path):
     """청크 **한가운데** 페이지도 되감을 수 있어야 한다.
 

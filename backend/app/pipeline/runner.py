@@ -61,6 +61,7 @@ logger = logging.getLogger(__name__)
 
 _TOKEN_FLUSH_CHARS = 256
 _TOKEN_FLUSH_SECS = 0.1
+_BOX_END = "<|/det|>"
 _PAGE_MARKER = "<PAGE>"
 # 잡 단위 경고 상한 — 엔진 경고는 청크(기본 1페이지)마다 나올 수 있어 상한이 없으면
 # meta.json이 비대해지고 5초 주기 GET /api/jobs 응답까지 부풀린다. 참고(notices)도 같다.
@@ -460,6 +461,7 @@ class BrokerSink:
         self._broker = broker
         self._buf: list[str] = []
         self._buf_len = 0
+        self._box_tail = ""
         self._last_flush = time.monotonic()
         self._marker_tail = ""
         self._chunk_start = 1
@@ -588,7 +590,13 @@ class BrokerSink:
         self._buf.append(text)
         self._buf_len += len(text)
         now = time.monotonic()
-        if self._buf_len >= _TOKEN_FLUSH_CHARS or (now - self._last_flush) >= _TOKEN_FLUSH_SECS:
+        # No more deltas may arrive until the paragraph is complete. A box
+        # closer can span deltas, even across a size- or time-based flush.
+        if (
+            self._buf_len >= _TOKEN_FLUSH_CHARS
+            or now - self._last_flush >= _TOKEN_FLUSH_SECS
+            or (">" in text and _BOX_END in self._box_tail + "".join(self._buf))
+        ):
             self.flush()
 
     def emit_page(self, page: int, text: str) -> None:
@@ -620,6 +628,7 @@ class BrokerSink:
         self._need_marker = not self._expect_markers
         self._broker.truncate_token_history(self._job.id, mark)
         self._emitted = mark
+        self._box_tail = ""
         self._broker.publish(
             self._job.id, "reset", {"from_page": page, "reason": reason}
         )
@@ -631,6 +640,7 @@ class BrokerSink:
     def flush(self) -> None:
         if self._buf:
             payload = "".join(self._buf)
+            self._box_tail = (self._box_tail + payload)[1 - len(_BOX_END):]
             self._emitted += len(payload)
             self._broker.publish(self._job.id, "token", {"text": payload})
             self._buf = []

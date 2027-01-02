@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from ..api import _abuse_guard, _client_key
 from .citation import citation
 from .db import check_version, document, encode
-from .policy import guard
+from .policy import pinned
 from .router import D, router
 from .sources import refresh
 from .discovery import REFERENCES, discover
@@ -195,7 +195,7 @@ class Lookup(BaseModel):
 def lookup(request: Request, did: str, body: Lookup):
     st = request.app.state
     doc = refresh(st, did)
-    authorized = guard(st.library, did, True, doc["policy_version"], doc["epoch"])
+    authorized = pinned(st.library, doc, True)
 
     def check():
         now = authorized()

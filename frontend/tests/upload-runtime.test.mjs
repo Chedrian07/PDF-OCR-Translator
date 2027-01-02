@@ -20,7 +20,11 @@ function setup(t, filenames) {
   const xhr = globalThis.XMLHttpRequest;
   globalThis.XMLHttpRequest = class extends EventTarget {
     open() {}
-    send(form) { this.filename = form.get('file').name; requests.push(this); }
+    send(form) {
+      this.filename = form.get('file').name;
+      this.externalAllowed = form.get('external_allowed');
+      requests.push(this);
+    }
     abort() { this.end('abort'); }
     getResponseHeader(name) { return name === 'Retry-After' ? this.retryAfter ?? null : null; }
     end(type, status = 0, body = '', retryAfter = null) {
@@ -98,6 +102,29 @@ function waiting(t, filenames) {
   state.opening = { id: 'other' }; // 첫 성공 잡을 여는 흐름은 이 테스트의 관심사가 아니다
   el.uploadWait.hidden = true;
   return context;
+}
+
+for (const allowed of [true, false]) {
+  test(`batch uploads and retries retain the original transfer choice (${allowed})`, async (t) => {
+    const { requests } = waiting(t, ['first.pdf', 'second.pdf']);
+    el.uploadExternalAllowed.checked = allowed;
+    const pending = handleUpload();
+    assert.equal(el.uploadExternalAllowed.disabled, true);
+    requests[0].end('load', 429, detail('Busy'), '1');
+    await flush();
+    assert.equal(el.uploadExternalAllowed.disabled, true);
+    // A script changing the control must not affect a retry or the remaining files.
+    el.uploadExternalAllowed.checked = !allowed;
+    t.mock.timers.tick(1000);
+    await flush();
+    requests[1].end('load', 202, accepted('job-a'));
+    await flush();
+    requests[2].end('load', 202, accepted('job-b'));
+    await pending;
+    assert.deepEqual(names(requests), ['first.pdf', 'first.pdf', 'second.pdf']);
+    assert.deepEqual(requests.map((r) => r.externalAllowed), Array(3).fill(String(allowed)));
+    assert.equal(el.uploadExternalAllowed.disabled, false);
+  });
 }
 
 for (const [status, reason] of [

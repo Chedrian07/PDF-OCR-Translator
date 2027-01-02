@@ -11,7 +11,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from ..api import _abuse_guard, _client_key, _require_sse_room, _SSE_BUSY_RETRY
 from ..jobs import SubscriberLimitError
 from ..llm import LlmError
-from . import analysis, policy, segments, verification
+from . import analysis, charts, policy, segments, verification
 from .analysis import Analysis
 from .db import check_version, digest, document, encode, key, one
 from .records import insert, Record
@@ -201,7 +201,9 @@ class Scheduler:
                 ).fetchone()
                 if cached:
                     return cached[0], True
-            check = policy.pinned(st.library, doc, policy.remote_provider(body.provider))
+            check = policy.pinned(
+                st.library, doc, policy.remote_provider(body.provider)
+            )
             guard = _abuse_guard(st, "qa")
             if not guard.acquire():
                 raise HTTPException(429, "모델이 사용 중입니다")
@@ -300,6 +302,7 @@ class Scheduler:
             deps.append(prior["translation_run_id"])
         deps.extend(s.model_dump() for s in body.excerpts)
         answers = []
+        readings = []
         hits = []
         for i, part in enumerate(parts):
             advance(
@@ -308,6 +311,10 @@ class Scheduler:
             raw, hit, fingerprint = await self.infer(
                 rid, body, part, prompt, image, deps, pages
             )
+            if image and body.kind in ("chat", "explain"):
+                reading = charts.observation(analysis.parse(raw).get("chart"))
+                if reading:
+                    readings.append(reading)
             answers.append((raw, part, fingerprint))
             hits.append(hit)
         # Hierarchical reduction keeps the original physical citations in each summary.
@@ -440,6 +447,7 @@ class Scheduler:
                 coverage=coverage,
                 cache_hit=all(hits),
                 image_used=bool(image),
+                chart=charts.reconcile(readings),
                 parts=len(parts),
                 part_coverage=[
                     dict(index=i + 1, pages=list(part.quotes), cache_hit=hits[i])

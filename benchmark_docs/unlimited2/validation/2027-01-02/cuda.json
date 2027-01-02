@@ -1,0 +1,122 @@
+{
+  "date": "2027-01-02",
+  "gpu": "NVIDIA GeForce RTX 5060 Ti (16 GB)",
+  "commit": "461e8fe",
+  "runtime": "WSL2 local OCR-only SGLang service, pinned weights from the local cache, GPU_DEVICE=1, one CUDA device visible",
+  "torch": "2.13.0+cu130",
+  "cuda": "13.0",
+  "dtype": "bfloat16",
+  "model": "baidu/Unlimited-OCR-2",
+  "revision": "c14071b549f4fcab10909f3c4acc6a2edb366947",
+  "sglang": "0.5.20.dev13+g75b9b06b02",
+  "sampling": "One warmup and three timed runs at 200 DPI, eight pages per chunk, one request at a time. Peak board VRAM sampled by UUID during the three measured runs.",
+  "samples": {
+    "en-mixed": {
+      "pages": 2,
+      "median_ocr_s": 1.983,
+      "first_text_s": 0.342,
+      "peak_vram_mib": 10792,
+      "identical_runs": true,
+      "normalized_alphanumeric_cer": 0.0,
+      "correct_cells": "12/12",
+      "exact_numeric_cells": "4/4",
+      "matched_equations": "1/1",
+      "figures": 2,
+      "figure_mean_iou": 0.9982
+    },
+    "ko-report": {
+      "pages": 1,
+      "median_ocr_s": 2.216,
+      "first_text_s": 0.198,
+      "peak_vram_mib": 10792,
+      "identical_runs": true,
+      "normalized_alphanumeric_cer": 0.066667,
+      "correct_cells": "12/12",
+      "exact_numeric_cells": "0/6",
+      "matched_equations": "0/1",
+      "figures": 1,
+      "figure_mean_iou": 0.9822
+    },
+    "ko-table": {
+      "pages": 1,
+      "median_ocr_s": 2.207,
+      "first_text_s": 0.192,
+      "peak_vram_mib": 10792,
+      "identical_runs": true,
+      "normalized_alphanumeric_cer": 0.0,
+      "correct_cells": "50/50",
+      "exact_numeric_cells": "32/32",
+      "matched_equations": "0/0",
+      "figures": 0,
+      "figure_mean_iou": null
+    },
+    "scan": {
+      "pages": 1,
+      "median_ocr_s": 2.225,
+      "first_text_s": 0.388,
+      "peak_vram_mib": 10792,
+      "identical_runs": true,
+      "normalized_alphanumeric_cer": 0.066667,
+      "correct_cells": "12/12",
+      "exact_numeric_cells": "0/6",
+      "matched_equations": "1/1",
+      "figures": 1,
+      "figure_mean_iou": null
+    },
+    "columns": {
+      "pages": 1,
+      "median_ocr_s": 2.579,
+      "first_text_s": 0.194,
+      "peak_vram_mib": 10792,
+      "identical_runs": true,
+      "normalized_alphanumeric_cer": 0.0,
+      "correct_cells": "0/0",
+      "exact_numeric_cells": "0/0",
+      "matched_equations": "0/0",
+      "figures": 0,
+      "figure_mean_iou": null
+    },
+    "long-32": {
+      "pages": 32,
+      "median_ocr_s": 33.721,
+      "first_text_s": 1.315,
+      "peak_vram_mib": 11612,
+      "identical_runs": true,
+      "normalized_alphanumeric_cer": 0.0,
+      "correct_cells": "192/192",
+      "exact_numeric_cells": "64/64",
+      "matched_equations": "16/16",
+      "figures": 32,
+      "figure_mean_iou": 0.9982
+    }
+  },
+  "quality_compared_with_2026_12_28": "Same normalized CER, cell and exact numeric cell scores, figure IoU and page count. All 16 two-column ordering landmarks retained in order.",
+  "limitations": "The Korean report and scan retain spaces inside numeric cells. The clean report misreads one equation. Cell matching ignores whitespace, the exact numeric check preserves it.",
+  "real_documents": {
+    "2604.02230v1.pdf": {
+      "pages": 18,
+      "process_s": 114.92,
+      "peak_vram_mib": 11612,
+      "mean_page_recall": 0.9365,
+      "min_page_recall": 0.9087,
+      "empty_pages": [],
+      "placeholder_pages": [],
+      "loop_pages": [],
+      "numeric_search_hit_pages": [
+        2,
+        6
+      ]
+    }
+  },
+  "checks": {
+    "browser_mock_translation": 127,
+    "browser_live_translation": 9,
+    "translation_units": 10,
+    "downloads": 8,
+    "markdown_zip": 3,
+    "research_mock_qa": 17,
+    "faults_and_integration": 92,
+    "research_default_mock": 16
+  },
+  "peak_observed_during_startup_mib": 12560
+}

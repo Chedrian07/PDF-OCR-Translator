@@ -1476,9 +1476,9 @@ if (VERIFY_MOCK_LLM) {
   await page.click('button[data-tab="qa"]');
   const doc = (await (await fetch(BASE + '/api/jobs/' + jobId)).json()).document_id;
   const policy = BASE + '/api/research/v1/documents/' + doc + '/policy';
-  const consent = await fetch(policy, { method: 'PUT', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ...(await (await fetch(policy)).json()), external_allowed: true }) });
-  check('Grant consent for the mock remote QA provider', consent.ok);
+  const permission = await (await fetch(policy)).json();
+  check('New uploads permit remote QA without a policy change',
+    permission.external_allowed === true && permission.policy_version === 1);
   await page.waitForFunction(() => document.getElementById('qa-provider')?.value === 'openai-responses');
   await page.fill('#qa-input', '이 페이지의 핵심을 알려줘');
   await page.click('#qa-send');

@@ -142,6 +142,28 @@ body { font-size: 14px; }
 .research-section textarea { width: 100%; resize: vertical; }
 .research-section .coverage { font-size: 12px; }
 .research-section .citations button { font-size: 12px; border: 0; background: var(--accent-weak); color: var(--accent); }
+.reader-page .evidence-region {
+  position: absolute;
+  pointer-events: none;
+  border: 2px solid #364dbf;
+  background: #ffcc5438;
+  box-shadow: 0 0 0 1px #fff9;
+  z-index: 4;
+}
+.research .answer-claim { margin: 12px 0; }
+.research .answer-claim p { color: var(--text); }
+.research :is(.answer-claim,.claim-comparison) .katex-display { overflow-x: auto; padding-bottom: 4px; }
+.research .claim-check { padding-bottom: 4px; }
+.research [data-check="mismatch"] .claim-check,
+.research [data-verdict="disagree"] strong { color: var(--danger); font-weight: 650; }
+.research [data-check="needs_review"] .claim-check,
+.research [data-verdict="uncertain"] strong { color: var(--warn); }
+.research .verification-summary { background: var(--bg); padding: 4px 12px; border-radius: 8px; }
+.research .claim-comparison { border-top: 1px solid var(--border); padding-top: 8px; }
+.research :is(.verify-options,.follow-ups) summary { color: var(--accent); font-weight: 600; }
+.research .verify-options div { display: grid; gap: 8px; }
+.research .verify-options button { margin: 0; }
+.research .follow-ups button { text-align: left; }
 #research-attachment { padding: 4px 12px; display: flex; gap: 8px; align-items: center; background: var(--accent-weak); }
 #research-attachment span { flex: 1; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
 #research-status:not(:empty) { padding: 8px 12px; font-size: 12px; background: var(--bg); }

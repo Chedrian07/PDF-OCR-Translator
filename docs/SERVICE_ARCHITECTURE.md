@@ -183,6 +183,8 @@ PYTHONPATH=backend DISABLE_DOTENV=1 backend/.venv/bin/python backend/tools/trans
 
 - 이전하기 전에 정지 백업을 별도 볼륨에 복원한다. SQLite FTS5와 배타적 파일 잠금이 필요하다.
 - 서버는 소유권을 확보한 다음 `jobs/.library/library.sqlite3`을 초기화한다. 스키마 2에는 대화와 실행 이벤트가 추가됐다.
+  스키마 3으로 올릴 때 기존 기본값(`external_allowed=0`, `policy_version=1`)인 활성·휴지통 문서만 외부 전송을 허용하고 정책 버전과 실행 세대를 한 번 올린다.
+  사용자가 변경한 정책은 유지한다. 새 업로드는 기본 허용이며 업로드 때 차단한 문서는 이후 재시작과 복원에서도 차단을 유지한다.
   첫 기동과 재기동에서 작업 수, 문서 ID, 정책, 휴지통 만료 시각, 첨부 이미지와 기록을 대조한다.
 - 서버를 멈춘 상태에서 DB에 `PRAGMA integrity_check`와 `PRAGMA foreign_key_check`를 실행한다.
   각각 `ok`와 빈 결과를 기대한다. `.library-initialized`가 있는데 DB가 없으면 새로 만들지 않는다.

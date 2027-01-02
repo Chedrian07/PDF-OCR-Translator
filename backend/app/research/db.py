@@ -10,6 +10,8 @@ from pathlib import Path
 
 from fastapi import HTTPException
 
+from .activity import Activity
+
 RETENTION = 30 * 86400
 
 _SCHEMA = """
@@ -141,6 +143,7 @@ def interrupt(db, did):
 
 class Library:
     def __init__(self, jobs: Path):
+        self.activity = Activity()
         root = jobs.absolute() / ".library"
         if root.is_symlink():
             raise OSError("연구 저장소 링크를 사용할 수 없습니다")
@@ -260,6 +263,7 @@ class Library:
                 ),
             )
             interrupt(db, row["document_id"])
+        self.activity.interrupt(row["document_id"], row["epoch"])
 
     def reconcile(self, known):
         """Never expose orphaned research rows after legacy recovery or quarantine."""

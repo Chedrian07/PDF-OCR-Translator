@@ -94,3 +94,11 @@ for suite in mock resilience markdown research; do npm --prefix frontend run "te
 git fsck --full --no-dangling
 git diff --check 4b414f0 HEAD
 ```
+
+## 추가 개발과 재검증 · 2027-01-02
+
+- P7·F09~F11에서 라이브러리 안의 같은 논문, 인용·피인용 문서와 관련 자료를 연결했다(451e3f1, 784765f). 외부 검색을 끌 수 있고, 별도 학술 API 키 없이도 내부 결과와 서지 편집·인용 복사가 동작한다(8c57505, 7991077, 62baac4). 429 이후에는 같은 서버에서 연속 재요청을 막고 이전 결과와 시점을 보존한다(5ec964a). 공개 식별자 1건의 외부 조회가 제한된 결과는 `followup/live/metadata.json`에 기록했다.
+- P4·P5에서 첫 등장 위치, 추천 질문, 숫자·단위·수식의 불일치 이유를 연결했다(71e527c, 1289bf3, c3b7527). 심층 검증은 원답과 다른 모델을 직접 선택해 확인한 뒤 실행한다. 같은 문서의 원답, 해당 쪽과 저장한 이미지의 바이트를 사용하고 최초 응답은 보존한다(9c7c760, 908c71a, be0c3dd).
+- G1~G3에서 읽던 곳으로 복귀할 때 주소창과 저장 진도를 유지하도록 수정했다(834f469, 18d3677, 16ca2c7). 모바일에서 동작 직후 화면 전체 텍스트를 검사하던 시험을 실제 발신 버튼의 초점을 기다리도록 바꿨다. 2쪽에서 1쪽으로 이동 후 복귀하고 다른 브라우저가 2쪽부터 이어 읽는 것을 확인했다(ce56193).
+- `cd backend && .venv/bin/python -m pytest tests/test_research*.py` 49개 통과. `node --test frontend/tests/research-reader.test.mjs` 5개와 `npm --prefix frontend run test:e2e-research` 11개 시나리오 통과. `followup/backend/review-crop.log`, `followup/ui/review2.log`, `followup/ui/research-review.png`에 증거가 있다.
+- 등록된 실제 모델은 한 개라 두 모델 간의 비교는 모의 시험으로 확인했다. 새 로컬 모델을 설치하거나 다중 GPU 추론을 실행하지 않았다. 다음 검증은 장문 표·수식과 구간별 인용, 회차별 퀴즈 복원, 통합 회귀와 배포 리허설이다.

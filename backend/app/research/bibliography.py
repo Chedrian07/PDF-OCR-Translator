@@ -9,6 +9,7 @@ from fastapi import HTTPException, Request, Header
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..api import _abuse_guard, _client_key
+from .citation import citation
 from .db import check_version, document, encode
 from .policy import guard
 from .router import D, router
@@ -22,6 +23,9 @@ class Metadata(BaseModel):
     title: str = Field(min_length=1, max_length=512)
     authors: str = Field(default="", max_length=1000)
     venue: str = Field(default="", max_length=200)
+    volume: str = Field(default="", max_length=32)
+    issue: str = Field(default="", max_length=32)
+    pages: str = Field(default="", max_length=80)
     year: str = Field(default="", pattern=r"^(?:\d{4})?$")
     doi: str = Field(default="", pattern="(?i)^(?:" + DOI + ")?$", max_length=200)
     arxiv: str = Field(default="", pattern="^(?:" + ARXIV + ")?$")
@@ -47,7 +51,9 @@ def extract(first, title):
         }
         if len(values) == 1:
             candidates[name] = values.pop()
-    heading = re.search(r"(?m)^#\s+(.+)$", front)
+    heading = re.search(r"(?m)^#[ \t]+(.+)$", header)
+    if not heading:
+        heading = re.search(r"(?im)^(?:title|제목)[ \t]*:[ \t]*(.+)$", header)
     year = re.search(
         r"(?im)^(?:copyright|©|published|year|발행일)\s*:?\s*((?:19|20)\d\d)\b", front
     )
@@ -56,10 +62,20 @@ def extract(first, title):
     for name, labels in (
         ("authors", "authors?|저자"),
         ("venue", "journal|conference|학술지"),
+        ("volume", r"volume|vol\.?|권"),
+        ("issue", "issue|호"),
+        ("pages", r"pages|pp\.?|쪽"),
     ):
-        field = re.search(rf"(?im)^(?:{labels})[ \t]*:[ \t]*([^\n]+)", front)
+        field = re.search(rf"(?im)^(?:{labels})[ \t]*:[ \t]*([^\n]+)", header)
         if field:
-            candidates[name] = field[1].strip()[:200]
+            limits = {
+                "authors": 1000,
+                "venue": 200,
+                "volume": 32,
+                "issue": 32,
+                "pages": 80,
+            }
+            candidates[name] = field[1].strip()[: limits[name]]
     return Metadata(
         title=(heading[1].strip() if heading else "")[:512]
         or title[:512]
@@ -74,7 +90,11 @@ def metadata(db, doc):
         (doc["document_id"],),
     ).fetchone()
     saved = json.loads(doc["metadata"])
-    data = saved or extract(first[0] if first else "", doc["title"])
+    data = (
+        Metadata.model_validate(saved).model_dump()
+        if saved
+        else extract(first[0] if first else "", doc["title"])
+    )
     return dict(**data, source="user" if saved else "candidate", version=doc["version"])
 
 
@@ -89,49 +109,27 @@ def info(request: Request, did: str):
 @router.patch(D + "/metadata")
 def change(request: Request, did: str, body: Metadata, if_match: str = Header()):
     with request.app.state.library.connect(True) as db:
-        check_version(document(db, did)["version"], if_match)
+        doc = document(db, did)
+        check_version(doc["version"], if_match)
+        old = metadata(db, doc)
+        merged = Metadata.model_validate(
+            {k: old[k] for k in Metadata.model_fields}
+            | body.model_dump(exclude_unset=True)
+        )
+        query_changed = (old["doi"], old["arxiv"], old["title"]) != (
+            merged.doi,
+            merged.arxiv,
+            merged.title,
+        )
         db.execute(
             "UPDATE documents SET metadata=?,version=version+1,relations=? WHERE document_id=?",
-            (body.model_dump_json(), encode({"status": "unqueried"}), did),
+            (
+                merged.model_dump_json(),
+                encode({"status": "unqueried"}) if query_changed else doc["relations"],
+                did,
+            ),
         )
         return metadata(db, document(db, did))
-
-
-def citation(m, fmt):
-    author = m["authors"] or "?"
-    title = m["title"]
-    year = m["year"] or "n.d."
-    venue = m["venue"] or "?"
-    link = (
-        "https://doi.org/" + m["doi"]
-        if m["doi"]
-        else "https://arxiv.org/abs/" + m["arxiv"]
-        if m["arxiv"]
-        else ""
-    )
-    if fmt == "apa":
-        return f"{author} ({year}). {title}. {venue}. {link}"
-    if fmt == "ieee":
-        return f"{author}, “{title},” {venue}, {year}. {link}"
-    fields = {
-        "author": author,
-        "title": title,
-        "year": year,
-        "journal": venue,
-        "doi": m["doi"],
-        "url": link,
-    }
-    return (
-        "@article{paper"
-        + year
-        + ",\n"
-        + ",\n".join(f"  {k} = {{{clean(v)}}}" for k, v in fields.items() if v)
-        + "\n}"
-    )
-
-
-def clean(value):
-    return re.sub(r"[{}\\]", "", value)
 
 
 def reference_list(pages):
@@ -197,9 +195,9 @@ def reference_list(pages):
 def citations(
     request: Request, did: str, format: Literal["bibtex", "apa", "ieee"] = "bibtex"
 ):
-    meta = info(request, did)
+    refresh(request.app.state, did)
     with request.app.state.library.connect() as db:
-        document(db, did)
+        meta = metadata(db, document(db, did))
         pages = list(
             db.execute(
                 "SELECT page,body FROM pages WHERE document_id=? AND lang='orig' ORDER BY page",
@@ -208,7 +206,8 @@ def citations(
         )
     references = reference_list(pages)
     return {
-        "citation": citation(meta, format),
+        "citation": citation(meta, format, did),
+        "source": meta["source"],
         "references": references,
         "missing": [k for k in ("authors", "year", "venue") if not meta[k]],
     }

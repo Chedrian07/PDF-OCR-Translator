@@ -3,7 +3,7 @@ import { el, state } from './state.js';
 import { isTerminal, parseEventData } from './ui.js';
 import { POLL_TIMEOUT_MS, checkedJob, fetchJob } from './api.js';
 import {
-  appendSystemLine, applyStreamReset, drainGroundToUI, enqueueToken, flushStream,
+  appendSystemLine, applyStreamReset, cancelLiveImage, drainGroundToUI, enqueueToken, flushStream,
   restoreTokenReplay,
 } from './live.js';
 import {
@@ -30,6 +30,7 @@ export function teardownConnections() {
   if (state.es) { try { state.es.close(); } catch (_) { /* ignore */ } state.es = null; }
   if (state.fallbackTimer) { clearInterval(state.fallbackTimer); state.fallbackTimer = 0; }
   clearSsePromote(); // 잡 전환·삭제·터미널 상태에서 재승격 재시도도 함께 정리
+  cancelLiveImage();
   if (state.rafId) { cancelAnimationFrame(state.rafId); state.rafId = 0; }
   clearTimeout(state.previewTimer);
   state.previewTimer = 0;

@@ -160,6 +160,14 @@ body { font-size: 14px; }
 .research [data-verdict="disagree"] strong { color: var(--danger); font-weight: 650; }
 .research [data-check="needs_review"] .claim-check,
 .research [data-verdict="uncertain"] strong { color: var(--warn); }
+.research .chart-reading { padding: 0 8px 8px; border: 1px solid var(--border); border-radius: 8px; }
+.research .chart-reading summary { font-weight: 650; }
+.research .chart-reading strong { color: var(--warn); }
+.research .chart-reading > div { overflow-x: auto; }
+.research .chart-reading table { border-collapse: collapse; min-width: 100%; font-size: 13px; }
+.research .chart-reading :is(th,td) { text-align: left; padding: 4px 8px; border: 1px solid var(--border); }
+.research .chart-reading th { background: var(--bg); min-width: 88px; }
+.research .chart-reading td { font-variant-numeric: tabular-nums; }
 .research .verification-summary { background: var(--bg); padding: 4px 12px; border-radius: 8px; }
 .research .claim-comparison { border-top: 1px solid var(--border); padding-top: 8px; }
 .research :is(.verify-options,.follow-ups) summary { color: var(--accent); font-weight: 600; }

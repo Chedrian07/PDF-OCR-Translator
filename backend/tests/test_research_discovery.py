@@ -18,7 +18,13 @@ ID = "a" * 40
 
 def add(client, title, *pages, allow=False):
     store = client.app.state.store
-    job = store.create(title + ".pdf", "multi", 144, page_separator="\n\n---\n\n")
+    job = store.create(
+        title + ".pdf",
+        "multi",
+        144,
+        page_separator="\n\n---\n\n",
+        external_allowed=False,
+    )
     (job.dir / "result.md").write_text(job.page_separator.join(pages))
     job.progress["total_pages"] = len(pages)
     job.status = "done"

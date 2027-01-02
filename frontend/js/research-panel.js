@@ -455,8 +455,8 @@ export function mountResearch(open, resume = false, target = null) {
   byId('return-reading').hidden = byId('stop-analysis').hidden = true;
   attach(null);
   status('');
-  const target = open ? byId('assistant') : document.querySelector('[data-panel="qa"]');
-  target.append(el.qaBodyWrap);
+  const formHost = open ? byId('assistant') : document.querySelector('[data-panel="qa"]');
+  formHost.append(el.qaBodyWrap);
   el.qaInput.placeholder = open ? '논문에 질문하기…' : '현재 페이지에 대해 질문하기…';
   if (!open) {
     el.readerPageStage.classList.remove('drawing');

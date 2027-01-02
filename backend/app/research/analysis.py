@@ -7,6 +7,7 @@ from typing import Literal
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
+from ..llm import ProviderId
 from .db import encode, key
 from .segments import Window, chunks as chunks, size as size, windows
 from .verification import compare, prior_answer
@@ -37,7 +38,7 @@ class Analysis(SelectionInput):
     question: str = Field(default="", max_length=2000)
     scope: Scope = Field(default_factory=Scope)
     thread_id: str = Field(default="main", max_length=100)
-    provider: Literal["openai-responses", "openai-chat", "ollama", "local-openai"]
+    provider: ProviderId
     model: str = Field(min_length=1, max_length=200)
     style: Literal["brief", "detailed", "sections", "contributions", "limitations"] = (
         "brief"

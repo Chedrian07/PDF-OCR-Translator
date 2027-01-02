@@ -189,6 +189,34 @@ body { font-size: 14px; }
   [data-mode="sheet"] #assistant #research-output { min-height: 72px; }
 }
 
+/* Paper discovery stays usable when remote transfers are disabled. */
+.research .lookup-preference {
+  display: flex; align-items: center; gap: 8px; font-size: 13px;
+  padding-block: 8px; cursor: pointer; word-break: keep-all;
+}
+.research .lookup-preference input {
+  flex: 0 0 auto; width: 16px; height: 16px; min-height: 0;
+  margin: 0; padding: 0; accent-color: var(--accent);
+}
+.research .metadata-editor { padding: 0 12px; border: 1px solid var(--border); border-radius: 8px; }
+.research .metadata-editor[open] { padding-bottom: 12px; }
+.research .metadata-editor label { gap: 4px; margin-bottom: 8px; }
+.research .metadata-editor small:not(:empty) { display: block; margin-top: 8px; }
+.research .citation-preview {
+  max-height: 12rem; overflow-y: auto; border-radius: 8px; padding: 12px; margin: 0;
+  font-size: 13px; background: var(--bg); color: var(--text); user-select: text;
+}
+.research .paper-relations { display: grid; gap: 16px; }
+.research .paper-relations h4 { margin: 12px 0 4px; font-size: 13px; color: var(--text-muted); }
+.research .local-papers article { padding-block: 8px; }
+.research .local-papers a { margin: 0 0 4px; font-weight: 600; }
+.research .external-papers { padding: 12px; border-radius: 12px; background: var(--bg); }
+.research .external-papers h3 { margin: 0; }
+.research .external-papers p { font-size: 13px; }
+.research .external-papers a { margin-block: 8px; }
+.research .external-papers button { margin: 4px 0; }
+.research .external-papers button:disabled { opacity: .66; }
+
 /* Upload, conversion and library use the same typography and document hierarchy. */
 .sidebar { padding: 16px; gap: 12px; }
 .sidebar .panel { padding: 12px; border-radius: 12px; box-shadow: none; }

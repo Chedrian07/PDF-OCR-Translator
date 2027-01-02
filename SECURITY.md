@@ -19,13 +19,18 @@ if these belong to different users. A browser preference cannot restrict another
 
 - External transfer is initially blocked for each uploaded or imported job. Allowing transfer
   permits remote translation, glossary work, questions, selected image crops and scholarly
-  lookups. Revocation stops new transfers. It cannot recall data already transmitted.
+  lookups. Revocation stops new transfers and cancels pending research and page QA
+  requests. Providers may already have received the input or charged for a request.
+  Explicit second opinions share the original claims, cited pages and saved image crop
+  with a different model after confirmation. They may incur additional charges.
 - The operator must verify that registered local model endpoints do not relay requests to
   another service. The server checks destinations and refuses redirects. Local preanalysis
   refuses remote model overrides. Register verified image support and input limits in
   `RESEARCH_MODELS`. The server treats missing image capability as unavailable.
 - DOI or arXiv metadata can trigger a Semantic Scholar lookup on allowed documents.
   Title-only searches require confirmation. Review automatically extracted identifiers.
+  Each browser can turn off automatic metadata lookup. Local document matching, citation
+  formatting and library search work with external access blocked.
 - The result tab keeps single-page history in the current browser session. Reader conversations
   are persistent. The library database holds excerpts, crops, notes, quiz answer keys and cached
   responses. Treat its contents and backups with the same care as the source PDF.
@@ -48,11 +53,15 @@ if these belong to different users. A browser preference cannot restrict another
 - The features use separate credentials and never fall back to one another:
   - `OPENAI_API_KEY` belongs to the translation provider and may point at any
     OpenAI-compatible base URL.
-  - `LLM_OPENAI_API_KEY` is the Q&A key and is always sent to the official
+  - `LLM_OPENAI_API_KEY` is the OpenAI Q&A key and is always sent to the official
     `https://api.openai.com` host that `LLM_OPENAI_BASE_URL` is pinned to. Never reuse a
-    third-party gateway key as `LLM_OPENAI_API_KEY` — it would be handed to OpenAI. Q&A
-    is unavailable (advertised as `available: false`) rather than falling back to the
-    translation key.
+    third-party gateway key as `LLM_OPENAI_API_KEY`. The OpenAI entries appear as
+    unavailable when that key is missing.
+  - OpenRouter is opt-in. It requires `LLM_OPENROUTER_API_KEY` and one
+    `LLM_OPENROUTER_MODEL`. Its [Chat Completions endpoint](https://openrouter.ai/docs/api/api-reference/chat/create-a-chat-completion)
+    is fixed and redirects are refused. The production server never copies credentials
+    between providers. The isolated `--configured-provider` tests explicitly use the
+    configured translation endpoint and key for fixed public or synthetic inputs only.
   - `LLM_LOCAL_OPENAI_API_KEY` is the only key the `local-openai` Q&A provider sends.
     Its `LLM_LOCAL_OPENAI_BASE_URL` must be `127.0.0.1`, `localhost`, `::1` or
     `host.docker.internal`; anything else (DNS names, other IPs, userinfo, query strings)

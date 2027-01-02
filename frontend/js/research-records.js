@@ -55,9 +55,13 @@ export function notesPanel(doc, box, visit, getSelection, recordId = '') {
   const editor = h('textarea', { rows: 4, placeholder: 'Markdown, 수식 또는 코드로 메모하기', 'aria-label': '연구 노트' });
   const preview = h('div', { class: 'markdown-body' });
   const status = h('p', { role: 'status' });
-  const search = h('input', { type: 'search', placeholder: '노트 검색', 'aria-label': '노트 검색' });
+  const search = h('input', { type: 'search', maxlength: 2000, placeholder: '노트 검색', 'aria-label': '노트 검색' });
+  const kind = select('노트 종류', { '': '모든 종류', note: '메모', annotation: '주석',
+    answer: '답변', citation: '인용', highlight: '직접 강조', automatic: '자동 강조' });
   const category = select('자동 강조 분류', { '': '전체', 목적: '목적', 방법: '방법', 결과: '결과', 한계: '한계', manual: '직접 저장' });
   const list = h('div');
+  const exportLinks = ['md', 'csv'].map(format =>
+    h('a', { download: '', text: format.toUpperCase() + ' 내보내기' }));
   const all = button('전체 노트 보기', () => {
     recordId = '';
     return refresh();
@@ -95,16 +99,21 @@ export function notesPanel(doc, box, visit, getSelection, recordId = '') {
   }
   async function refresh(cursor = 0) {
     const generation = ++seq;
-    const params = new URLSearchParams({ cursor, q: search.value, category: category.value === 'manual' ? '' : category.value });
+    const manual = category.value === 'manual';
+    const params = new URLSearchParams({ q: search.value, category: manual ? '' : category.value,
+      kind: manual ? 'manual' : kind.value });
     if (recordId) params.set('record_id', recordId);
     all.hidden = !recordId;
+    for (const [i, link] of exportLinks.entries()) {
+      link.href = root + base + '/export?format=' + (i ? 'csv' : 'md') + '&' + params;
+    }
+    params.set('cursor', cursor);
     const result = await api(path + '?' + params);
     if (generation !== seq) return;
     if (!cursor) list.replaceChildren();
     if (recordId && !result.items.length) list.append(h('p', { text: '해당 기록이 삭제되었거나 변경되었습니다.' }));
     list.querySelector('.more')?.remove();
     for (const item of result.items) {
-      if (category.value === 'manual' && item.kind === 'automatic') continue;
       list.append(h('article', { 'data-record': item.record_id }, h('small', { text: item.category || '직접 저장' }),
         h('p', { text: item.body_md }), evidenceButtons(doc, item.evidence, visit),
         button('편집', () => edit(item)), button(item.kind === 'automatic' ? '강조 해제' : '삭제', async () => {
@@ -116,20 +125,46 @@ export function notesPanel(doc, box, visit, getSelection, recordId = '') {
     }
     if (result.next_cursor != null) list.append(button('더 보기', () => refresh(result.next_cursor), { class: 'more' }));
   }
-  const legacy = h('details', {}, h('summary', { text: '이 브라우저의 기존 메모 · 문답 가져오기' }));
-  const options = [...loadReaderNotes(doc.job_id).map(item => ({ local_id: item.id, kind: 'note', body_md: item.text })),
-    ...loadQaLog(doc.job_id).map((item, n) => ({ local_id: 'qa-' + n, kind: 'answer', body_md: item.question + '\n\n' + item.answer }))];
+  const importRevision = doc.revision_id;
+  const options = [...loadReaderNotes(doc.job_id).map(item => ({
+    local_id: item.id, kind: item.kind === 'memo' ? 'note' : item.kind,
+    page: item.page, lang: item.lang, body_md: item.text,
+  })), ...loadQaLog(doc.job_id).map((item, n) => ({
+    local_id: 'qa-' + n, kind: 'answer', history: true, page: item.page, lang: 'orig',
+    body_md: item.question + '\n\n' + item.answer,
+  }))];
+  const legacy = h('details', { class: 'legacy-notes' },
+    h('summary', { text: '이 브라우저의 기존 메모 · 문답 가져오기 (' + options.length + ')' }),
+    h('p', { text: '선택한 항목만 이 논문의 공용 노트에 복사합니다. 모든 접속자가 볼 수 있으며 원본은 브라우저에 남습니다.' }));
+  const labels = { note: '메모', citation: '인용', answer: '문답', highlight: '강조' };
   for (const [i, option] of options.entries()) {
-    legacy.append(h('label', {}, h('input', { type: 'checkbox', value: i }), option.body_md));
+    legacy.append(h('label', {}, h('input', { type: 'checkbox', value: i }),
+      h('span', {}, h('strong', { text: labels[option.kind] + ' · ' + option.page + '쪽 · ' +
+        (option.lang === 'ko' ? '번역' : '원문') }), option.body_md)));
   }
-  legacy.append(button('선택 항목을 공용 노트로 복사', async () => {
-    let count = 0;
-    for (const input of legacy.querySelectorAll(':checked')) {
-      const result = await api(base + '/imports', 'POST', [options[input.value]]);
-      if (!result.items[0].duplicate) count++;
-    }
-    status.textContent = count + '건을 추가했습니다. 기존 항목은 그대로 남습니다.';
-    await refresh();
+  if (options.length) legacy.append(button('선택 항목을 공용 노트로 복사', async node => {
+    const checked = [...legacy.querySelectorAll(':checked')];
+    if (!checked.length) throw Error('복사할 항목을 선택하세요.');
+    node.disabled = true;
+    let added = 0, duplicate = 0, failed = 0;
+    try {
+      for (const input of checked) {
+        const option = options[input.value];
+        input.parentElement.querySelector('small')?.remove();
+        try {
+          const result = await api(base + '/imports', 'POST', [{ ...option, revision_id: importRevision }]);
+          if (result.items[0].error) throw Error(result.items[0].error);
+          if (result.items[0].duplicate) duplicate++;
+          else added++;
+          input.checked = false;
+        } catch (error) {
+          failed++;
+          input.parentElement.append(h('small', { text: error.message }));
+        }
+      }
+      status.textContent = '복사 ' + added + '건 · 중복 ' + duplicate + '건 · 실패 ' + failed + '건';
+      await Promise.all([refresh(), refreshMarks(doc, category.value)]);
+    } finally { node.disabled = false; }
   }));
   box.append(editor, h('div', { class: 'research-row' }, button('저장', () => save(false)),
     button('새 노트로 저장', () => save(true)), button('미리보기', async () => {
@@ -137,13 +172,18 @@ export function notesPanel(doc, box, visit, getSelection, recordId = '') {
       if (!response.ok) throw Error('미리보기 실패');
       setTrustedHtml(preview, await response.text());
       typesetMath(preview);
-    })), status, preview, h('div', { class: 'research-row' }, category, search),
-    h('div', { class: 'research-row' }, ...['md', 'csv'].map(format =>
-      h('a', { href: root + base + '/export?format=' + format, download: '', text: format.toUpperCase() + ' 내보내기' }))),
+    })), status, preview, h('div', { class: 'research-row' }, kind, category, search),
+    h('div', { class: 'research-row' }, ...exportLinks),
     legacy, all, list);
   search.oninput = () => { recordId = ''; refresh().catch(onError); };
+  kind.onchange = () => {
+    recordId = '';
+    category.value = '';
+    Promise.all([refreshMarks(doc), refresh()]).catch(onError);
+  };
   category.onchange = () => {
     recordId = '';
+    kind.value = category.value && category.value !== 'manual' ? 'automatic' : '';
     Promise.all([refreshMarks(doc, category.value), refresh()]).catch(onError);
   };
   return refresh();

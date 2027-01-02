@@ -158,7 +158,8 @@ class Scheduler:
         task, subscribers = self.flights[flight_key]
         subscribers.add(rid)
         try:
-            return await asyncio.shield(task)
+            raw, hit = await asyncio.shield(task)
+            return raw, hit, fingerprint
         finally:
             subscribers.discard(rid)
             if not subscribers:
@@ -308,8 +309,10 @@ class Scheduler:
             advance(
                 st, rid, "running", completed=i, total=len(parts), coverage=coverage
             )
-            raw, hit = await self.infer(rid, body, part, prompt, image, deps, pages)
-            answers.append((raw, part))
+            raw, hit, fingerprint = await self.infer(
+                rid, body, part, prompt, image, deps, pages
+            )
+            answers.append((raw, part, fingerprint))
             hits.append(hit)
         # Hierarchical reduction keeps the original physical citations in each summary.
         level = 0
@@ -320,39 +323,45 @@ class Scheduler:
             )
             groups = []
             merge_budget = budget - 96
-            for raw, source in answers:
+            for answer in answers:
+                raw, source, _ = answer
                 merged = analysis.merge_input(raw, source, pages, body.kind)
                 if analysis.size(merged.text) > merge_budget:
                     raise HTTPException(413, "구간 응답이 통합 예산을 초과했습니다")
                 if (
                     groups
-                    and analysis.size(groups[-1].text + "\n" + merged.text)
+                    and analysis.size(groups[-1][0].text + "\n" + merged.text)
                     <= merge_budget
                 ):
-                    groups[-1].extend(merged)
+                    group, children = groups[-1]
+                    group.extend(merged)
+                    children.append(answer)
                 else:
-                    groups.append(merged)
+                    groups.append((merged, [answer]))
             if len(groups) >= len(answers):
                 raise HTTPException(
                     413,
                     "통합 결과가 입력 예산을 초과했습니다. 더 큰 모델을 선택하세요.",
                 )
             answers = []
-            for group in groups:
-                raw, hit = await self.infer(
+            for group, children in groups:
+                if len(children) == 1:
+                    answers.extend(children)
+                    continue
+                raw, hit, fingerprint = await self.infer(
                     rid,
                     body,
                     group,
                     prompt
                     + "\nMerge these partial results and preserve physical page numbers and exact quotes.",
                     None,
-                    deps,
+                    [*deps, [child[2] for child in children]],
                     pages,
                 )
-                answers.append((raw, group))
+                answers.append((raw, group, fingerprint))
                 hits.append(hit)
         advance(st, rid, "verifying", completed=len(parts), total=len(parts))
-        raw, source = answers[0]
+        raw, source, _ = answers[0]
         items = []
         if body.kind == "quiz":
             items = analysis.quiz(raw, pages, body.count, source)

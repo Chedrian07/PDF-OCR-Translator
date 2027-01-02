@@ -95,8 +95,31 @@ export function reviewControls(doc, run, getCatalog, preferred, submit) {
   return panel;
 }
 
+function renderChart(chart) {
+  const warnings = { axes: '축 제목 누락', legend: '범례 누락·중복', series: '범례와 계열 불일치',
+    values: '값 누락·개수 불일치', inconsistent: '구간별 판독 결과가 다름' };
+  const summary = h('details', { open: true, class: 'chart-reading' },
+    h('summary', { text: '그래프 판독 · 원문 대조 필요' }),
+    h('p', { text: '세로축 · ' + (chart.y_label || '확인 필요') }),
+    h('p', { text: '범례 · ' + (chart.legend.join(', ') || '확인 필요') }));
+  if (chart.issues.length) summary.append(h('strong', { text: chart.issues.map(code => warnings[code]).join(' · ') }));
+  if (!chart.x_labels.length) return summary;
+  const table = h('table', {}, h('thead', {}, h('tr', {},
+    h('th', { scope: 'col', text: '가로축' }),
+    ...chart.series.map(row => h('th', { scope: 'col', text: row.name })))));
+  const body = h('tbody');
+  for (const [i, name] of chart.x_labels.entries()) {
+    body.append(h('tr', {}, h('th', { scope: 'row', text: name || '미확인' }),
+      ...chart.series.map(row => h('td', { text: row.values[i] || '미확인' }))));
+  }
+  table.append(body);
+  summary.append(h('div', { tabindex: '0', role: 'region', 'aria-label': '그래프 판독값' }, table));
+  return summary;
+}
+
 export function renderClaims(doc, run, card, visit) {
   const result = run.result;
+  if (result.image_used && result.chart) card.append(renderChart(result.chart));
   if (result.comparison) {
     const summary = h('details', { open: true, class: 'verification-summary' },
       h('summary', { text: '원답과 비교 · ' + result.comparison.model }));

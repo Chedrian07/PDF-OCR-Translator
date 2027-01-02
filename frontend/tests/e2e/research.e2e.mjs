@@ -379,6 +379,51 @@ try {
     assert.deepEqual((await citation.json()).evidence.map(ev => ev.page), [1, 2]);
     console.log('PASS one citation crossing a physical page break binds two excerpts');
 
+    await second.evaluate(jobId => {
+      localStorage.setItem('uocr-reader-notes-' + jobId, JSON.stringify({ v: 1, items: [
+        { id: 'first', kind: 'citation', page: 1, lang: 'orig', text: 'Unlimited-OCR End-to-End Sample' },
+        { id: 'unselected', kind: 'memo', page: 2, lang: 'ko', text: 'Local only fixture' },
+      ] }));
+      sessionStorage.setItem('uocr-qa-log', JSON.stringify({ v: 1, jobs: [[jobId, [
+        { page: 2, question: 'Imported question', answer: 'Imported answer' },
+      ]]] }));
+    }, jid);
+    const copies = [];
+    second.on('request', r => {
+      if (r.url() === doc + '/imports') copies.push(...r.postDataJSON());
+    });
+    await second.reload();
+    await second.waitForSelector('#research-output article');
+    await second.click('[data-section="records"]');
+    await second.click('.legacy-notes summary');
+    assert.equal(await second.locator('.legacy-notes label').count(), 3);
+    assert.equal(copies.length, 0);
+    await second.screenshot({ path: path.join(shots, 'research-import.png') });
+    for (const expected of ['복사 2건 · 중복 0건 · 실패 0건', '복사 0건 · 중복 2건 · 실패 0건']) {
+      const options = second.locator('.legacy-notes input');
+      await options.first().check();
+      await options.last().check();
+      await second.click('.legacy-notes button');
+      await second.getByText(expected, { exact: true }).waitFor();
+    }
+    assert.equal(copies.length, 4);
+    assert(!JSON.stringify(copies).includes('Local only fixture'));
+    assert(await second.evaluate(id => localStorage.getItem('uocr-reader-notes-' + id).includes('Local only fixture'), jid));
+    const imported = (await (await request(doc + '/records')).json()).items.filter(r => r.evidence[0]?.imported);
+    assert.equal(imported.length, 2);
+    assert.equal(imported.find(r => r.kind === 'citation').evidence[0].location, 'exact');
+    assert.equal(imported.find(r => r.kind === 'answer').evidence[0].page, 2);
+    await second.selectOption('select[aria-label="노트 종류"]', 'answer');
+    await second.getByLabel('노트 검색', { exact: true }).fill('Imported question');
+    await second.locator('#research-output [data-record]').filter({ hasText: 'Imported question' }).waitFor();
+    for (const format of ['MD', 'CSV']) {
+      const href = await second.getByRole('link', { name: format + ' 내보내기' }).getAttribute('href');
+      const result = await (await request(base + href)).text();
+      assert(result.includes('Imported question') && result.includes('2쪽'));
+      assert(!result.includes('Concurrent draft') && !result.includes('Local only fixture'));
+    }
+    console.log('PASS selective, idempotent import of local notes and session QA plus filtered exports');
+
     // A separate record for the same PDF must be discoverable with no external traffic.
     const other = await (await request(base + '/api/jobs', { method: 'POST', body: form })).json();
     for (let n = 0; n < 200; n++) {

@@ -372,6 +372,10 @@ class Job:
             "finished_at": self.finished_at,
             "failed_pages": self.failed_pages,
         }
+        # Preserve an opt-out across a crash between publishing the PDF and
+        # inserting its document. Once submitted, the library owns the policy.
+        if not self.submitted and not self.initial_external_allowed:
+            meta["initial_external_allowed"] = False
         if self.resubmitted_at is not None:
             meta["resubmitted_at"] = self.resubmitted_at
         if self.retry is not None:
@@ -1106,6 +1110,7 @@ class JobStore:
                         or not isinstance(m.get("created_at", ""), str)
                         or not isinstance(m.get("progress", {}), dict)
                         or not isinstance(m.get("submitted", False), bool)
+                        or not isinstance(m.get("initial_external_allowed", True), bool)
                         or m.get("status", "error") not in ("queued", "running", "done", "error", "canceled")):
                     raise ValueError("올바르지 않은 작업 메타데이터")
                 warnings = [str(w) for w in m.get("warnings") or []]
@@ -1130,6 +1135,7 @@ class JobStore:
                     engine=m.get("engine"), model_id=m.get("model_id"),
                     model_revision=m.get("model_revision"), provider=m.get("provider"), runtime=m.get("runtime"),
                     submitted=bool(m.get("submitted")),
+                    initial_external_allowed=m.get("initial_external_allowed", True),
                     submit_order=_int_or_none(m.get("submit_order")),
                     page_separator=m.get("page_separator"),
                     started_at=m.get("started_at"), finished_at=m.get("finished_at"),

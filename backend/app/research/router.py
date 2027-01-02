@@ -10,7 +10,9 @@ from fastapi import APIRouter, Header, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from ..api import trash_job
-from .db import check_version, document, encode, interrupt, key, one
+from .db import check_version, document, interrupt, key, one
+from .expressions import literal
+from .library_search import matches
 from .sources import refresh, normalize
 
 router = APIRouter(prefix="/api/research/v1")
@@ -301,7 +303,7 @@ def search(
     limit: int = Query(30, ge=1, le=100),
 ):
     st = request.app.state
-    query = normalize(q).casefold()
+    query = normalize(q)
     if not query:
         raise HTTPException(422, "검색어가 필요합니다")
     with st.library.connect() as db:
@@ -316,7 +318,10 @@ def search(
                 (document_id, document_id, tag, tag, folder, folder),
             )
         ]
+    pattern = literal(query)
+    selected = set(filter(None, (s.strip() for s in fields.split(","))))
     results = []
+    skipped = 0
     for did in ids:
         try:
             doc = refresh(st, did)
@@ -326,47 +331,19 @@ def search(
             # Metadata and notes remain searchable even with a damaged page index.
             doc = None
         with st.library.connect() as db:
-            indexed = doc is not None
-            doc = public(db, document(db, did))
-
-            def add(field, body, page=None):
-                if fields and field not in fields.split(","):
-                    return
-                text = normalize(body)
-                at = text.casefold().find(query)
-                if at >= 0:
-                    results.append(
-                        dict(
-                            document_id=did,
-                            job_id=doc["job_id"],
-                            title=doc["title"],
-                            field=field,
-                            page=page,
-                            revision_id=doc["revision_id"],
-                            snippet=text[max(0, at - 38) : at + len(query) + 66],
-                        )
-                    )
-
-            add("title", doc["title"])
-            add("metadata", encode(doc["metadata"]))
-            for label in doc["labels"]:
-                add(label["kind"], label["name"])
-            for r in db.execute(
-                """SELECT page,lang,body FROM pages WHERE document_id=? AND ?
-                   AND (?='' OR lang=?) ORDER BY page,lang""",
-                (did, indexed, lang, lang),
+            active = db.execute(
+                "SELECT * FROM documents WHERE document_id=? AND state='active'", (did,)
+            ).fetchone()
+            if not active:
+                continue
+            indexed = doc is not None and active["revision_id"] == doc["revision_id"]
+            for item in matches(
+                db, public(db, active), pattern, selected, lang, indexed
             ):
-                add(r["lang"], r["body"], r["page"])
-            for r in db.execute(
-                "SELECT body_md FROM records WHERE document_id=? ORDER BY updated DESC",
-                (did,),
-            ):
-                add("notes", r[0])
-            for r in db.execute(
-                "SELECT result FROM runs WHERE document_id=? AND kind='summary' AND result IS NOT NULL",
-                (did,),
-            ):
-                add("summary", json.loads(r[0])["answer"])
-        if len(results) > cursor + limit:
-            break
-    return listing(results, cursor, limit)
+                if skipped < cursor:
+                    skipped += 1
+                    continue
+                if len(results) == limit:
+                    return {"items": results, "next_cursor": cursor + limit}
+                results.append(item)
+    return {"items": results, "next_cursor": None}

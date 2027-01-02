@@ -201,6 +201,8 @@ def instructions(body, history):
             ],
             "evidence": prior["citations"],
         }
+        if prior.get("chart"):
+            history["chart"] = prior["chart"]
         task += " Return one review per numbered claim. Use verdict agree, disagree or uncertain. In text, explain the verdict briefly with a source citation."
         shape = shape.replace(
             '"text":"..."', '"claim_number":1,"verdict":"uncertain","text":"review"'
@@ -216,6 +218,20 @@ def instructions(body, history):
         shape = shape.replace('"text":"..."', '"text":"...","category":"목적"')
     if body.kind == "quiz":
         shape = '{"items":[{"prompt":"...","options":["...","..."],"answer":0,"hint":"...","explanation":"...","page":1,"source_id":"p1s0","quote":"exact excerpt"}]}'
+    if body.selection and body.selection.bbox and body.kind in ("chat", "explain"):
+        task += (
+            " Inspect the attached crop directly. For a plotted graph, include chart with literal "
+            "horizontal categories (x_labels) from left to right, the vertical axis title and unit "
+            "(y_label), and every legend label in printed order. Keep label spelling and language. "
+            "For each requested series, give one printed value per category in the same order, "
+            "using null for unreadable values. Include axes, legend and series in the answer. "
+            "Use chart:null when the image is not a plotted graph. For tables or matrices identify "
+            "row and column labels before reporting values. Distinguish image readings from text."
+        )
+        shape = shape[:-1] + (
+            ',"chart":{"x_labels":["..."],"y_label":"...","legend":["..."],'
+            '"series":[{"name":"...","values":["..."]}]}}'
+        )
     request = body.question or task
     excerpts = "\n".join(f"[Page {s.page}] {s.quote}" for s in body.excerpts)
     return (

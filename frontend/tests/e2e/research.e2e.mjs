@@ -116,7 +116,8 @@ try {
   }
   const page = await reader();
   assert.equal(await page.locator('#qa-form').count(), 1);
-  assert.equal(await page.locator('#research-policy').textContent(), '외부 전송 차단');
+  assert.equal(await page.locator('#research-policy').textContent(), '외부 전송 허용');
+  assert.deepEqual(await (await request(doc + '/policy')).json(), { external_allowed: true, policy_version: 1 });
   await page.fill('#qa-input', '첫 쪽에서 무엇을 설명하나요?');
   await page.locator('#reader-content .reader-map-target').first().evaluate(node => {
     const range = document.createRange();
@@ -133,6 +134,9 @@ try {
   assert.equal(await page.inputValue('#qa-input'), '첫 쪽에서 무엇을 설명하나요?');
   assert.match(await page.textContent('#research-attachment'), /1쪽/);
   if (!live || configured) {
+    page.once('dialog', dialog => dialog.accept());
+    await page.click('#research-policy');
+    await page.waitForFunction(() => document.querySelector('#research-policy').textContent.includes('차단'));
     await page.click('#qa-send');
     assert.match(await page.textContent('#research-status'), /차단/);
     assert.equal((await (await request(doc + '/results')).json()).items.length, 0);
@@ -531,6 +535,24 @@ try {
     assert.equal(update.version, beforeClose.version + 1);
     assert.equal((await (await request(doc + '/position')).json()).page, 2);
     console.log('PASS keyboard page jump survives immediate viewer close');
+
+    await second.goto(base);
+    await second.setViewportSize({ width: 390, height: 844 });
+    const choice = second.locator('#upload-external-allowed');
+    assert(await choice.isChecked());
+    await choice.uncheck();
+    await second.setInputFiles('#file-input', { name: 'private.pdf', mimeType: 'application/pdf', buffer: sample });
+    const [created] = await Promise.all([
+      second.waitForResponse(r => r.url() === base + '/api/jobs' && r.request().method() === 'POST'),
+      second.click('#upload-btn'),
+    ]);
+    assert.equal(created.status(), 202);
+    const optedOut = await completed((await created.json()).job_id);
+    const privatePolicy = base + '/api/research/v1/documents/' + optedOut.document_id + '/policy';
+    assert.deepEqual(await (await request(privatePolicy)).json(), { external_allowed: false, policy_version: 1 });
+    await second.getByRole('button', { name: '외부 전송 차단', exact: true }).waitFor();
+    assert.equal(posts, 1);
+    console.log('PASS mobile upload defaults to allow and sends an explicit block before processing');
   }
   assert.deepEqual(errors, []);
   console.log('PASS viewport boundaries and no browser exceptions');

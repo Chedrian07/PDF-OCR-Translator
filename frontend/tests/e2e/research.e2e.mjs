@@ -8,9 +8,12 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { chromium } from 'playwright';
+import { chromium, firefox, webkit } from 'playwright';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
+const browserName = process.argv.find(arg => arg.startsWith('--browser='))?.slice(10) || 'chromium';
+const browsers = { chromium, firefox, webkit };
+assert(Object.hasOwn(browsers, browserName), 'Select chromium, firefox or webkit');
 const live = process.argv.includes('--live');
 const configured = live && process.argv.includes('--configured-provider');
 const token = randomBytes(32).toString('hex');
@@ -75,7 +78,8 @@ try {
   assert.equal(job.status, 'done');
   const doc = base + '/api/research/v1/documents/' + job.document_id;
   const errors = [];
-  browser = await chromium.launch({ args: ['--disable-gpu'] });
+  browser = await browsers[browserName].launch(browserName === 'chromium' ? { args: ['--disable-gpu'] } : {});
+  console.log('Browser ' + browserName + ' ' + browser.version());
   async function reader() {
     const page = await browser.newPage({ viewport: { width: 1366, height: 768 } });
     page.setDefaultTimeout(live ? 180000 : 12000);
@@ -180,7 +184,7 @@ try {
     const saved = (await (await request(doc + '/results')).json()).items;
     assert.deepEqual(saved.find(r => r.run_id === latest.run_id).result, latest.result);
     assert.equal(saved[0].result.comparison.run_id, latest.run_id);
-    const shots = path.join(root, 'frontend/tests/e2e/shots');
+    const shots = path.join(root, 'frontend/tests/e2e/shots', browserName === 'chromium' ? '' : browserName);
     mkdirSync(shots, { recursive: true });
     await page.screenshot({ path: path.join(shots, 'research-review.png') });
     console.log('PASS explicit second model, canceled consent, original answer and unsent draft');
@@ -271,7 +275,7 @@ try {
     await second.click('#viewer-close');
     await second.goto(base);
     await second.waitForSelector('#recent-list .paper-title');
-    const shots = path.join(root, 'frontend/tests/e2e/shots');
+    const shots = path.join(root, 'frontend/tests/e2e/shots', browserName === 'chromium' ? '' : browserName);
     mkdirSync(shots, { recursive: true });
     await second.screenshot({ path: path.join(shots, 'research-home.png') });
     await second.click('#recent-all');

@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 
 from .numbers import TOKEN, numbers_differ
 
@@ -122,6 +123,13 @@ def _url_end(url: str) -> int:
             unpaired[last] -= 1
         end -= 1
     return end
+
+
+def protected_spans(text: str) -> Iterator[tuple[int, int]]:
+    """Yield math, code and image ranges that must stay intact in model input."""
+    for token in _TOKEN_RE.finditer(text):
+        if token.lastgroup in {"m1", "m2", "m3", "m4", "k1", "k2", "g1"}:
+            yield token.span()
 
 
 def mask(text: str) -> tuple[str, dict[str, str]]:

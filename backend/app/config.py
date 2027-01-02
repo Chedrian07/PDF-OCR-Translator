@@ -14,6 +14,7 @@ from pathlib import Path
 from dotenv import dotenv_values
 
 from .cross_site import parse_origin
+from .llm.providers import QA_PROVIDER_IDS
 from .llm.validate import local_openai_url, local_url, openai_url
 
 logger = logging.getLogger(__name__)
@@ -68,6 +69,7 @@ _APP_ENV_KEYS = frozenset("""
     TRANSLATE_MAX_TOKENS_PARAM TRANSLATE_REASONING TRANSLATE_REASONING_STYLE
     TRANSLATE_EXTRA_BODY TRANSLATE_CONTEXT
     LLM_PROVIDER LLM_REASONING_EFFORT LLM_OPENAI_API_KEY LLM_OPENAI_BASE_URL
+    LLM_OPENROUTER_API_KEY LLM_OPENROUTER_MODEL
     LLM_OPENAI_RESPONSES_MODELS LLM_OPENAI_CHAT_MODELS LLM_OPENAI_RESPONSES_MODEL
     LLM_OPENAI_CHAT_MODEL LLM_LOCAL_OPENAI_BASE_URL LLM_LOCAL_OPENAI_MODEL
     LLM_LOCAL_OPENAI_MODELS LLM_LOCAL_OPENAI_API_KEY OLLAMA_BASE_URL OLLAMA_MODEL
@@ -453,8 +455,13 @@ def _llm_provider() -> str:
     """LLM_PROVIDER — local-openai는 LLM_LOCAL_OPENAI_BASE_URL이 있을 때만 기본값이 될 수 있다."""
     provider = _env_choice(
         "LLM_PROVIDER", "openai-responses",
-        ("openai-responses", "openai-chat", "ollama", "local-openai"),
+        QA_PROVIDER_IDS,
     )
+    if provider == "openrouter" and not (
+        os.environ.get("LLM_OPENROUTER_API_KEY", "").strip()
+        and os.environ.get("LLM_OPENROUTER_MODEL", "").strip()
+    ):
+        raise ValueError("LLM_PROVIDER=openrouter에는 LLM_OPENROUTER_API_KEY와 LLM_OPENROUTER_MODEL이 필요합니다")
     if provider == "local-openai" and not os.environ.get("LLM_LOCAL_OPENAI_BASE_URL", "").strip():
         raise ValueError("LLM_PROVIDER=local-openai에는 LLM_LOCAL_OPENAI_BASE_URL이 필요합니다")
     return provider
@@ -514,7 +521,7 @@ class Settings:
     # ── 번역 및 Q&A 프로바이더 ──
     ollama_base_url: str = "http://127.0.0.1:11434"  # local_url 검증 — 온디바이스 allowlist 전용
     ollama_model: str = "qwen3:8b"          # 기본 로컬 Ollama 모델
-    llm_provider: str = "openai-responses"  # openai-responses | openai-chat | ollama | local-openai
+    llm_provider: str = "openai-responses"  # QA_PROVIDER_IDS
     llm_reasoning_effort: str = "low"       # default|none|minimal|low|medium|high|xhigh|max
     llm_openai_base_url: str = "https://api.openai.com/v1"  # openai_url 검증 — 공식 호스트 고정
     llm_openai_responses_models: tuple[str, ...] = ("gpt-5.6-luna", "gpt-5.6-terra", "gpt-5.6-sol")
@@ -526,14 +533,17 @@ class Settings:
     llm_local_openai_base_url: str = ""
     llm_local_openai_model: str = ""
     llm_local_openai_models: tuple[str, ...] = ()
-    llm_local_openai_api_key: str = ""
+    llm_local_openai_api_key: str = field(default="", repr=False)
     # 번역 서브시스템(TranslateConfig.from_env)과 공유하는 키 — 여기서는 읽기만 한다
-    openai_api_key: str = ""
+    openai_api_key: str = field(default="", repr=False)
     # Q&A 전용 OpenAI 키 — 번역 키와 분리(공유 금지). llm_openai_base_url이 공식
     # api.openai.com으로 고정돼 있으므로, OpenRouter·로컬 게이트웨이용 OPENAI_API_KEY를
     # 폴백으로 재사용하면 그 키가 제3자에게 전송된다. 미설정 시 openai-* 공급자는
     # available:false로 광고된다.
-    llm_openai_api_key: str = ""
+    llm_openai_api_key: str = field(default="", repr=False)
+    # 질문용 OpenRouter는 전용 키와 모델 한 개를 함께 지정한 경우에만 노출한다.
+    llm_openrouter_api_key: str = field(default="", repr=False)
+    llm_openrouter_model: str = ""
     # 여러 번역 잡을 합친 실제 upstream HTTP 요청 상한. 기본은 잡당 상한과 같은 8.
     translate_global_concurrency: int = 8
     # 번역 PDF 내보내기용 한글 폰트 파일 경로 — 빈 값이면 시스템 폰트 → 내장 CJK 폴백
@@ -641,6 +651,8 @@ class Settings:
             openai_api_key=os.environ.get("OPENAI_API_KEY", "").strip(),
             # OPENAI_API_KEY 폴백을 두지 않는다 — 번역 키가 api.openai.com으로 새는 경로
             llm_openai_api_key=os.environ.get("LLM_OPENAI_API_KEY", "").strip(),
+            llm_openrouter_api_key=os.environ.get("LLM_OPENROUTER_API_KEY", "").strip(),
+            llm_openrouter_model=os.environ.get("LLM_OPENROUTER_MODEL", "").strip(),
             translate_global_concurrency=_translate_global_concurrency(),
             pdf_export_font=os.environ.get("PDF_EXPORT_FONT", "").strip(),
             # 오타는 기본값으로 강등한다 — 운영 중 남용 방어가 500을 내면 안 된다

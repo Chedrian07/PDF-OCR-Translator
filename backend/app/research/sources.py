@@ -18,7 +18,7 @@ from ..pipeline.page_index import (
     read_markdown_text,
     read_pages,
 )
-from .db import check_version, digest, document, encode, key, one
+from .db import check_version, digest, document, encode, interrupt, key, one
 from .expressions import normalize as normalize
 from .retrieval import rank as rank
 
@@ -198,7 +198,13 @@ def refresh(st, did):
                               WHERE document_id=?""",
                     (revision, tr, count, stamp, did),
                 )
-            return document(db, did)
+            previous = current["revision_id"]
+            if previous and previous != revision:
+                interrupt(db, did)
+            updated = document(db, did)
+        if previous and previous != revision:
+            st.library.activity.interrupt(did, current["epoch"], revision=previous)
+        return updated
     return doc
 
 

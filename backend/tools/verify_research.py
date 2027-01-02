@@ -236,9 +236,14 @@ def main():
 
         app.state.llm_router.ask = inspect_response
         with TestClient(app, base_url="http://127.0.0.1") as client:
-            client.put(
-                path + "/policy", json=dict(external_allowed=True, policy_version=1)
-            ).raise_for_status()
+            policy = client.get(path + "/policy").raise_for_status().json()
+            if (
+                policy.get("external_allowed") is not True
+                or policy.get("policy_version") != 1
+            ):
+                raise ValueError(
+                    "Unexpected initial transfer policy for the public fixture"
+                )
             question = "Distinguish the 33/36 result from the 8.7% improvement and identify the comparison group."
             cases = {
                 "auto": (dict(mode="auto", anchor_page=6), question),

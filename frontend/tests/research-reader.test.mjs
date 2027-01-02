@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { layoutMode } from '../js/reader-layout.js';
 import { parsePages, selectedModel } from '../js/research-panel.js';
+import { ProgressWriter } from '../js/reading-progress.js';
 import { pageRanges, reviewOptions } from '../js/research-answers.js';
 import { api, pathFor, version } from '../js/library.js';
 
@@ -62,4 +63,48 @@ test('Long document ranges show holes without changing the model input order', (
   assert.equal(pages[0], 100);
   assert.equal(pageRanges([]), '');
   assert.equal(pageRanges([1, 1, 8, 84]), '1, 8, 84');
+});
+
+test('Reader exit drains the newest pending move after a delayed save', async () => {
+  const doc = { document_id: 'doc', revision_id: 'v1', position: { version: 0 } };
+  const requests = [];
+  let release;
+  const writer = new ProgressWriter(doc, assert.fail, async (path, method, data) => {
+    assert.equal(path, '/documents/doc/position');
+    assert.equal(method, 'PUT');
+    requests.push(data);
+    if (requests.length === 1) await new Promise(resolve => { release = resolve; });
+    return { ...data, version: data.version + 1 };
+  });
+  writer.move({ page: 2, fraction: .2 });
+  const saving = writer.flush();
+  writer.move({ page: 5, fraction: .3 });
+  writer.move({ page: 7, fraction: .1 });
+  await writer.flush();
+  assert.equal(requests.length, 1);
+  release();
+  await saving;
+  assert.deepEqual(requests.map(r => [r.page, r.version]), [[2, 0], [7, 1]]);
+  assert.equal(doc.position.version, 2);
+  writer.move({ page: 7, fraction: .1001 });
+  await writer.flush();
+  assert.equal(requests.length, 2);
+});
+
+test('Reader position cannot overwrite another reader or cross a revision change', async () => {
+  const doc = { document_id: 'doc', revision_id: 'v1', position: { version: 1 } };
+  const latest = { version: 3, page: 4, fraction: .4, revision_id: 'v1' };
+  let writes = 0;
+  const writer = new ProgressWriter(doc, assert.fail, async () => {
+    writes++;
+    throw Object.assign(Error('conflict'), { status: 409, detail: latest });
+  });
+  writer.move({ page: 8, fraction: .35 });
+  await writer.flush();
+  assert.deepEqual(doc.position, latest);
+  writer.move({ page: 9, fraction: .25 });
+  doc.revision_id = 'v2';
+  await writer.flush();
+  assert.equal(writes, 1);
+  assert.equal(doc.position.page, 4);
 });

@@ -165,7 +165,8 @@ try {
     env: {
       ...process.env,
       E2E_BASE_URL: base,
-      E2E_TIMEOUT_S: '60',
+      // Cold CPU OCR can take longer than the mock-only default on the two-page sample.
+      E2E_TIMEOUT_S: process.env.E2E_TIMEOUT_S || (process.env.E2E_OCR_ENGINE === 'unlimited2' ? '900' : '60'),
       E2E_VERIFY_MOCK_LLM: '1',
     },
     stdio: 'inherit',

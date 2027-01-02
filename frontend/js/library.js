@@ -1,5 +1,5 @@
 import { state } from './state.js';
-import { h, showToast } from './ui.js';
+import { h, localGet, localSet, showToast } from './ui.js';
 import { openJob, refreshJobs, closeDeletedJob } from './jobs.js';
 
 export const root = '/api/research/v1';
@@ -37,6 +37,29 @@ export function button(text, fn, attrs = {}) {
   return node;
 }
 
+const lookupKey = 'research-auto-lookup';
+let lookupPreference;
+
+export function autoLookupEnabled() {
+  return lookupPreference ?? (localGet(lookupKey) !== 'off');
+}
+
+export function lookupPreferenceControl() {
+  const input = h('input', { type: 'checkbox', 'data-auto-lookup': true });
+  input.checked = autoLookupEnabled();
+  input.onchange = () => {
+    lookupPreference = input.checked;
+    localSet(lookupKey, input.checked ? 'on' : 'off');
+    for (const other of document.querySelectorAll('[data-auto-lookup]')) other.checked = input.checked;
+  };
+  return h('label', { class: 'lookup-preference' }, input,
+    h('span', { text: '허용된 논문의 DOI·arXiv ID 자동 조회 · 이 브라우저' }));
+}
+
+function relationsChanged(doc) {
+  if (state.currentJobId === doc.job_id) byId('paper-relations')?.dispatchEvent(new Event('refresh'));
+}
+
 export async function changePolicy(doc, fromReader = false) {
   const valid = () => !fromReader || (state.currentJobId === doc.job_id && state.researchDocument === doc && !state.opening);
   if (!valid()) return;
@@ -44,7 +67,9 @@ export async function changePolicy(doc, fromReader = false) {
   const current = await api(path);
   if (!valid()) return;
   const allow = !current.external_allowed;
-  const action = allow ? '논문 내용과 이미지를 외부 AI에 전송하고 공개 식별자로 학술 정보를 자동 조회할 수 있습니다.' :
+  const action = allow ? '논문 내용과 이미지를 외부 AI에 전송할 수 있습니다. ' +
+    (autoLookupEnabled() ? '공개 식별자가 있으면 Semantic Scholar에서 자동 조회합니다.' :
+      '이 브라우저의 자동 학술 조회는 꺼져 있습니다. 다른 브라우저는 조회할 수 있습니다.') :
     '새 외부 요청을 차단합니다. 이미 전송한 내용은 회수되지 않습니다.';
   if (!confirm(doc.title + '\n' + action + '\n모든 접속자에게 적용됩니다. 변경하시겠습니까?')) return;
   const policy = await api(path, 'PUT', { ...current, external_allowed: allow });
@@ -53,6 +78,7 @@ export async function changePolicy(doc, fromReader = false) {
     Object.assign(state.researchDocument, policy);
     displayPolicy(state.researchDocument);
   }
+  relationsChanged(doc);
   if (allow) lookupIdentifiers(doc).catch(onError);
 }
 
@@ -79,10 +105,14 @@ function displayPolicy(doc) {
   }
 }
 
-async function lookupIdentifiers(doc) {
-  if (!doc.external_allowed || !doc.revision_id) return;
-  const meta = await api(pathFor(doc) + '/metadata');
-  if (meta.doi || meta.arxiv) await api(pathFor(doc) + '/lookups', 'POST', {});
+export async function lookupIdentifiers(doc, metadata = null) {
+  if (!autoLookupEnabled() || !doc.external_allowed || !doc.revision_id) return;
+  const policyVersion = doc.policy_version;
+  const meta = metadata || await api(pathFor(doc) + '/metadata');
+  if ((meta.doi || meta.arxiv) && doc.external_allowed && policyVersion === doc.policy_version && autoLookupEnabled()) {
+    await api(pathFor(doc) + '/lookups', 'POST', {});
+    relationsChanged(doc);
+  }
 }
 
 export async function loadDocument(job) {
@@ -249,6 +279,12 @@ async function showRecent() {
 }
 
 export function bindLibrary() {
+  byId('library-filter').before(lookupPreferenceControl());
+  window.addEventListener('storage', event => {
+    if (event.key !== lookupKey && event.key !== null) return;
+    lookupPreference = undefined;
+    for (const node of document.querySelectorAll('[data-auto-lookup]')) node.checked = autoLookupEnabled();
+  });
   const refresh = () => showRecent().catch(onError);
   byId('recent-all').onclick = () => {
     byId('library-state').value = 'active';

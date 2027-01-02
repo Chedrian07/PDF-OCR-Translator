@@ -1,6 +1,7 @@
 """Lexical patterns shared by source segmentation and exact scientific search."""
 
 import re
+import unicodedata
 
 _NUMBER = r"\d+(?:[.,]\d+)?(?:[eE][+−-]?\d+)?"
 _ATOM = rf"(?:[A-Za-zΑ-Ωα-ω]{{1,12}}(?:_[\w]{{1,8}})?|{_NUMBER}%?)"
@@ -15,12 +16,19 @@ QUANTITY = re.compile(
 )
 
 
+def normalize(text: str) -> str:
+    """Use the same whitespace, line-break and Unicode rules for search and citations."""
+    text = re.sub(r"(?<=[a-zA-Z])-\s*\n\s*(?=[a-zA-Z])", "", text)
+    return " ".join(unicodedata.normalize("NFC", text).split())
+
+
 def literal(query: str) -> re.Pattern:
     """Relax spacing around operators without turning 8.7 into a hit on 18.7."""
     query = query.strip()
     if not query:
         raise ValueError("empty query")
-    if FORMULA.fullmatch(query):
+    formula = FORMULA.fullmatch(query)
+    if formula:
         terms = re.split(r"\s*([()=+*/×÷−^±-])\s*", query)
         pattern = r"\s*".join(re.escape(token) for token in terms if token)
     elif QUANTITY.fullmatch(query):
@@ -35,6 +43,6 @@ def literal(query: str) -> re.Pattern:
         pattern += r"(?!\d|[.,]\d)"
     if query.endswith("%"):
         pattern += r"(?!p\b)"
-    if FORMULA.fullmatch(query):
+    if formula:
         pattern = r"(?<![A-Za-z0-9_])" + pattern + r"(?![A-Za-z0-9_])"
     return re.compile(pattern, re.IGNORECASE)

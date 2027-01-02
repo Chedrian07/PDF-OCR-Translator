@@ -27,7 +27,7 @@
 | P5 | 실제 PNG 크롭, 선택 검증, 수치·단위·기호 대조 및 다른 모델 검증 경로 | 7be5d98, 0542847, 81783e5 |
 | P6 | 강조 필터, 퀴즈 회차·정답 잠금, Markdown 편집·미리보기·내보내기 | a1d1d67, 9ce7685, 97af4d2 |
 | P7 | 인용 형식, 논문과 참고문헌 분리, 서지 후보 조회, 폴더·태그·검색 | 4034bc3, 7be8588, f2b9697 |
-| P8 | CI, 브라우저·실모델, 백업·복구 리허설 실행, 최종 인수 보류 | 4dc91ba, 32104f6, efb6969 |
+| P8 | CI, 브라우저·실모델, 백업·복구 리허설 실행, 최신 판정은 아래 후보 검증 참조 | 4dc91ba, 32104f6, efb6969 |
 
 ## 검증 기록
 
@@ -73,10 +73,10 @@ f147ef5~80d79ba에서 여러 쪽에 걸친 선택을 물리 쪽별로 분리했�
 | F11 라이브러리 | 원문·번역·노트·태그 검색, 즐겨찾기, 폴더, 휴지통 | 등록 문서의 첫 조회 시 색인. 전체 자료량에 따른 부하 시험은 별도 |
 | F12 개인화 | 브라우저별 레이아웃, 본문 크기, 모델과 요청 방식 | 인증된 사용자별 계정은 제공하지 않음 |
 
-## 검증 결과와 재실행
+## 이전 통합 검증과 재실행 명령
 
 - 독립 기준선은 백엔드 4,880개 통과와 53개 건너뜀, 프론트엔드 615개 통과다. 검증 중 발견한 변경 이력 문서의 순서 회귀는 9ba6aba에서 고쳤고 문서 계약 21개를 다시 확인했다.
-- 최종 백엔드 전체 시험은 4,901개 통과, 53개 건너뜀, 실패 0개, 경고 103건으로 202.33초가 걸렸다. Apple 전용·선택 네이티브 모듈·글꼴 조건은 `backend/release.log`에 구분했다. Ruff와 37쪽 OCR 재생은 통과했다. 프론트엔드 단위 시험은 619개 통과했다.
+- 첫 통합 백엔드 전체 시험은 4,901개 통과, 53개 건너뜀, 실패 0개, 경고 103건으로 202.33초가 걸렸다. Apple 전용·선택 네이티브 모듈·글꼴 조건은 `backend/release.log`에 구분했다. Ruff와 37쪽 OCR 재생은 통과했다. 프론트엔드 단위 시험은 619개 통과했다.
 - 브라우저 모의 전체 129개, 복구 13개, Markdown 3개를 확인했다. 연구 전용 시나리오 7개에는 쪽 경계 발췌, 다른 브라우저에서의 편집 충돌과 초안 복사, 4/5 채점, 영역 수정 후 첨부 제거, 통합 검색이 포함된다.
 - `ui/audit/9ba6aba/summary.json`은 3개 엔진의 13개 폭, 2개 테마를 집계한다. 가로 넘침과 질문창 잘림은 최대 0px다. 패널 전환·조절 시 원문 위치 오차는 최대 0.003798, 본문 오차는 최대 0.000720이었다. `ime.log`는 Chromium 조합 입력, 키보드 순환과 터치 모의 시험이다.
 - `backend/performance.json`의 100쪽 합성 표본은 최초 색인 68.89ms, 열 번 검색의 중앙값 3.41ms를 기록했다. 5구간과 통합에 모의 호출 6회가 필요했고 반복 분석은 0회였다. 실제 모델 응답 시간과 구별한다.
@@ -120,3 +120,36 @@ git diff --check 4b414f0 HEAD
 - 공개 논문 시험의 `--case auto --case restricted --case split`은 33/36과 8.7% 동시 확인, 1쪽 근거 부족, 18쪽 4구간·근거 3건을 통과했다(`live/paper/scope-segments.log`). 6쪽 혼동행렬에서 양성의 의미와 네 칸의 위치, `TN / (TN + FN)`을 확인했다. 원본 그림을 담은 `followup/live/chart-reference.png`와 비교했다.
 - `followup/deploy/migration.log`는 빈 저장소와 구형 작업의 이전을 각각 두 번, 507 오류, 비정상 종료, 백업 복원, 29일·30일 경계와 별도 구버전 복귀를 검증했다.
 - 최초 전체 회귀에서 설정표에 새 환경변수 두 개가 없어 문서 계약 1건이 실패했다. 1665580에서 설정표를 고치고 문서·환경변수 검사 14건을 통과했다. 다음 전체 실행은 45%에서 종료 신호로 중단되어 워커 4개로 재시작했다.
+
+## 배포 후보 검증 · 9e108a7
+
+다음 수치는 같은 실행을 거듭한 횟수를 합산하지 않는다. 실행 결과와 캡처의 기준 경로는 `tmp/reader-rollout/evidence/implementation/`이다.
+
+| 범위 | 최신 결과 | 증거 |
+| --- | --- | --- |
+| 백엔드 | 수집된 155개 파일의 테스트 5,023개를 6개 묶음으로 실행해 4,971개 통과, 52개 건너뜀, 실패·오류 0건. 수집한 ID와 실행한 ID의 출현 횟수를 대조해 중복·누락 0건을 확인했다. | `followup/backend/collected-xdist.log`, `group-*.txt`, `part-*.xml`, `suite-summary.json` |
+| 수집 조건 | Apple 전용 MLX 모듈 6개는 Linux에서 모듈 단위로 수집을 생략한다. 위 52개는 수집된 테스트 중 건너뛴 수다. 전체 실행 두 번은 45%, 96%에서 종료 신호를 받았다. 원인은 확정되지 않았고, 부분 실행 결과를 합산하지 않았다. | `followup/backend/collection-mlx.log`, `integrated-final.log`, `full-cpu4.log` |
+| 정적 검사 | CI와 같은 `cd backend && .venv/bin/python -m ruff check . ../services` 통과. 저장소 루트의 기본 설정에서만 기존 `services/unlimited_ocr2/check_install.py`의 import 정렬 I001이 표시됐다. 이 파일은 기준점과 동일하다. | `backend/pyproject.toml`, `.github/workflows/ci.yml` |
+| 프론트엔드 | 단위 625개, Chromium 전체 129개, 장애 복구 13개, Markdown 3개, 연구 16개 통과. Firefox·WebKit에서도 같은 연구 시험 16개씩 통과했다. | `followup/ui/final-*.log`, `reader-{firefox,webkit}-integrated.log` |
+| G1·G2 | 세 엔진마다 13개 폭·두 테마, 배치 전환, 조절, 접기·복귀와 초점 점검. 원문 3쪽과 번역 7쪽의 상대 위치 오차는 각각 최대 0.003798과 0.000988, 외부 가로 넘침 0px다. Chromium의 조합 입력, 터치, 키보드 순환과 축소한 화면도 통과했다. | `ui/audit/9e108a7/summary.json`, `controls.log`, `ime.log` |
+| G0 | OCR 37쪽 재생이 기준과 일치했다. CPU Unlimited-OCR-2와 모의 번역·질문은 127개 통과. CPU OCR과 실제 번역은 9개 검사 통과, 10구간 전부 새로 번역하고 원문·번역문 및 대조 PDF를 포함한 파일 8개를 확인했다. | `followup/backend/replay.log`, `followup/live/ocr-browser-{mock,live}.log`, `translation-report.json` |
+| G6·G7 | 합성 문서 100쪽 첫 색인 54.07ms, 검색 10회 중앙값 2.80ms. 8·84쪽을 제외한 98쪽을 5구간으로 처리했다. 최초 분석 모의 호출 6회, 재실행 0회이며 실행 시간은 각각 45.02ms와 31.53ms다. | `followup/backend/metrics.py`, `metrics.json` |
+| G10 | 공개 arXiv 식별자만 보내는 실제 조회는 속도 제한을 다시 받았다. 별도 키를 쓰지 않는 조회의 정상 응답·0건·제한·차단·이전 결과 표시는 모의 통신으로 확인했다. | `followup/live/metadata-recheck.json`, `followup/ui/final-research.log` |
+| G11 | 구형과 빈 저장소의 두 차례 이전, 507·강제 중단, 29일 복원·30일 만료·롤백 통과. 격리 CPU 이미지에서 합성 작업 4개를 검증했다. 두 Compose 프로젝트에서 백업 전후 정적 파일 41개와 소스의 해시가 일치했다. 실행 중 백업 거부, 복원 DB 무결성·외래 키·FTS 대조와 임시 컨테이너·네트워크·볼륨 정리도 통과했다. | `followup/deploy/migration-latest.log`, `deploy/docker/{candidate,smoke-candidate}-9e108a7.log` |
+
+### 통합 단계에서 수정한 회귀
+
+- 브라우저 전용 임시 홈에서 설치 글꼴을 찾지 못한 캡처는 최종 판정에서 제외했다. 호스트 한글 글꼴을 사용할 수 있는 새 Playwright 프로필과 소프트웨어 렌더링으로 다시 촬영했다. WebKit 선택 상자의 글자 잘림, Firefox의 검증 제목 가림과 390px 쪽 이동 버튼 줄바꿈은 각각 c1f9bad, 41cc309, ac55888에서 수정했다.
+- 선택 직후 레이아웃이 다시 계산되면 도구가 닫히던 문제를 833c012에서 수정했다. 사용자가 선택한 문장이 화면에 남아 있는 동안 메뉴가 위치를 추적한다. ea8880e에서 두 쪽 발췌 시험도 실제로 보이는 두 구절에 범위를 만든다.
+- 다시 연 리더에 이전 서버 진도가 적용돼 상대 위치가 0.48068에서 0.29974로 이동했다. df024c1, 5754123, 8d67d6e에서 새 버전 또는 명시적 이어 읽기만 반영한다. 재검사에서 0.48068을 그대로 유지했다.
+
+```sh
+# Run the same backend partitions after collecting IDs in the prepared environment.
+cd backend
+export CUDA_VISIBLE_DEVICES="" DISABLE_DOTENV=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+evidence="../tmp/reader-rollout/evidence/implementation/followup/backend"
+uv run --offline --no-sync --with pytest-xdist python -m pytest -o addopts= -q --collect-only
+for i in 1 2 3 4 5 6; do
+  uv run --offline --no-sync --with pytest-xdist python -m pytest -o addopts= -v -n 4 --dist load "@$evidence/group-$i.txt" || exit 1
+done
+```

@@ -147,7 +147,7 @@ try {
   assert.equal(await page.locator('.reader-grid').getAttribute('data-mode'), 'left');
   await second.fill('#research-output textarea', '## Shared memo\n\n$E = mc^2$');
   await second.getByRole('button', { name: '저장', exact: true }).click();
-  await second.getByText('공용 노트에 저장했습니다.', { exact: true }).waitFor();
+  await second.locator('#research-output [role="status"]').filter({ hasText: '공용 노트에 저장했습니다.' }).waitFor();
   assert((await (await request(doc + '/export?format=md')).text()).includes('Shared memo'));
   console.log('PASS two independent contexts, shared evidence and Markdown export');
   if (!live) {
@@ -174,6 +174,11 @@ try {
     page.once('dialog', dialog => dialog.accept());
     await submit.click();
     await page.waitForSelector('.verification-summary [data-verdict="agree"]');
+    assert(await page.locator('.verification-summary').evaluate(node => {
+      const panel = document.querySelector('#research-output').getBoundingClientRect();
+      const title = node.querySelector('summary').getBoundingClientRect();
+      return title.top >= panel.top - 1 && title.bottom <= panel.bottom + 1;
+    }), 'The top of a new review must be visible');
     assert.equal(runs.length, 1);
     assert.equal(runs[0].result_id, latest.run_id);
     assert.equal(runs[0].selection, null);
@@ -220,7 +225,7 @@ try {
     await page.fill('#research-output textarea', 'Newer version');
     await second.fill('#research-output textarea', 'Concurrent draft');
     await page.getByRole('button', { name: '저장', exact: true }).click();
-    await page.getByText('공용 노트에 저장했습니다.', { exact: true }).waitFor();
+    await page.locator('#research-output [role="status"]').filter({ hasText: '공용 노트에 저장했습니다.' }).waitFor();
     const collision = second.waitForResponse(r => r.request().method() === 'PATCH' && r.status() === 409);
     await second.getByRole('button', { name: '저장', exact: true }).click();
     const response = await collision;
@@ -360,7 +365,7 @@ try {
     await second.getByRole('button', { name: '제거', exact: true }).click();
     await second.fill('#research-output textarea', 'Detached image');
     await second.getByRole('button', { name: '저장', exact: true }).click();
-    await second.getByText('공용 노트에 저장했습니다.', { exact: true }).waitFor();
+    await second.locator('#research-output [role="status"]').filter({ hasText: '공용 노트에 저장했습니다.' }).waitFor();
     const notes = await (await request(doc + '/records')).json();
     assert.equal(notes.items[0].body_md, 'Detached image');
     assert.deepEqual(notes.items[0].evidence_ids, []);

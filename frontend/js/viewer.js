@@ -168,10 +168,12 @@ export function openViewer(options = {}) {
   // reader 탭 밖에서 열면 pane은 display:none이라 실측 focus가 없다. 마지막 의미
   // 위치가 현재 페이지와 같을 때 재사용해 페이지 중간에서 맨 위로 튀지 않게 한다.
   const measured = readerViewportFocus();
-  const anchor = measured || (
-    state.readerLastFocus && state.readerLastFocus.page === state.readerPage
-      ? state.readerLastFocus : { page: state.readerPage, fraction: 0 }
-  );
+  const anchor = state.viewerIntent?.researchTarget && !state.viewerIntent.resume
+    ? { page: state.readerPage, fraction: 0 }
+    : measured || (
+      state.readerLastFocus && state.readerLastFocus.page === state.readerPage
+        ? state.readerLastFocus : { page: state.readerPage, fraction: 0 }
+    );
   state.viewerReturnFocus = options.restore ? null : document.activeElement;
   const intent = state.viewerIntent || { open: false, page: state.readerPage, lang: 'orig' };
   state.viewerNavCollapsed = true;
@@ -180,7 +182,7 @@ export function openViewer(options = {}) {
   activateTab('reader');
   document.body.classList.add('viewer-mode');
   el.viewerRoot.classList.add('is-open');
-  mountResearch(true, Boolean(intent.resume || !intent.open));
+  mountResearch(true, Boolean(intent.resume || !intent.open), intent.researchTarget);
   setViewerBackgroundInert(true);
   el.viewerRoot.setAttribute('role', 'dialog');
   el.viewerRoot.setAttribute('aria-modal', 'true');

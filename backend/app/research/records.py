@@ -3,6 +3,7 @@
 import csv
 import io
 import json
+import re
 import time
 from typing import Literal
 
@@ -114,6 +115,21 @@ def create(request: Request, did: str, body: Record):
         return insert(db, current, body, ids)
 
 
+def filtered(db, did, q, kind, category, record_id, *, oldest=False):
+    query = normalize(q)
+    pattern = literal(query) if query else None
+    order = "updated,record_id" if oldest else "updated DESC,record_id"
+    for row in db.execute(
+        """SELECT * FROM records WHERE document_id=?
+        AND (?='' OR kind=? OR (?='manual' AND kind<>'automatic'))
+        AND (?='' OR category=?) AND (?='' OR record_id=?) ORDER BY """
+        + order,
+        (did, kind, kind, kind, category, category, record_id, record_id),
+    ):
+        if not pattern or pattern.search(normalize(row["body_md"])):
+            yield row
+
+
 @router.get(D + "/records")
 def records(
     request: Request,
@@ -127,17 +143,7 @@ def records(
 ):
     with request.app.state.library.connect() as db:
         doc = document(db, did)
-        query = normalize(q)
-        pattern = literal(query) if query else None
-        rows = [
-            r
-            for r in db.execute(
-                """SELECT * FROM records WHERE document_id=? AND (?='' OR kind=?)
-                AND (?='' OR category=?) AND (?='' OR record_id=?) ORDER BY updated DESC,record_id""",
-                (did, kind, kind, category, category, record_id, record_id),
-            )
-            if not pattern or pattern.search(normalize(r["body_md"]))
-        ]
+        rows = list(filtered(db, did, q, kind, category, record_id))
         result = listing(rows, cursor, limit)
         result["items"] = [unpack(db, doc, r) for r in result["items"]]
         return result
@@ -176,56 +182,150 @@ def edit(
 class Legacy(Note):
     local_id: str = Field(min_length=1, max_length=256)
     kind: Literal["note", "answer", "citation", "highlight"] = "note"
+    page: int | None = Field(default=None, ge=1)
+    lang: Literal["orig", "ko"] = "orig"
+    revision_id: str | None = None
+    history: bool = False
+
+
+def legacy_source(db, doc, item):
+    if item.page is None:
+        return []
+    if not doc["revision_id"] or item.page > doc["page_count"]:
+        raise ValueError("현재 문서의 쪽 범위를 벗어납니다")
+    if item.revision_id and item.revision_id != doc["revision_id"]:
+        raise ValueError("원문이 변경되어 다시 확인해야 합니다")
+    row = db.execute(
+        "SELECT body FROM pages WHERE document_id=? AND page=? AND lang=?",
+        (doc["document_id"], item.page, item.lang),
+    ).fetchone()
+    # Old notes have no source version. A page number alone cannot prove a quote.
+    quote = normalize(item.body_md) if item.kind in ("highlight", "citation") else ""
+    matches = normalize(row[0]).count(quote) if row and quote else 0
+    ev = dict(
+        evidence_id=key("ev"),
+        page=item.page,
+        lang=item.lang,
+        revision_id=doc["revision_id"],
+        quote=quote if matches else "",
+        location="exact" if matches == 1 else "page_only",
+        imported=True,
+    )
+    if item.lang == "ko":
+        ev["translation_run_id"] = doc["translation_run_id"]
+    return [save_evidence(db, doc["document_id"], ev)]
+
+
+def legacy_keys(item):
+    original = item.model_dump(include={"local_id", "body_md", "kind"})
+    # Preserve IDs from the first importer, which saved all reader notes as notes.
+    keys = [digest(original), digest(original | {"kind": "note"})]
+    if item.page is not None:
+        if item.history:
+            original["local_id"] = "session-history"
+        keys.insert(0, digest(original | {"page": item.page, "lang": item.lang}))
+    return keys
 
 
 @router.post(D + "/imports")
 def imports(request: Request, did: str, items: list[Legacy]):
     results = []
+    if any(item.page is not None for item in items):
+        refresh(request.app.state, did)
     with request.app.state.library.connect(True) as db:
         doc = document(db, did)
         for item in items:
-            fingerprint = digest(item.model_dump())
+            keys = legacy_keys(item)
             prior = db.execute(
-                "SELECT record_id FROM records WHERE document_id=? AND import_key=?",
-                (did, fingerprint),
+                "SELECT record_id FROM records WHERE document_id=? AND import_key IN (?,?,?) LIMIT 1",
+                (did, keys[0], keys[-2], keys[-1]),
             ).fetchone()
-            rid = (
-                prior[0]
-                if prior
-                else insert(db, doc, Record(**item.model_dump()), [], fingerprint)[
-                    "record_id"
-                ]
+            if prior:
+                results.append({"record_id": prior[0], "duplicate": True})
+                continue
+            try:
+                ids = legacy_source(db, doc, item)
+            except ValueError as exc:
+                results.append({"error": str(exc), "duplicate": False})
+                continue
+            record = insert(
+                db, doc, Record(kind=item.kind, body_md=item.body_md), ids, keys[0]
             )
-            results.append({"record_id": rid, "duplicate": bool(prior)})
-    return {"items": results}
+            results.append({"record_id": record["record_id"], "duplicate": False})
+    duplicates = sum(r["duplicate"] for r in results)
+    failed = sum("error" in r for r in results)
+    return {
+        "items": results,
+        "imported": len(results) - duplicates - failed,
+        "duplicates": duplicates,
+        "failed": failed,
+    }
+
+
+def csv_cell(text):
+    return "'" + text if text.lstrip().startswith(("=", "+", "-", "@")) else text
+
+
+def markdown_text(text):
+    return re.sub(r"([\\\[\]<>*_])", r"\\\1", normalize(text))
 
 
 @router.get(D + "/export")
-def export(request: Request, did: str, format: Literal["md", "csv"] = "md"):
+def export(
+    request: Request,
+    did: str,
+    format: Literal["md", "csv"] = "md",
+    kind: str = "",
+    category: str = "",
+    record_id: str = "",
+    q: str = Query("", max_length=2000),
+):
     out = io.StringIO()
     writer = csv.writer(out)
     if format == "csv":
-        writer.writerow(["kind", "body_md", "sources"])
+        writer.writerow(
+            ["kind", "body_md", "sources", "document_id", "title", "category"]
+        )
     with request.app.state.library.connect() as db:
         doc = document(db, did)
-        for row in db.execute(
-            "SELECT * FROM records WHERE document_id=? ORDER BY updated,record_id",
-            (did,),
-        ):
+        if format == "md":
+            out.write(f"# {markdown_text(doc['title'])}\n\n")
+        for row in filtered(db, did, q, kind, category, record_id, oldest=True):
             item = unpack(db, doc, row)
             refs = []
             for ev in item["evidence"]:
-                label = f"{ev['page']}쪽 · {ev['revision_id']} · {ev['quote']}"
+                lang = "번역" if ev.get("lang") == "ko" else "원문"
+                state = {"exact": "위치 일치", "previous_revision": "이전 버전"}.get(
+                    ev["location"], "쪽만 확인"
+                )
+                quote = markdown_text(ev["quote"]) if format == "md" else ev["quote"]
+                label = (
+                    f"{ev['page']}쪽 · {lang} · {state} · {ev['revision_id']} · {quote}"
+                )
                 if ev.get("has_image"):
                     label += f" ![영역](/api/research/v1/documents/{did}/evidence/{ev['evidence_id']}?image=true)"
                 refs.append(label)
             body = item["body_md"]
             if format == "csv":
-                if body.lstrip().startswith(("=", "+", "-", "@")):
-                    body = "'" + body
-                writer.writerow([item["kind"], body, "\n".join(refs)])
+                writer.writerow(
+                    [
+                        item["kind"],
+                        csv_cell(body),
+                        "\n".join(refs),
+                        did,
+                        csv_cell(doc["title"]),
+                        csv_cell(item["category"]),
+                    ]
+                )
             else:
-                out.write(f"## {item['kind']}\n\n{body}\n\n" + "\n".join(refs) + "\n\n")
+                category = (
+                    " · " + markdown_text(item["category"]) if item["category"] else ""
+                )
+                out.write(
+                    f"## {item['kind']}{category}\n\n{body}\n\n"
+                    + "\n".join(refs)
+                    + "\n\n"
+                )
     return Response(
         out.getvalue(),
         media_type="text/csv" if format == "csv" else "text/markdown",

@@ -7,7 +7,7 @@ import runpy
 import sys
 import tempfile
 
-from huggingface_hub import snapshot_download
+from huggingface_hub import constants, snapshot_download
 
 MODEL_ID = "baidu/Unlimited-OCR-2"
 REVISION = "c14071b549f4fcab10909f3c4acc6a2edb366947"
@@ -27,7 +27,11 @@ def command(argv=None):
     os.environ["OUTLINES_CACHE_DIR"] = tempfile.mkdtemp(prefix="uocr2-outlines-")
     os.environ["SGLANG_DISABLE_OUTLINES_DISK_CACHE"] = "true"
     snapshot = snapshot_download(
-        MODEL_ID, revision=REVISION, allow_patterns=["*.json", "*.safetensors", "*.py"]
+        MODEL_ID,
+        revision=REVISION,
+        allow_patterns=["*.json", "*.safetensors", "*.py"],
+        # Pinned commits otherwise trigger a repository tree request even in offline mode.
+        local_files_only=constants.HF_HUB_OFFLINE,
     )
     for key, value in {
         "SGLANG_UOCR_EANABLE_DOC_LIMIT": "1",

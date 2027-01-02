@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { layoutMode } from '../js/reader-layout.js';
 import { parsePages, selectedModel } from '../js/research-panel.js';
-import { reviewOptions } from '../js/research-answers.js';
+import { pageRanges, reviewOptions } from '../js/research-answers.js';
 import { api, pathFor, version } from '../js/library.js';
 
 test('Reader modes use available width and height without altering desktop preferences', () => {
@@ -54,4 +54,12 @@ test('Verification requires a different available model with permission for the 
   assert.deepEqual(reviewOptions(catalog, 'same', false, false), { 'ollama/text': 'Local · text', ...local });
   assert.deepEqual(reviewOptions(catalog, 'same', true, true), { ...local, 'openai-chat/image': 'Remote · image' });
   assert.deepEqual(reviewOptions(undefined, 'same', true, false), {});
+});
+
+test('Long document ranges show holes without changing the model input order', () => {
+  const pages = Array.from({ length: 100 }, (_, i) => i + 1).filter(n => ![8, 84].includes(n));
+  assert.equal(pageRanges(pages.reverse()), '1–7, 9–83, 85–100');
+  assert.equal(pages[0], 100);
+  assert.equal(pageRanges([]), '');
+  assert.equal(pageRanges([1, 1, 8, 84]), '1, 8, 84');
 });

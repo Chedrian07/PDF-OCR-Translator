@@ -408,6 +408,18 @@ try {
     await second.locator('#paper-relations').scrollIntoViewIfNeeded();
     await second.screenshot({ path: path.join(shots, 'research-discovery.png') });
     console.log('PASS offline library links, independent lookup preference, metadata conflicts and stale results');
+    const beforeClose = await (await request(doc + '/position')).json();
+    assert.equal(beforeClose.page, 1);
+    const flushed = second.waitForResponse(r => r.url() === doc + '/position' && r.request().method() === 'PUT');
+    await second.focus('#reader-page-pane');
+    await second.keyboard.press('ArrowRight');
+    assert.equal(await second.inputValue('#reader-page'), '2');
+    await second.click('#viewer-close');
+    const update = await (await flushed).json();
+    assert.equal(update.page, 2);
+    assert.equal(update.version, beforeClose.version + 1);
+    assert.equal((await (await request(doc + '/position')).json()).page, 2);
+    console.log('PASS keyboard page jump survives immediate viewer close');
   }
   assert.deepEqual(errors, []);
   console.log('PASS viewport boundaries and no browser exceptions');

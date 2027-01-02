@@ -370,21 +370,47 @@ export function questionPanel(selection) {
   el.qaInput.focus({ preventScroll: true });
 }
 
+let menuAnchor;
+
+function positionSelectionMenu() {
+  const menu = byId('selection-menu');
+  if (!menuAnchor || menu.hidden) return;
+  const { range, pane, revision } = menuAnchor;
+  const rect = range.getBoundingClientRect();
+  const viewport = pane.getBoundingClientRect();
+  if (!pane.contains(range.commonAncestorContainer) || revision !== current?.revision_id ||
+      rect.bottom <= viewport.top || rect.top >= viewport.bottom || rect.right <= viewport.left || rect.left >= viewport.right) {
+    menu.hidden = true;
+    menuAnchor = null;
+    return;
+  }
+  const x = Math.min(innerWidth - menu.offsetWidth - 4, Math.max(viewport.left, rect.left));
+  const below = Math.min(viewport.bottom, rect.bottom) + 4;
+  const y = below + menu.offsetHeight <= innerHeight - 4 ? below : rect.top - menu.offsetHeight - 4;
+  menu.style.left = Math.max(4, x) + 'px';
+  menu.style.top = Math.max(4, Math.min(innerHeight - menu.offsetHeight - 4, y)) + 'px';
+}
+
 export function selectedText(text, page, lang, parts = null) {
   if (!state.viewerOpen || !current || !text) return;
   const menu = byId('selection-menu');
   const selection = { page, lang, parts, quote: text, translation_run_id: lang === 'ko' ? current.translation_run_id : null };
   const range = window.getSelection()?.rangeCount && window.getSelection().getRangeAt(0);
-  const rect = range?.getBoundingClientRect?.();
-  if (!rect) return;
+  if (!range?.getBoundingClientRect) return;
+  const pane = el.readerContent.contains(range.startContainer) ? el.readerContent : el.readerPagePane;
+  const doc = current, revision = doc.revision_id;
+  menuAnchor = { range: range.cloneRange(), pane, revision };
   menu.hidden = false;
-  menu.style.left = Math.max(4, Math.min(innerWidth - menu.offsetWidth - 4, rect.left)) + 'px';
-  menu.style.top = Math.max(4, Math.min(innerHeight - menu.offsetHeight - 4, rect.bottom + 4)) + 'px';
-  const doc = current;
+  positionSelectionMenu();
   menu.onclick = async ev => {
     const kind = ev.target.dataset.action;
-    if (!kind || doc !== current) return;
+    if (!kind || doc !== current || menu.hidden) return;
     menu.hidden = true;
+    menuAnchor = null;
+    if (revision !== doc.revision_id || (lang === 'ko' && selection.translation_run_id !== doc.translation_run_id)) {
+      status('게시본이 바뀌었습니다. 발췌를 다시 선택하세요.');
+      return;
+    }
     attach(selection);
     try {
       if (['highlight', 'citation'].includes(kind)) {
@@ -458,7 +484,8 @@ function bindRegion() {
 export function mountResearch(open, resume = false, target = null) {
   if (!byId('assistant')) return;
   flushProgress();
-  earlyMove = null;
+  earlyMove = menuAnchor = null;
+  byId('selection-menu').hidden = true;
   const seq = ++generation;
   mountLayout(open);
   activeRun = current = returning = null;
@@ -553,12 +580,19 @@ export function bindResearch() {
     });
   };
   document.addEventListener('pointerdown', ev => {
-    if (!byId('selection-menu').contains(ev.target)) byId('selection-menu').hidden = true;
+    const menu = byId('selection-menu');
+    if (!menu.contains(ev.target)) {
+      menu.hidden = true;
+      menuAnchor = null;
+    }
   });
   el.readerFindInput.addEventListener('input', () => {
     if (state.viewerOpen && byId('viewer-translation').hidden) toggleReading(true);
   });
-  el.readerContent.addEventListener('scroll', () => { byId('selection-menu').hidden = true; }, { passive: true });
+  for (const pane of [el.readerContent, el.readerPagePane]) {
+    pane.addEventListener('scroll', positionSelectionMenu, { passive: true });
+  }
+  window.addEventListener('resize', positionSelectionMenu);
   el.readerPageStage.addEventListener('mouseup', () => {
     const sel = window.getSelection();
     const block = sel.anchorNode?.parentElement?.closest('.reader-map-box');

@@ -10,7 +10,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from .db import encode, key
 from .segments import Window, chunks as chunks, size as size, windows
 from .verification import compare, prior_answer
-from .sources import SelectionInput, normalize, rank
+from .retrieval import LIMIT, rank, representative
+from .sources import SelectionInput, normalize
 
 
 class Scope(BaseModel):
@@ -48,7 +49,7 @@ class Analysis(SelectionInput):
     result_id: str | None = None
 
 
-def inputs(db, doc, body, failed):
+def inputs(db, doc, body, failed, pinned=None):
     did = doc["document_id"]
     scope = body.scope
     n = doc["page_count"]
@@ -64,19 +65,29 @@ def inputs(db, doc, body, failed):
         ]
     ):
         raise HTTPException(422, "쪽 범위를 확인하세요")
+    pinned = pinned or {}
     history = []
+    anchor = scope.anchor_page or 1
     if scope.mode == "pages":
         wanted = sorted(set(scope.pages))
         if not wanted or any(s.page not in wanted for s in body.excerpts):
             raise HTTPException(422, "지정 범위에 선택한 쪽을 포함하세요")
     elif scope.mode == "full":
         wanted = list(range(1, n + 1))
+    elif pinned.get("auto_pages"):
+        wanted = pinned["auto_pages"]
+    elif (
+        not body.excerpts
+        and not body.question
+        and body.kind in ("glossary", "summary", "highlight", "quiz")
+    ):
+        wanted = representative(db, did, anchor)
     else:
         wanted = rank(
             db,
             did,
             body.question + " " + " ".join(s.quote for s in body.excerpts),
-            scope.anchor_page or 1,
+            anchor,
         )
         wanted = list(dict.fromkeys([*(s.page for s in body.excerpts), *wanted]))
     if body.thread_id != "main":
@@ -89,19 +100,10 @@ def inputs(db, doc, body, failed):
         wanted, prior = prior_answer(db, doc, body)
         history = [prior]
     elif body.kind == "chat" and scope.mode != "pages":
-        for params, result in db.execute(
-            """SELECT params,result FROM runs WHERE document_id=? AND kind='chat'
-              AND revision_id=? AND result IS NOT NULL ORDER BY created DESC LIMIT 30""",
-            (did, doc["revision_id"]),
-        ):
-            params = json.loads(params)
-            result = json.loads(result)
-            if params["thread_id"] == body.thread_id and set(
-                result["coverage"]["used_pages"]
-            ) <= set(wanted):
-                history.insert(0, [params["question"], result["answer"]])
-                if len(history) == 3:
-                    break
+        if "history" in pinned:
+            history = pinned["history"]
+        else:
+            history = conversation(db, doc, body, wanted, anchor, failed)
     original = dict(
         db.execute(
             "SELECT page,body FROM pages WHERE document_id=? AND lang='orig'", (did,)
@@ -129,6 +131,29 @@ def inputs(db, doc, body, failed):
             page_count=n,
         ),
     )
+
+
+def conversation(db, doc, body, wanted, anchor, failed):
+    history = []
+    follow_up = body.scope.mode == "auto" and not body.excerpts and wanted == [anchor]
+    for params, result in db.execute(
+        """SELECT params,result FROM runs WHERE document_id=? AND kind='chat'
+           AND revision_id=? AND result IS NOT NULL AND json_extract(params,'$.thread_id')=?
+           ORDER BY created DESC,run_id DESC LIMIT 12""",
+        (doc["document_id"], doc["revision_id"], body.thread_id),
+    ):
+        previous = json.loads(result)
+        pages = previous["coverage"]["used_pages"]
+        if follow_up:
+            # A short follow-up can refer to the last turn even after scrolling.
+            follow_up = False
+            if len(pages) <= LIMIT:
+                wanted[:] = list(dict.fromkeys([*pages, anchor]))[:LIMIT]
+        if set(pages) <= set(wanted) - set(failed):
+            history.insert(0, [json.loads(params)["question"], previous["answer"]])
+            if len(history) == 3:
+                break
+    return history
 
 
 def resolve(item, window):

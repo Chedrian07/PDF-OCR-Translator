@@ -12,7 +12,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { QA_LS_PROVIDER } from '../js/constants.js';
-import { pickQaProvider } from '../js/core.js';
+import { pickQaProvider, qaProviderHint } from '../js/core.js';
 import { loadQaCatalog } from '../js/qa.js';
 import { el, state } from '../js/state.js';
 import { installFakeDom, installFakeStorage, mount } from './helpers/fake-dom.mjs';
@@ -96,4 +96,17 @@ test('loadQaCatalog: 자동으로 고른 공급자는 저장하지 않는다 —
   await loadQaCatalog();
   assert.equal(state.qaProvider, 'local-openai', '쓸 수 있는 공급자로 시작한다(P4)');
   assert.equal(storage.getItem(QA_LS_PROVIDER), null, '일시 상태로 고른 값이 사용자 선택으로 굳지 않는다');
+});
+
+test('An absent local or OpenRouter selection cannot silently switch remote destinations', () => {
+  const providers = catalog().providers.filter(p => p.remote);
+  providers.push({ id: 'openrouter', available: true, remote: true, models: ['lab/current'] });
+  const choices = { providers, default_provider: 'openrouter' };
+  assert.equal(pickQaProvider(choices, 'local-openai'), '');
+  assert.equal(pickQaProvider(choices, 'ollama'), '');
+  assert.equal(pickQaProvider(choices, null), 'openrouter');
+  assert.equal(pickQaProvider(choices, 'openai-chat'), 'openai-chat');
+  assert.equal(pickQaProvider(catalog({ local: true }), 'openrouter'), 'local-openai');
+  assert.equal(pickQaProvider(catalog({ ollama: false, local: false }), 'openrouter'), 'ollama');
+  assert.match(qaProviderHint('openrouter'), /LLM_OPENROUTER_MODEL/);
 });

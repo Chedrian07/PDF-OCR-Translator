@@ -45,7 +45,8 @@ const child = spawn(path.join(root, 'backend/.venv/bin/python'), [
     LLM_LOCAL_OPENAI_BASE_URL: live && !configured ? process.env.LLM_LOCAL_OPENAI_BASE_URL : '',
     LLM_OPENAI_API_KEY: '', LLM_OPENROUTER_API_KEY: '', LLM_OPENROUTER_MODEL: '',
     LLM_LOCAL_OPENAI_API_KEY: live && !configured ? process.env.LLM_LOCAL_OPENAI_API_KEY : '',
-    RESEARCH_MODELS: live && !configured ? process.env.RESEARCH_MODELS : '',
+    RESEARCH_MODELS: live ? (configured ? '' : process.env.RESEARCH_MODELS) :
+      JSON.stringify({ 'openai-responses/mock-responses': { vision: true } }),
     OLLAMA_BASE_URL: 'http://127.0.0.1:9',
     OPENAI_BASE_URL: 'http://127.0.0.1:9', OPENAI_API_KEY: '', OPENAI_MODEL: '',
   },
@@ -331,6 +332,24 @@ try {
     await second.mouse.move(image.x + image.width * .8, image.y + image.height * .4);
     await second.mouse.up();
     await second.waitForSelector('#research-attachment canvas');
+    await second.fill('#qa-input', '그래프 범례와 값을 읽어 주세요.');
+    await second.click('#qa-send');
+    const plot = second.locator('.answer').filter({ has: second.locator('.chart-reading') });
+    await plot.locator('table').waitFor();
+    assert.deepEqual(await plot.locator('tbody td').allTextContents(), ['10', '15', '12']);
+    assert.match(await plot.textContent('.chart-reading'), /원문 대조 필요/);
+    await plot.locator('.verify-options summary').click();
+    await plot.getByText('원답과 다른 이미지 지원 모델이 필요합니다.').waitFor();
+    await plot.locator('.citations img').first().waitFor();
+    await plot.locator('.citations').filter({ has: second.locator('img') }).first().locator('button').first().click();
+    await second.waitForSelector('.reader-page .evidence-region');
+    const mark = await second.locator('.reader-page .evidence-region').boundingBox();
+    assert(Math.abs(mark.width / image.width - .65) < .01);
+    assert(Math.abs(mark.height / image.height - .2) < .01);
+    await second.screenshot({ path: path.join(shots, 'research-graph.png') });
+    await second.click('#return-reading');
+    assert.equal(await second.locator('.evidence-region').count(), 0);
+    console.log('PASS crop payload, graph table, exact overlay and unavailable image reviewer');
     await second.click('[data-section="records"]');
     second.once('dialog', dialog => dialog.accept('120, 150, 650, 260'));
     await second.getByRole('button', { name: '영역 수정' }).click();

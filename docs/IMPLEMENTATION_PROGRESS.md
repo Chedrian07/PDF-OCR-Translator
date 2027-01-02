@@ -121,21 +121,34 @@ git diff --check 4b414f0 HEAD
 - `followup/deploy/migration.log`는 빈 저장소와 구형 작업의 이전을 각각 두 번, 507 오류, 비정상 종료, 백업 복원, 29일·30일 경계와 별도 구버전 복귀를 검증했다.
 - 최초 전체 회귀에서 설정표에 새 환경변수 두 개가 없어 문서 계약 1건이 실패했다. 1665580에서 설정표를 고치고 문서·환경변수 검사 14건을 통과했다. 다음 전체 실행은 45%에서 종료 신호로 중단되어 워커 4개로 재시작했다.
 
-## 배포 후보 검증 · 9e108a7
+## 최종 배포 후보 검증 · 1a34d10
 
-다음 수치는 같은 실행을 거듭한 횟수를 합산하지 않는다. 실행 결과와 캡처의 기준 경로는 `tmp/reader-rollout/evidence/implementation/`이다.
+P0~P8과 F01~F12의 구현 및 G0~G11의 지정된 인수 시나리오를 검증했다. 심층 검증은 사용자 요청에 따라 모의 모델 두 개를 썼다. 실행 코드 기준은 1a34d10이며 리더는 화면 검사를 마친 9e108a7과 동일하다. 다음 수치는 같은 실행을 거듭한 횟수를 합산하지 않는다. 실행 결과와 캡처의 기준 경로는 `tmp/reader-rollout/evidence/implementation/`이다.
 
 | 범위 | 최신 결과 | 증거 |
 | --- | --- | --- |
-| 백엔드 | 수집된 155개 파일의 테스트 5,023개를 6개 묶음으로 실행해 4,971개 통과, 52개 건너뜀, 실패·오류 0건. 수집한 ID와 실행한 ID의 출현 횟수를 대조해 중복·누락 0건을 확인했다. | `followup/backend/collected-xdist.log`, `group-*.txt`, `part-*.xml`, `suite-summary.json` |
+| 백엔드 | 수집된 155개 파일의 테스트 5,025개를 6개 묶음으로 실행해 4,973개 통과, 52개 건너뜀, 실패·오류 0건. 수집한 ID와 실행한 ID의 출현 횟수를 대조해 중복·누락 0건을 확인했다. | `followup/backend/collected-release.log`, `group-*.txt`, `part-*-release.xml`, `suite-release.json` |
 | 수집 조건 | Apple 전용 MLX 모듈 6개는 Linux에서 모듈 단위로 수집을 생략한다. 위 52개는 수집된 테스트 중 건너뛴 수다. 전체 실행 두 번은 45%, 96%에서 종료 신호를 받았다. 원인은 확정되지 않았고, 부분 실행 결과를 합산하지 않았다. | `followup/backend/collection-mlx.log`, `integrated-final.log`, `full-cpu4.log` |
 | 정적 검사 | CI와 같은 `cd backend && .venv/bin/python -m ruff check . ../services` 통과. 저장소 루트의 기본 설정에서만 기존 `services/unlimited_ocr2/check_install.py`의 import 정렬 I001이 표시됐다. 이 파일은 기준점과 동일하다. | `backend/pyproject.toml`, `.github/workflows/ci.yml` |
 | 프론트엔드 | 단위 625개, Chromium 전체 129개, 장애 복구 13개, Markdown 3개, 연구 16개 통과. Firefox·WebKit에서도 같은 연구 시험 16개씩 통과했다. | `followup/ui/final-*.log`, `reader-{firefox,webkit}-integrated.log` |
 | G1·G2 | 세 엔진마다 13개 폭·두 테마, 배치 전환, 조절, 접기·복귀와 초점 점검. 원문 3쪽과 번역 7쪽의 상대 위치 오차는 각각 최대 0.003798과 0.000988, 외부 가로 넘침 0px다. Chromium의 조합 입력, 터치, 키보드 순환과 축소한 화면도 통과했다. | `ui/audit/9e108a7/summary.json`, `controls.log`, `ime.log` |
-| G0 | OCR 37쪽 재생이 기준과 일치했다. CPU Unlimited-OCR-2와 모의 번역·질문은 127개 통과. CPU OCR과 실제 번역은 9개 검사 통과, 10구간 전부 새로 번역하고 원문·번역문 및 대조 PDF를 포함한 파일 8개를 확인했다. | `followup/backend/replay.log`, `followup/live/ocr-browser-{mock,live}.log`, `translation-report.json` |
+| G0 | OCR 37쪽 재생이 기준과 일치했다. CPU Unlimited-OCR-2와 모의 번역·질문은 127개 통과. CPU OCR과 실제 번역은 9개 검사 통과, 10구간 전부 새로 번역하고 원문·번역문 및 대조 PDF를 포함한 파일 8개를 확인했다. | `followup/backend/replay-pdf.log`, `followup/live/ocr-release.log`, `ocr-browser-live.log`, `translation-report.json` |
 | G6·G7 | 합성 문서 100쪽 첫 색인 54.07ms, 검색 10회 중앙값 2.80ms. 8·84쪽을 제외한 98쪽을 5구간으로 처리했다. 최초 분석 모의 호출 6회, 재실행 0회이며 실행 시간은 각각 45.02ms와 31.53ms다. | `followup/backend/metrics.py`, `metrics.json` |
 | G10 | 공개 arXiv 식별자만 보내는 실제 조회는 속도 제한을 다시 받았다. 별도 키를 쓰지 않는 조회의 정상 응답·0건·제한·차단·이전 결과 표시는 모의 통신으로 확인했다. | `followup/live/metadata-recheck.json`, `followup/ui/final-research.log` |
-| G11 | 구형과 빈 저장소의 두 차례 이전, 507·강제 중단, 29일 복원·30일 만료·롤백 통과. 격리 CPU 이미지에서 합성 작업 4개를 검증했다. 두 Compose 프로젝트에서 백업 전후 정적 파일 41개와 소스의 해시가 일치했다. 실행 중 백업 거부, 복원 DB 무결성·외래 키·FTS 대조와 임시 컨테이너·네트워크·볼륨 정리도 통과했다. | `followup/deploy/migration-latest.log`, `deploy/docker/{candidate,smoke-candidate}-9e108a7.log` |
+| G11 | 구형과 빈 저장소의 두 차례 이전, 507·강제 중단, 29일 복원·30일 만료·롤백 통과. 격리 CPU 이미지에서 합성 작업 4개를 검증했다. 두 Compose 프로젝트에서 백업 전후 정적 파일 41개와 소스의 해시가 일치했다. 실행 중 백업 거부, 복원 DB 무결성·외래 키·FTS 대조와 임시 컨테이너·네트워크·볼륨 정리도 통과했다. | `followup/deploy/migration-pdf.log`, `deploy/docker/{candidate,smoke-candidate}-1a34d10.log` |
+
+### 실문서 장애 주입과 최종 확인
+
+- `scripts/verify_e2e.py`의 실문서 검사에서 공개 표본 `sample/2504.19874v1.pdf` 첫 쪽을 CPU로 인식하고 격리된 모의 서버로 번역했다. 92건 통과, 실패 0건이다. 영문·한국어 거부문, 원문 반복, 한 줄 요약, 보호 표시 유실, 태그 변형, 400·429 응답과 손상 PDF 거부 뒤 정상 작업 처리를 확인했다. `followup/live/offline-real.log`에 결과가 있다.
+- PDF 내보내기 경고를 별도로 조사했다. 선택된 글꼴에서는 `≈`가 빠져 fdbda92로 재현한 뒤 1a34d10에서 지원 여부에 따라 `≈` 또는 `~=`를 사용하도록 수정했다. 같은 OCR·모의 번역 결과로 일반판과 잘린 페이지를 다시 생성했다. 두 PDF 모두 근사 기호를 검색할 수 있었고 새로 영역을 벗어난 글자는 없었다. 잘린 자료의 경계 단어 5개는 원본과 좌표까지 같았다. 영역이 좁아 원문을 보존하거나 작은 글씨로 조판한 구간은 내보내기 보고서에 남는다. `followup/pdf-approximation.json`에서 전후 수치를 비교할 수 있다.
+- 운영 데이터·설정·서비스는 변경하지 않았다. 격리 환경의 전체 결과 요약은 `followup/summary.json`, 파일별 변경 내역은 `commits.txt`에 있다. 실기기 키보드, Apple 전용 실행, CUDA 실추론과 운영 배포는 이번 검증에 포함하지 않았다.
+
+```sh
+# Run CPU OCR with the public paper and a local translation mock in a fresh workspace.
+work=$(mktemp -d)
+CUDA_VISIBLE_DEVICES="" OMP_NUM_THREADS=3 MKL_NUM_THREADS=3 OPENBLAS_NUM_THREADS=1 \
+  backend/.venv/bin/python scripts/verify_e2e.py --device cpu --pages 1 --work "$work"
+```
 
 ### 통합 단계에서 수정한 회귀
 

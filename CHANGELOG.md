@@ -119,6 +119,8 @@ Performance figures below were measured on an Apple M4 Max on a quiet machine on
 
 ### PDF export
 
+- Preserve the approximation sign `≈` in translated PDFs. If the selected font lacks it, the renderer uses searchable `~=` when both characters are available.
+
 - Text on coloured page backgrounds, in callouts, in bordered boxes and in dark table headers, and on gradients or hatching drawn in many pieces, is translated in place and keeps the colour and transparency of the source text; black or white is used where that colour would be unreadable.
 - On scanned and image pages, translations are drawn over a cover in the page's background colour instead of over the original pixels. Text blocks are sized from the original, and scans stored as hundreds of image strips are handled like other scans.
 - Ruled tables are translated cell by cell, also in scans tilted up to about 3 degrees; rules and unchanged cells stay intact, and each translation stays inside its own ruled cell. Faint hairlines on scans stay intact. Straight and slightly tilted scans, tables with section rows or merged cells, tight row pitches and labels beside form fields are covered, and very large or dense tables no longer block an export. A table whose layout cannot be trusted or whose text cannot be covered without touching a neighbouring figure is kept, with a warning.

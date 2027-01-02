@@ -48,6 +48,39 @@ def prepare(app):
     return BASE + "/documents/" + job.document_id
 
 
+def graph_checks(answer, chart):
+    """Compare the individual fields to the printed graph in the pinned page-six crop."""
+    chart = chart or {}
+
+    def labels(items):
+        return [re.sub(r"\s+", "", item).casefold() for item in items]
+
+    axes = labels(chart.get("x_labels", [])) == labels(
+        ["Maths & Knowledge", "Comprehension", "Biases & Safety"]
+    )
+    vertical = labels([chart.get("y_label", "")]) == ["abstainaccuracy"]
+    legend = labels(chart.get("legend", [])) == labels(
+        ["Probs", "AskCali", "Reflect", "Cooperate", "Compete", "Trace Inversion"]
+    )
+    series = [
+        row["values"]
+        for row in chart.get("series", [])
+        if labels([row["name"]]) == ["traceinversion"]
+    ]
+    values = ["0.807", "0.708", "0.687"]
+    return dict(
+        horizontal_categories=axes,
+        vertical_metric=vertical,
+        legend_in_order=legend,
+        axis_and_legend=axes
+        and vertical
+        and legend
+        and not chart.get("issues")
+        and all(k in answer for k in ("축", "범례")),
+        three_bar_values=series == [values] and all(v in answer for v in values),
+    )
+
+
 def verify(
     client, path, provider, model, case, scope, question, kind="chat", bbox=None
 ):
@@ -100,10 +133,7 @@ def verify(
             k in answer for k in ("부족", "없", "확인할 수", "제공되지", "불가")
         )
     if case == "graph":
-        report["axis_and_legend"] = all(k in answer for k in ("축", "범례"))
-        report["three_bar_values"] = all(
-            k in answer for k in ("0.807", "0.708", "0.687")
-        )
+        report.update(graph_checks(answer, result.get("chart")))
     if case == "matrix":
         compact = re.sub(r"\s+", "", answer.upper())
         report["denominator"] = "TN/(TN+FN)" in compact
@@ -219,7 +249,7 @@ def main():
                 ),
                 "graph": (
                     dict(mode="pages", pages=[6]),
-                    "Identify Figure 4's axes and legend. Include all three printed Trace Inversion bar values as decimals in domain order. Note unreadable values.",
+                    "Read Figure 4 directly. In the claim text explicitly include 가로축, 세로축 and 범례 with their labels, and all three printed Trace Inversion bar values as decimals in domain order. Also fill the chart object with the original printed English labels, in order. Include only Trace Inversion in series. Note unreadable values.",
                     "explain",
                     [500, 65, 908, 311],
                 ),

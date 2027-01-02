@@ -11,7 +11,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from ..api import _abuse_guard, _client_key, _require_sse_room, _SSE_BUSY_RETRY
 from ..jobs import SubscriberLimitError
 from ..llm import LlmError
-from . import analysis, policy
+from . import analysis, policy, verification
 from .analysis import Analysis
 from .db import check_version, digest, document, encode, key, one
 from .records import insert, Record
@@ -86,6 +86,10 @@ def current(db, rid):
         run[k] != doc[k] for k in ("epoch", "revision_id", "policy_version")
     ):
         raise HTTPException(409, "실행 조건이 변경되었습니다")
+    if run["kind"] == "verify":
+        tr = json.loads(run["params"]).get("review_translation")
+        if tr:
+            check_version(doc["translation_run_id"], tr)
     return doc, run
 
 
@@ -267,21 +271,23 @@ class Scheduler:
             current(db, rid)
             pages, history, coverage = analysis.inputs(db, doc, body, job.failed_pages)
             pinned = json.loads(run["params"]).get("history")
-            if pinned is not None:
+            if pinned is not None and body.kind != "verify":
                 history = pinned
+            prior = history[0] if body.kind == "verify" else None
+            original = verification.original_crop(db, doc, prior) if prior else None
         selections = [
             await asyncio.to_thread(prepare, st, doc, excerpt)
             for excerpt in body.excerpts
         ]
-        selection = selections[0] if body.selection else None
+        crop = original if prior else selections[0][1] if body.selection else None
         cap = policy.capabilities(body.provider, body.model)
         image = None
-        if selection and selection[1]:
+        if crop:
             if not cap["vision"]:
                 raise HTTPException(422, "이미지 지원을 확인한 모델을 선택하세요")
-            if len(selection[1]) > (cap["max_image_bytes"] or 8 * 1024 * 1024):
+            if len(crop) > (cap["max_image_bytes"] or 8 * 1024 * 1024):
                 raise HTTPException(413, "이미지 영역을 줄이세요")
-            image = base64.b64encode(selection[1]).decode()
+            image = base64.b64encode(crop).decode()
         prompt = analysis.instructions(body, history)
         limit = cap["max_input_tokens"] or 8192
         if cap["context_tokens"]:
@@ -290,7 +296,9 @@ class Scheduler:
             )
         budget = limit - analysis.size(prompt) - 256 - (2048 if image else 0)
         parts = analysis.chunks(analysis.annotated(pages), budget)
-        deps = [body.scope.mode, body.scope.pages, cap, body.result_id]
+        deps = [body.scope.mode, sorted(set(body.scope.pages)), cap, body.result_id]
+        if prior and prior["translation_run_id"]:
+            deps.append(prior["translation_run_id"])
         deps.extend(s.model_dump() for s in body.excerpts)
         answers = []
         hits = []
@@ -348,6 +356,8 @@ class Scheduler:
         with st.library.connect(True) as db:
             latest, _ = current(db, rid)
             body.check_translation(latest)
+            if prior and prior["translation_run_id"]:
+                check_version(latest["translation_run_id"], prior["translation_run_id"])
             for ref in refs:
                 page = one(
                     db,
@@ -364,15 +374,14 @@ class Scheduler:
             ids = [save_evidence(db, did, ev) for ev in refs]
             if selections:
                 ids[:0] = [save_evidence(db, did, *entry) for entry in selections]
-                if image:
-                    for row in rows:
-                        row["evidence_ids"].append(ids[0])
-                        # Exact image coordinates never certify model interpretation.
-                        if (
-                            row["value_check"] == "matched"
-                            and len(row["evidence_ids"]) == 1
-                        ):
-                            row["value_check"] = "needs_review"
+            if image:
+                if prior:
+                    ids.insert(0, prior["image_id"])
+                for row in rows:
+                    row["evidence_ids"].append(ids[0])
+                    if len(row["evidence_ids"]) == 1:
+                        row["value_check"] = "needs_review"
+                        row["issues"] = ["visual"]
             if items:
                 db.execute("INSERT INTO quizzes VALUES(?,?)", (rid, encode(items)))
             if body.kind == "highlight":
@@ -421,6 +430,8 @@ class Scheduler:
                 image_used=bool(image),
                 parts=len(parts),
                 quiz_count=len(items),
+                suggestions=analysis.suggestions(raw) if body.kind == "chat" else [],
+                comparison=verification.comparison(prior, rows) if prior else None,
             )
             state = (
                 "partial"
@@ -461,8 +472,20 @@ async def submit(request, did, body, token, parent=None):
     policy.guard(st.library, did, remote, body.policy_version)()
     if body.kind == "chat" and not body.question:
         raise HTTPException(422, "질문을 입력하세요")
-    if body.kind == "verify" and body.trigger != "manual":
-        raise HTTPException(422, "심층 검증은 직접 요청하세요")
+    if body.kind == "verify":
+        if body.trigger != "manual":
+            raise HTTPException(422, "심층 검증은 직접 요청하세요")
+        with st.library.connect() as db:
+            _, prior = verification.prior_answer(db, doc, body)
+        if (
+            prior["image_id"]
+            and not policy.capabilities(body.provider, body.model)["vision"]
+        ):
+            raise HTTPException(
+                422, "원답의 이미지를 검증하려면 이미지 지원 모델을 선택하세요"
+            )
+    elif body.result_id is not None:
+        raise HTTPException(422, "원답은 심층 검증에서만 지정할 수 있습니다")
     if (
         body.selection
         and body.selection.bbox
@@ -490,14 +513,17 @@ async def submit(request, did, body, token, parent=None):
         check_version(current_doc["revision_id"], doc["revision_id"])
         _, history, _ = analysis.inputs(db, doc, body, [])
         params = body.model_dump(exclude={"preferences"})
-        if parent:
+        if parent and body.kind != "verify":
             prior = one(
                 db,
                 "SELECT params FROM runs WHERE run_id=? AND document_id=?",
                 (parent, did),
             )
             history = json.loads(prior["params"]).get("history", history)
-        params["history"] = history
+        if body.kind != "verify":
+            params["history"] = history
+        elif history[0]["translation_run_id"]:
+            params["review_translation"] = history[0]["translation_run_id"]
         params["preferences_hash"] = digest(body.preferences)
         db.execute(
             """INSERT INTO runs(run_id,document_id,revision_id,policy_version,epoch,kind,state,
@@ -632,6 +658,7 @@ async def resume(
         ):
             raise HTTPException(409, "이 실행은 재개할 수 없습니다")
         params.pop("history", None)
+        params.pop("review_translation", None)
         params.setdefault("selections", [])
         check_version(params.pop("preferences_hash"), digest(body.preferences))
         if params != json.loads(body.model_dump_json(exclude={"preferences"})):

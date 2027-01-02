@@ -227,7 +227,10 @@ export function showSection(name, target = null) {
   section = name;
   const doc = current;
   const box = h('div', { class: 'research-section' });
-  byId('research-output').replaceChildren(box);
+  const output = byId('research-output');
+  output.replaceChildren(box);
+  // Firefox can retain the previous card's scroll offset across async rendering.
+  output.scrollTop = 0;
   for (const tab of byId('research-tabs').children) tab.setAttribute('aria-pressed', String(tab.dataset.section === name));
   if (!doc) return;
   const display = {

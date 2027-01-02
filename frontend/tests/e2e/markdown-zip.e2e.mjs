@@ -109,6 +109,7 @@ doc.close()
       ...process.env, DISABLE_DOTENV: '1', DATA_DIR: path.join(DATA, 'data'),
       OCR_TEST_MODE: REAL ? '0' : '1', OCR_ENGINE: ENGINE, OCR_DEVICE: process.env.E2E_OCR_DEVICE || 'cpu', PRELOAD_MODEL: '1',
       OPENAI_API_KEY: '', LLM_OPENAI_API_KEY: '', LLM_LOCAL_OPENAI_API_KEY: '',
+      LLM_OPENROUTER_API_KEY: '', LLM_OPENROUTER_MODEL: '',
       OPENAI_BASE_URL: 'https://api.openai.com/v1', LLM_OPENAI_BASE_URL: 'https://api.openai.com/v1',
       LLM_LOCAL_OPENAI_BASE_URL: '', LLM_PROVIDER: 'openai-responses',
       ALLOWED_HOSTS: 'localhost,127.0.0.1', PDF_WORKER_MODE: 'process',

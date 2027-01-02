@@ -10,6 +10,7 @@ import json
 
 from app.llm import GenerationResult
 from app.main import create_app
+from app.research.policy import before_send
 
 
 class MockOpenAIResponsesRouter:
@@ -46,7 +47,16 @@ class MockOpenAIResponsesRouter:
                 claim.update(claim_number=1, verdict="agree")
             elif "Build a glossary" in question:
                 claim.update(term_en="Unlimited-OCR", term_ko="무제한 문자 인식", abbreviation="OCR")
-            content = json.dumps({"claims": [claim], "suggestions": ["How was OCR evaluated?"]})
+            answer = {"claims": [claim], "suggestions": ["How was OCR evaluated?"]}
+            if '"chart"' in question:
+                payload = {"input": question}
+                before_send("https://example.invalid/v1/responses", payload, "responses")
+                assert payload["input"][0]["content"][1]["image_url"].startswith("data:image/png;base64,")
+                answer["chart"] = {
+                    "x_labels": ["Q1", "Q2", "Q3"], "y_label": "Revenue",
+                    "legend": ["Sample"], "series": [{"name": "Sample", "values": [10, 15, 12]}],
+                }
+            content = json.dumps(answer)
             if "single-choice" in question:
                 content = json.dumps({"items": [
                     {"prompt": f"Select the source title ({i})", "options": ["Other", quote],

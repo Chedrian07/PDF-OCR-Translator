@@ -43,7 +43,10 @@ const child = spawn(path.join(root, 'backend/.venv/bin/python'), [
     E2E_RESEARCH_TOKEN: token,
     ALLOWED_HOSTS: 'localhost,127.0.0.1', LLM_PROVIDER: configured ? 'openai-chat' : live ? 'local-openai' : 'openai-responses',
     LLM_LOCAL_OPENAI_BASE_URL: live && !configured ? process.env.LLM_LOCAL_OPENAI_BASE_URL : '',
-    LLM_OPENAI_API_KEY: '', OLLAMA_BASE_URL: 'http://127.0.0.1:9',
+    LLM_OPENAI_API_KEY: '', LLM_OPENROUTER_API_KEY: '', LLM_OPENROUTER_MODEL: '',
+    LLM_LOCAL_OPENAI_API_KEY: live && !configured ? process.env.LLM_LOCAL_OPENAI_API_KEY : '',
+    RESEARCH_MODELS: live && !configured ? process.env.RESEARCH_MODELS : '',
+    OLLAMA_BASE_URL: 'http://127.0.0.1:9',
     OPENAI_BASE_URL: 'http://127.0.0.1:9', OPENAI_API_KEY: '', OPENAI_MODEL: '',
   },
 });
@@ -117,7 +120,11 @@ try {
   await page.waitForSelector('#research-output article.answer');
   const latest = (await (await request(doc + '/results')).json()).items[0];
   assert.equal(latest.state, 'succeeded');
-  if (configured) assert.equal(latest.provider, 'openai-chat');
+  if (configured) {
+    assert(['openai-chat', 'openrouter'].includes(latest.provider));
+    assert.equal(latest.provider, await page.inputValue('#qa-provider'));
+    console.log('PASS configured ' + latest.provider + ' single-model selection');
+  }
   assert.deepEqual(latest.coverage.used_pages, [1]);
   assert(latest.result.answer);
   if (!live || configured) {

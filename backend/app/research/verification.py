@@ -115,6 +115,7 @@ def prior_answer(db, doc, body):
         claim_texts=[claim["text"] for claim in result["claims"]],
         citations=citations,
         image_id=image_id,
+        chart=result.get("chart") if image_id else None,
         translation_run_id=doc["translation_run_id"]
         if any(c["lang"] == "ko" for c in citations)
         else None,

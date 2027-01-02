@@ -2,10 +2,11 @@ import { el, state } from './state.js';
 import { h, localGet, localSet, safeParse, showToast } from './ui.js';
 import { initQaTab, prefillQaPageFromReader } from './qa.js';
 import { api, root, pathFor, button, byId, onError, loadDocument } from './library.js';
-import { refreshMarks, notesPanel, quizPanel, referencePanel, evidenceButtons, select } from './research-records.js';
-import { captureRailAnchor, readerViewportFocus, remeasureReaderWithAnchor, restoreRailAnchor, setReaderPage } from './reader-scroll.js';
+import { refreshMarks, notesPanel, quizPanel, referencePanel, select } from './research-records.js';
+import { renderClaims, reviewControls } from './research-answers.js';
+import { cancelReaderJump, readerViewportFocus, remeasureReaderWithAnchor, setReaderPage } from './reader-scroll.js';
 import { setReaderActiveBlock } from './reader-render.js';
-import { bindLayout, mountLayout, showAssistant, toggleReading } from './reader-layout.js';
+import { bindLayout, inspectSource, mountLayout, returnToReading, showAssistant, toggleReading } from './reader-layout.js';
 
 let current, section, attached, returning, activeRun, generation = 0, movement = 0;
 const threads = new Map();
@@ -46,15 +47,43 @@ export function parsePages(value, total) {
 }
 
 function visit(ev, card) {
-  if (!returning) returning = { source: readerViewportFocus() || state.readerLastFocus, rail: captureRailAnchor(), card };
+  if (!current || !card.isConnected) return;
+  const before = inspectSource();
+  if (!returning) returning = { ...before, card };
+  state.inspectingEvidence = true;
   byId('return-reading').hidden = false;
-  const grid = byId('assistant').parentElement;
-  if (grid.dataset.mode === 'sheet') showAssistant(false);
-  if (ev.location === 'previous_revision') showToast('이전 버전의 근거입니다. 원문을 다시 확인하세요.', 'warn');
-  setReaderPage(ev.page);
-  const block = ev.location === 'previous_revision' ? null : ev.block_id ||
+  el.readerPageStage.querySelector('.evidence-region')?.remove();
+  const stale = ev.location === 'previous_revision';
+  if (stale) showToast('이전 버전의 근거입니다. 원문을 다시 확인하세요.', 'warn');
+  setReaderPage(ev.page, 'auto');
+  el.readerPagePane.focus({ preventScroll: true });
+  if (stale || ev.location === 'page_only') return;
+  const page = state.readerPageEls.get(ev.page);
+  if (!page) return;
+  const block = ev.block_id ||
     state.readerAlignments.orig.get(ev.page)?.blocks.find(b => ev.quote && b.source.includes(ev.quote))?.id;
-  if (block && ev.location !== 'page_only') setReaderActiveBlock(block, 'box');
+  if (block) setReaderActiveBlock(block, ev.bbox ? null : 'box');
+  if (ev.bbox) {
+    const [x, y, right, bottom] = ev.bbox;
+    const mark = h('div', { class: 'evidence-region', 'aria-hidden': 'true' });
+    Object.assign(mark.style, { left: x / 10 + '%', top: y / 10 + '%',
+      width: (right - x) / 10 + '%', height: (bottom - y) / 10 + '%' });
+    page.append(mark);
+    cancelReaderJump();
+    const anchor = { page: ev.page, fraction: Math.min(1, (y + bottom) / 2000) };
+    state.readerMeasureAnchor = anchor;
+    remeasureReaderWithAnchor(anchor);
+  }
+}
+
+function suggestion(text) {
+  return button(text, () => {
+    const draft = el.qaInput.value.trimEnd();
+    const next = draft ? draft + '\n' + text : text;
+    if (next.length > el.qaInput.maxLength) throw Error('초안이 길어 추천 질문을 추가할 수 없습니다.');
+    el.qaInput.value = next;
+    el.qaInput.focus({ preventScroll: true });
+  });
 }
 
 function renderRun(doc, run) {
@@ -89,24 +118,19 @@ function renderRun(doc, run) {
   card.append(h('p', { class: 'coverage', text: '사용 ' + coverage.used_pages.length + '/' + coverage.page_count +
     '쪽 · ' + coverage.used_pages.join(', ') + (coverage.missing_pages.length ? ' · 누락 ' + coverage.missing_pages.join(', ') : '') +
     (result.image_used ? ' · 이미지 사용' : ' · 텍스트') + (result.cache_hit ? ' · 캐시' : '') }));
-  for (const claim of result.claims) {
-    const check = { matched: '내용 일치', mismatch: '수치 불일치', needs_review: '내용 확인 필요' }[claim.value_check];
-    card.append(h('p', { text: claim.text }), h('small', { text: check }),
-      evidenceButtons(doc, result.evidence.filter(ev => claim.evidence_ids.includes(ev.evidence_id)), visit));
+  renderClaims(doc, run, card, visit);
+  if (result.suggestions?.length) {
+    card.append(h('details', { class: 'follow-ups' }, h('summary', { text: '이어서 물어보기' }),
+      ...result.suggestions.map(suggestion)));
   }
-  const cited = new Set(result.claims.flatMap(c => c.evidence_ids));
-  card.append(evidenceButtons(doc, result.evidence.filter(ev => !cited.has(ev.evidence_id)), visit));
   if (result.answer) card.append(button('답변 저장', async () => {
     await api(pathFor(doc) + '/records', 'POST', { kind: 'answer', body_md: [run.question, result.answer].join('\n\n'),
       evidence_ids: result.evidence_ids });
     showToast('공용 노트에 저장했습니다.');
-  }), button('심층 검증', () => {
-    const destination = modelFor('verify');
-    if (destination.model === run.model) throw Error('다른 검증 모델을 먼저 선택하세요.');
-    if (confirm(destination.provider + ' / ' + destination.model + '에 원답과 근거를 보내 검증할까요?')) {
-      return analyze('verify', { ...destination, result_id: run.run_id, scope: { mode: 'pages', pages: coverage.used_pages }, selection: null });
-    }
   }));
+  if (result.answer && run.kind !== 'verify') {
+    card.append(reviewControls(doc, run, () => state.qaCatalog, modelFor('verify'), analyze));
+  }
   return card;
 }
 
@@ -128,7 +152,7 @@ async function chat(doc, box) {
     box.append(h('h3', { text: '논문에 질문하기' }),
       h('p', { text: '문장이나 그림을 선택해 물어보세요. 답변과 근거는 모든 접속자가 함께 봅니다.' }));
     for (const text of ['연구의 핵심 기여는 무엇인가요?', '비교 실험과 한계를 설명해 주세요.']) {
-      box.append(button(text, () => { el.qaInput.value = text; el.qaInput.focus(); }));
+      box.append(suggestion(text));
     }
   }
   function append(data) {
@@ -414,6 +438,8 @@ export function mountResearch(open, resume = false) {
   const seq = ++generation;
   mountLayout(open);
   activeRun = current = returning = null;
+  state.inspectingEvidence = false;
+  el.readerPageStage.querySelector('.evidence-region')?.remove();
   byId('return-reading').hidden = byId('stop-analysis').hidden = true;
   attach(null);
   status('');
@@ -476,11 +502,16 @@ export function bindResearch() {
   byId('stop-analysis').onclick = () => api(activeRun + '/cancel', 'POST', {}).catch(onError);
   byId('return-reading').onclick = () => {
     const previous = returning;
+    if (!previous) return;
     returning = null;
+    state.inspectingEvidence = false;
+    cancelReaderJump();
+    el.readerPageStage.querySelector('.evidence-region')?.remove();
     byId('return-reading').hidden = true;
-    remeasureReaderWithAnchor(previous.source, () => {
-      restoreRailAnchor(previous.rail);
-      previous.card.focus({ preventScroll: true });
+    setReaderActiveBlock(null);
+    returnToReading(previous, () => {
+      const target = previous.card.isConnected ? previous.card : el.readerPagePane;
+      target.focus({ preventScroll: true });
     });
   };
   document.addEventListener('pointerdown', ev => {

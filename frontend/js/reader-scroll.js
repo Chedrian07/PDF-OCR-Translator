@@ -259,7 +259,7 @@ export function scrollRailToRange(range, page) {
 }
 
 // 페이지 컨트롤(◀▶·번호 입력·썸네일·목차)의 단일 착지점 — 그 페이지로 스크롤.
-export function setReaderPage(n, behavior = readerScrollBehavior()) {
+export function setReaderPage(n, behavior = readerScrollBehavior(), record = true) {
   if (!state.readerPages[readerLangKey()]) return; // 본문 로드 전 — 컨트롤 비활성 상태
   stopFollowingReaderFind();
   // A direct navigation supersedes any pending layout restoration.
@@ -273,7 +273,12 @@ export function setReaderPage(n, behavior = readerScrollBehavior()) {
   renderReaderPage();
   hydrateReaderPages();
   scrollReaderToPage(next, behavior);
-  if (state.viewerOpen) syncViewerSearch();
+  if (state.viewerOpen) {
+    syncViewerSearch();
+    if (record && !state.evidenceOrigin) {
+      el.readerPagePane.dispatchEvent(new CustomEvent('readingpage', { detail: next }));
+    }
+  }
   saveReaderPosition();
 }
 

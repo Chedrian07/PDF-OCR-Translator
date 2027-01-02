@@ -82,7 +82,7 @@ def test_qa_and_structured_analysis_use_only_the_explicit_route(client, monkeypa
     entry = next(p for p in catalog["providers"] if p["id"] == "openrouter")
     assert entry["models"] == ["lab/current"] and entry["remote"] and entry["available"]
     assert "router-only" not in json.dumps(catalog)
-    job = fixture(st, [PAGE])
+    job = fixture(st, [PAGE], external_allowed=False)
     path = BASE + "/documents/" + job.document_id
     doc = client.get(path).json()
     params = dict(question="What?", provider="openrouter", model="lab/current")

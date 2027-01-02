@@ -291,3 +291,48 @@ def test_httpx_logs_never_include_the_query(caplog):
         )
     assert "private-title" not in caplog.text
     assert "Semantic Scholar" in caplog.text
+
+
+def test_citation_previews_preserve_names_fields_and_special_characters(client):
+    path = add(
+        client,
+        "fallback",
+        "Title: HDL & a_2\nAuthors: Kim, Jiho; 이수현\nYear: 2026\nJournal: R&D\nVolume: 3\nIssue: 2\nPages: 21-34\nDOI: 10.1234/base",
+    )
+    meta = client.get(path + "/metadata").json()
+    assert meta["source"] == "candidate"
+    assert meta["pages"] == "21-34"
+    for fmt, expected in {
+        "apa": "Kim, J., & 이수현. (2026). HDL & a_2. R&D, 3(2), 21–34. https://doi.org/10.1234/base",
+        "ieee": "[1] J. Kim and 이수현, “HDL & a_2,” R&D, vol. 3, no. 2, pp. 21–34, 2026, doi: 10.1234/base.",
+    }.items():
+        result = client.get(path + "/citations?format=" + fmt).json()
+        assert result["citation"] == expected
+        assert result["missing"] == []
+    bib = client.get(path + "/citations").json()["citation"]
+    assert r"title = {{HDL \& a\_2}}" in bib
+    assert "pages = {21--34}" in bib
+    assert "author = {Kim, Jiho and 이수현}" in bib
+    edited = client.patch(
+        path + "/metadata",
+        headers={"If-Match": str(meta["version"])},
+        json={"title": "Revision"},
+    ).json()
+    assert edited["authors"] == meta["authors"] and edited["source"] == "user"
+    assert edited["pages"] == "21-34"
+    assert (
+        client.get(path + "/citations").json()["citation"].splitlines()[0]
+        == bib.splitlines()[0]
+    )
+
+
+def test_missing_fields_and_duplicate_citation_keys(client):
+    outputs = [
+        client.get(add(client, "Identical", "# Heading") + "/citations").json()
+        for _ in range(2)
+    ]
+    assert outputs[0]["missing"] == ["authors", "year", "venue"]
+    assert outputs[0]["citation"] != outputs[1]["citation"]
+    for record in outputs:
+        assert "?" not in record["citation"] and "year =" not in record["citation"]
+        assert record["citation"].startswith("@misc{")

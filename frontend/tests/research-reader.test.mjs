@@ -108,3 +108,21 @@ test('Reader position cannot overwrite another reader or cross a revision change
   assert.equal(writes, 1);
   assert.equal(doc.position.page, 4);
 });
+
+test('Reopen keeps the current line until a newer server position arrives or resume is explicit', async () => {
+  const doc = { document_id: 'one', revision_id: 'v1', position: { revision_id: 'v1', page: 3, fraction: .47, version: 1 } };
+  const writer = new ProgressWriter(doc, assert.fail, async (_url, _method, position) => ({
+    ...position, version: position.version + 1,
+  }));
+  assert.equal(writer.shouldResume(), true);
+  assert.equal(writer.shouldResume(), false);
+  writer.move({ page: 4, fraction: .49 });
+  await writer.flush();
+  assert.equal(writer.shouldResume(), false);
+  assert.equal(writer.shouldResume(true), true);
+  doc.position = { ...doc.position, version: doc.position.version + 1, page: 5 };
+  assert.equal(writer.shouldResume(), true);
+  assert.equal(writer.shouldResume(), false);
+  doc.revision_id = 'v2';
+  assert.equal(writer.shouldResume(true), false);
+});

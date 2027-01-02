@@ -19,7 +19,7 @@ CREATE TABLE documents(
  document_id TEXT PRIMARY KEY, job_id TEXT UNIQUE NOT NULL, title TEXT NOT NULL,
  workflow TEXT NOT NULL, favorite INTEGER DEFAULT 0, version INTEGER DEFAULT 1,
  state TEXT DEFAULT 'active', purge_after REAL, updated REAL NOT NULL,
- external_allowed INTEGER NOT NULL DEFAULT 0, policy_version INTEGER DEFAULT 1,
+ external_allowed INTEGER NOT NULL DEFAULT 1, policy_version INTEGER DEFAULT 1,
  epoch INTEGER DEFAULT 0, revision_id TEXT, translation_run_id TEXT, page_count INTEGER DEFAULT 0,
  stamp TEXT, metadata TEXT DEFAULT '{}', position TEXT DEFAULT '{"version":0}',
  relations TEXT DEFAULT '{"status":"unqueried"}'
@@ -103,6 +103,15 @@ PRAGMA user_version=2;
 """
 
 
+# Only untouched defaults change. A later explicit block, including one made
+# during upload on a v3 installation, must survive every restart and restore.
+_TRANSFER_DEFAULT = """
+UPDATE documents SET external_allowed=1, policy_version=policy_version+1, epoch=epoch+1
+ WHERE external_allowed=0 AND policy_version=1 AND state IN ('active', 'trashed');
+PRAGMA user_version=3;
+"""
+
+
 def key(prefix):
     return f"{prefix}_{uuid.uuid4().hex}"
 
@@ -158,12 +167,16 @@ class Library:
         fresh = not self.path.exists()
         with closing(sqlite3.connect(self.path)) as db:
             version = db.execute("PRAGMA user_version").fetchone()[0]
-            if not fresh and version not in (1, 2):
+            if not fresh and version not in (1, 2, 3):
                 raise OSError("지원되지 않는 연구 DB 버전입니다")
             db.execute("PRAGMA journal_mode=WAL")
-            if version < 2:
-                schema = (_SCHEMA if fresh else "") + _EXECUTION_SCHEMA
-                db.executescript("BEGIN IMMEDIATE;\n" + schema + "COMMIT;")
+            if version < 3:
+                schema = _SCHEMA if fresh else ""
+                if version < 2:
+                    schema += _EXECUTION_SCHEMA
+                db.executescript(
+                    "BEGIN IMMEDIATE;\n" + schema + _TRANSFER_DEFAULT + "COMMIT;"
+                )
             if (
                 db.execute("PRAGMA quick_check").fetchone()[0] != "ok"
                 or db.execute("PRAGMA foreign_key_check").fetchone()
@@ -218,14 +231,15 @@ class Library:
                     job.document_id = row[0]
                     return False
                 db.execute(
-                    """INSERT INTO documents(document_id,job_id,title,workflow,updated)
-                    VALUES(?,?,?,?,?) ON CONFLICT(job_id) DO NOTHING""",
+                    """INSERT INTO documents(document_id,job_id,title,workflow,updated,external_allowed)
+                    VALUES(?,?,?,?,?,?) ON CONFLICT(job_id) DO NOTHING""",
                     (
                         key("doc"),
                         job.id,
                         job.filename,
                         job.workflow,
                         job.dir.stat().st_mtime,
+                        job.initial_external_allowed,
                     ),
                 )
                 row = one(

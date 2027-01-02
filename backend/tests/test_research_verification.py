@@ -9,10 +9,24 @@ from types import SimpleNamespace
 import pytest
 from PIL import Image
 
-from app.research import analysis
+from app.research import analysis, charts
+from tools.verify_research import graph_checks
 from app.research.policy import before_send
 from app.research.verification import compare
 
+CHART = {
+    "x_labels": ["Maths & Knowledge", "Comprehension", "Biases & Safety"],
+    "y_label": "Abstain Accuracy",
+    "legend": [
+        "Probs",
+        "AskCali",
+        "Reflect",
+        "Cooperate",
+        "Compete",
+        "Trace Inversion",
+    ],
+    "series": [{"name": "Trace Inversion", "values": [0.807, 0.708, 0.687]}],
+}
 API = "/api/research/v1"
 PAGE = "Answers have 8.7% higher accuracy across 36 settings."
 
@@ -55,7 +69,11 @@ class Vision:
             ]
         return SimpleNamespace(
             content=json.dumps(
-                {"claims": claims, "suggestions": ["Follow-up?", "Follow-up?", None]}
+                {
+                    "claims": claims,
+                    "chart": CHART,
+                    "suggestions": ["Follow-up?", "Follow-up?", None],
+                }
             )
         )
 
@@ -117,6 +135,12 @@ def test_review_reuses_only_saved_crop_and_approved_pages(client, scenario):
     assert original["result"]["claims"][0]["value_check"] == "mismatch"
     assert original["result"]["claims"][1]["value_check"] == "needs_review"
     assert original["result"]["suggestions"] == ["Follow-up?"]
+    assert original["result"]["chart"]["value_check"] == "needs_review"
+    assert original["result"]["chart"]["series"][0]["values"] == [
+        "0.807",
+        "0.708",
+        "0.687",
+    ]
     assert "private style" not in json.dumps(original)
     review = source | dict(
         kind="verify",
@@ -153,6 +177,7 @@ def test_review_reuses_only_saved_crop_and_approved_pages(client, scenario):
     assert "private style" not in str(transmitted)
     assert original["run_id"] not in str(transmitted)
     assert "Improved by 80%" in transmitted["question"]
+    assert "Maths & Knowledge" in transmitted["question"]
     comparison = verified["result"]["comparison"]
     assert comparison["run_id"] == original["run_id"]
     assert [c["verdict"] for c in comparison["claims"]] == ["disagree", "uncertain"]
@@ -225,3 +250,45 @@ def test_first_occurrence_uses_the_earliest_physical_page_in_scope():
     rows, _ = analysis.claims(payload, pages, "revision")
     term = rows[0]["term"]
     assert term["first_page"] == 2 and term["first_quote"] == "reliable accuracy"
+
+
+def test_chart_order_is_checked_even_if_the_prose_mentions_all_values():
+    answer = "가로축 세로축 범례 0.807 0.708 0.687"
+    assert graph_checks(answer, charts.observation(CHART))["axis_and_legend"]
+    assert graph_checks(answer, charts.observation(CHART))["three_bar_values"]
+    for edit in (
+        {"legend": CHART["legend"][::-1]},
+        {"x_labels": CHART["x_labels"][::-1]},
+        {"y_label": "Incorrect"},
+        {"series": [{"name": "Unknown", "values": [1, 2, 3]}]},
+    ):
+        chart = charts.observation(CHART | edit)
+        assert not graph_checks(answer, chart)["axis_and_legend"]
+        assert chart["value_check"] == "needs_review"
+    reordered = charts.observation(
+        CHART
+        | {"series": [{"name": "Trace Inversion", "values": [0.708, 0.687, 0.807]}]}
+    )
+    assert not graph_checks(answer, reordered)["three_bar_values"]
+    combined = charts.reconcile([charts.observation(CHART), reordered])
+    assert "inconsistent" in combined["issues"]
+
+
+def test_incomplete_graph_values_never_shift_to_a_different_category():
+    chart = charts.observation(
+        CHART | {"series": [{"name": "Trace Inversion", "values": [0.7, 0.8]}]}
+    )
+    assert not chart["series"] and "values" in chart["issues"]
+    chart = charts.observation(
+        CHART | {"series": [{"name": "Trace Inversion", "values": [0, None, 0.8]}]}
+    )
+    assert (
+        chart["series"][0]["values"] == ["0", "", "0.8"] and "values" in chart["issues"]
+    )
+    assert charts.observation(None) is None
+
+
+def test_no_chart_is_presented_without_an_actual_image(client, scenario):
+    _, path, body = scenario
+    result = create(client, path, body | {"selection": None}, "text")["result"]
+    assert not result["image_used"] and result["chart"] is None

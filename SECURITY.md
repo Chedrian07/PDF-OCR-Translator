@@ -17,9 +17,13 @@ Every connected user can read and change shared documents, consent, notes, conve
 positions, practice records and citations. Keep the service behind an authenticated boundary
 if these belong to different users. A browser preference cannot restrict another visitor.
 
-- External transfer is initially blocked for each uploaded or imported job. Allowing transfer
-  permits remote translation, glossary work, questions, selected image crops and scholarly
-  lookups. Revocation stops new transfers and cancels pending research and page QA
+- External transfer is allowed by default for new uploads and imported jobs. Upgrading
+  enables transfers for active and trashed documents that still had the original default.
+  Explicit blocks survive upgrades. Clear the upload checkbox before submitting sensitive
+  PDFs or send `external_allowed=false` with each multipart upload. The choice applies
+  to all files in the batch, including retries.
+- Permission covers remote translation, glossary work, questions, selected image crops
+  and scholarly lookups. Revocation stops new transfers and cancels pending research and page QA
   requests. Providers may already have received the input or charged for a request.
   Explicit second opinions share the original claims, cited pages and saved image crop
   with a different model after confirmation. They may incur additional charges.

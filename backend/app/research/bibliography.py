@@ -4,9 +4,7 @@ import json
 import re
 import time
 from typing import Literal
-from urllib.parse import quote
 
-import httpx
 from fastapi import HTTPException, Request, Header
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -14,15 +12,9 @@ from ..api import _abuse_guard, _client_key
 from .db import check_version, document, encode
 from .policy import guard
 from .router import D, router
-from .sources import refresh, normalize
-
-DOI = r"10\.\d{4,9}/[-._;()/:A-Z0-9]+"
-ARXIV = r"\d{4}\.\d{4,5}(?:v\d+)?"
-REFERENCES = re.compile(
-    r"(?im)^\s*#*\s*(?:\d+[.]?\s*)?(?:references|bibliography|참고\s*문헌)\s*$"
-)
-GRAPH = "https://api.semanticscholar.org/graph/v1/paper/"
-RECOMMEND = "https://api.semanticscholar.org/recommendations/v1/papers/forpaper/"
+from .sources import refresh
+from .discovery import DOI, ARXIV, REFERENCES, discover
+from .scholar import identifier
 
 
 class Metadata(BaseModel):
@@ -36,14 +28,22 @@ class Metadata(BaseModel):
 
 
 def extract(first, title):
-    front = REFERENCES.split(first)[0][:1800]
+    front = REFERENCES.split(first, maxsplit=1)[0][:2400]
+    # Only the header can identify this paper. Body citations and reference IDs are not consent.
+    header = re.split(r"(?im)^\s*#*\s*(?:abstract|초록|introduction|서론)\b", front, 1)[
+        0
+    ]
     candidates = {}
     for name, pattern in [
         ("doi", r"(?:doi:\s*|https?://doi.org/)(" + DOI + ")"),
         ("arxiv", r"arxiv:\s*(" + ARXIV + ")"),
     ]:
         values = {
-            v.rstrip(".,;") for v in re.findall(r"(?im)^\s*#*\s*" + pattern, front)
+            v.rstrip(".,;")
+            for v in re.findall(
+                r"(?im)^[ \t]*#*[ \t]*" + pattern + r"(?=$|[\s,;])", header
+            )
+            if len(v) <= 200
         }
         if len(values) == 1:
             candidates[name] = values.pop()
@@ -61,7 +61,10 @@ def extract(first, title):
         if field:
             candidates[name] = field[1].strip()[:200]
     return Metadata(
-        title=heading[1][:512] if heading else title[:512], **candidates
+        title=(heading[1].strip() if heading else "")[:512]
+        or title[:512]
+        or "제목 미확인",
+        **candidates,
     ).model_dump()
 
 
@@ -211,142 +214,130 @@ def citations(
     }
 
 
+def current_relations(doc, meta):
+    saved = json.loads(doc["relations"])
+    # Manual changes clear the cache in change(). A new OCR publication can also
+    # change an extracted identifier without changing the document title.
+    if saved.get("revision_id", doc["revision_id"]) != doc["revision_id"]:
+        return {"status": "unqueried"}
+    if identifier(meta) and saved.get("query_key", identifier(meta)) != identifier(
+        meta
+    ):
+        return {"status": "unqueried"}
+    return saved
+
+
 @router.get(D + "/relations")
 def relations(request: Request, did: str):
-    with request.app.state.library.connect() as db:
+    st = request.app.state
+    refresh(st, did)
+    with st.library.connect() as db:
+        ids = [
+            r[0]
+            for r in db.execute(
+                """SELECT document_id FROM documents
+            WHERE state='active' AND workflow='reader' AND document_id!=?""",
+                (did,),
+            )
+        ]
+    ready = set()
+    for oid in ids:
+        try:
+            if refresh(st, oid)["revision_id"]:
+                ready.add(oid)
+        except (OSError, HTTPException):
+            continue
+    with st.library.connect() as db:
         doc = document(db, did)
-        saved = json.loads(doc["relations"])
         meta = metadata(db, doc)
-        internal = []
-        for r in db.execute(
-            "SELECT * FROM documents WHERE state='active' AND document_id!=?", (did,)
-        ):
-            other = metadata(db, r)
-            if any(
-                meta[k]
-                and normalize(meta[k]).casefold() == normalize(other[k]).casefold()
-                for k in ("doi", "arxiv", "title")
-            ):
-                internal.append(
-                    dict(
-                        document_id=r["document_id"],
-                        job_id=r["job_id"],
-                        title=other["title"],
-                    )
-                )
-        return {**saved, "blocked": not doc["external_allowed"], "internal": internal}
+        saved = current_relations(doc, meta)
+        candidates = [
+            (row, metadata(db, row))
+            for row in db.execute(
+                """SELECT document_id,job_id,title,metadata,version FROM documents
+               WHERE state='active' AND workflow='reader' ORDER BY updated DESC,document_id"""
+            )
+            if row["document_id"] in ready
+        ]
+        local = discover(db, did, meta, candidates)
+        return {**saved, "blocked": not doc["external_allowed"], **local}
 
 
 class Lookup(BaseModel):
-    confirmed_title: str | None = None
-    candidate: str | None = None
+    model_config = ConfigDict(extra="forbid")
+    confirmed_title: str | None = Field(default=None, max_length=512)
+    candidate: str | None = Field(default=None, pattern=r"^[a-fA-F0-9]{40}$")
     force: bool = False
+    cursor: int | None = Field(default=None, gt=0)
 
 
 @router.post(D + "/lookups")
 def lookup(request: Request, did: str, body: Lookup):
     st = request.app.state
     doc = refresh(st, did)
-    check = guard(st.library, did, True, doc["policy_version"], doc["epoch"])
+    authorized = guard(st.library, did, True, doc["policy_version"], doc["epoch"])
+
+    def check():
+        now = authorized()
+        check_version(now["version"], doc["version"])
+        check_version(now["revision_id"], doc["revision_id"])
+        return now
+
     check()
     with st.library.connect() as db:
         meta = metadata(db, doc)
-    cached = json.loads(doc["relations"])
-    if body.candidate:
+    cached = current_relations(doc, meta)
+    if body.cursor is not None:
+        if (
+            body.candidate
+            or body.confirmed_title
+            or body.cursor != cached.get("next_cursor")
+        ):
+            raise HTTPException(409, "다음 인용 목록을 다시 확인하세요")
+    elif body.candidate:
         if body.candidate not in [x["paperId"] for x in cached.get("candidates", [])]:
             raise HTTPException(422, "목록에 있는 논문을 선택하세요")
-        identifier = body.candidate
-    elif meta["doi"]:
-        identifier = "DOI:" + meta["doi"]
-    elif meta["arxiv"]:
-        identifier = "ARXIV:" + re.sub(r"v\d+$", "", meta["arxiv"])
-    else:
-        if body.confirmed_title != meta["title"]:
-            raise HTTPException(422, "전송할 제목을 확인하세요")
-        identifier = None
-    query_key = identifier or meta["title"]
-    if (
-        not body.force
-        and not body.candidate
-        and cached.get("query_key") == query_key
-        and cached.get("expires", 0) > time.time()
-    ):
-        return cached
-    _abuse_guard(st, "qa").check_rate(
-        (f"lookup:{did}", f"lookup:{_client_key(request)}")
-    )
-    result = dict(
-        provider="Semantic Scholar",
-        query_key=query_key,
-        status="success",
-        fetched=time.time(),
-        expires=time.time() + 86400,
-    )
+    elif not identifier(meta) and body.confirmed_title != meta["title"]:
+        raise HTTPException(422, "전송할 제목을 확인하세요")
 
-    def get(url, **params):
-        now = check()
-        check_version(now["version"], doc["version"])
-        check_version(now["revision_id"], doc["revision_id"])
-        response = httpx.get(
-            url, params=params, timeout=8, follow_redirects=False, trust_env=False
+    def load():
+        fresh = check()
+        current = current_relations(fresh, meta)
+        if current.get("retry_at", 0) > time.time():
+            return current
+        if (
+            not body.force
+            and not body.candidate
+            and body.cursor is None
+            and current.get("query_key") == (identifier(meta) or meta["title"])
+            and current.get("expires", 0) > time.time()
+        ):
+            return current
+        _abuse_guard(st, "qa").check_rate(
+            (f"lookup:{did}", f"lookup:{_client_key(request)}")
         )
-        response.raise_for_status()
-        return response.json()
-
-    def sanitize(items):
-        return [
-            dict(title=str(x["title"])[:500], year=x.get("year"), paperId=x["paperId"])
-            for x in items
-            if x
-            and x.get("title")
-            and re.fullmatch(r"[a-fA-F0-9]{40}", x.get("paperId") or "")
-        ]
-
-    try:
-        if identifier:
-            path = quote(identifier, safe=":")
-            if not body.candidate:
-                resolved = get(GRAPH + path, fields="title,year,externalIds")
-                matches = sanitize([resolved])
-                if len(matches) != 1:
-                    raise ValueError("Unresolved identifier")
-                result["paper"] = matches[0]
-                path = matches[0]["paperId"]
-            result["related"] = sanitize(
-                get(RECOMMEND + path, fields="title,year", limit=10)[
-                    "recommendedPapers"
-                ]
+        data = st.scholar.fetch(
+            meta, current, check, candidate=body.candidate, offset=body.cursor
+        )
+        data["revision_id"] = doc["revision_id"]
+        with st.library.connect(True) as db:
+            latest = document(db, did)
+            for field in ("epoch", "version", "revision_id", "relations"):
+                check_version(latest[field], fresh[field])
+            db.execute(
+                "UPDATE documents SET relations=? WHERE document_id=?",
+                (encode(data), did),
             )
-            rows = get(GRAPH + path + "/citations", fields="title,year", limit=20)[
-                "data"
-            ]
-            result["citations"] = sanitize([r["citingPaper"] for r in rows])
-        else:
-            result["candidates"] = sanitize(
-                get(
-                    GRAPH + "search", query=meta["title"], fields="title,year", limit=5
-                )["data"]
-            )
-    except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError) as exc:
-        status = (
-            exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
-        )
-        result.update(
-            status="limited"
-            if status == 429
-            else "partial"
-            if "related" in result
-            else "failed",
-            expires=time.time() + 60,
-        )
+        return data
+
+    flight = (
+        did,
+        doc["revision_id"],
+        doc["version"],
+        doc["epoch"],
+        body.candidate,
+        body.cursor,
+    )
+    result = st.scholar.run(flight, load)
     check()
-    with st.library.connect(True) as db:
-        latest = document(db, did)
-        check_version(latest["epoch"], doc["epoch"])
-        check_version(latest["version"], doc["version"])
-        check_version(latest["revision_id"], doc["revision_id"])
-        db.execute(
-            "UPDATE documents SET relations=? WHERE document_id=?",
-            (encode(result), did),
-        )
     return result

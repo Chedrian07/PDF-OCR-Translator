@@ -20,6 +20,8 @@
 body { font-size: 14px; }
 .app-header .header-left, .app-header .header-right, .app-header .app-title { min-width: 0; }
 #library-open { flex-shrink: 0; }
+#upload-external-allowed { width: 16px; height: 16px; }
+#upload-external-help { display: block; line-height: 1.5; margin-top: 2px; }
 .research-home { display: grid; gap: 8px; }
 .research-home p, .research p { margin: 4px 0 8px; line-height: 1.65; color: var(--text-muted); }
 .research, .research * { min-width: 0; }

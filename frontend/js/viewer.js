@@ -18,7 +18,7 @@ export function syncViewerSearch() {
   try {
     const search = buildViewerSearch(location.search, {
       open: state.viewerOpen,
-      page: state.readerPage,
+      page: state.evidenceOrigin?.page ?? state.readerPage,
       lang: state.viewerOpen && state.viewerIntent && state.viewerIntent.lang === 'ko'
         ? 'ko'
         : state.currentLang,
@@ -201,7 +201,7 @@ export function openViewer(options = {}) {
 
 export function closeViewer(options = {}) {
   const wasOpen = state.viewerOpen;
-  const anchor = wasOpen ? readerViewportFocus() : null;
+  const anchor = wasOpen ? state.evidenceOrigin || readerViewportFocus() : null;
   if (anchor) state.readerLastFocus = anchor;
   state.viewerOpen = false;
   state.viewerIntent = { open: false, page: 1, lang: 'orig' };

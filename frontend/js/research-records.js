@@ -181,7 +181,8 @@ export async function quizPanel(doc, box, run, visit) {
 }
 
 const citationFields = {
-  title: '제목', authors: '저자', venue: '학술지', year: '연도', doi: 'DOI', arxiv: 'arXiv',
+  title: '제목', authors: '저자', venue: '학술지', year: '연도', volume: '권', issue: '호', pages: '쪽 범위',
+  doi: 'DOI', arxiv: 'arXiv',
 };
 const localGroups = {
   internal_references: '이 논문이 인용한 자료',
@@ -314,6 +315,7 @@ export async function referencePanel(doc, box, visit) {
   const format = select('인용 형식', { bibtex: 'BibTeX', apa: 'APA', ieee: 'IEEE' });
   const refs = h('div'), related = h('div', { id: 'paper-relations', class: 'paper-relations' });
   const notice = h('small', { role: 'status' });
+  const origin = h('small');
   const missing = h('small');
   const editor = h('details', { class: 'metadata-editor' }, h('summary', { text: '서지 확인 및 편집' }));
   const values = () => Object.fromEntries(Object.entries(fields).map(([k, node]) => [k, node.value.trim()]));
@@ -329,6 +331,7 @@ export async function referencePanel(doc, box, visit) {
     const data = await api(base + '/citations?format=' + format.value);
     if (seq !== previewId) return;
     citation.textContent = data.citation;
+    origin.textContent = data.source === 'candidate' ? '자동 추출한 서지를 확인하세요.' : '직접 저장한 서지';
     missing.textContent = data.missing.length ? '미확인 · ' + data.missing.map(k => citationFields[k]).join(', ') : '';
     refs.replaceChildren(h('h3', { text: '참고문헌 · ' + data.references.length }));
     for (const ref of data.references) {
@@ -338,7 +341,8 @@ export async function referencePanel(doc, box, visit) {
     }
   }
   for (const [field, label] of Object.entries(citationFields)) {
-    fields[field] = h('input', { value: draft?.fields[field] ?? meta[field] });
+    const placeholder = { authors: 'Kim, Jiho; 이수현', pages: '21–34', year: '2026' }[field];
+    fields[field] = h('input', { value: draft?.fields[field] ?? meta[field], placeholder });
     fields[field].oninput = remember;
     editor.append(h('label', {}, label, fields[field]));
   }
@@ -383,7 +387,7 @@ export async function referencePanel(doc, box, visit) {
   });
   editor.append(save, notice, conflict);
   format.onchange = () => preview().catch(onError);
-  box.append(h('h3', { text: '이 논문 인용' }), editor,
+  box.append(h('h3', { text: '이 논문 인용' }), origin, editor,
     h('div', { class: 'research-row' }, format, button('인용 복사', () => copyTextToClipboard(citation.textContent))),
     missing, citation, related, refs);
   await Promise.all([preview(), paperRelations(doc, related, () => dirty() ? null : meta, visit)]);

@@ -15,11 +15,10 @@ from tempfile import TemporaryDirectory
 import time
 
 import pymupdf
-from dotenv import dotenv_values
 from fastapi.testclient import TestClient
 
 from app.config import Settings
-from app.llm import OpenAIClient
+from .research_provider import fixture_settings, isolate_discovery
 from app.main import create_app
 from app.research.analysis import parse
 from app.pipeline.page_index import write_index
@@ -49,10 +48,12 @@ def prepare(app):
     return BASE + "/documents/" + job.document_id
 
 
-def verify(client, path, model, case, scope, question, kind="chat", bbox=None):
+def verify(
+    client, path, provider, model, case, scope, question, kind="chat", bbox=None
+):
     doc = client.get(path).raise_for_status().json()
     request = dict(
-        provider="openai-chat",
+        provider=provider,
         model=model,
         kind=kind,
         question=question,
@@ -82,6 +83,7 @@ def verify(client, path, model, case, scope, question, kind="chat", bbox=None):
     coverage = result.get("coverage", {})
     report = dict(
         case=case,
+        provider=provider,
         state=data["state"],
         seconds=round(time.monotonic() - start, 2),
         pages=coverage.get("used_pages", []),
@@ -162,31 +164,17 @@ def main():
     args = parser.parse_args()
     logging.disable(logging.CRITICAL)
     os.environ["OCR_TEST_MODE"] = "1"  # Only the source extraction is a fixture.
-    values = dotenv_values(ROOT / ".env", encoding="utf-8-sig")
-    url = (values.get("OPENAI_BASE_URL") or "").rstrip("/")
-    if url not in {"https://openrouter.ai/api/v1", "https://api.openai.com/v1"}:
-        raise ValueError("Unrecognized test provider")
-    model = values["OPENAI_MODEL"]
     with TemporaryDirectory(prefix="public-research-") as tmp:
-        app = create_app(
+        settings = fixture_settings(
             Settings(
-                engine="fake",
-                device="cpu",
-                data_dir=Path(tmp),
-                preload_model=False,
-                ollama_base_url="http://127.0.0.1:9",
+                engine="fake", device="cpu", data_dir=Path(tmp), preload_model=False
             )
         )
+        app = create_app(settings)
         path = prepare(app)
-        # This in-process fixture is the sole caller. Keep the configured key on its own origin.
-        app.state.llm_router.openai = OpenAIClient(
-            api_key=values["OPENAI_API_KEY"],
-            base_url=url,
-            responses_models=(),
-            chat_models=(model,),
-            default_responses_model=model,
-            default_chat_model=model,
-        )
+        isolate_discovery(app.state.llm_router)
+        provider = settings.llm_provider
+        model = app.state.llm_router.default_model(provider)
         ask = app.state.llm_router.ask
 
         async def inspect_response(**params):
@@ -256,9 +244,9 @@ def main():
                     max_images=1,
                 )
                 os.environ["RESEARCH_MODELS"] = json.dumps(
-                    {"openai-chat/" + model: limits}
+                    {provider + "/" + model: limits}
                 )
-                verify(client, path, model, case, *cases[case])
+                verify(client, path, provider, model, case, *cases[case])
 
 
 if __name__ == "__main__":

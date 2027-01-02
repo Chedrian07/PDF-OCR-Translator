@@ -43,6 +43,10 @@ Performance figures below were measured on an Apple M4 Max on a quiet machine on
 - Added a resizable PDF, text and assistant workspace, shared reading positions, folders, tags and full-text search.
 - Added versioned evidence, scoped questions, summaries, glossary generation, image analysis, notes, quiz attempts, citation previews and scholarly lookups under `/api/research/v1`.
 - Added explicit model capability settings, cancellable analysis, event replay and checkpoint reuse.
+- Added optional OpenRouter support with a dedicated QA key, a fixed endpoint and a single configured model.
+- Improved automatic source selection with bilingual terms and exact number and formula matches. Long analyses preserve equations, repeat table headers and keep citations within each supplied segment.
+- Added chart readings, claim-level checks, follow-up drafts and explicit second-model comparisons that preserve the original answer and crop.
+- Added shared quiz history, links to individual library search results and an option to disable automatic scholarly lookups. Reader navigation preserves the original position while inspecting evidence.
 
 ### Apple Silicon / MLX
 

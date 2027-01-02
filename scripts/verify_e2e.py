@@ -994,11 +994,13 @@ def verify_security(job_id: str) -> None:
         return
     policy = f"/api/research/v1/documents/{job['document_id']}/policy"
     status, initial, _ = req("GET", policy)
-    check("New document blocks external requests", status == 200 and initial["external_allowed"] is False)
+    check("New document permits external requests by default", status == 200 and initial["external_allowed"] is True)
+    status, denied, _ = req("PUT", policy, body={**initial, "external_allowed": False})
+    check("Block external requests for this fixture", status == 200 and not denied["external_allowed"])
     status, _, _ = req("POST", f"/api/jobs/{job_id}/qa",
                        body={"page": 1, "question": "Test", "provider": "openai-responses"})
-    check("Remote QA is blocked before consent", status == 403, f"status={status}")
-    status, allowed, _ = req("PUT", policy, body={**initial, "external_allowed": True})
+    check("Remote QA is blocked after opt-out", status == 403, f"status={status}")
+    status, allowed, _ = req("PUT", policy, body={**denied, "external_allowed": True})
     check("Grant consent to this public fixture", status == 200 and allowed["external_allowed"])
 
     # C-1: LLM_OPENAI_API_KEY 미설정 상태에서 번역 키가 Q&A로 새면 안 된다.

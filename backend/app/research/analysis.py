@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from ..translate.segment import split_markdown
 from .db import key
+from .verification import compare, prior_answer
 from .sources import SelectionInput, normalize, rank
 
 
@@ -84,22 +85,8 @@ def inputs(db, doc, body, failed):
         ).fetchone():
             raise HTTPException(404, "이 문서의 대화가 아닙니다")
     if body.kind == "verify":
-        prior = db.execute(
-            """SELECT params,result,revision_id FROM runs WHERE document_id=? AND run_id=?
-                         AND kind!='quiz' AND result IS NOT NULL""",
-            (did, body.result_id),
-        ).fetchone()
-        if not prior or prior["revision_id"] != doc["revision_id"]:
-            raise HTTPException(409, "같은 원문 버전의 답변을 선택하세요")
-        params = json.loads(prior["params"])
-        result = json.loads(prior["result"])
-        if params["model"] == body.model or not set(
-            result["coverage"]["used_pages"]
-        ) <= set(wanted):
-            raise HTTPException(
-                422, "다른 검증 모델과 원답의 근거를 포함하는 범위를 선택하세요"
-            )
-        history = [result["answer"]]
+        wanted, prior = prior_answer(db, doc, body)
+        history = [prior]
     elif body.kind == "chat" and scope.mode != "pages":
         for params, result in db.execute(
             """SELECT params,result FROM runs WHERE document_id=? AND kind='chat'
@@ -126,6 +113,9 @@ def inputs(db, doc, body, failed):
     }
     if sel and sel.bbox:
         pages.setdefault(sel.page, "[Image]")
+    if body.kind == "verify" and history[0]["image_id"]:
+        for p in wanted:
+            pages.setdefault(p, "[Image]")
     if not pages:
         raise HTTPException(422, "선택한 범위에 읽을 수 있는 근거가 없습니다")
     return (
@@ -184,6 +174,26 @@ def instructions(body, history):
         "quiz": f"Write {body.count} {body.difficulty} single-choice questions. Exactly one correct answer each.",
     }[body.kind]
     shape = '{"claims":[{"text":"...","page":1,"source_id":"p1s0","quote":"exact source excerpt"}]}'
+    if body.kind == "verify":
+        prior = history[0]
+        history = {
+            "claims": [
+                {"number": index, "text": text}
+                for index, text in enumerate(prior["claim_texts"], 1)
+            ],
+            "evidence": prior["citations"],
+        }
+        task += " Return one review per numbered claim. Use verdict agree, disagree or uncertain. In text, explain the verdict briefly with a source citation."
+        shape = shape.replace(
+            '"text":"..."', '"claim_number":1,"verdict":"uncertain","text":"review"'
+        )
+    if body.kind == "glossary":
+        shape = shape.replace(
+            '"text":"..."',
+            '"term_en":"English term","term_ko":"Korean term","abbreviation":"","text":"definition"',
+        )
+    if body.kind == "chat":
+        shape = shape[:-1] + ',"suggestions":["short follow-up question"]}'
     if body.kind == "highlight":
         shape = shape.replace('"text":"..."', '"text":"...","category":"목적"')
     if body.kind == "quiz":
@@ -243,44 +253,7 @@ def chunks(pages, budget):
 
 
 def verify(text, quote):
-    """Only a complete exact excerpt can be a match. Never infer numerical equivalence."""
-    a, b = normalize(text), normalize(quote)
-    if not b:
-        return "needs_review"
-
-    # Compare formula order and indices without normalizing away operators.
-    def formula(s):
-        return re.sub(r"\s+", "", s.replace(r"\left", "").replace(r"\right", ""))
-
-    if a == b:
-        return "matched"
-    if any(c in b for c in ("/", r"\frac", "_", "^", "=")):
-        if formula(a) == formula(b):
-            return "matched"
-        if any(c in a for c in ("/", r"\frac", "_", "^", "=")) and formula(
-            a
-        ) not in formula(b):
-            return "mismatch"
-
-    def matrix(s):
-        return re.findall(r"\b(?:TP|FP|TN|FN)\b", s)
-
-    if matrix(b) and matrix(a) and matrix(a) != matrix(b):
-        return "mismatch"
-
-    def numbers(s):
-        return re.findall(r"(?<!\w)[+-]?\d+(?:[.,]\d+)*%?", s)
-
-    def units(s):
-        return re.findall(
-            r"(\d+(?:\.\d+)?)\s*(%p|%|kg|mg|mm|cm|ms|GHz|MHz|GB|MB|GiB|MiB|°C)", s
-        )
-
-    if any(x not in units(b) for x in units(a)):
-        return "mismatch"
-    if any(n not in numbers(b) for n in numbers(a)):
-        return "mismatch"
-    return "needs_review"
+    return compare(text, quote)[0]
 
 
 def parse(raw):
@@ -324,7 +297,7 @@ def quiz(raw, pages, count):
                 id=key("item"),
                 options=options,
                 answer=answer,
-                hint=str(q.get("hint", "")),
+                hint=q.get("hint") if isinstance(q.get("hint"), str) else "",
                 **{k: q[k] for k in ("prompt", "quote", "page", "explanation")},
             )
         )
@@ -333,6 +306,41 @@ def quiz(raw, pages, count):
     if not items:
         raise ValueError("no supported questions")
     return items
+
+
+def suggestions(raw):
+    options = parse(raw).get("suggestions")
+    if not isinstance(options, list):
+        return []
+    return list(
+        dict.fromkeys(
+            s.strip()
+            for s in options
+            if isinstance(s, str) and 0 < len(s.strip()) <= 200
+        )
+    )[:3]
+
+
+def term_entry(item, pages):
+    def clean(k):
+        text = item.get(k, "")
+        return normalize(text) if isinstance(text, str) and len(text) <= 160 else ""
+
+    term = {
+        "english": clean("term_en"),
+        "korean": clean("term_ko"),
+        "abbreviation": clean("abbreviation"),
+    }
+    needles = [t for t in (term["english"], term["abbreviation"]) if t]
+    if not needles or not term["korean"]:
+        return None
+    for page in sorted(pages):
+        content = normalize(pages[page])
+        for t in needles:
+            match = re.search(r"(?<!\w)" + re.escape(t) + r"(?!\w)", content, re.I)
+            if match:
+                return {**term, "first_page": page, "first_quote": match[0]}
+    return None
 
 
 def claims(raw, pages, revision):
@@ -350,7 +358,7 @@ def claims(raw, pages, revision):
             continue
         page, quote = resolve(item, sources)
         ids = []
-        status = "needs_review"
+        status, issues = "needs_review", ["no_evidence"]
         if (
             type(page) is int
             and page in pages
@@ -373,31 +381,31 @@ def claims(raw, pages, revision):
                     lang="orig",
                 )
             )
-            status = verify(text, quote)
-            # A truncated formula or number can be an exact substring of a wrong claim.
-            if status == "matched":
-                source = normalize(pages[page])
-                start = source.index(quote)
-                before = source[:start].rstrip()
-                after = source[start + len(quote) :].lstrip()
-                if (
-                    location != "exact"
-                    or re.match(r"^[/=+^_%*]", after)
-                    or before.endswith(("/", "=", "+", "^", "_", "*"))
-                    or (
-                        quote[0].isdigit()
-                        and start
-                        and source[start - 1] in "0123456789."
-                    )
-                    or (quote[-1].isdigit() and re.match(r"^[.\d]", after))
-                ):
+            status, issues = compare(text, quote, pages[page])
+            if item.get("quote") and normalize(str(item["quote"])) != quote:
+                issues.append("quote_changed")
+                if status == "matched":
                     status = "needs_review"
+        number = item.get("claim_number")
+        verdict = item.get("verdict")
+        extra = {}
+        if type(number) is int and number > 0:
+            extra.update(
+                claim_number=number,
+                verdict=verdict if verdict in ("agree", "disagree") else "uncertain",
+            )
+        if ids and (term := term_entry(item, pages)):
+            extra["term"] = term
         rows.append(
             dict(
                 text=text,
                 evidence_ids=ids,
                 value_check=status,
-                category=item.get("category", ""),
+                issues=issues,
+                category=item.get("category")
+                if item.get("category") in ("목적", "방법", "결과", "한계")
+                else "",
+                **extra,
             )
         )
     if not rows:

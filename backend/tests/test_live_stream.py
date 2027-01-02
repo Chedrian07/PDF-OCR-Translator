@@ -431,6 +431,13 @@ def test_split_inline_box_is_published_on_the_closing_token(tmp_path, monkeypatc
     sink.on_text(">")
     assert published_text(_drain(q)) == PAGE_MARKER + marker
 
+    # The first half of the closer might already be in the browser.
+    sink.on_text(marker[:-4])
+    sink.flush()
+    assert published_text(_drain(q)) == marker[:-4]
+    sink.on_text(marker[-4:])
+    assert published_text(_drain(q)) == marker[-4:]
+
 
 def test_rewind_to_a_mid_chunk_page_actually_rewinds(tmp_path):
     """청크 **한가운데** 페이지도 되감을 수 있어야 한다.

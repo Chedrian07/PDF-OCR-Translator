@@ -449,11 +449,12 @@ export function setReaderSync(on) {
 // 마지막으로 읽던 페이지를 잡별로 기억한다 — 다음에 열면 그 자리에서 시작.
 export function saveReaderPosition() {
   const id = state.currentJobId;
-  if (!id) return;
+  if (!id || state.evidenceOrigin) return;
+  const page = state.readerPage;
   clearTimeout(state.readerPosTimer);
   state.readerPosTimer = setTimeout(() => {
     state.readerPosTimer = 0;
-    localSet(readerPosKey(id), String(state.readerPage));
+    if (state.currentJobId === id) localSet(readerPosKey(id), String(page));
   }, 400);
 }
 

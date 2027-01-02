@@ -2,11 +2,13 @@
 
 import re
 from dataclasses import dataclass, field
+from heapq import merge
 
 from fastapi import HTTPException
 
 from ..translate.masking import protected_spans
 from ..translate.segment import split_markdown
+from .expressions import FORMULA
 from .sources import normalize
 
 _BREAK = re.compile(r"(?<=[.!?])\s+|\n\s*\n")
@@ -110,8 +112,22 @@ def _blocks(body):
         yield body[cursor:].strip()
 
 
+def _atomic_spans(text):
+    """OCR can leave equations without TeX delimiters, including inside TeX text."""
+    equations = (m.span() for m in FORMULA.finditer(text))
+    start = end = 0
+    for first, last in merge(protected_spans(text), equations):
+        if first >= end:
+            if end:
+                yield start, end
+            start = first
+        end = max(last, end)
+    if end:
+        yield start, end
+
+
 def _sentences(text):
-    spans = iter(protected_spans(text))
+    spans = _atomic_spans(text)
     current = next(spans, None)
     start = 0
     for match in _BREAK.finditer(text):
@@ -129,7 +145,7 @@ def _pieces(text, capacity):
     if size(text) <= capacity:
         yield text
         return
-    spans = iter(protected_spans(text))
+    spans = _atomic_spans(text)
     span = next(spans, None)
     start = 0
     while start < len(text):

@@ -13,6 +13,7 @@ import pytest
 from fastapi import HTTPException
 from PIL import Image
 
+from app.jobs import JobStore
 from app.research.analysis import chunks, size, verify
 from app.research.bibliography import extract, reference_list
 from app.research.db import Library, RETENTION
@@ -554,6 +555,36 @@ def test_registration_failure_preserves_original(client, sample_pdf, monkeypatch
     assert not st.store.list()
 
 
+@pytest.mark.parametrize("allowed", [False, True])
+def test_registration_interruption_preserves_upload_choice(
+    tmp_path, allowed, monkeypatch
+):
+    library = Library(tmp_path)
+    store = JobStore(tmp_path, library)
+    job = store.create(
+        "fixture.pdf", "multi", 200, staged=True, external_allowed=allowed
+    )
+
+    def interrupt_registration(job):
+        raise SystemExit
+
+    monkeypatch.setattr(library, "register", interrupt_registration)
+    with pytest.raises(SystemExit):
+        store.mark_submitted(job)
+
+    for _ in range(2):
+        restored = JobStore(tmp_path, Library(tmp_path))
+        assert restored.load_existing() == []
+        assert restored.get(job.id).status == "error"
+        with restored.library.connect() as db:
+            assert [
+                tuple(row)
+                for row in db.execute(
+                    "SELECT external_allowed,policy_version FROM documents"
+                )
+            ] == [(int(allowed), 1)]
+
+
 def test_schema_upgrade_and_missing_job_guard(tmp_path):
     from app.research.db import _SCHEMA
 
@@ -946,8 +977,18 @@ def test_previous_defaults_migrate_once_and_explicit_policies_are_preserved(
     assert library.register(job)
     job.initial_external_allowed = False
     assert library.register(job)
+    private = SimpleNamespace(
+        id="f",
+        dir=tmp_path / "f",
+        workflow="reader",
+        filename="private",
+        initial_external_allowed=False,
+    )
+    private.dir.mkdir()
+    assert library.register(private)
     library = Library(tmp_path)
     with library.connect() as db:
         assert policies(db)["default"] == (0, 3, 1, "active")
         assert policies(db)[job.document_id] == (1, 1, 0, "active")
+        assert policies(db)[private.document_id] == (0, 1, 0, "active")
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []

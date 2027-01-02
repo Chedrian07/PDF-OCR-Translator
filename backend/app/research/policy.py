@@ -55,12 +55,25 @@ def remote_provider(provider):
     return provider not in ("ollama", "local-openai")
 
 
-def guard(library, did, remote, policy_version=None, epoch=None):
+def pinned(library, doc, remote):
+    return guard(
+        library,
+        doc["document_id"],
+        remote,
+        doc["policy_version"],
+        doc["epoch"],
+        doc["revision_id"],
+    )
+
+
+def guard(library, did, remote, policy_version=None, epoch=None, revision=None):
     def check(url=None):
         with library.connect() as db:
             row = document(db, did)
         if epoch is not None and row["epoch"] != epoch:
             raise HTTPException(409, "문서 상태가 변경되었습니다")
+        if revision is not None and row["revision_id"] != revision:
+            raise HTTPException(409, "원문 버전이 변경되었습니다")
         if not remote and url and not local(url):
             raise HTTPException(403, "등록된 로컬 목적지가 아닙니다")
         if remote:

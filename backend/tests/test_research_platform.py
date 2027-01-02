@@ -713,7 +713,13 @@ def test_reocr_refreshes_only_affected_segments_and_their_merge(client, monkeypa
         False,
         True,
     ]
+    assert len(st.llm_router.calls) == old_calls + 2
     assert "Delta" in st.llm_router.calls[old_calls]["context"]
+    assert "Merge these partial results" in st.llm_router.calls[-1]["question"]
+    cached = finish(
+        client, submit(client, path, body | dict(revision_id=revision), "current")
+    )
+    assert cached["cache_hit"] and len(st.llm_router.calls) == old_calls + 2
     assert all(ref["revision_id"] == revision for ref in updated["result"]["evidence"])
     assert all(
         "[Page 1]" not in call["context"] and "[Page 3]" not in call["context"]

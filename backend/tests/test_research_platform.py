@@ -291,6 +291,13 @@ def test_checkpointed_long_analysis_and_cancel(client, monkeypatch):
     assert len(done["coverage"]["used_pages"]) == 98
     assert done["coverage"]["missing_pages"] == [8, 84]
     assert done["result"]["parts"] > 1
+    segments = done["result"]["part_coverage"]
+    assert len(segments) == done["result"]["parts"]
+    assert segments[0]["cache_hit"]
+    assert done["result"]["merge_steps"] > 0
+    assert [p for part in segments for p in part["pages"]] == done["coverage"][
+        "used_pages"
+    ]
     assert (
         sum(
             c["context"] == st.llm_router.calls[0]["context"]
@@ -668,3 +675,53 @@ def test_cross_page_excerpts_are_atomic_and_scope_checked(client, paper):
     assert run["state"] == "succeeded"
     assert [r["page"] for r in run["result"]["evidence"]][:2] == [1, 2]
     assert "Same. Same." not in client.app.state.llm_router.calls[0]["context"]
+
+
+def test_reocr_refreshes_only_affected_segments_and_their_merge(client, monkeypatch):
+    st = client.app.state
+    st.llm_router = Engine()
+    pages = [PAGE + " " + "x" * 650, "Bravo " + "y" * 650, "Charlie " + "z" * 650]
+    job = fixture(st, pages)
+    path = BASE + "/documents/" + job.document_id
+    monkeypatch.setenv(
+        "RESEARCH_MODELS", json.dumps({"ollama/fixture": {"max_input_tokens": 2200}})
+    )
+    body = dict(
+        kind="summary",
+        scope=dict(mode="full"),
+        provider="ollama",
+        model="fixture",
+        revision_id=client.get(path).json()["revision_id"],
+        policy_version=1,
+    )
+    first = finish(client, submit(client, path, body))
+    assert first["state"] == "succeeded"
+    assert first["result"]["parts"] == 3
+    old_calls = len(st.llm_router.calls)
+    pages[1] = pages[1].replace("Bravo", "Delta")
+    result = job.dir / "result.md"
+    result.write_text(job.page_separator.join(pages))
+    write_index(result, pages, job.page_separator)
+    revision = client.get(path).json()["revision_id"]
+    assert revision != body["revision_id"]
+    updated = finish(
+        client, submit(client, path, body | dict(revision_id=revision), "revised")
+    )
+    assert updated["state"] == "succeeded"
+    assert [p["cache_hit"] for p in updated["result"]["part_coverage"]] == [
+        True,
+        False,
+        True,
+    ]
+    assert "Delta" in st.llm_router.calls[old_calls]["context"]
+    assert all(ref["revision_id"] == revision for ref in updated["result"]["evidence"])
+    assert all(
+        "[Page 1]" not in call["context"] and "[Page 3]" not in call["context"]
+        for call in st.llm_router.calls[old_calls:]
+    )
+    assert (
+        client.get(path + "/results/" + first["run_id"]).json()["result"]["evidence"][
+            0
+        ]["location"]
+        == "previous_revision"
+    )

@@ -270,6 +270,8 @@ class Scheduler:
             doc, run = current(db, rid)
         did = doc["document_id"]
         job = st.store.get(doc["job_id"])
+        if job is None:
+            raise HTTPException(404, "원본 작업을 찾을 수 없습니다")
         with st.library.connect() as db:
             current(db, rid)
             pages, history, coverage = analysis.inputs(
@@ -522,7 +524,9 @@ async def submit(request, did, body, token, parent=None):
     ):
         raise HTTPException(422, "현재 사용할 수 없는 모델입니다")
     rid = key("run")
-    failed = st.store.get(doc["job_id"]).failed_pages
+    job = st.store.get(doc["job_id"])
+    if job is None:
+        raise HTTPException(404, "원본 작업을 찾을 수 없습니다")
     with st.library.connect(True) as db:
         replay = previous(db)
         if replay:
@@ -541,7 +545,7 @@ async def submit(request, did, body, token, parent=None):
                 (parent, did),
             )
             pinned = json.loads(prior["params"])
-        _, history, coverage = analysis.inputs(db, doc, body, failed, pinned)
+        _, history, coverage = analysis.inputs(db, doc, body, job.failed_pages, pinned)
         if body.kind != "verify":
             params["history"] = history
             if body.scope.mode == "auto":

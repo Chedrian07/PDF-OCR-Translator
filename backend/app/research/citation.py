@@ -94,9 +94,11 @@ def citation(meta, fmt, did=""):
         return f"@{tag}{{{ident},\n" + ",\n".join(lines) + "\n}"
     author = _join([_author(n, fmt) for n in names], fmt)
     if fmt == "ieee":
+        container = venue or ("arXiv" if arxiv else "")
+        label = "“" + title.rstrip(".") + (",” " + container if container else "”")
         parts = [
             author,
-            "“" + title.rstrip(".") + ",” " + (venue or ("arXiv" if arxiv else "")),
+            label,
             "vol. " + volume if volume else "",
             "no. " + issue if issue else "",
             ("pp. " if "–" in pages else "p. ") + pages if pages else "",

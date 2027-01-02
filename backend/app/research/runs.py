@@ -112,11 +112,12 @@ class Scheduler:
         self.flights = {}
         self.slot = asyncio.Lock()
 
-    def start(self, rid, body):
+    def start(self, rid, body, doc):
         if body.trigger == "manual":
             self.manual.add(rid)
         task = asyncio.create_task(self.execute(rid, body))
         self.tasks[rid] = task
+        self.st.library.activity.track(doc, task)
         task.add_done_callback(lambda _: self.finished(rid))
 
     def finished(self, rid):
@@ -573,7 +574,7 @@ async def submit(request, did, body, token, parent=None):
             ),
         )
         response = public(db, doc, fetch(db, rid)[1])
-    st.research.start(rid, body)
+    st.research.start(rid, body, doc)
     return JSONResponse(response, status_code=202)
 
 

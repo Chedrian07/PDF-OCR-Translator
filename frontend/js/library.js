@@ -12,6 +12,7 @@ export async function api(path, method = 'GET', body, headers = {}) {
     method, headers: { 'Content-Type': 'application/json', ...headers },
     body: body === undefined ? undefined : JSON.stringify(body),
     cache: 'no-store', signal: AbortSignal.timeout(30000),
+    keepalive: method === 'PUT' && path.endsWith('/position'),
   });
   const result = await response.json();
   if (!response.ok) {

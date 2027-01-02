@@ -35,6 +35,7 @@ from .api import router, _answer_head_on_get_routes
 from .research.db import Library
 from .research.bibliography import router as research_router
 from .research.runs import Scheduler
+from .research.scholar import Scholar
 from .config import Settings
 from .cross_site import CrossSiteRequestMiddleware
 from .engine import JobCanceled, build_engine
@@ -657,6 +658,7 @@ def _assemble_app(settings: Settings, owner_lock: JobsDirLock) -> FastAPI:
 
     app.state.library = library
     app.state.research = Scheduler(app.state)
+    app.state.scholar = Scholar()
 
     @app.exception_handler(sqlite3.Error)
     async def storage_error(request: Request, exc: sqlite3.Error):

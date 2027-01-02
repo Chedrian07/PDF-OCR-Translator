@@ -448,6 +448,29 @@ try {
   assert.equal(await width(), 390);
   assert.deepEqual(errors, []);
   console.log('PASS long file name at 390 px and page link of a warning');
+
+  // A long status message must leave both header controls and the upload choice reachable.
+  await page.route(base + '/api/health', async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...await response.json(),
+      storage: { low: true, free_bytes: 500 * 1024 * 1024 } } });
+  });
+  await page.goto(base);
+  await page.waitForSelector('#health-badges [data-badge="storage"]');
+  for (const viewport of [320, 360, 390]) {
+    await page.setViewportSize({ width: viewport, height: 844 });
+    assert.equal(await width(), viewport);
+    for (const key of ['#theme-toggle', '#library-open', '#upload-external-allowed']) {
+      const box = await page.locator(key).boundingBox();
+      assert(box && box.x >= 0 && box.x + box.width <= viewport, key);
+    }
+  }
+  const choice = page.locator('#upload-external-allowed');
+  assert(await choice.isChecked());
+  await choice.press('Space');
+  assert(!(await choice.isChecked()));
+  assert.deepEqual(errors, []);
+  console.log('PASS mobile upload controls remain accessible with a storage warning');
 } finally {
   await browser.close();
   await stop();

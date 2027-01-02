@@ -16,7 +16,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
-from .providers import LlmRouter, LocalOpenAIClient, OllamaClient, OpenAIClient
+from .providers import LlmRouter, LocalOpenAIClient, OllamaClient, OpenAIClient, OpenRouterClient
 
 if TYPE_CHECKING:
     from ..config import Settings
@@ -101,8 +101,14 @@ def build_router(settings: "Settings") -> LlmRouter:
             models=settings.llm_local_openai_models,
             api_key=settings.llm_local_openai_api_key,
         )
+    openrouter = None
+    if settings.llm_openrouter_api_key and settings.llm_openrouter_model:
+        openrouter = OpenRouterClient(
+            api_key=settings.llm_openrouter_api_key, model=settings.llm_openrouter_model,
+        )
     return LlmRouter(
         openai=openai,
+        openrouter=openrouter,
         ollama=ollama,
         default_provider=settings.llm_provider,
         default_reasoning_effort=settings.llm_reasoning_effort,

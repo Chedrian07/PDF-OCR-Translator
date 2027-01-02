@@ -2,12 +2,13 @@
 
 import json
 import re
+import sys
 from typing import Literal
 from fastapi import HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..translate.segment import split_markdown
-from .db import key
+from .db import encode, key
+from .segments import Window, chunks as chunks, size as size, windows
 from .verification import compare, prior_answer
 from .sources import SelectionInput, normalize, rank
 
@@ -130,35 +131,26 @@ def inputs(db, doc, body, failed):
     )
 
 
-def passages(pages):
-    """Give each short passage a stable local ID, including text split by OCR lines."""
-    for page, body in pages.items():
-        for n, text in enumerate(re.split(r"(?<=[.!?])\s+|\n\s*\n", body)):
-            if text.strip():
-                yield page, f"p{page}s{n}", normalize(text)
-
-
-def annotated(pages):
-    lines = {page: [] for page in pages}
-    for page, label, text in passages(pages):
-        lines[page].append(f"[{label}] {text}")
-    return {page: "\n".join(rows) for page, rows in lines.items()}
-
-
-def resolve(item, sources):
+def resolve(item, window):
     label = item.get("source_id")
     page = item.get("page")
     quote = normalize(str(item.get("quote") or ""))
     if type(page) is str and page.isdecimal() and len(page) < 8:
         page = int(page)
     if label:
-        match = sources.get(str(label).strip("[]"))
-        if not match or (page is not None and page != match[0]):
+        if not isinstance(label, str):
+            return None, ""
+        match = window.sources.get(label.strip("[]"))
+        if not match or (
+            page is not None and (type(page) is not int or page != match[0])
+        ):
             return None, ""
         page, source = match
         if not quote or quote not in source:
             # Use only the text actually forwarded. An identifier never validates a paraphrase.
             quote = source
+    if not window.contains(page, quote):
+        return None, ""
     return page, quote
 
 
@@ -212,46 +204,6 @@ def instructions(body, history):
     )
 
 
-def size(text):
-    # A conservative UTF-8 byte upper bound for byte-fallback tokenizers.
-    return len(text.encode())
-
-
-def chunks(pages, budget):
-    if budget < 128:
-        raise HTTPException(413, "모델 입력 한도에 맞춰 질문 또는 선택문을 줄이세요")
-    parts = []
-    current = ""
-    for page, body in pages.items():
-        label = f"\n[Page {page}]\n"
-        if size(current + label + body) <= budget:
-            current += label + body
-            continue
-        if current:
-            parts.append(current)
-        current = ""
-        if size(label + body) <= budget:
-            current = label + body
-            continue
-        units = split_markdown(body, "\f", pages=[body])
-        for unit in [u.src for u in units] or [body]:
-            if current and size(current + "\n" + unit) > budget:
-                parts.append(current)
-                current = ""
-            if not current:
-                current = label
-            while size(current + unit) > budget:
-                amount = budget - size(current)
-                prefix = unit.encode()[:amount].decode(errors="ignore")
-                parts.append(current + prefix)
-                unit = unit[len(prefix) :]
-                current = label
-            current += unit + "\n" if size(current + unit) < budget else unit
-    if current:
-        parts.append(current)
-    return parts
-
-
 def verify(text, quote):
     return compare(text, quote)[0]
 
@@ -265,14 +217,54 @@ def parse(raw):
     return obj if isinstance(obj, dict) else {}
 
 
-def quiz(raw, pages, count):
+def merge_input(raw, window, pages, kind):
+    """Pass on only citations that were present in this particular input."""
+    entry = "items" if kind == "quiz" else "claims"
+    fields = (
+        ("prompt", "options", "answer", "hint", "explanation")
+        if kind == "quiz"
+        else (
+            "text",
+            "term_en",
+            "term_ko",
+            "abbreviation",
+            "category",
+            "claim_number",
+            "verdict",
+        )
+    )
+    merged = Window()
+    items = []
+    for item in parse(raw).get(entry, []):
+        if not isinstance(item, dict):
+            continue
+        page, quote = resolve(item, window)
+        fragment = {key: item[key] for key in fields if key in item}
+        if quote and quote in normalize(pages.get(page, "")):
+            fragment.update(page=page, quote=quote)
+            merged.quotes.setdefault(page, []).append(quote)
+            if item.get("source_id"):
+                label = item["source_id"].strip("[]")
+                fragment["source_id"] = label
+                merged.sources[label] = window.sources[label]
+        elif kind == "quiz":
+            continue
+        items.append(fragment)
+    merged.text = encode({entry: items})
+    return merged
+
+
+def quiz(raw, pages, count, window=None):
     items = []
     seen = set()
-    sources = {label: (page, text) for page, label, text in passages(pages)}
-    for q in parse(raw).get("items", []):
+    window = window or windows(pages, sys.maxsize)[0]
+    questions = parse(raw).get("items")
+    if not isinstance(questions, list):
+        raise ValueError("missing structured questions")
+    for q in questions:
         if not isinstance(q, dict):
             continue
-        q["page"], q["quote"] = resolve(q, sources)
+        q["page"], q["quote"] = resolve(q, window)
         options = q.get("options")
         answer = q.get("answer")
         if (
@@ -343,20 +335,20 @@ def term_entry(item, pages):
     return None
 
 
-def claims(raw, pages, revision):
+def claims(raw, pages, revision, window=None):
     items = parse(raw).get("claims")
     if not isinstance(items, list) or not items:
         raise ValueError("missing structured claims")
     rows = []
     evidence = []
-    sources = {label: (page, text) for page, label, text in passages(pages)}
+    window = window or windows(pages, sys.maxsize)[0]
     for item in items:
         if not isinstance(item, dict):
             continue
         text = item.get("text")
         if not isinstance(text, str) or not text.strip():
             continue
-        page, quote = resolve(item, sources)
+        page, quote = resolve(item, window)
         ids = []
         status, issues = "needs_review", ["no_evidence"]
         if (
